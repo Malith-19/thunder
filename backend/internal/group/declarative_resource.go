@@ -47,12 +47,37 @@ func (e *groupExporter) GetParameterizerType() string {
 // GetAllResourceIDs retrieves all non-declarative group IDs.
 // In composite mode this excludes YAML-backed groups so exports only capture mutable DB groups.
 func (e *groupExporter) GetAllResourceIDs(ctx context.Context) ([]string, *tidcommon.ServiceError) {
+	return groupIDs(func(limit, offset int) (*GroupListResponse, *tidcommon.ServiceError) {
+		return e.service.GetGroupList(ctx, limit, offset, nil, false)
+	})
+}
+
+// GetProjectResourceIDs returns the IDs of the project's groups, read as GetAllResourceIDs reads them.
+func (e *groupExporter) GetProjectResourceIDs(ctx context.Context,
+	projectID string) ([]string, *tidcommon.ServiceError) {
+	return groupIDs(func(limit, offset int) (*GroupListResponse, *tidcommon.ServiceError) {
+		return e.service.GetGroupListByProject(ctx, projectID, limit, offset, nil, false)
+	})
+}
+
+// GetResourceProjectID returns the project an exported group belongs to.
+func (e *groupExporter) GetResourceProjectID(resource interface{}) string {
+	if grp, ok := resource.(*groupDeclarativeResource); ok {
+		return grp.ProjectID
+	}
+	return ""
+}
+
+// groupIDs pages through a group list and returns the IDs of its groups.
+func groupIDs(
+	list func(limit, offset int) (*GroupListResponse, *tidcommon.ServiceError),
+) ([]string, *tidcommon.ServiceError) {
 	offset := 0
 	limit := serverconst.MaxPageSize
 	var ids []string
 
 	for {
-		groups, err := e.service.GetGroupList(ctx, limit, offset, nil, false)
+		groups, err := list(limit, offset)
 		if err != nil {
 			return nil, err
 		}

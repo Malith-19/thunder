@@ -37,7 +37,8 @@ func registerMCPTools(server *mcp.Server, appService ApplicationServiceInterface
 Behavior:
 - With ouId, lists the applications the organization unit owns, followed by the ones shared into it.
 - With projectId, lists the project's applications, narrowed to ouId when given.
-  A project that does not exist has no applications.`,
+  A project that does not exist has no applications.
+- Without projectId or ouId, leaves out the applications of projects.`,
 		Annotations: &mcp.ToolAnnotations{
 			Title:        "List Applications",
 			ReadOnlyHint: true,
@@ -163,7 +164,7 @@ func (t *applicationTools) listApplications(
 	if input.ProjectID != "" {
 		listResponse, svcErr = t.appService.GetApplicationListByProject(ctx, input.ProjectID, filters)
 	} else {
-		listResponse, svcErr = t.appService.GetApplicationList(ctx, filters)
+		listResponse, svcErr = t.appService.GetOrganizationApplicationList(ctx, filters, false)
 	}
 	if svcErr != nil {
 		return nil, model.ApplicationListOutput{},

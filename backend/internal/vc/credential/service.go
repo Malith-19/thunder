@@ -40,6 +40,12 @@ type CredentialConfigurationServiceInterface interface {
 	ListCredentialConfigurationSummaries(
 		ctx context.Context,
 	) ([]CredentialConfigurationList, *tidcommon.ServiceError)
+	// ListOrganizationCredentialConfigurationSummaries lists the credential configurations for the organization
+	// view. On a deployment that serves projects it leaves out the configurations of a project unless includeAll
+	// is set.
+	ListOrganizationCredentialConfigurationSummaries(
+		ctx context.Context, includeAll bool,
+	) ([]CredentialConfigurationList, *tidcommon.ServiceError)
 	ListCredentialConfigurationSummariesByOUID(
 		ctx context.Context, ouID string,
 	) ([]CredentialConfigurationList, *tidcommon.ServiceError)
@@ -81,7 +87,8 @@ type configurationService struct {
 
 // projectOUValidator checks that a resource scoped to a project is in an organization unit the project holds.
 type projectOUValidator interface {
-	ValidateProjectOU(ctx context.Context, projectID, ouID string) *tidcommon.ServiceError
+	ValidateProjectOU(ctx context.Context, projectID, ouID string,
+		resourceType security.ResourceType) *tidcommon.ServiceError
 }
 
 // newCredentialConfigurationService builds a credential-configuration service over the given store. A nil
@@ -305,6 +312,24 @@ func (s *configurationService) ListCredentialConfigurations(
 func (s *configurationService) ListCredentialConfigurationSummaries(
 	ctx context.Context,
 ) ([]CredentialConfigurationList, *tidcommon.ServiceError) {
+	return s.listSummaries(ctx, false)
+}
+
+// ListOrganizationCredentialConfigurationSummaries returns summaries of the credential configurations for the
+// organization view. On a deployment that serves projects, the organization-wide listing leaves out the
+// configurations of a project unless includeAll is set.
+func (s *configurationService) ListOrganizationCredentialConfigurationSummaries(
+	ctx context.Context, includeAll bool,
+) ([]CredentialConfigurationList, *tidcommon.ServiceError) {
+	return s.listSummaries(ctx, !includeAll && s.projectValidator != nil)
+}
+
+// listSummaries lists credential configuration summaries, leaving the configurations of a project out of the
+// organization-wide listing when excludeProjects is set. A caller limited to some organization units lists
+// what those units hold, project configurations included.
+func (s *configurationService) listSummaries(
+	ctx context.Context, excludeProjects bool,
+) ([]CredentialConfigurationList, *tidcommon.ServiceError) {
 	ouIDs, all, svcErr := sysauthz.ResolveListOUs(ctx, s.authzSvc, s.logger, security.ActionListVCs, "")
 	if svcErr != nil {
 		return nil, svcErr
@@ -314,9 +339,12 @@ func (s *configurationService) ListCredentialConfigurationSummaries(
 	}
 	var summaries []CredentialConfigurationList
 	var err error
-	if len(ouIDs) == 1 {
+	switch {
+	case len(ouIDs) == 1:
 		summaries, err = s.store.ListCredentialConfigurationSummariesByOUID(ctx, ouIDs[0])
-	} else {
+	case all && excludeProjects:
+		summaries, err = s.store.ListCredentialConfigurationSummariesOutsideProjects(ctx)
+	default:
 		summaries, err = s.store.ListCredentialConfigurationSummaries(ctx)
 	}
 	if err != nil {
@@ -468,6 +496,7 @@ func (s *configurationService) placeInSystemOU(
 // validateProjectOU checks that a credential configuration's organization unit belongs to its project. It returns
 // ErrorConfigurationInvalidProject when no such project exists, and ErrorConfigurationOUNotInProject when the
 // organization unit is outside the project.
+// A project that does not manage the type returns the project service's error as it is.
 //
 // A deployment that serves no projects, such as a Data Plane, cannot check the project. It keeps the project ID
 // as given so that imported configuration retains it, but refuses one longer than the column holds.
@@ -480,7 +509,7 @@ func (s *configurationService) validateProjectOU(
 	if s.projectValidator == nil {
 		return nil
 	}
-	svcErr := s.projectValidator.ValidateProjectOU(ctx, projectID, ouID)
+	svcErr := s.projectValidator.ValidateProjectOU(ctx, projectID, ouID, security.ResourceTypeVerifiableCredential)
 	switch {
 	case svcErr == nil:
 		return nil
@@ -488,6 +517,8 @@ func (s *configurationService) validateProjectOU(
 		return &ErrorConfigurationInvalidProject
 	case svcErr.Code == projectscope.OUNotInProjectErrorCode:
 		return &ErrorConfigurationOUNotInProject
+	case svcErr.Code == projectscope.TypeNotManagedErrorCode:
+		return svcErr
 	default:
 		s.logger.Error(ctx, "Failed to check the project of a credential configuration",
 			log.String("projectID", projectID), log.String("code", svcErr.Code))

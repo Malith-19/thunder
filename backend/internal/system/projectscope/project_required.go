@@ -6,11 +6,15 @@
 // only the Control Plane links.
 package projectscope
 
-import "github.com/thunder-id/thunderid/internal/system/security"
+import (
+	"github.com/thunder-id/thunderid/internal/system/config"
+	"github.com/thunder-id/thunderid/internal/system/security"
+)
 
-// projectRequired lists the resource types that must be created in a project on a deployment that serves
-// projects. A type set to false may still be created without one while its clients migrate.
-var projectRequired = map[security.ResourceType]bool{
+// requiredInProject lists the resource types that must be created in a project on a deployment that
+// requires projects. On any other deployment every resource can live at the organization level, and a
+// project holds only the types it manages.
+var requiredInProject = map[security.ResourceType]bool{
 	security.ResourceTypeApplication:             true,
 	security.ResourceTypeAuthorizationDetailType: true,
 	security.ResourceTypeAgent:                   true,
@@ -21,7 +25,12 @@ var projectRequired = map[security.ResourceType]bool{
 	security.ResourceTypeVerifiableCredential:    true,
 }
 
+// ProjectsRequired reports whether the deployment requires projects, as project.required sets it.
+func ProjectsRequired() bool {
+	return config.IsServerRuntimeInitialized() && config.GetServerRuntime().Config.Project.Required
+}
+
 // ProjectRequired reports whether a resource of the given type must be created in a project.
 func ProjectRequired(resourceType security.ResourceType) bool {
-	return projectRequired[resourceType]
+	return ProjectsRequired() && requiredInProject[resourceType]
 }

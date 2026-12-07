@@ -629,7 +629,7 @@ func registerServices(mux *http.ServeMux, cacheManager cache.CacheManagerInterfa
 	capability.Initialize(mux, ouAuthzService)
 
 	// Initialize export service with collected exporters
-	exportService, err := export.Initialize(mux, exporters, export.TemplatePlaceholders, auditBus)
+	exportService, err := export.Initialize(mux, exporters, export.TemplatePlaceholders, auditBus, nil)
 	fatalOnError(ctx, logger, err, "Failed to initialize export service")
 
 	// The gateways this control plane administers. Registration is bounded by server.max_gateways,

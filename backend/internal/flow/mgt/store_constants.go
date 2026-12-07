@@ -77,6 +77,35 @@ var (
 		Query: `SELECT COUNT(*) AS count FROM "FLOW" WHERE FLOW_TYPE = $1 AND DEPLOYMENT_ID = $2`,
 	}
 
+	// queryListFlowsOutsideProjects lists the flow definitions that belong to no project.
+	queryListFlowsOutsideProjects = model.DBQuery{
+		ID: "FLQ-FLOW_MGT-27",
+		Query: `SELECT ID, HANDLE, NAME, FLOW_TYPE, ACTIVE_VERSION, OU_ID, PROJECT_ID, CREATED_AT, UPDATED_AT ` +
+			`FROM "FLOW" WHERE PROJECT_ID IS NULL AND DEPLOYMENT_ID = $1 ` +
+			`ORDER BY CREATED_AT DESC LIMIT $2 OFFSET $3`,
+	}
+
+	// queryListFlowsOutsideProjectsWithType lists the flow definitions of one type that belong to no project.
+	queryListFlowsOutsideProjectsWithType = model.DBQuery{
+		ID: "FLQ-FLOW_MGT-28",
+		Query: `SELECT ID, HANDLE, NAME, FLOW_TYPE, ACTIVE_VERSION, OU_ID, PROJECT_ID, CREATED_AT, UPDATED_AT ` +
+			`FROM "FLOW" WHERE PROJECT_ID IS NULL AND FLOW_TYPE = $1 AND DEPLOYMENT_ID = $2 ` +
+			`ORDER BY CREATED_AT DESC LIMIT $3 OFFSET $4`,
+	}
+
+	// queryCountFlowsOutsideProjects counts the flow definitions that belong to no project.
+	queryCountFlowsOutsideProjects = model.DBQuery{
+		ID:    "FLQ-FLOW_MGT-29",
+		Query: `SELECT COUNT(*) AS count FROM "FLOW" WHERE PROJECT_ID IS NULL AND DEPLOYMENT_ID = $1`,
+	}
+
+	// queryCountFlowsOutsideProjectsWithType counts the flow definitions of one type that belong to no project.
+	queryCountFlowsOutsideProjectsWithType = model.DBQuery{
+		ID: "FLQ-FLOW_MGT-30",
+		Query: `SELECT COUNT(*) AS count FROM "FLOW" ` +
+			`WHERE PROJECT_ID IS NULL AND FLOW_TYPE = $1 AND DEPLOYMENT_ID = $2`,
+	}
+
 	// queryDeleteFlow is the query to delete a flow definition by its ID.
 	queryDeleteFlow = model.DBQuery{
 		ID:    "FLQ-FLOW_MGT-09",

@@ -153,6 +153,31 @@ func (f *themeFileBasedStore) themesByProject(projectID string) ([]Theme, error)
 	return themes, nil
 }
 
+// GetThemeListOutsideProjects implements themeMgtStoreInterface.
+func (f *themeFileBasedStore) GetThemeListOutsideProjects(ctx context.Context, limit, offset int) ([]Theme,
+	error) {
+	themes, err := f.themesByProject("")
+	if err != nil {
+		return nil, err
+	}
+
+	start := max(offset, 0)
+	if start >= len(themes) {
+		return []Theme{}, nil
+	}
+	end := min(start+max(limit, 0), len(themes))
+	return themes[start:end], nil
+}
+
+// GetThemeListCountOutsideProjects implements themeMgtStoreInterface.
+func (f *themeFileBasedStore) GetThemeListCountOutsideProjects(ctx context.Context) (int, error) {
+	themes, err := f.themesByProject("")
+	if err != nil {
+		return 0, err
+	}
+	return len(themes), nil
+}
+
 // IsThemeExist implements themeMgtStoreInterface.
 func (f *themeFileBasedStore) IsThemeExist(ctx context.Context, id string) (bool, error) {
 	_, err := f.GetTheme(ctx, id)

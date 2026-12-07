@@ -90,6 +90,32 @@ func (f *templateFileBasedStore) CountTemplates(_ context.Context, channel Chann
 	return len(filtered), nil
 }
 
+// ListTemplatesOutsideProjects returns a page of the declared templates of a channel that belong to no
+// project.
+func (f *templateFileBasedStore) ListTemplatesOutsideProjects(_ context.Context, channel ChannelType,
+	limit, offset int) ([]templateDAO, error) {
+	filtered, err := f.listByChannelAndProject(channel, "")
+	if err != nil {
+		return nil, err
+	}
+	if offset >= len(filtered) {
+		return []templateDAO{}, nil
+	}
+	end := min(offset+limit, len(filtered))
+	return filtered[offset:end], nil
+}
+
+// CountTemplatesOutsideProjects returns the number of declared templates of a channel that belong to no
+// project.
+func (f *templateFileBasedStore) CountTemplatesOutsideProjects(_ context.Context, channel ChannelType) (
+	int, error) {
+	filtered, err := f.listByChannelAndProject(channel, "")
+	if err != nil {
+		return 0, err
+	}
+	return len(filtered), nil
+}
+
 // ListTemplatesByOUIDs returns a page of the declared templates of a channel the given organization units
 // own.
 func (f *templateFileBasedStore) ListTemplatesByOUIDs(_ context.Context, channel ChannelType, ouIDs []string,

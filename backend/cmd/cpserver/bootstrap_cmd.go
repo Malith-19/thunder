@@ -17,6 +17,7 @@ import (
 	dbprovider "github.com/thunder-id/thunderid/internal/system/database/provider"
 	"github.com/thunder-id/thunderid/internal/system/importer"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/projectscope"
 )
 
 // bootstrapSubcommand is the first positional argument that selects the in-process
@@ -102,7 +103,7 @@ func parseBootstrapOptions(serverHome string, args []string) (bootstrap.Options,
 	if dir == "" {
 		dir = path.Join(serverHome, "bootstrap")
 	}
-	return bootstrap.Options{DefaultsDir: dir}, nil
+	return bootstrap.Options{DefaultsDir: dir, PlaceInDefaultProject: projectscope.ProjectsRequired()}, nil
 }
 
 // setEnv sets an environment variable, ignoring the (practically impossible) error

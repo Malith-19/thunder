@@ -69,6 +69,7 @@ func registerMCPTools(server *mcp.Server, themeMgtService ThemeMgtServiceInterfa
 		Name: "list_themes",
 		Description: `List all themes with summary information (ID, handle, display name). ` +
 			`Pass projectId to list only the themes of a project. ` +
+			`Without it, the themes outside projects are listed. ` +
 			`Use get_theme_by_id to retrieve full color and typography configuration for a specific theme.`,
 		Annotations: &mcp.ToolAnnotations{
 			Title:        "List Themes",
@@ -103,7 +104,7 @@ func (t *themeTools) listThemes(
 			resp, svcErr = t.themeMgtService.GetThemeListByProject(ctx, input.ProjectID, serverconst.MaxPageSize,
 				offset)
 		} else {
-			resp, svcErr = t.themeMgtService.GetThemeList(ctx, serverconst.MaxPageSize, offset)
+			resp, svcErr = t.themeMgtService.GetOrganizationThemeList(ctx, serverconst.MaxPageSize, offset, false)
 		}
 		if svcErr != nil {
 			return nil, nil, fmt.Errorf("failed to list themes: %s", svcErr.ErrorDescription)

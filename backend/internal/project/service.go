@@ -8,6 +8,7 @@ package project
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,6 +19,7 @@ import (
 	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/managedresource"
+	"github.com/thunder-id/thunderid/internal/system/security"
 	"github.com/thunder-id/thunderid/internal/system/utils"
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -38,20 +40,38 @@ type ProjectServiceInterface interface {
 	UpdateProject(ctx context.Context, id string, request ProjectRequest) (*Project, *tidcommon.ServiceError)
 	DeleteProject(ctx context.Context, id string) *tidcommon.ServiceError
 	CheckProjectDeletion(ctx context.Context, id string) *tidcommon.ServiceError
-	ValidateProjectOU(ctx context.Context, projectID, ouID string) *tidcommon.ServiceError
+	ValidateProjectOU(ctx context.Context, projectID, ouID string,
+		resourceType security.ResourceType) *tidcommon.ServiceError
+	ValidateProjectType(ctx context.Context, projectID string,
+		resourceType security.ResourceType) *tidcommon.ServiceError
 	ProjectExists(ctx context.Context, id string) (bool, *tidcommon.ServiceError)
 	ProjectNames(ctx context.Context) (map[string]string, *tidcommon.ServiceError)
-	ImportProject(ctx context.Context, id, handle, displayName, description string, upsert bool) (
-		bool, *tidcommon.ServiceError)
-	AddResourceCheck(check ResourceCheck)
+	ImportProject(ctx context.Context, id, handle, displayName, description string, managedTypes []string,
+		upsert bool) (bool, *tidcommon.ServiceError)
+	AddResourceCheck(resourceType security.ResourceType, check ResourceCheck)
 }
 
 // ResourceCheck reports whether any resource of one type, such as a theme, still belongs to a project.
 type ResourceCheck func(ctx context.Context, projectID string) (bool, *tidcommon.ServiceError)
 
-// projectEntityReader reports whether any entity, such as an application or an agent, is in a project.
+// projectEntityReader reports whether entities, such as applications or agents, are in a project.
 type projectEntityReader interface {
 	ProjectHasEntities(ctx context.Context, projectID string) (bool, error)
+	GetEntityListCountByProject(ctx context.Context, category providers.EntityCategory, projectID string,
+		ouIDs []string) (int, error)
+}
+
+// typedResourceCheck is a resource check with the resource type it covers.
+type typedResourceCheck struct {
+	resourceType security.ResourceType
+	check        ResourceCheck
+}
+
+// entityCategories maps the resource types kept in the entity store to their entity category.
+var entityCategories = map[security.ResourceType]providers.EntityCategory{
+	security.ResourceTypeApplication: providers.EntityCategoryApp,
+	security.ResourceTypeAgent:       providers.EntityCategoryAgent,
+	security.ResourceTypeUser:        providers.EntityCategoryUser,
 }
 
 // projectService is the default implementation of ProjectServiceInterface.
@@ -62,25 +82,29 @@ type projectService struct {
 	entities      projectEntityReader
 	// resourceChecks cover the resources kept outside the entity store, which the delete
 	// transaction cannot see.
-	resourceChecks []ResourceCheck
+	resourceChecks []typedResourceCheck
 	logger         *log.Logger
 	bus            eventbus.EventBusInterface
 	// managed says which projects a control plane deployed, which stay read only here. Nil where
 	// nothing is deployed from one.
 	managed managedresource.StoreInterface
+	// projectsRequired is set on a deployment that requires projects, where every project manages every
+	// resource type.
+	projectsRequired bool
 }
 
 // newProjectService creates a project service.
 func newProjectService(store projectStoreInterface, transactioner providers.Transactioner,
 	ouService ou.OrganizationUnitServiceInterface, entities projectEntityReader,
-	bus eventbus.EventBusInterface) *projectService {
+	bus eventbus.EventBusInterface, projectsRequired bool) *projectService {
 	return &projectService{
-		store:         store,
-		transactioner: transactioner,
-		ouService:     ouService,
-		entities:      entities,
-		bus:           bus,
-		logger:        log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ProjectService")),
+		store:            store,
+		transactioner:    transactioner,
+		ouService:        ouService,
+		entities:         entities,
+		bus:              bus,
+		projectsRequired: projectsRequired,
+		logger:           log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ProjectService")),
 	}
 }
 
@@ -100,6 +124,11 @@ func (s *projectService) createRequestedProject(
 	if svcErr := validateDetails(request); svcErr != nil {
 		return nil, svcErr
 	}
+	managedTypes, svcErr := s.resolveManagedTypes(request.ManagedTypes)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	request.ManagedTypes = managedTypes
 	return s.createProject(ctx, request)
 }
 
@@ -112,14 +141,30 @@ func (s *projectService) GetProject(ctx context.Context, id string) (*Project, *
 	return &project, nil
 }
 
-// ValidateProjectOU checks that a resource scoped to the project is in an organization unit the project
-// includes: the system organization unit, or an organization unit that belongs to the project. It returns
-// ErrorProjectNotFound when the project does not exist, ErrorOUNotInProject when the organization unit is
-// outside the project, and a server error when the system organization unit is not configured or does not
-// exist.
-func (s *projectService) ValidateProjectOU(ctx context.Context, projectID, ouID string) *tidcommon.ServiceError {
-	if _, err := s.store.GetProject(ctx, projectID); err != nil {
+// ValidateProjectType checks that the project exists and manages the resource type. It returns
+// ErrorProjectNotFound when the project does not exist, and ErrorTypeNotManaged when it does not manage the
+// type.
+func (s *projectService) ValidateProjectType(ctx context.Context, projectID string,
+	resourceType security.ResourceType) *tidcommon.ServiceError {
+	project, err := s.store.GetProject(ctx, projectID)
+	if err != nil {
 		return s.mapStoreError(ctx, err, "Failed to get project")
+	}
+	if !s.projectsRequired && !slices.Contains(project.ManagedTypes, string(resourceType)) {
+		return &ErrorTypeNotManaged
+	}
+	return nil
+}
+
+// ValidateProjectOU checks that the project manages the resource type, as ValidateProjectType does, and that
+// the resource is in an organization unit the project includes: the system organization unit, or an
+// organization unit that belongs to the project. It returns ErrorOUNotInProject when the organization unit
+// is outside the project, and a server error when the system organization unit is not configured or does
+// not exist.
+func (s *projectService) ValidateProjectOU(ctx context.Context, projectID, ouID string,
+	resourceType security.ResourceType) *tidcommon.ServiceError {
+	if svcErr := s.ValidateProjectType(ctx, projectID, resourceType); svcErr != nil {
+		return svcErr
 	}
 	systemOUID, svcErr := s.ouService.GetSystemOUID(ctx)
 	if svcErr != nil {
@@ -224,6 +269,16 @@ func (s *projectService) updateProject(
 
 	project.DisplayName = request.DisplayName
 	project.Description = request.Description
+	if request.ManagedTypes != nil {
+		managedTypes, svcErr := s.resolveManagedTypes(request.ManagedTypes)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+		if svcErr := s.checkRemovedTypes(ctx, id, project.ManagedTypes, managedTypes); svcErr != nil {
+			return nil, svcErr
+		}
+		project.ManagedTypes = managedTypes
+	}
 	if err := s.store.UpdateProject(ctx, project); err != nil {
 		s.logger.Error(ctx, "Failed to update project", log.Error(err))
 		return nil, &tidcommon.InternalServerError
@@ -295,8 +350,8 @@ func (s *projectService) checkDeletable(ctx context.Context, id string) *tidcomm
 	if svcErr := s.refuseManaged(ctx, id); svcErr != nil {
 		return svcErr
 	}
-	for _, check := range s.resourceChecks {
-		hasResources, svcErr := check(ctx, id)
+	for _, entry := range s.resourceChecks {
+		hasResources, svcErr := entry.check(ctx, id)
 		if svcErr != nil {
 			s.logger.Error(ctx, "Failed to check the resources of a project", log.String("projectID", id))
 			return &tidcommon.InternalServerError
@@ -323,9 +378,61 @@ func (s *projectService) checkEntities(ctx context.Context, id string) *tidcommo
 }
 
 // AddResourceCheck adds a check that refuses to delete a project while resources of one type still
-// belong to it. Checks are added while the server starts, before it serves requests.
-func (s *projectService) AddResourceCheck(check ResourceCheck) {
-	s.resourceChecks = append(s.resourceChecks, check)
+// belong to it, or to stop managing that type. Checks are added while the server starts, before it
+// serves requests.
+func (s *projectService) AddResourceCheck(resourceType security.ResourceType, check ResourceCheck) {
+	s.resourceChecks = append(s.resourceChecks, typedResourceCheck{resourceType: resourceType, check: check})
+}
+
+// checkRemovedTypes refuses to stop managing a resource type while the project still has resources of
+// it, since the project would no longer show them. Like the resource checks before a delete, it runs outside
+// a transaction: the resources are in other databases. A resource of a removed type created between the
+// check and the update keeps the project, until the type is managed again.
+func (s *projectService) checkRemovedTypes(ctx context.Context, id string,
+	current, requested []string) *tidcommon.ServiceError {
+	for _, managed := range current {
+		if slices.Contains(requested, managed) {
+			continue
+		}
+		hasResources, svcErr := s.projectHasResourcesOfType(ctx, id, security.ResourceType(managed))
+		if svcErr != nil {
+			return svcErr
+		}
+		if hasResources {
+			svcErr := ErrorManagedTypeNotEmpty
+			svcErr.ErrorDescription.Params = map[string]string{"type": managed}
+			return &svcErr
+		}
+	}
+	return nil
+}
+
+// projectHasResourcesOfType reports whether any resource of the given type belongs to the project.
+func (s *projectService) projectHasResourcesOfType(ctx context.Context, id string,
+	resourceType security.ResourceType) (bool, *tidcommon.ServiceError) {
+	if category, ok := entityCategories[resourceType]; ok {
+		count, err := s.entities.GetEntityListCountByProject(ctx, category, id, nil)
+		if err != nil {
+			s.logger.Error(ctx, "Failed to count the entities of a project", log.String("projectID", id),
+				log.Error(err))
+			return false, &tidcommon.InternalServerError
+		}
+		return count > 0, nil
+	}
+	for _, entry := range s.resourceChecks {
+		if entry.resourceType != resourceType {
+			continue
+		}
+		hasResources, svcErr := entry.check(ctx, id)
+		if svcErr != nil {
+			s.logger.Error(ctx, "Failed to check the resources of a project", log.String("projectID", id))
+			return false, &tidcommon.InternalServerError
+		}
+		if hasResources {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ProjectExists reports whether a project with the given ID exists.
@@ -342,12 +449,12 @@ func (s *projectService) ProjectExists(ctx context.Context, id string) (bool, *t
 }
 
 // ImportProject brings in a declared project with the ID another system gave it. A project that does
-// not exist is created. With upsert, an existing project gets the declared display name and
-// description; its handle cannot change. It reports whether it created the project, or tried to,
-// rather than updating an existing one.
+// not exist is created. With upsert, an existing project gets the declared display name, description
+// and, when they are declared, managed types; its handle cannot change. It reports whether it created
+// the project, or tried to, rather than updating an existing one.
 func (s *projectService) ImportProject(ctx context.Context, id, handle, displayName,
-	description string, upsert bool) (bool, *tidcommon.ServiceError) {
-	created, updating, svcErr := s.importProject(ctx, id, handle, displayName, description, upsert)
+	description string, managedTypes []string, upsert bool) (bool, *tidcommon.ServiceError) {
+	created, updating, svcErr := s.importProject(ctx, id, handle, displayName, description, managedTypes, upsert)
 	// An import is recorded as a create unless it updated, or tried to update, a project that exists.
 	if updating {
 		s.publishProjectEvent(ctx, audit.EventProjectUpdate, audit.ActionUpdate, id, svcErr)
@@ -364,13 +471,20 @@ func (s *projectService) ImportProject(ctx context.Context, id, handle, displayN
 // importProject imports a project without publishing its audit event. It also reports whether it
 // went on to update a project that exists.
 func (s *projectService) importProject(ctx context.Context, id, handle, displayName,
-	description string, upsert bool) (bool, bool, *tidcommon.ServiceError) {
+	description string, managedTypes []string, upsert bool) (bool, bool, *tidcommon.ServiceError) {
 	if !utils.IsValidUUID(id) {
 		return false, false, &ErrorInvalidProjectID
 	}
 	request := ProjectRequest{ID: id, Handle: handle, DisplayName: displayName, Description: description}
 	if svcErr := validateDetails(request); svcErr != nil {
 		return false, false, svcErr
+	}
+	if managedTypes != nil {
+		resolved, svcErr := s.resolveManagedTypes(managedTypes)
+		if svcErr != nil {
+			return false, false, svcErr
+		}
+		request.ManagedTypes = resolved
 	}
 
 	_, err := s.store.GetProject(ctx, id)
@@ -436,7 +550,9 @@ func (s *projectService) createProject(
 			Handle:      request.Handle,
 			DisplayName: request.DisplayName,
 			Description: request.Description,
-			CreatedAt:   time.Now().UTC().Truncate(time.Microsecond),
+			// A project created without managed types, such as an imported one, manages none yet.
+			ManagedTypes: s.managedTypesOrDefault(request.ManagedTypes),
+			CreatedAt:    time.Now().UTC().Truncate(time.Microsecond),
 		}
 		// A concurrent create can take the ID or handle after the checks above; the unique indexes
 		// still refuse it.
@@ -507,6 +623,55 @@ func validateDetails(request ProjectRequest) *tidcommon.ServiceError {
 		return &ErrorInvalidDescription
 	}
 	return nil
+}
+
+// managedTypeOrder lists the resource types a project can manage, in the order they are kept.
+var managedTypeOrder = []string{
+	string(security.ResourceTypeApplication),
+	string(security.ResourceTypeAgent),
+	string(security.ResourceTypeResourceServer),
+	string(security.ResourceTypeAuthorizationDetailType),
+	string(security.ResourceTypeRole),
+	string(security.ResourceTypeFlow),
+	string(security.ResourceTypeVerifiableCredential),
+	string(security.ResourceTypeUser),
+	string(security.ResourceTypeGroup),
+	string(security.ResourceTypeOU),
+	string(security.ResourceTypeDesign),
+	string(security.ResourceTypeNotificationTemplate),
+}
+
+// resolveManagedTypes returns the types a project manages for the requested ones, refusing a type a project
+// cannot manage. Each type is kept once, in managedTypeOrder. On a deployment that requires projects,
+// every project manages every type, whichever ones are requested.
+func (s *projectService) resolveManagedTypes(types []string) ([]string, *tidcommon.ServiceError) {
+	for _, requestedType := range types {
+		if !slices.Contains(managedTypeOrder, requestedType) {
+			return nil, &ErrorInvalidManagedTypes
+		}
+	}
+	if s.projectsRequired {
+		return slices.Clone(managedTypeOrder), nil
+	}
+	resolved := []string{}
+	for _, known := range managedTypeOrder {
+		if slices.Contains(types, known) {
+			resolved = append(resolved, known)
+		}
+	}
+	return resolved, nil
+}
+
+// managedTypesOrDefault returns the given types, or when none are given, the types a new project manages:
+// none, or every type on a deployment that requires projects.
+func (s *projectService) managedTypesOrDefault(types []string) []string {
+	if types != nil {
+		return types
+	}
+	if s.projectsRequired {
+		return slices.Clone(managedTypeOrder)
+	}
+	return []string{}
 }
 
 // refuseManaged refuses a change to a project a control plane deployed, unless the change is the managed

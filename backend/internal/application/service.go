@@ -50,6 +50,10 @@ type ApplicationServiceInterface interface {
 		*model.ApplicationProcessedDTO, *providers.InboundAuthConfigWithSecret, *tidcommon.ServiceError)
 	GetApplicationList(ctx context.Context, filters map[string]interface{}) (
 		*model.ApplicationListResponse, *tidcommon.ServiceError)
+	// GetOrganizationApplicationList lists the applications for the organization view. On a deployment that
+	// serves projects it leaves out the applications of a project unless includeAll is set.
+	GetOrganizationApplicationList(ctx context.Context, filters map[string]interface{}, includeAll bool) (
+		*model.ApplicationListResponse, *tidcommon.ServiceError)
 	GetApplicationListByProject(ctx context.Context, projectID string, filters map[string]interface{}) (
 		*model.ApplicationListResponse, *tidcommon.ServiceError)
 	GetOAuthApplication(
@@ -90,7 +94,8 @@ type artifactLifetimeResolver func(client *providers.OAuthClient) time.Duration
 
 // projectOUValidator checks that the organization unit of a resource scoped to a project belongs to it.
 type projectOUValidator interface {
-	ValidateProjectOU(ctx context.Context, projectID, ouID string) *tidcommon.ServiceError
+	ValidateProjectOU(ctx context.Context, projectID, ouID string,
+		resourceType security.ResourceType) *tidcommon.ServiceError
 }
 
 // ApplicationService is the default implementation of the ApplicationServiceInterface.
@@ -383,6 +388,22 @@ func (as *applicationService) ValidateApplication(ctx context.Context, app *mode
 // an organization unit.
 func (as *applicationService) GetApplicationList(
 	ctx context.Context, filters map[string]interface{}) (*model.ApplicationListResponse, *tidcommon.ServiceError) {
+	return as.listApplications(ctx, filters, false)
+}
+
+// GetOrganizationApplicationList lists the applications for the organization view. On a deployment that
+// serves projects, the organization-wide listing leaves out the applications of a project unless includeAll
+// is set. An organization unit filter, or a caller confined to an organization unit, lists what that unit
+// holds as GetApplicationList does.
+func (as *applicationService) GetOrganizationApplicationList(ctx context.Context, filters map[string]interface{},
+	includeAll bool) (*model.ApplicationListResponse, *tidcommon.ServiceError) {
+	return as.listApplications(ctx, filters, !includeAll && as.projectValidator != nil)
+}
+
+// listApplications lists applications, leaving the applications of a project out of the organization-wide
+// listing when excludeProjects is set.
+func (as *applicationService) listApplications(ctx context.Context, filters map[string]interface{},
+	excludeProjects bool) (*model.ApplicationListResponse, *tidcommon.ServiceError) {
 	requestedOUID, rest, err := filter.SplitOUIDFilter(filters)
 	if err != nil || len(rest) > 0 {
 		return nil, &ErrorInvalidFilter
@@ -399,14 +420,27 @@ func (as *applicationService) GetApplicationList(
 		return as.listApplicationsInOU(ctx, ouID)
 	}
 
-	totalResults, entErr := as.entityService.GetEntityListCount(ctx, providers.EntityCategoryApp, nil)
+	var totalResults int
+	var entErr error
+	if excludeProjects {
+		totalResults, entErr = as.entityService.GetEntityListCountOutsideProjects(
+			ctx, providers.EntityCategoryApp, nil)
+	} else {
+		totalResults, entErr = as.entityService.GetEntityListCount(ctx, providers.EntityCategoryApp, nil)
+	}
 	if entErr != nil {
 		as.logger.Error(ctx, "Failed to count application entities", log.Error(entErr))
 		return nil, &tidcommon.InternalServerError
 	}
 
-	entities, entErr := as.entityService.GetEntityList(
-		ctx, providers.EntityCategoryApp, serverconst.MaxCompositeStoreRecords, 0, nil)
+	var entities []providers.Entity
+	if excludeProjects {
+		entities, entErr = as.entityService.GetEntityListOutsideProjects(
+			ctx, providers.EntityCategoryApp, serverconst.MaxCompositeStoreRecords, 0, nil)
+	} else {
+		entities, entErr = as.entityService.GetEntityList(
+			ctx, providers.EntityCategoryApp, serverconst.MaxCompositeStoreRecords, 0, nil)
+	}
 	if entErr != nil {
 		as.logger.Error(ctx, "Failed to list application entities", log.Error(entErr))
 		return nil, &tidcommon.InternalServerError
@@ -465,6 +499,7 @@ func (as *applicationService) checkProjectGiven(projectID string) *tidcommon.Ser
 // validateProjectOU checks that an application's organization unit belongs to its project. It returns
 // ErrorInvalidProject when no such project exists, and ErrorOUNotInProject when the organization unit is
 // outside the project.
+// A project that does not manage the type returns the project service's error as it is.
 //
 // A deployment that serves no projects, such as a Data Plane, cannot check the project. It keeps the
 // project ID and organization unit as given so that imported configuration retains them.
@@ -472,7 +507,7 @@ func (as *applicationService) validateProjectOU(ctx context.Context, projectID, 
 	if as.projectValidator == nil {
 		return nil
 	}
-	svcErr := as.projectValidator.ValidateProjectOU(ctx, projectID, ouID)
+	svcErr := as.projectValidator.ValidateProjectOU(ctx, projectID, ouID, security.ResourceTypeApplication)
 	switch {
 	case svcErr == nil:
 		return nil
@@ -480,6 +515,8 @@ func (as *applicationService) validateProjectOU(ctx context.Context, projectID, 
 		return &ErrorInvalidProject
 	case svcErr.Code == projectscope.OUNotInProjectErrorCode:
 		return &ErrorOUNotInProject
+	case svcErr.Code == projectscope.TypeNotManagedErrorCode:
+		return svcErr
 	default:
 		return &tidcommon.InternalServerError
 	}

@@ -3219,7 +3219,7 @@ components:
             ID of the project this resource server belongs to. A resource server in a project without
             `ouId` is placed in the system organization unit. Any organization unit other than the system
             one or one of the project's is refused. Without `projectId`, the resource server belongs to no
-            project.
+            project. On a Control Plane, the project must manage resource servers (`PRJ-1017`).
         delimiter:
           type: string
           description: Optional delimiter character for permission hierarchy (defaults to ":", immutable after creation)
@@ -3251,7 +3251,8 @@ components:
           description: |
             ID of the project this resource server belongs to. A resource server in a project must be in
             the system organization unit or in an organization unit of the project. Leaving it out keeps the resource server in its current
-            project, and a different project moves it.
+            project, and a different project moves it. On a Control Plane, the project must manage
+            resource servers (`PRJ-1017`).
         authorizationEngine:
           $ref: '#/components/schemas/AuthorizationEngineConfig'
 

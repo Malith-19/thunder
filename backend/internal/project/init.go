@@ -13,6 +13,7 @@ import (
 	"github.com/thunder-id/thunderid/internal/system/eventbus"
 	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
+	"github.com/thunder-id/thunderid/internal/system/projectscope"
 )
 
 // Initialize builds the project service over the database store and registers the project
@@ -30,7 +31,7 @@ func Initialize(
 		return nil, nil, err
 	}
 
-	service := newProjectService(store, transactioner, ouService, entities, bus)
+	service := newProjectService(store, transactioner, ouService, entities, bus, projectscope.ProjectsRequired())
 	service.managed = managedresource.GetStore()
 	registerRoutes(mux, newProjectHandler(service))
 	if mcpServer != nil {

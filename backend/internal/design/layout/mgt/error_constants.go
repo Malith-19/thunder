@@ -248,6 +248,20 @@ var (
 			DefaultValue: "A layout must belong to a project. Set projectId to the project it belongs to",
 		},
 	}
+	// ErrorInvalidIncludeAll is the error returned when a layout listing carries an includeAll value that is
+	// not a boolean.
+	ErrorInvalidIncludeAll = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "LAY-1022",
+		Error: tidcommon.I18nMessage{
+			Key:          "layout.error.invalid_include_all_parameter",
+			DefaultValue: "Invalid includeAll parameter",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "layout.error.invalid_include_all_parameter_description",
+			DefaultValue: "The includeAll parameter must be true or false",
+		},
+	}
 	// ErrorManagedLayout is the error returned when attempting to change a layout a control plane deployed.
 	// Only a deploy from the control plane changes or removes it.
 	ErrorManagedLayout = tidcommon.ServiceError{

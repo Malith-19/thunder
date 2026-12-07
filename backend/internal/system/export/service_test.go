@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"text/template"
 
@@ -114,7 +115,7 @@ func (suite *ExportServiceTestSuite) SetupTest() {
 	// Create parameterizer instance
 	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
-	suite.exportService = newExportService(exporters, parameterizer, discardingBus{})
+	suite.exportService = newExportService(exporters, parameterizer, discardingBus{}, existingProjects{"project-shop"})
 }
 
 func (suite *ExportServiceTestSuite) TearDownTest() {
@@ -443,6 +444,73 @@ func (suite *ExportServiceTestSuite) TestExportResources_MultipleApplications() 
 	assert.Len(suite.T(), result.Files, 2)
 	assert.Equal(suite.T(), 2, result.Summary.TotalFiles)
 	assert.Equal(suite.T(), 2, result.Summary.ResourceTypes["application"])
+}
+
+// TestExportResources_ProjectRefusesAResourceOutsideIt tests that an export limited to a project refuses
+// a resource it names that is at the organization level or in another project, naming the resource.
+func (suite *ExportServiceTestSuite) TestExportResources_ProjectRefusesAResourceOutsideIt() {
+	request := &ExportRequest{
+		Applications: []string{testApp1ID, testApp2ID},
+		ProjectID:    "project-shop",
+	}
+	suite.appServiceMock.EXPECT().GetApplication(mock.Anything, testApp1ID).
+		Return(&providers.Application{ID: testApp1ID, Name: "Shop App", ProjectID: "project-shop"}, nil)
+	suite.appServiceMock.EXPECT().GetApplication(mock.Anything, testApp2ID).
+		Return(&providers.Application{ID: testApp2ID, Name: "Org App"}, nil)
+
+	result, err := suite.exportService.ExportResources(context.Background(), request)
+
+	suite.Nil(result)
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorResourceNotInProject.Code, err.Code)
+	suite.Equal(map[string]string{"type": "application", "id": testApp2ID}, err.ErrorDescription.Params)
+}
+
+// TestExportResources_ProjectExportListsTheProjectsResources tests that an export of every resource of a
+// type, limited to a project, lists the project's resources rather than the organization's, and that a
+// type no project holds exports nothing.
+func (suite *ExportServiceTestSuite) TestExportResources_ProjectExportListsTheProjectsResources() {
+	request := &ExportRequest{
+		Applications: []string{"*"},
+		UserTypes:    []string{"*"},
+		ProjectID:    "project-shop",
+	}
+	suite.appServiceMock.EXPECT().GetApplicationListByProject(mock.Anything, "project-shop",
+		map[string]interface{}(nil)).Return(&appmodel.ApplicationListResponse{
+		Applications: []appmodel.BasicApplicationResponse{{ID: testApp1ID}},
+	}, nil)
+	suite.appServiceMock.EXPECT().GetApplication(mock.Anything, testApp1ID).
+		Return(&providers.Application{ID: testApp1ID, Name: "Shop App", ProjectID: "project-shop"}, nil)
+
+	result, err := suite.exportService.ExportResources(context.Background(), request)
+
+	suite.Nil(err)
+	suite.Require().Len(result.Files, 1)
+	suite.Equal(testApp1ID, result.Files[0].ResourceID)
+	suite.Empty(result.Summary.Errors)
+}
+
+// TestExportResources_ProjectChecks tests that an export limited to a project that does not exist, or
+// limited to a project on a deployment that serves none, is refused.
+func (suite *ExportServiceTestSuite) TestExportResources_ProjectChecks() {
+	request := &ExportRequest{Applications: []string{testApp1ID}, ProjectID: "project-missing"}
+
+	_, err := suite.exportService.ExportResources(context.Background(), request)
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorProjectNotFound.Code, err.Code)
+
+	noProjects := newExportService(nil, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{}, nil)
+	_, err = noProjects.ExportResources(context.Background(), request)
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorProjectsNotServed.Code, err.Code)
+}
+
+// existingProjects is a project checker that knows only the projects it lists.
+type existingProjects []string
+
+func (p existingProjects) ProjectExists(_ context.Context, id string) (bool, *tidcommon.ServiceError) {
+	return slices.Contains(p, id), nil
 }
 
 // TestExportResources_PartialFailure tests exporting when some applications fail.
@@ -1321,7 +1389,7 @@ func (suite *ExportServiceTestSuite) TestExportResources_TemplateGenerationError
 	}
 
 	// Create a new export service with the mock parameterizer
-	exportServiceWithMock := newExportService(exporters, mockParameterizer, discardingBus{})
+	exportServiceWithMock := newExportService(exporters, mockParameterizer, discardingBus{}, nil)
 
 	result, err := exportServiceWithMock.ExportResources(context.Background(), request)
 
@@ -2010,7 +2078,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_Success() {
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{appID}, options, map[string]string{})
+		exporter, []string{appID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2054,7 +2122,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_MultipleRes
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{app1ID, app2ID, app3ID}, options, map[string]string{})
+		exporter, []string{app1ID, app2ID, app3ID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 3)
 	assert.Len(suite.T(), errors, 0)
@@ -2079,7 +2147,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_ResourceNot
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{appID}, options, map[string]string{})
+		exporter, []string{appID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 0)
 	assert.Len(suite.T(), errors, 1)
@@ -2114,7 +2182,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_PartialSucc
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{validAppID, invalidAppID}, options, map[string]string{})
+		exporter, []string{validAppID, invalidAppID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 1)
@@ -2156,7 +2224,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_WildcardSuc
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{"*"}, options, map[string]string{})
+		exporter, []string{"*"}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 2)
 	assert.Len(suite.T(), errors, 0)
@@ -2179,7 +2247,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_WildcardFai
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{"*"}, options, map[string]string{})
+		exporter, []string{"*"}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 0)
 	assert.Len(suite.T(), errors, 0) // Returns empty slices on wildcard failure
@@ -2201,7 +2269,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_WildcardEmp
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{"*"}, options, map[string]string{})
+		exporter, []string{"*"}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 0)
 	assert.Len(suite.T(), errors, 0)
@@ -2229,7 +2297,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_WithGroupBy
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{appID}, options, map[string]string{})
+		exporter, []string{appID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2258,7 +2326,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_WithCustomF
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{appID}, options, map[string]string{})
+		exporter, []string{appID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2285,7 +2353,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_IdentityPro
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{idpID}, options, map[string]string{})
+		exporter, []string{idpID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2316,7 +2384,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_Notificatio
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{senderID}, options, map[string]string{})
+		exporter, []string{senderID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2350,7 +2418,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_EntityType(
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{schemaID}, options, map[string]string{})
+		exporter, []string{schemaID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2367,7 +2435,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_EmptyResour
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{}, options, map[string]string{})
+		exporter, []string{}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 0)
 	assert.Len(suite.T(), errors, 0)
@@ -2392,7 +2460,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_JSONFormatF
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{appID}, options, map[string]string{})
+		exporter, []string{appID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2439,7 +2507,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_Flow() {
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{flowID}, options, map[string]string{})
+		exporter, []string{flowID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2535,7 +2603,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_FlowWithCom
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{flowID}, options, map[string]string{})
+		exporter, []string{flowID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 1)
 	assert.Len(suite.T(), errors, 0)
@@ -2582,7 +2650,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_MultipleFlo
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{testFlow1ID, testFlow2ID}, options, map[string]string{})
+		exporter, []string{testFlow1ID, testFlow2ID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 2)
 	assert.Len(suite.T(), errors, 0)
@@ -2605,7 +2673,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_FlowNotFoun
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{flowID}, options, map[string]string{})
+		exporter, []string{flowID}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 0)
 	assert.Len(suite.T(), errors, 1)
@@ -2672,7 +2740,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_WildcardFlo
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{"*"}, options, map[string]string{})
+		exporter, []string{"*"}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 2)
 	assert.Len(suite.T(), errors, 0)
@@ -2692,7 +2760,7 @@ func (suite *ExportServiceTestSuite) TestExportResourcesWithExporter_WildcardFlo
 
 	files, variables, errors, _ := suite.exportService.(*exportService).exportResourcesWithExporter(
 		context.Background(),
-		exporter, []string{"*"}, options, map[string]string{})
+		exporter, []string{"*"}, options, map[string]string{}, "")
 
 	assert.Len(suite.T(), files, 0)
 	assert.Len(suite.T(), errors, 0) // Empty list on error
@@ -2914,7 +2982,7 @@ func TestExport_AuthorizationDetailTypeRoundTrips(t *testing.T) {
 	service.EXPECT().GetAuthorizationDetailType(mock.Anything, "adt-1").Return(original, nil)
 	exportService := newExportService([]declarativeresource.ResourceExporter{
 		authzdetailmgt.NewTypeExporterForTest(service),
-	}, newParameterizer(templatingRules{}, TemplatePlaceholders), discardingBus{})
+	}, newParameterizer(templatingRules{}, TemplatePlaceholders), discardingBus{}, nil)
 
 	resp, svcErr := exportService.ExportResources(context.Background(),
 		&ExportRequest{AuthorizationDetailTypes: []string{"adt-1"}})
@@ -2963,7 +3031,7 @@ func TestExport_AuthorizationDetailTypeProcessorCredentialIsAVariable(t *testing
 	service.EXPECT().GetAuthorizationDetailType(mock.Anything, "adt-1").Return(original, nil)
 	exportService := newExportService([]declarativeresource.ResourceExporter{
 		authzdetailmgt.NewTypeExporterForTest(service),
-	}, newParameterizer(templatingRules{}, TemplatePlaceholders), discardingBus{})
+	}, newParameterizer(templatingRules{}, TemplatePlaceholders), discardingBus{}, nil)
 
 	resp, svcErr := exportService.ExportResources(context.Background(),
 		&ExportRequest{AuthorizationDetailTypes: []string{"adt-1"}})
@@ -2997,7 +3065,7 @@ func (suite *ExportServiceTestSuite) TestExportResources_HTTPConnectionPasswordI
 	exportService := newExportService([]declarativeresource.ResourceExporter{
 		connection.NewConnectionExporterForTest(suite.idpServiceMock, suite.mockNotificationService, nil,
 			httpService),
-	}, newParameterizer(templatingRules{}, TemplatePlaceholders), discardingBus{})
+	}, newParameterizer(templatingRules{}, TemplatePlaceholders), discardingBus{}, nil)
 
 	result, svcErr := exportService.ExportResources(context.Background(), &ExportRequest{
 		Connections: []string{"http-1"}, Options: &ExportOptions{Format: "yaml"},
@@ -3061,7 +3129,7 @@ func (suite *ExportServiceTestSuite) TestExportResources_HTTPConnectionBearerAnd
 			exportService := newExportService([]declarativeresource.ResourceExporter{
 				connection.NewConnectionExporterForTest(suite.idpServiceMock, suite.mockNotificationService, nil,
 					httpService),
-			}, newParameterizer(templatingRules{}, TemplatePlaceholders), discardingBus{})
+			}, newParameterizer(templatingRules{}, TemplatePlaceholders), discardingBus{}, nil)
 
 			result, svcErr := exportService.ExportResources(context.Background(), &ExportRequest{
 				Connections: []string{"http-1"}, Options: &ExportOptions{Format: "yaml"},

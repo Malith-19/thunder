@@ -7299,7 +7299,7 @@ func (f *fakeProjectService) ProjectExists(_ context.Context, id string) (bool, 
 }
 
 func (f *fakeProjectService) ImportProject(_ context.Context, id, handle, displayName,
-	description string, upsert bool) (bool, *tidcommon.ServiceError) {
+	description string, managedTypes []string, upsert bool) (bool, *tidcommon.ServiceError) {
 	if f.importErr != nil {
 		return false, f.importErr
 	}
@@ -7308,7 +7308,7 @@ func (f *fakeProjectService) ImportProject(_ context.Context, id, handle, displa
 		f.projects = map[string]projectDocument{}
 	}
 	f.projects[id] = projectDocument{
-		ID: id, Handle: handle, DisplayName: displayName, Description: description,
+		ID: id, Handle: handle, DisplayName: displayName, Description: description, ManagedTypes: managedTypes,
 	}
 	f.imported = append(f.imported, id)
 	f.upserts = append(f.upserts, upsert)
@@ -7321,6 +7321,21 @@ func newImportServiceWithProjects(ouSvc *fakeOUService, projectSvc *fakeProjectS
 		discardingBus{})
 	svc.(*importService).projectService = projectSvc
 	return svc
+}
+
+// A declared project brings the resource types it manages.
+func TestImportResources_ProjectBringsItsManagedTypes(t *testing.T) {
+	projectSvc := &fakeProjectService{}
+	content := "resource_type: project\nid: project-1\nhandle: default\ndisplayName: Default\n" +
+		"managedTypes:\n  - app\n  - flow\n"
+
+	resp, err := newImportServiceWithProjects(nil, projectSvc).ImportResources(context.Background(),
+		&ImportRequest{Content: content})
+
+	require.Nil(t, err)
+	require.Len(t, resp.Results, 1)
+	assert.Equal(t, statusSuccess, resp.Results[0].Status)
+	assert.Equal(t, []string{"app", "flow"}, projectSvc.projects["project-1"].ManagedTypes)
 }
 
 func TestImportResources_RootOrganizationUnitIsImportedWithoutAProject(t *testing.T) {
