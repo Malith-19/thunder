@@ -12,6 +12,7 @@ import (
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
+	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/security"
 	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	"github.com/thunder-id/thunderid/tests/mocks/sysauthzmock"
@@ -56,6 +57,26 @@ func (s *ServiceTestSuite) TestReportsWhatTheBoundaryAllows() {
 	s.True(resp.Resources[security.ResourceTypeProject]["view"])
 	s.Equal(map[string]bool{"view": false, "update": false}, resp.Resources[security.ResourceTypeServerConfig])
 	s.Equal(map[string]bool{"create": false, "delete": false}, resp.Resources[resourceImport])
+}
+
+func (s *ServiceTestSuite) TestReportsWhetherProjectsAreRequired() {
+	for name, required := range map[string]bool{"required": true, "optional": false} {
+		s.Run(name, func() {
+			config.ResetServerRuntime()
+			s.Require().NoError(config.InitializeServerRuntime("", &config.Config{
+				Project: config.ProjectConfig{Required: required},
+			}))
+			defer config.ResetServerRuntime()
+			s.SetupTest()
+			s.allow()
+			s.authz.On("GetBoundary", mock.Anything).Return(sysauthz.Boundary{Type: sysauthz.BoundaryTypeDeployment})
+
+			resp, svcErr := newCapabilityService(s.authz).GetCapabilities(context.Background())
+
+			s.Require().Nil(svcErr)
+			s.Equal(projectCapabilities{Required: required}, resp.Projects)
+		})
+	}
 }
 
 func (s *ServiceTestSuite) TestAnActionNeedsEveryDependency() {

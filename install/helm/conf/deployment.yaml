@@ -413,6 +413,9 @@ gateway:
 direct_api:
   enabled: {{ .Values.configuration.directApi.enabled }}
 
+project:
+  required: {{ .Values.configuration.project.required }}
+
 passkey:
   allowed_origins:
   {{- range .Values.configuration.passkey.allowedOrigins }}

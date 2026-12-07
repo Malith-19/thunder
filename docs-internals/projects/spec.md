@@ -1,7 +1,7 @@
 # Projects Specification
 
 - **Status:** Draft
-- **Version:** 0.3
+- **Version:** 0.4
 - **Related documents:** [Discussion #5862: Projects in ThunderID](https://github.com/thunder-id/thunderid/discussions/5862), [Issue #5861: Projects in ThunderID](https://github.com/thunder-id/thunderid/issues/5861), [#3310: Resource modeling first principles](https://github.com/thunder-id/thunderid/issues/3310), [#3346: Common resource architecture](https://github.com/thunder-id/thunderid/issues/3346), [#5511: Resource sharing](https://github.com/thunder-id/thunderid/issues/5511)
 
 ## Summary
@@ -12,9 +12,9 @@ This feature adds projects to the Control Plane. A project is a first-class reco
 
 Every project includes the **system organization unit**, the one that the `server.system_ou_id` deployment configuration names. A resource in a project is placed in the system organization unit, or in an organization unit that belongs to the same project. Organization units are project-scoped resources too: an organization unit carries a `projectId`, and its parent is the system organization unit or another organization unit of the same project.
 
-Each resource type has a level:
+Whether a project is required is a Control Plane deployment setting, `project.required` in `deployment.yaml`, `false` by default and read once at startup (see [Optional and required projects](#optional-and-required-projects)). Each resource type has a level:
 
-- **Project-level:** applications, agents, flows, organization units, intents (authorization details types), themes, layouts, notification templates, presentation definitions, and credential configurations. The Control Plane refuses one without a project.
+- **Project-level:** applications, agents, flows, organization units, intents (authorization details types), themes, layouts, notification templates, presentation definitions, and credential configurations. When projects are required, the Control Plane refuses one without a project. When they are optional, one without a project is organization-level.
 - **Either level:** users, groups, roles, and resource servers. A `projectId` is optional, and one without it is organization-level.
 - **Organization-level:** user types, agent types, and connections. They have no `projectId`.
 - **Deployment-level:** translations, server configuration, variables, and secrets. They belong to neither an organization unit nor a project.
@@ -41,6 +41,7 @@ The feature was delivered in steps:
 | Gateway deploys scoped to a project (#6512, #6514, #6705) | Merged |
 | Console project switcher, project-scoped URLs, projects page, project home, and project-scoped pages (#6253, #6564, #6598, #6653, #6717) | Merged |
 | Samples and Wayfinder projects in the sample configurations (#7075) | Merged |
+| `project.required` setting, the resource types a project manages, and export limited to a project | In progress |
 | Console project details page with edit | Not started |
 
 ## Architecture
@@ -54,7 +55,7 @@ flowchart TD
 
     PH --> PS[Project service]
     RH --> RSV[Resource services]
-    RSV -. "ValidateProjectOU or ProjectExists" .-> PS
+    RSV -. "ValidateProjectOU or ValidateProjectType" .-> PS
     RSV --> RST[(Resource stores<br/>PROJECT_ID column)]
 
     PS --> PST[(PROJECT table)]
@@ -70,14 +71,14 @@ flowchart TD
 
 | Component | Responsibility |
 |---|---|
-| Project service | Owns the project lifecycle, checks that a resource's organization unit is in its project, and refuses to delete a project that still holds resources |
+| Project service | Owns the project lifecycle, checks that a project manages a resource's type and that the resource's organization unit is in the project, and refuses to delete a project that still holds resources |
 | Project store | Persists the `PROJECT` table in the entity database, scoped by `DEPLOYMENT_ID`. Only the database store mode is implemented |
-| `projectscope` package | Holds the project error codes that resource services match (`PRJ-1002`, `PRJ-1010`) and the list of types that require a project, so that a package the Data Plane links never imports the project package |
+| `projectscope` package | Holds the project error codes that resource services match (`PRJ-1002`, `PRJ-1010`, `PRJ-1017`), the `project.required` setting, and the list of types that require a project when it is set, so that a package the Data Plane links never imports the project package |
 | Resource services | Accept a `projectId` on create, update, and list. Check it through an interface they declare themselves, which the Control Plane fills with the project service and the Data Plane leaves nil |
 | Organization unit service | Stores the project of each organization unit, keeps a unit in its parent's project, moves descendants with a unit that changes project, and answers which project an organization unit belongs to |
-| Project exporter and importer | Export a project as a document of its own. The Control Plane imports declared projects. The all-in-one server and the Data Plane skip them |
+| Project exporter and importer | Export a project as a document of its own, and limit an export to one project. The Control Plane imports declared projects. The all-in-one server and the Data Plane skip them |
 | Gateway deploy | Applies, promotes, reverts, and auto-syncs one project's changes to a gateway, with what they need (see [Gateway deploys scoped to a project](#gateway-deploys-scoped-to-a-project)) |
-| MCP tools | `list_projects`, `get_project_by_id`, `create_project`, and `update_project` on the Control Plane MCP server. The resource MCP tools accept `projectId` as listed in [Placing a resource in a project](#placing-a-resource-in-a-project) |
+| MCP tools | `list_projects`, `get_project_by_id`, `create_project`, and `update_project` on the Control Plane MCP server. `create_project` and `update_project` take `managedTypes`. The resource MCP tools accept `projectId` as listed in [Placing a resource in a project](#placing-a-resource-in-a-project) |
 | Console | The Control Plane Console scopes its pages to the project in the URL, and lists, creates, and deletes projects (see [UI](#ui)) |
 
 Surface tests enforce the plane split: the Control Plane build must link `internal/project`, and the all-in-one build must not.
@@ -92,15 +93,16 @@ Surface tests enforce the plane split: the Control Plane build must link `intern
 | `handle` | `PROJECT.HANDLE` | Required, at most 100 characters, lowercase letters, numbers, hyphens, and underscores. Unique in the deployment. Cannot change |
 | `displayName` | `PROJECT.DISPLAY_NAME` | Required, at most 100 characters |
 | `description` | `PROJECT.DESCRIPTION` | Optional, at most 255 characters |
+| `managedTypes` | `PROJECT.MANAGED_TYPES` | The resource types the project manages, from `app`, `agent`, `rs`, `authzdetail`, `role`, `flow`, `vc`, `user`, `group`, `ou`, `design`, and `notificationtemplate`. Each type kept once, in a fixed order. Empty for a new project that names none. Every type when projects are required |
 | `createdAt` | `PROJECT.CREATED_AT` | UTC, microsecond precision, the finest every supported database keeps |
 
 A caller-supplied project ID lets a system that manages projects across several products, such as a central projects service, use one ID everywhere and keep it the same in every environment.
 
 ### Project lifecycle
 
-- **Create.** Validates the optional ID (a UUID that no project uses), the handle, the display name, and the description, then stores the project in one transaction. A handle that another project uses is refused with `PRJ-1012`. No organization unit is created.
+- **Create.** Validates the optional ID (a UUID that no project uses), the handle, the display name, the description, and the managed types (an unknown type is refused with `PRJ-1015`), then stores the project in one transaction. A handle that another project uses is refused with `PRJ-1012`. No organization unit is created.
 - **Read and list.** Lists are paged with `limit` and `offset`, oldest first.
-- **Update.** Replaces the display name and description. A request that sends a different handle is refused with `PRJ-1007`. A request that omits the handle, or sends the current one, succeeds.
+- **Update.** Replaces the display name and description, and the managed types when the request names them. A request that omits `managedTypes` keeps them. A request that sends a different handle is refused with `PRJ-1007`. A request that omits the handle, or sends the current one, succeeds. Removing a type the project still holds resources of is refused with `PRJ-1016`. That check runs the registered resource checks outside the update's transaction, so a resource created between the check and the update keeps the project until the type is managed again.
 - **Delete.** Refused with `PRJ-1013` while the project still holds a resource. The project service first runs the resource checks that each project-scoped type registers: organization units, resource servers, intents, groups, roles, notification templates, presentation definitions, credential configurations, flows, themes, and layouts. It then checks the entity store, which holds users, applications, and agents, and deletes the project record in the same entity database transaction. The registered checks read other databases, so a resource created between a check and the delete keeps the ID of the deleted project. Deleting a project that does not exist succeeds.
 - **Deletion check.** `GET /projects/{id}/deletion-check` answers as a delete would, without deleting: `204` when the project can be deleted, `409` with `PRJ-1013` while it holds a resource. Unlike the delete, a project that does not exist is `404`.
 
@@ -108,9 +110,18 @@ A project that a control plane deployed is read only outside the managed import,
 
 Each create, update, and delete publishes a `project.create`, `project.update`, or `project.delete` audit event with a `project` target. A refused attempt keeps the requested ID. A delete of a project that does not exist publishes nothing.
 
+### Optional and required projects
+
+The Control Plane reads `project.required` once at startup:
+
+- **`false` (optional projects, the default):** every resource type can be created without a project, at organization level. A project holds only the types in its `managedTypes`. Creating a resource in, or moving it into, a project that does not manage its type is refused with `PRJ-1017`. No Default project is created.
+- **`true` (required projects):** every project manages every type, whichever types a request names. The types that `projectscope` lists as requiring a project refuse a missing `projectId` with their own project-required error. The bootstrap adds the Default project.
+
+The Data Plane serves no projects and ignores the setting.
+
 ### The Default project
 
-The bootstrap resources declare a **Default** project after the default organization unit:
+Only when projects are required, the Control Plane bootstrap adds a **Default** project, unless the bootstrap resources already declare a project with the handle `default`:
 
 ```yaml
 resource_type: project
@@ -120,13 +131,13 @@ displayName: Default
 description: Default project
 ```
 
-The default organization unit, `01900000-0000-7000-8000-000000000001`, is the system organization unit that the Control Plane `deployment.yaml` names in `server.system_ou_id`. Every project-level bootstrap resource sets `projectId` to the Default project. The all-in-one server skips the project document and keeps the `projectId` on the resources unchecked.
+The default organization unit, `01900000-0000-7000-8000-000000000001`, is the system organization unit that the Control Plane `deployment.yaml` names in `server.system_ou_id`. The bootstrap places every project-level bootstrap resource that names no project in the Default project. The cpserver bootstrap command passes the setting as `bootstrap.Options.PlaceInDefaultProject`, and a Data Plane never sets it, so the all-in-one server and a Control Plane with optional projects keep the bootstrap resources at organization level.
 
 The sample configurations declare a **Samples** project (`019e5a00-0000-7000-8000-000000000001`) and a **Wayfinder** project (`019e5a00-0000-7000-8000-000000000002`), so they import on a Control Plane.
 
 ### Placing a resource in a project
 
-A Control Plane create or update request may carry a `projectId`. A resource that also lives in an organization unit is checked with `ValidateProjectOU(projectId, ouId)`:
+A Control Plane create or update request may carry a `projectId`. A resource that also lives in an organization unit is checked with `ValidateProjectOU(projectId, ouId, resourceType)`, which first checks the type with `ValidateProjectType(projectId, resourceType)`:
 
 | Request | Result |
 |---|---|
@@ -135,14 +146,15 @@ A Control Plane create or update request may carry a `projectId`. A resource tha
 | `projectId` and an organization unit of the same project | Stored there |
 | `projectId` and an organization unit of another project, or of no project | Refused, organization unit not in project |
 | `projectId` that does not exist | Refused, invalid project |
-| No `projectId`, for a type that requires one | Refused, project required |
-| No `projectId`, for a type at either level | Stored as an organization-level resource |
+| `projectId` of a project that does not manage the type | Refused with `PRJ-1017` |
+| No `projectId`, for a type that requires one, with projects required | Refused, project required |
+| No `projectId`, otherwise | Stored as an organization-level resource |
 
-Organization units, intents, themes, and layouts are not placed in an organization unit, so they are checked with `ProjectExists(projectId)` alone. An update that omits `projectId` keeps the resource's current project.
+Organization units, intents, themes, and layouts are not placed in an organization unit, so they are checked with `ValidateProjectType(projectId, resourceType)` alone. An update that omits `projectId` keeps the resource's current project.
 
 The checks run in the service layer, so the REST API, the MCP tools, the importer, and any service that creates a resource through another service apply the same rules. On every plane, a service that checks the length refuses a project ID longer than the 36-character `PROJECT_ID` column.
 
-| Resource | Required on the Control Plane | Invalid project | Not in project | Project required | MCP tools that take `projectId` |
+| Resource | Required when projects are required | Invalid project | Not in project | Project required | MCP tools that take `projectId` |
 |---|---|---|---|---|---|
 | Application | Yes | `APP-1063` | `APP-1064` | `APP-1067` | List, create, update |
 | Agent | Yes | `AGT-1047` | `AGT-1048` | `AGT-1050` | `list_agents`, `onboard_agent` |
@@ -159,7 +171,7 @@ The checks run in the service layer, so the REST API, the MCP tools, the importe
 | Role | No | `ROL-1040` | `ROL-1041` | Not applicable | `list_roles`, `create_role` |
 | Resource server | No | `RES-1025` | `RES-1026` | Not applicable | None |
 
-Every one of these errors is returned with `400`. The types that require a project are listed in `projectscope.ProjectRequired`, which a service reads only on a deployment that serves projects.
+Every one of these errors is returned with `400`. The types that require a project are listed in `projectscope`, and `projectscope.ProjectRequired` reports one only when `project.required` is set. A service reads it only on a deployment that serves projects. Each resource service forwards `PRJ-1017` as is, matched through `projectscope.TypeNotManagedErrorCode`, rather than mapping it to an error of its own.
 
 ### Organization units in a project
 
@@ -169,11 +181,11 @@ A list with a `projectId` returns the project's top organization units: those wh
 
 ### Listing the resources of a project
 
-A list request with a `projectId` lists the resources of that project. With an `ouId` filter as well, it narrows them to that organization unit. A project that does not exist lists nothing rather than failing, so a list never reveals whether a project exists. A list without a `projectId` lists every resource, in a project or not.
+A list request with a `projectId` lists the resources of that project. With an `ouId` filter as well, it narrows them to that organization unit. A project that does not exist lists nothing rather than failing, so a list never reveals whether a project exists. On the Control Plane, a list without a `projectId` from a caller that may list every organization unit leaves out the resources that belong to a project, unless `includeAll=true`. An `ouId` filter, or a caller limited to some organization units, lists the resources of those units, project resources included. The Data Plane always lists every resource and ignores `includeAll`.
 
 ### Control Plane and Data Plane
 
-Both planes are built from the same code. Behavior differs per build, not per deployment setting:
+Both planes are built from the same code. Behavior differs per build, and on the Control Plane also by `project.required`:
 
 - The Control Plane initializes the project service, registers the project API and MCP tools, passes the project service to every project-scoped resource service as its checker, registers the delete checks, and passes the project service to the importer and the gateway deploy.
 - The all-in-one server, which also runs as the Data Plane, initializes none of these. Each resource service gets a nil checker, so it stores a `projectId` as given, which keeps it on imported configuration, and requires none.
@@ -203,7 +215,9 @@ displayName: Billing
 description: Identity configuration for the billing product
 ```
 
-The export request takes a `projects` selector: a list of project IDs, or `["*"]` for every project.
+The export request takes a `projects` selector: a list of project IDs, or `["*"]` for every project. A project document carries the project's `managedTypes`.
+
+An export request with a `projectId` is limited to that project: the project's own document and the resources whose `projectId` names it. A project that does not exist is refused with `EXP-1005`, and a deployment that serves no projects, the Data Plane or the all-in-one server, refuses it with `EXP-1004`. Both are returned with `400`. A wildcard (`["*"]`) lists only the project's resources of that type, through the optional exporter interface `ProjectScopedExporter` (`GetProjectResourceIDs`, `GetResourceProjectID`). A type that cannot belong to a project exports nothing. A resource named by ID that is not in the project refuses the export with `EXP-1006` (`400`), which names the resource.
 
 Import processes projects before everything that is placed in a project, organization units included. On a Control Plane:
 
@@ -224,6 +238,7 @@ Table `PROJECT` in the entity database, for PostgreSQL and SQLite:
 | `HANDLE` | `VARCHAR(100)` | Unique per deployment |
 | `DISPLAY_NAME` | `VARCHAR(100)` | |
 | `DESCRIPTION` | `VARCHAR(255)` | |
+| `MANAGED_TYPES` | `JSONB` on PostgreSQL, `TEXT` on SQLite | JSON array of the managed types. Defaults to `[]` |
 | `CREATED_AT` | `TIMESTAMPTZ` | Defaults to the insert time |
 
 Each project-scoped resource table has a nullable `PROJECT_ID VARCHAR(36)` column and a `(DEPLOYMENT_ID, PROJECT_ID)` index. A row without a project ID is organization-level. The declarative and composite stores carry `projectId` too, and list by project across both stores.
@@ -237,7 +252,7 @@ The project management API is defined in `api/project.yaml` and served by the Co
 | `POST /projects` | Create a project | `201` with the project |
 | `GET /projects?limit=&offset=` | List projects, oldest first | `200` with a page |
 | `GET /projects/{id}` | Get a project | `200` with the project |
-| `PUT /projects/{id}` | Replace the display name and description | `200` with the project |
+| `PUT /projects/{id}` | Replace the display name, the description, and the managed types it names | `200` with the project |
 | `DELETE /projects/{id}` | Delete an empty project | `204` |
 | `GET /projects/{id}/deletion-check` | Check whether a delete would succeed | `204` |
 
@@ -248,7 +263,8 @@ Request body for create and update. `id` is honored on create only:
   "id": "0199f2a8-6c1e-7d42-9b8a-1f4e2c3d5a6b",
   "handle": "billing",
   "displayName": "Billing",
-  "description": "Identity configuration for the billing product"
+  "description": "Identity configuration for the billing product",
+  "managedTypes": ["app", "flow", "role"]
 }
 ```
 
@@ -269,24 +285,29 @@ Errors:
 | `PRJ-1012` | `409` | Handle already used by another project |
 | `PRJ-1013` | `409` | Delete refused, the project still holds a resource |
 | `PRJ-1014` | `400` | The project was deployed by a control plane and can only be changed there |
+| `PRJ-1015` | `400` | A managed type that a project cannot manage |
+| `PRJ-1016` | `409` | Update refused, the project still holds resources of a type to remove |
+| `PRJ-1017` | `400` | The project does not manage this resource type. Each resource API forwards it as is |
 
-Each project-scoped resource API takes `projectId` on its create and update request bodies and as a list query parameter, with the errors listed in [Placing a resource in a project](#placing-a-resource-in-a-project). `api/export.yaml` takes the `projects` selector.
+Each project-scoped resource API takes `projectId` on its create and update request bodies and as a list query parameter, with the errors listed in [Placing a resource in a project](#placing-a-resource-in-a-project). `api/export.yaml` takes the `projects` selector and the `projectId` that limits an export to one project.
 
 ### UI
 
 The project screens are in the Control Plane Console (`console-cp`), mostly in the `@thunderid/configure-projects` package. The main Console is unchanged.
 
-- **Project URLs:** a project's pages are under `/project/{handle}/...`. The project in the URL is the selected project, so a reload or a shared link keeps it, and nothing is kept in the browser. An unknown handle opens the projects page. The Console root opens the `default` project when it exists, and the organization home otherwise.
+- **Project URLs:** a project's pages are under `/project/{handle}/...`. The project in the URL is the selected project, so a reload or a shared link keeps it, and nothing is kept in the browser. An unknown handle opens the projects page. The Console root opens the Default project's home only when projects are required and the Default project exists, and the organization home otherwise.
 - **Project switcher:** in the header, while projects exist. With a project selected, it switches to another project and keeps the current section, such as Applications, but not a resource ID within it. A clear button leaves the project and opens the projects page. Without a selection, a menu offers to create a project and lists the projects to open.
 - **Sidebar:** in a project, the sidebar shows the project's Overview and Deployment pipeline, then Applications, Agents, Resource servers, Intents, Roles, Flows, and Verifiable credentials; Users, Organization units, and Groups; and Design and Notification templates. Without a project, it shows the organization Overview, Projects, Deployment, and the resources shared by all projects: user types, agent types, connections, translations, resource servers, administrators, and configurations.
 - **Projects page** (`/projects`): the projects as searchable cards, each with its name, its description or handle, and when it was created. A card opens the project's home. Each card has a delete action for a caller allowed to delete projects.
 - **Create project** (`/projects/create`): the full-screen creation wizard used for other resources, with the name, a handle generated from the name until the user edits it, and an optional description. Creating a project opens its applications.
 - **Project home** (`/project/{handle}`): the project's name, and cards that start onboarding an application, agent, API, or wallet in the project. The project's deployment pipeline is at `/project/{handle}/pipeline`.
 - **Organization home** (`/home`): applications and agents, whose create actions first ask for a project, how the Console deploys to gateways, and the list of projects.
+- **Managed types:** a project's sidebar footer offers a dialog that changes the types the project manages, when the user may update projects and projects are optional.
+- **Import / Export in a project:** opened from a project, it is at `/project/{handle}/import-export` and `/project/{handle}/export`, and exports only that project.
 - **Delete confirmation:** a dialog that closes only when the deletion succeeds. A refusal, such as `PRJ-1013` for a project that still holds resources, is shown with the reason from the API response.
 - **Project-scoped pages:** each page reads the selected project's ID from `ProjectScopeProvider` in `@thunderid/contexts`, puts it in its query keys, and sends it on list and create requests. Without a project, a list shows every resource. The pages for applications, agents, flows, intents, organization units, notification templates, and verifiable credentials offer create only in a project. A role that belongs to another project opens the roles list instead of its edit page.
 
-Export always selects every project, and the import and export summaries list them.
+An export from the organization selects every project, and an export from a project selects only that project. The import and export summaries list them.
 
 Not built yet: a project details page that shows the project ID and edits the display name and description.
 
@@ -311,14 +332,14 @@ The mockups are in [Discussion #5862](https://github.com/thunder-id/thunderid/di
 - **AC1.9:** Given a caller without the `system` scope, when it calls any project operation, then the request is refused.
 - **AC1.10:** Given a project create, update, or delete, when it completes or is refused, then a project audit event is published; and given a delete of a project that does not exist, then no event is published.
 
-### R2. A new deployment starts with a Default project
+### R2. A deployment that requires projects starts with a Default project
 
-**Requirement:** A Control Plane has a Default project from its first start, and the system organization unit is configured.
+**Requirement:** A Control Plane with `project.required` set has a Default project from its first start, and the system organization unit is configured.
 
 **Acceptance criteria:**
 
-- **AC2.1:** Given a new Control Plane, when it starts, then project `01900000-0000-7000-8000-000000000002` exists with handle `default`, and the project-level bootstrap resources are in it.
-- **AC2.2:** Given a new all-in-one server, when it starts, then the project document is skipped and the project-level bootstrap resources keep their `projectId`.
+- **AC2.1:** Given a new Control Plane with `project.required: true`, when it starts, then project `01900000-0000-7000-8000-000000000002` exists with handle `default`, and the project-level bootstrap resources are in it.
+- **AC2.2:** Given a new all-in-one server, or a new Control Plane with `project.required: false`, when it starts, then no Default project exists and the bootstrap resources are at organization level.
 
 ### R3. A caller places a resource in a project
 
@@ -330,18 +351,21 @@ The mockups are in [Discussion #5862](https://github.com/thunder-id/thunderid/di
 - **AC3.2:** Given a project and one of its organization units, when a caller creates a resource with both, then the resource is placed in that organization unit.
 - **AC3.3:** Given an organization unit of another project, or of no project, when a caller creates a resource with the project and that organization unit, then the request is refused with the resource's not-in-project error.
 - **AC3.4:** Given a project ID that does not exist, when a caller creates a resource with it, then the request is refused with the resource's invalid-project error.
-- **AC3.5:** Given a project-level type, when a caller creates one without a `projectId`, then the request is refused with the resource's project-required error.
+- **AC3.5:** Given `project.required: true` and a project-level type, when a caller creates one without a `projectId`, then the request is refused with the resource's project-required error; and given `project.required: false`, then it is created at organization level.
 - **AC3.6:** Given a user, group, role, or resource server, when a caller creates one without a `projectId`, then it is created at organization level.
 - **AC3.7:** Given a resource in a project, when a caller updates it without a `projectId`, then it keeps its project.
 - **AC3.8:** Given the MCP tools that take `projectId`, when an agent creates a resource with one, then the same rules apply.
+- **AC3.9:** Given `project.required: false` and a project that does not manage a type, when a caller creates a resource of that type in it, or moves one into it, then the request is refused with `PRJ-1017`.
+- **AC3.10:** Given `project.required: false`, when an administrator creates or updates a project with an unknown managed type, then the request is refused with `PRJ-1015`; and when an update removes a type the project still holds resources of, then it is refused with `PRJ-1016` and the types stay as they were.
+- **AC3.11:** Given `project.required: true`, when an administrator creates or updates a project with any managed types, then the project manages every type.
 
 ### R4. Organization units belong to a project
 
-**Requirement:** Every organization unit on a Control Plane, other than the system one, belongs to a project, and its tree stays in that project.
+**Requirement:** On a Control Plane that requires projects, every organization unit other than the system one belongs to a project. On any Control Plane, an organization unit's tree stays in its project.
 
 **Acceptance criteria:**
 
-- **AC4.1:** Given a Control Plane, when a caller creates an organization unit without a `projectId`, then the request is refused with `OU-1023`.
+- **AC4.1:** Given a Control Plane with `project.required: true`, when a caller creates an organization unit without a `projectId`, then the request is refused with `OU-1023`.
 - **AC4.2:** Given a parent in another project, when a caller creates an organization unit under it, then the request is refused with `OU-1024`; and under the system organization unit, it is created.
 - **AC4.3:** Given the system organization unit, when a caller gives it a `projectId`, then the request is refused with `OU-1025`.
 - **AC4.4:** Given an organization unit with descendants, when it moves to another project, then its descendants move with it.
@@ -377,6 +401,8 @@ The mockups are in [Discussion #5862](https://github.com/thunder-id/thunderid/di
 - **AC7.2:** Given a project document and its resources, when an operator imports them into a Control Plane where none exists, then the project and its resources exist with the declared IDs.
 - **AC7.3:** Given an existing project, when an operator imports it with upsert, then it takes the declared display name and description; and without upsert, the import is refused with `PRJ-1006`.
 - **AC7.4:** Given a Control Plane export, when an operator imports it into an all-in-one server, then the project documents are skipped and the resources are imported with their `projectId`.
+- **AC7.5:** Given a Control Plane, when an operator exports with a `projectId` and wildcards, then the export holds the project's document and only that project's resources; and a resource named by ID outside the project refuses the export with `EXP-1006`.
+- **AC7.6:** Given a `projectId` that does not exist, when an operator exports with it, then the request is refused with `EXP-1005`; and on an all-in-one server, an export with any `projectId` is refused with `EXP-1004`.
 
 ### R8. AI agents manage projects through MCP
 
@@ -404,13 +430,15 @@ The mockups are in [Discussion #5862](https://github.com/thunder-id/thunderid/di
 
 **Acceptance criteria:**
 
-- **AC10.1:** Given a Default project, when an administrator opens the Console root, then the Default project's home opens.
+- **AC10.1:** Given required projects and a Default project, when an administrator opens the Console root, then the Default project's home opens; and given optional projects, then the organization home opens.
 - **AC10.2:** Given a selected project, when an administrator opens a project-scoped list, then only that project's resources are listed.
 - **AC10.3:** Given a selected project, when an administrator creates an application, then the request carries the project's `projectId`.
 - **AC10.4:** Given no selected project, when an administrator opens the applications list, then it offers no create action.
 - **AC10.5:** Given an administrator completes the create project page, when it is submitted, then the project is created and its applications open.
 - **AC10.6:** Given a project that is not empty, when an administrator confirms its deletion, then the dialog stays open and shows why the deletion was refused.
 - **AC10.7:** Given a project URL, when an administrator reloads the page, then the same project stays selected.
+- **AC10.8:** Given optional projects and a user who may update projects, when the user changes a project's managed types from its sidebar footer, then the project manages the chosen types.
+- **AC10.9:** Given a selected project, when an administrator exports from its Import / Export page, then only that project is exported.
 
 ## Open questions
 
@@ -427,3 +455,4 @@ The mockups are in [Discussion #5862](https://github.com/thunder-id/thunderid/di
 | 0.1 | 2026-10-30 | Initial specification, recording the project management API (#6065), projects in export, import, and the bootstrap (#6141), and `projectId` on the application (#6189) and agent APIs. |
 | 0.2 | 2026-11-03 | `projectId` on the application (#6189) and agent (#6271) APIs is merged. Records the Console project switcher, projects page, create and delete, and project-scoped applications (#6253), adds `OU-1004` for a name conflict, states that only applications and agents take a `projectId` so far, and extends the root organization unit restriction to imports. |
 | 0.3 | 2026-11-30 | Records the implemented design: every project includes the system organization unit and resources store their `projectId` (#6348, #6374), replacing the root organization unit per project and the planned restriction on root organization units. Adds the resource levels, `projectId` on every project-scoped type, the project-required rule (#6676), project delete checks and the deletion check endpoint (#6751, #6901), audit events (#6560), gateway deploys scoped to a project, and the project-scoped Console URLs and pages. A project that holds resources directly is no longer out of scope. |
+| 0.4 | 2026-12-10 | Adds the `project.required` deployment setting, the resource types a project manages (`managedTypes`, `PRJ-1015`, `PRJ-1016`, `PRJ-1017`), the Default project only when projects are required, organization lists that leave out project resources unless `includeAll` is set, export limited to a project, and the project Import / Export and managed types in the Console. |

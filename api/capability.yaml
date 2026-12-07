@@ -67,6 +67,8 @@ paths:
                     update: false
                   export:
                     create: false
+                projects:
+                  required: false
         "401":
           description: The caller is not authenticated.
         "500":
@@ -100,9 +102,12 @@ components:
       required:
         - scope
         - resources
+        - projects
       properties:
         scope:
           $ref: '#/components/schemas/CapabilityScope'
+        projects:
+          $ref: '#/components/schemas/ProjectCapabilities'
         resources:
           type: object
           description: >-
@@ -116,6 +121,20 @@ components:
             type: object
             additionalProperties:
               type: boolean
+
+    ProjectCapabilities:
+      type: object
+      description: How the deployment uses projects.
+      required:
+        - required
+      properties:
+        required:
+          type: boolean
+          description: >-
+            `true` when the deployment requires projects, set by `project.required`: applications,
+            agents, flows and other project-scoped resources must be created in a project, and every
+            project manages every resource type. `false` when resources live at the organization level
+            and each project manages only the types it chooses.
 
     CapabilityScope:
       type: object

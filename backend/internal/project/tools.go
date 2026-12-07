@@ -38,10 +38,11 @@ type projectListMCPResponse struct {
 //
 //nolint:lll
 type createProjectMCPInput struct {
-	ID          string `json:"id,omitempty" jsonschema:"Optional UUID to use as the project ID. Omit it to have one generated."`
-	Handle      string `json:"handle" jsonschema:"Immutable identifier of the project, unique across projects. Lowercase letters, numbers, hyphens and underscores, at most 100 characters."`
-	DisplayName string `json:"displayName" jsonschema:"Display name of the project, at most 100 characters"`
-	Description string `json:"description,omitempty" jsonschema:"Optional description, at most 255 characters"`
+	ID           string   `json:"id,omitempty" jsonschema:"Optional UUID to use as the project ID. Omit it to have one generated."`
+	Handle       string   `json:"handle" jsonschema:"Immutable identifier of the project, unique across projects. Lowercase letters, numbers, hyphens and underscores, at most 100 characters."`
+	DisplayName  string   `json:"displayName" jsonschema:"Display name of the project, at most 100 characters"`
+	Description  string   `json:"description,omitempty" jsonschema:"Optional description, at most 255 characters"`
+	ManagedTypes []string `json:"managedTypes,omitempty" jsonschema:"Resource types the project manages, from app, agent, flow, design, notificationtemplate, authzdetail, vc, ou, user, group, role and rs. Every other type stays with the organization."`
 }
 
 // updateProjectMCPInput is the input of the update_project tool.

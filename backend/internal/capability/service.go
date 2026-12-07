@@ -11,6 +11,7 @@ import (
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
+	"github.com/thunder-id/thunderid/internal/system/projectscope"
 	"github.com/thunder-id/thunderid/internal/system/security"
 	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 )
@@ -62,6 +63,7 @@ func (s *capabilityService) GetCapabilities(ctx context.Context) (*capabilitiesR
 	return &capabilitiesResponse{
 		Scope:     capabilityScope{Type: boundary.Type, OUID: boundary.OUID},
 		Resources: resources,
+		Projects:  projectCapabilities{Required: projectscope.ProjectsRequired()},
 	}, nil
 }
 

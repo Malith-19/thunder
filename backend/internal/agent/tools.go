@@ -254,7 +254,8 @@ func registerMCPTools(server *mcp.Server, tools *agentTools) {
 		Description: `Find agents by exact name, by owner (the user ID of the person accountable for an agent), ` +
 			`by organization unit, or by project. name and owner can be combined; ouId and projectId can't be ` +
 			`combined with either, and ouId with projectId lists the project's agents that unit owns. ` +
-			`Without filters, it lists every agent you can see. Returns each agent's ID, name, client ID, ` +
+			`Without filters, it lists every agent you can see, leaving out the agents of projects unless ` +
+			`ouId, projectId or owner is given. Returns each agent's ID, name, client ID, ` +
 			`owner, organization unit, project and status (ACTIVE, LOCKED, SUSPENDED or EXPIRED), 30 per page unless ` +
 			`limit says otherwise, and the total. Use get_agent for one agent's credential, the ways it ` +
 			`acts for users, and its groups, roles and permissions.`,
@@ -410,7 +411,7 @@ func (t *agentTools) listAgents(
 		filters[filter.AttributeOUID] = input.OUID
 		resp, svcErr = t.agentService.GetAgentList(ctx, input.Limit, input.Offset, filters, true)
 	default:
-		resp, svcErr = t.agentService.GetAgentList(ctx, input.Limit, input.Offset, filters, true)
+		resp, svcErr = t.agentService.GetOrganizationAgentList(ctx, input.Limit, input.Offset, filters, true, false)
 	}
 	if svcErr != nil {
 		return nil, nil, fmt.Errorf("failed to list agents: %s", svcErr.ErrorDescription)

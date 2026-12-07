@@ -234,6 +234,21 @@ var (
 		},
 	}
 
+	// ErrorInvalidIncludeAll is the error returned when a theme listing carries an includeAll value that is
+	// not a boolean.
+	ErrorInvalidIncludeAll = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "THM-1021",
+		Error: tidcommon.I18nMessage{
+			Key:          "theme.error.invalid_include_all_parameter",
+			DefaultValue: "Invalid includeAll parameter",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "theme.error.invalid_include_all_parameter_description",
+			DefaultValue: "The includeAll parameter must be true or false",
+		},
+	}
+
 	// ErrorManagedTheme is the error returned when attempting to change a theme a control plane deployed.
 	// Only a deploy from the control plane changes or removes it.
 	ErrorManagedTheme = tidcommon.ServiceError{

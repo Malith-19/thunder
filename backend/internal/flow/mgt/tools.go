@@ -124,7 +124,7 @@ func (t *flowTools) listFlows(
 	if input.ProjectID != "" {
 		listResponse, svcErr = t.flowService.ListFlowsByProject(ctx, input.ProjectID, "", flowType, limit, input.Offset)
 	} else {
-		listResponse, svcErr = t.flowService.ListFlows(ctx, limit, input.Offset, flowType)
+		listResponse, svcErr = t.flowService.ListOrganizationFlows(ctx, limit, input.Offset, flowType, false)
 	}
 	if svcErr != nil {
 		return nil, flowListOutput{}, fmt.Errorf("failed to list flows: %s", svcErr.ErrorDescription)

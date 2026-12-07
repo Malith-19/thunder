@@ -54,7 +54,9 @@ func registerMCPTools(server *mcp.Server, ouService OrganizationUnitServiceInter
 
 Behavior:
 - With projectId, lists the project's top organization units: its root organization units, and any unit
-  whose parent is not in the project. A project that does not exist has no organization units.`,
+  whose parent is not in the project. A project that does not exist has no organization units.
+- Without projectId, lists only the root organization units that belong to no project, unless the caller
+  is limited to some organization units, which lists those units.`,
 		Annotations: &mcp.ToolAnnotations{
 			Title:        "List Organization Units",
 			ReadOnlyHint: true,
@@ -74,7 +76,7 @@ func (t *ouTools) listOrganizationUnits(
 		resp, svcErr = t.ouService.GetOrganizationUnitListByProject(ctx, input.ProjectID, serverconst.MaxPageSize,
 			0, nil)
 	} else {
-		resp, svcErr = t.ouService.GetOrganizationUnitList(ctx, serverconst.MaxPageSize, 0, nil)
+		resp, svcErr = t.ouService.GetOrganizationOUList(ctx, serverconst.MaxPageSize, 0, nil, false)
 	}
 	if svcErr != nil {
 		return nil, nil, fmt.Errorf("failed to list organization units: %s", svcErr.ErrorDescription)

@@ -160,8 +160,8 @@ type ouAdapter interface {
 // server passes none, skips project documents and imports organization units alone.
 type ProjectAdapter interface {
 	ProjectExists(ctx context.Context, id string) (bool, *tidcommon.ServiceError)
-	ImportProject(ctx context.Context, id, handle, displayName, description string, upsert bool) (
-		bool, *tidcommon.ServiceError)
+	ImportProject(ctx context.Context, id, handle, displayName, description string, managedTypes []string,
+		upsert bool) (bool, *tidcommon.ServiceError)
 }
 
 type entityTypeAdapter interface {

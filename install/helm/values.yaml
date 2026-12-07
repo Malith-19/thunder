@@ -612,6 +612,12 @@ configuration:
   directApi:
     enabled: true
 
+  # Projects. Set required to true to create applications, agents, flows and other project-scoped
+  # resources only in a project, with every project managing every resource type. Set it when the
+  # deployment is set up, and do not change it once resources exist.
+  project:
+    required: false
+
   # Passkey configuration
   passkey:
     allowedOrigins:

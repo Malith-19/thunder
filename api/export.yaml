@@ -229,6 +229,15 @@ components:
           items:
             type: string
           description: IDs of notification templates to export, or ["*"] for all.
+        projectId:
+          type: string
+          description: >
+            Limits the export to one project: the project's own document and the resources whose
+            `projectId` names it. A wildcard lists only the project's resources of that type, and a
+            type that cannot belong to a project exports nothing. A resource named by ID that is not in
+            the project refuses the export with `EXP-1006`, which names the resource.
+            A project that does not exist is refused with `EXP-1005`. Served by the Control Plane only:
+            a Data Plane refuses it with `EXP-1004`.
         options:
           $ref: '#/components/schemas/ExportOptions'
 

@@ -728,6 +728,76 @@ func (_c *CredentialConfigurationServiceInterfaceMock_ListCredentialConfiguratio
 	return _c
 }
 
+// ListOrganizationCredentialConfigurationSummaries provides a mock function for the type CredentialConfigurationServiceInterfaceMock
+func (_mock *CredentialConfigurationServiceInterfaceMock) ListOrganizationCredentialConfigurationSummaries(ctx context.Context, includeAll bool) ([]credential.CredentialConfigurationList, *common.ServiceError) {
+	ret := _mock.Called(ctx, includeAll)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListOrganizationCredentialConfigurationSummaries")
+	}
+
+	var r0 []credential.CredentialConfigurationList
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, bool) ([]credential.CredentialConfigurationList, *common.ServiceError)); ok {
+		return returnFunc(ctx, includeAll)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, bool) []credential.CredentialConfigurationList); ok {
+		r0 = returnFunc(ctx, includeAll)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]credential.CredentialConfigurationList)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, bool) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, includeAll)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListOrganizationCredentialConfigurationSummaries'
+type CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call struct {
+	*mock.Call
+}
+
+// ListOrganizationCredentialConfigurationSummaries is a helper method to define mock.On call
+//   - ctx context.Context
+//   - includeAll bool
+func (_e *CredentialConfigurationServiceInterfaceMock_Expecter) ListOrganizationCredentialConfigurationSummaries(ctx any, includeAll any) *CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call {
+	return &CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call{Call: _e.mock.On("ListOrganizationCredentialConfigurationSummaries", ctx, includeAll)}
+}
+
+func (_c *CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call) Run(run func(ctx context.Context, includeAll bool)) *CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 bool
+		if args[1] != nil {
+			arg1 = args[1].(bool)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call) Return(credentialConfigurationLists []credential.CredentialConfigurationList, serviceError *common.ServiceError) *CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call {
+	_c.Call.Return(credentialConfigurationLists, serviceError)
+	return _c
+}
+
+func (_c *CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call) RunAndReturn(run func(ctx context.Context, includeAll bool) ([]credential.CredentialConfigurationList, *common.ServiceError)) *CredentialConfigurationServiceInterfaceMock_ListOrganizationCredentialConfigurationSummaries_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ProjectHasCredentialConfigurations provides a mock function for the type CredentialConfigurationServiceInterfaceMock
 func (_mock *CredentialConfigurationServiceInterfaceMock) ProjectHasCredentialConfigurations(ctx context.Context, projectID string) (bool, *common.ServiceError) {
 	ret := _mock.Called(ctx, projectID)

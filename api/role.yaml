@@ -2338,7 +2338,8 @@ components:
           type: string
           description: |
             ID of the project this role belongs to. A role in a project must be in the system
-            organization unit. Without `projectId`, the role belongs to no project.
+            organization unit. Without `projectId`, the role belongs to no project. On a Control Plane,
+            the project must manage roles (`PRJ-1017`).
         permissions:
           type: array
           items:
@@ -2368,7 +2369,8 @@ components:
           type: string
           description: |
             ID of the project this role belongs to. Leaving it out keeps the role in its current
-            project, and a different project moves it, unless the role is shared.
+            project, and a different project moves it, unless the role is shared. On a Control Plane,
+            the project must manage roles (`PRJ-1017`).
         permissions:
           type: array
           items:

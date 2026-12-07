@@ -39,6 +39,9 @@ var getDBProvider = provider.GetDBProvider
 // flowStoreInterface defines the interface for flow store operations.
 type flowStoreInterface interface {
 	ListFlows(ctx context.Context, limit, offset int, flowType string) ([]BasicFlowDefinition, int, error)
+	// ListFlowsOutsideProjects lists one page of the flows that belong to no project, with how many there are.
+	ListFlowsOutsideProjects(ctx context.Context, limit, offset int, flowType string) (
+		[]BasicFlowDefinition, int, error)
 	// ListFlowsByOU lists one page of the flows an organization unit owns, with how many it owns.
 	ListFlowsByOU(ctx context.Context, ouID string, limit, offset int, flowType string) (
 		[]BasicFlowDefinition, int, error)
@@ -145,6 +148,53 @@ func (s *flowStore) ListFlows(ctx context.Context, limit, offset int, flowType s
 		return nil
 	})
 
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return flows, totalCount, nil
+}
+
+// ListFlowsOutsideProjects lists one page of the flows that belong to no project, with how many there are. An empty
+// flow type lists every type.
+func (s *flowStore) ListFlowsOutsideProjects(ctx context.Context, limit, offset int, flowType string) (
+	[]BasicFlowDefinition, int, error) {
+	var flows []BasicFlowDefinition
+	var totalCount int
+
+	err := s.withDBClientContext(ctx, func(dbClient provider.DBClientInterface) error {
+		listQuery, countQuery := queryListFlowsOutsideProjects, queryCountFlowsOutsideProjects
+		listArgs := []interface{}{s.scope(ctx), limit, offset}
+		countArgs := []interface{}{s.scope(ctx)}
+		if flowType != "" {
+			listQuery, countQuery = queryListFlowsOutsideProjectsWithType, queryCountFlowsOutsideProjectsWithType
+			listArgs = []interface{}{flowType, s.scope(ctx), limit, offset}
+			countArgs = []interface{}{flowType, s.scope(ctx)}
+		}
+
+		countResults, err := dbClient.QueryContext(ctx, countQuery, countArgs...)
+		if err != nil {
+			return fmt.Errorf("failed to count the flows outside projects: %w", err)
+		}
+		totalCount, err = s.parseCountResult(countResults)
+		if err != nil {
+			return err
+		}
+
+		results, err := dbClient.QueryContext(ctx, listQuery, listArgs...)
+		if err != nil {
+			return fmt.Errorf("failed to list the flows outside projects: %w", err)
+		}
+		flows = make([]BasicFlowDefinition, 0, len(results))
+		for _, row := range results {
+			flow, err := s.buildBasicFlowDefinitionFromRow(row)
+			if err != nil {
+				return fmt.Errorf("failed to build flow: %w", err)
+			}
+			flows = append(flows, flow)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, 0, err
 	}

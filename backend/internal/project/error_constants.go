@@ -213,6 +213,48 @@ var (
 			DefaultValue: "The project was deployed by the control plane and can only be changed there",
 		},
 	}
+	// ErrorInvalidManagedTypes is the error returned when a project names a resource type it cannot manage.
+	ErrorInvalidManagedTypes = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "PRJ-1015",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.projectservice.invalid_managed_types",
+			DefaultValue: "Invalid managed resource types",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.projectservice.invalid_managed_types_description",
+			DefaultValue: "A project can manage only resource types that can belong to a project",
+		},
+	}
+	// ErrorManagedTypeNotEmpty is the error returned when a project would stop managing a resource type it
+	// still has resources of.
+	ErrorManagedTypeNotEmpty = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "PRJ-1016",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.projectservice.managed_type_not_empty",
+			DefaultValue: "The project still has resources of a type to remove",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.projectservice.managed_type_not_empty_description",
+			DefaultValue: "Delete the project's resources of type {{param(type)}}, then try again",
+		},
+	}
+	// ErrorTypeNotManaged is the error returned when a resource is placed in a project that does not manage
+	// its type.
+	ErrorTypeNotManaged = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: projectscope.TypeNotManagedErrorCode,
+		Error: tidcommon.I18nMessage{
+			Key:          "error.projectservice.type_not_managed",
+			DefaultValue: "The project does not manage this resource type",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.projectservice.type_not_managed_description",
+			DefaultValue: "Add the resource type to the project's managed types, " +
+				"or create the resource in the organization",
+		},
+	}
 )
 
 // errNilEventBus is returned when the service is initialized without the event bus it audits on.
