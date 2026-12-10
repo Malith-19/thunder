@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -39,7 +24,7 @@ type PermissionValidatorTestSuite struct {
 }
 
 func (suite *PermissionValidatorTestSuite) SetupTest() {
-	security.InitSystemPermissions("")
+	security.InitControlPlanePermissions("")
 
 	suite.mockFlowFactory = coremock.NewFlowFactoryInterfaceMock(suite.T())
 	mockBaseExecutor := coremock.NewExecutorInterfaceMock(suite.T())
@@ -367,6 +352,54 @@ func (suite *PermissionValidatorTestSuite) TestExecute_ScopesWithUnexpectedType(
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecFailure, resp.Status)
 	assert.Equal(suite.T(), ErrInsufficientPermissions.Error.DefaultValue, resp.Error.Error.DefaultValue)
+}
+
+// A bootstrap flow lists each plane's permission for the same resource, and a node with no required
+// scopes falls back to the permission each plane names for administration flows.
+func (suite *PermissionValidatorTestSuite) TestExecute_PerPlaneScopes() {
+	both := []interface{}{"system:user", "org:user"}
+	cases := map[string][]struct {
+		permission string
+		required   []interface{}
+		want       providers.ExecutorStatus
+	}{
+		"ControlPlane": {
+			{"system", both, providers.ExecComplete},
+			{"system:user", both, providers.ExecComplete},
+			{"org:group", both, providers.ExecFailure},
+			{"system", nil, providers.ExecComplete},
+			{"org", nil, providers.ExecFailure},
+		},
+		"DataPlane": {
+			{"system", both, providers.ExecComplete},
+			{"org", both, providers.ExecComplete},
+			{"org:user", both, providers.ExecComplete},
+			{"org:user:update", both, providers.ExecFailure},
+			{"org:group", both, providers.ExecFailure},
+			{"system", nil, providers.ExecComplete},
+			{"org", nil, providers.ExecComplete},
+			{"org:user", nil, providers.ExecFailure},
+		},
+	}
+	security.ForEachPermissionPlaneForTest(func(plane string) {
+		suite.Run(plane, func() {
+			for _, tc := range cases[plane] {
+				ctx := &providers.NodeContext{
+					ExecutionID: "test-flow",
+					Context: security.WithSecurityContextTest(context.Background(),
+						security.NewSecurityContextForTest("user1", "ou1", "token", []string{tc.permission}, nil)),
+				}
+				if tc.required != nil {
+					ctx.NodeProperties = map[string]interface{}{propertyKeyRequiredScopes: tc.required}
+				}
+
+				resp, err := suite.executor.Execute(ctx)
+
+				suite.NoError(err)
+				suite.Equal(tc.want, resp.Status, "%s with required %v", tc.permission, tc.required)
+			}
+		})
+	})
 }
 
 func TestPermissionValidatorSuite(t *testing.T) {

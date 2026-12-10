@@ -1,35 +1,22 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
 import (
-	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
-
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
+	authnprovidermgr "github.com/thunder-id/thunderid/internal/authnprovider/manager"
 	"github.com/thunder-id/thunderid/internal/flow/common"
 	oauth2const "github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 	"github.com/thunder-id/thunderid/tests/mocks/authn/oauthmock"
 	"github.com/thunder-id/thunderid/tests/mocks/authnprovider/managermock"
 	"github.com/thunder-id/thunderid/tests/mocks/flow/coremock"
@@ -62,6 +49,127 @@ func (suite *OAuthExecutorTestSuite) SetupTest() {
 	suite.executor = newOAuthExecutor(ExecutorNameOAuth, defaultCodeOnlyInputs, []providers.Input{},
 		suite.mockFlowFactory, suite.mockIDPService, suite.mockOAuthService,
 		suite.mockAuthnProvider, providers.IDPTypeOAuth)
+}
+
+// expectIdentityProviderResolved stubs the connection lookup ProcessAuthFlowResponse performs on every
+// successful federated login for its consistency check.
+func expectIdentityProviderResolved(m *idpmock.IDPServiceInterfaceMock) {
+	m.On("GetIdentityProvider", mock.Anything, "idp-123").Return(&providers.IDPDTO{ID: "idp-123"}, nil).Maybe()
+}
+
+// What the provider's sync keeps to the session is written to runtime data, and never reaches the claim
+// record. The flow type travels to the provider in the metadata.
+func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_WritesSessionValues() {
+	assertWritesSessionValues(suite.T(), suite.mockAuthnProvider, suite.mockIDPService,
+		suite.executor.ProcessAuthFlowResponse)
+}
+
+// assertWritesSessionValues runs processResponse on a sign-in whose sync keeps values to the session, and
+// asserts they are written to runtime data and never reach the claim record, and that the flow type
+// travels to the provider in the metadata.
+func assertWritesSessionValues(t *testing.T, authnProvider *managermock.AuthnProviderManagerMock,
+	idpService *idpmock.IDPServiceInterfaceMock,
+	processResponse func(*providers.NodeContext, *providers.ExecutorResponse) error) {
+	ctx := &providers.NodeContext{
+		ExecutionID:    "flow-123",
+		FlowType:       providers.FlowTypeAuthentication,
+		UserInputs:     map[string]string{"code": "auth_code_123"},
+		NodeProperties: map[string]interface{}{"idpId": "idp-123"},
+	}
+	execResp := &providers.ExecutorResponse{
+		AdditionalData: make(map[string]string),
+		RuntimeData:    map[string]string{common.RuntimeKeySessionRoleIDs: "stale-role"},
+	}
+	claims := providers.AuthenticatedClaims{
+		"sub": "sub-1",
+		authnprovidercm.ClaimSessionValues: &authnprovidercm.SessionValues{
+			Attributes: map[string]interface{}{"email": "session@example.com"},
+			GroupIDs:   []string{"group-a"}, GroupIDsWithAncestors: []string{"group-a", "group-parent"},
+			Permissions: []providers.AuthorizationTarget{
+				{Type: providers.AuthorizationTargetPermission, ResourceServerID: "rs-1", Permission: "read"}},
+		},
+	}
+	authnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.MatchedBy(func(m *providers.AuthnMetadata) bool {
+			return m != nil && !m.DeferSync
+		}), mock.Anything).
+		Return(providers.AuthUser{}, claims, (*tidcommon.ServiceError)(nil))
+	expectIdentityProviderResolved(idpService)
+
+	err := processResponse(ctx, execResp)
+
+	require.NoError(t, err)
+	assert.Equal(t, providers.ExecComplete, execResp.Status)
+	assert.JSONEq(t, `{"email":"session@example.com"}`, execResp.RuntimeData[common.RuntimeKeySessionAttributes])
+	assert.Equal(t, "group-a group-parent", execResp.RuntimeData[common.RuntimeKeySessionGroupIDs])
+	assert.Equal(t, "group-a", execResp.RuntimeData[common.RuntimeKeySessionDirectGroupIDs])
+	assert.Equal(t, "", execResp.RuntimeData[common.RuntimeKeySessionRoleIDs])
+	assert.JSONEq(t, `[{"type":"permission","resourceServerId":"rs-1","permission":"read"}]`,
+		execResp.RuntimeData[common.RuntimeKeyMappedPermissions])
+	assert.NotContains(t, execResp.RuntimeData[common.RuntimeKeyExternalIdentity], authnprovidercm.ClaimSessionValues)
+}
+
+// A failed sync at sign-in fails the step with the sync error.
+func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_SyncFailed() {
+	ctx := &providers.NodeContext{
+		ExecutionID:    "flow-123",
+		FlowType:       providers.FlowTypeAuthentication,
+		UserInputs:     map[string]string{"code": "auth_code_123"},
+		NodeProperties: map[string]interface{}{"idpId": "idp-123"},
+	}
+	execResp := &providers.ExecutorResponse{AdditionalData: map[string]string{}, RuntimeData: map[string]string{}}
+	suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything).
+		Return(providers.AuthUser{}, providers.AuthenticatedClaims(nil), &authnprovidermgr.ErrorFederatedSyncFailed)
+
+	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecFailure, execResp.Status)
+	suite.Equal(ErrFederatedUserSyncFailed.Code, execResp.Error.Code)
+}
+
+// assertIDPRetrievalFailsClosed runs processResponse on a callback whose subject differs from the
+// stored one while the identity provider cannot be retrieved, and asserts the node fails with a
+// server error instead of deciding the mismatch without the provider's configuration.
+func assertIDPRetrievalFailsClosed(t *testing.T, authnProvider *managermock.AuthnProviderManagerMock,
+	idpService *idpmock.IDPServiceInterfaceMock,
+	processResponse func(*providers.NodeContext, *providers.ExecutorResponse) error) {
+	ctx := &providers.NodeContext{
+		ExecutionID: "flow-123",
+		FlowType:    providers.FlowTypeRegistration,
+		UserInputs: map[string]string{
+			"code": "auth_code_123",
+		},
+		RuntimeData: map[string]string{
+			common.RuntimeKeyExternalIdentity: externalIdentityEntry("idp-123", "stored-sub-123", nil),
+		},
+		NodeProperties: map[string]interface{}{
+			"idpId": "idp-123",
+		},
+	}
+
+	execResp := &providers.ExecutorResponse{
+		AdditionalData: make(map[string]string),
+		RuntimeData:    make(map[string]string),
+	}
+
+	authnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything).
+		Return(providers.AuthUser{}, providers.AuthenticatedClaims{
+			"sub":   "authenticated-sub-456",
+			"email": "user@example.com",
+		}, (*tidcommon.ServiceError)(nil))
+
+	idpService.On("GetIdentityProvider", mock.Anything, "idp-123").
+		Return((*providers.IDPDTO)(nil), &tidcommon.InternalServerError)
+
+	err := processResponse(ctx, execResp)
+
+	assert.EqualError(t, err,
+		"failed to retrieve identity provider idp-123: "+tidcommon.InternalServerError.Code)
+	assert.Nil(t, execResp.Error)
+	idpService.AssertExpectations(t)
 }
 
 func newOAuthAuthenticatedUser() providers.AuthUser {
@@ -124,13 +232,14 @@ func (suite *OAuthExecutorTestSuite) TestExecute_CodeProvided_AuthenticatesUser(
 		}, (*tidcommon.ServiceError)(nil))
 	expectEntityReferenceResolved(suite.mockAuthnProvider, authenticatedAuthUser)
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	resp, err := suite.executor.Execute(ctx)
 
 	assert.NoError(suite.T(), err)
 	assert.NotNil(suite.T(), resp)
 	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
 	assert.True(suite.T(), resp.AuthUser.IsAuthenticated())
-	assert.Equal(suite.T(), "test@example.com", resp.RuntimeData["email"])
+	assert.Equal(suite.T(), "test@example.com", externalClaim(resp.RuntimeData, "email"))
 	suite.mockAuthnProvider.AssertExpectations(suite.T())
 }
 
@@ -208,6 +317,13 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_EmailMismatch_F
 			"email": "authenticated@example.com",
 		}, (*tidcommon.ServiceError)(nil))
 
+	suite.mockIDPService.On("GetIdentityProvider", mock.Anything, "idp-123").Return(&providers.IDPDTO{
+		ID: "idp-123",
+		AttributeConfiguration: &providers.AttributeConfiguration{
+			AccountLinking: &providers.AccountLinking{Attributes: []string{"email"}},
+		},
+	}, nil)
+
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
@@ -224,7 +340,7 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_SubMismatch_Fai
 			"code": "auth_code_123",
 		},
 		RuntimeData: map[string]string{
-			"sub": "stored-sub-123",
+			common.RuntimeKeyExternalIdentity: externalIdentityEntry("idp-123", "stored-sub-123", nil),
 		},
 		NodeProperties: map[string]interface{}{
 			"idpId": "idp-123",
@@ -243,12 +359,20 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_SubMismatch_Fai
 			"email": "user@example.com",
 		}, (*tidcommon.ServiceError)(nil))
 
+	suite.mockIDPService.On("GetIdentityProvider", mock.Anything, "idp-123").
+		Return(&providers.IDPDTO{ID: "idp-123"}, nil)
+
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecFailure, execResp.Status)
 	assert.Equal(suite.T(), ErrInvalidFederatedUser.Error.DefaultValue, execResp.Error.Error.DefaultValue)
 	suite.mockAuthnProvider.AssertExpectations(suite.T())
+}
+
+func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_IDPRetrievalFails_FailsClosed() {
+	assertIDPRetrievalFailsClosed(suite.T(), suite.mockAuthnProvider, suite.mockIDPService,
+		suite.executor.ProcessAuthFlowResponse)
 }
 
 func (suite *OAuthExecutorTestSuite) TestBuildAuthorizeFlow_BuildURLClientError() {
@@ -362,14 +486,14 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_RegistrationFlo
 		Return(providers.AuthUser{}, providers.AuthenticatedClaims{
 			"sub": "new-user-sub", "email": "newuser@example.com", "name": "New User",
 		}, (*tidcommon.ServiceError)(nil))
-	expectEntityReferenceNotFound(suite.mockAuthnProvider, providers.AuthUser{})
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecComplete, execResp.Status)
 	assert.False(suite.T(), execResp.AuthUser.IsAuthenticated())
-	assert.Equal(suite.T(), "new-user-sub", execResp.RuntimeData["sub"])
+	assert.Equal(suite.T(), "new-user-sub", externalSub(execResp.RuntimeData))
 	suite.mockAuthnProvider.AssertExpectations(suite.T())
 }
 
@@ -393,8 +517,8 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_AuthFlow_UserNo
 	suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
 		mock.Anything, mock.Anything, mock.Anything).
 		Return(providers.AuthUser{}, providers.AuthenticatedClaims{}, (*tidcommon.ServiceError)(nil))
-	expectEntityReferenceNotFound(suite.mockAuthnProvider, providers.AuthUser{})
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
@@ -428,6 +552,7 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_NoLocalUser_Ent
 	// that did not resolve to an existing local user.
 	expectEntityReferenceNotFound(suite.mockAuthnProvider, newOAuthAuthenticatedUser())
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
@@ -461,6 +586,7 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_LocalUser_Entit
 	// A resolved EntityReference models account linking matching an existing local user.
 	expectEntityReferenceResolved(suite.mockAuthnProvider, newOAuthAuthenticatedUser())
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
@@ -494,6 +620,7 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_UserAlreadyExis
 		}, (*tidcommon.ServiceError)(nil))
 	expectEntityReferenceResolved(suite.mockAuthnProvider, authenticatedAuthUser)
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
@@ -552,6 +679,35 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_ProviderClientE
 	assert.Equal(suite.T(), providers.ExecFailure, execResp.Status)
 	assert.Equal(suite.T(), "Invalid authorization code", execResp.Error.ErrorDescription.DefaultValue)
 	suite.mockAuthnProvider.AssertExpectations(suite.T())
+}
+
+func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_StatedHoldUsesTheFlowError() {
+	ctx := &providers.NodeContext{
+		ExecutionID: "flow-held",
+		FlowType:    providers.FlowTypeAuthentication,
+		UserInputs: map[string]string{
+			"code": "auth_code_123",
+		},
+		NodeProperties: map[string]interface{}{
+			"idpId": "idp-123",
+		},
+	}
+
+	execResp := &providers.ExecutorResponse{
+		AdditionalData: make(map[string]string),
+		RuntimeData:    make(map[string]string),
+	}
+
+	suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything).
+		Return(providers.AuthUser{}, providers.AuthenticatedClaims(nil), &authnprovidermgr.ErrorAccountLocked)
+
+	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecFailure, execResp.Status)
+	assert.Equal(suite.T(), ErrAccountLocked.Code, execResp.Error.Code)
+	suite.mockIDPService.AssertNotCalled(suite.T(), "GetIdentityProvider", mock.Anything, mock.Anything)
 }
 
 func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_ProviderServerError() { //nolint:dupl
@@ -622,88 +778,6 @@ func (suite *OAuthExecutorTestSuite) TestHasRequiredInputs_CodeNotProvided() {
 	assert.NotEmpty(suite.T(), execResp.Inputs)
 }
 
-func (suite *OAuthExecutorTestSuite) TestGetContextUserAttributes_WithEmail() {
-	userInfo := map[string]string{
-		"sub":      "user-sub-123",
-		"email":    "test@example.com",
-		"name":     "Test User",
-		"username": "testuser",
-	}
-
-	execResp := &providers.ExecutorResponse{
-		RuntimeData: make(map[string]string),
-	}
-
-	attributes := suite.executor.(*oAuthExecutor).getContextUserAttributes(execResp, userInfo)
-
-	assert.NotNil(suite.T(), attributes)
-	assert.Equal(suite.T(), "test@example.com", attributes["email"])
-	assert.Equal(suite.T(), "Test User", attributes["name"])
-	assert.NotContains(suite.T(), attributes, "sub")
-	assert.NotContains(suite.T(), attributes, "username")
-	assert.Equal(suite.T(), "test@example.com", execResp.RuntimeData["email"])
-}
-
-func (suite *OAuthExecutorTestSuite) TestGetContextUserAttributes_WithoutEmail() {
-	userInfo := map[string]string{
-		"sub":  "user-sub-123",
-		"name": "Test User",
-	}
-
-	execResp := &providers.ExecutorResponse{
-		RuntimeData: make(map[string]string),
-	}
-
-	attributes := suite.executor.(*oAuthExecutor).getContextUserAttributes(execResp, userInfo)
-
-	assert.NotNil(suite.T(), attributes)
-	assert.Equal(suite.T(), "Test User", attributes["name"])
-	assert.NotContains(suite.T(), attributes, "email")
-	assert.NotContains(suite.T(), execResp.RuntimeData, "email")
-}
-
-func (suite *OAuthExecutorTestSuite) TestGetContextUserAttributes_WithEmptyEmail() {
-	userInfo := map[string]string{
-		"sub":   "user-sub-123",
-		"email": "",
-		"name":  "Test User",
-	}
-
-	execResp := &providers.ExecutorResponse{
-		RuntimeData: make(map[string]string),
-	}
-
-	attributes := suite.executor.(*oAuthExecutor).getContextUserAttributes(execResp, userInfo)
-
-	assert.NotNil(suite.T(), attributes)
-	assert.Equal(suite.T(), "", attributes["email"])
-	assert.NotContains(suite.T(), execResp.RuntimeData, "email")
-}
-
-func (suite *OAuthExecutorTestSuite) TestGetContextUserAttributes_FilterSkipAttributes() {
-	userInfo := map[string]string{
-		"sub":      "user-sub-123",
-		"email":    "test@example.com",
-		"name":     "Test User",
-		"username": "testuser",
-		"id":       "some-id",
-	}
-
-	execResp := &providers.ExecutorResponse{
-		RuntimeData: make(map[string]string),
-	}
-
-	attributes := suite.executor.(*oAuthExecutor).getContextUserAttributes(execResp, userInfo)
-
-	assert.NotNil(suite.T(), attributes)
-	assert.Equal(suite.T(), "test@example.com", attributes["email"])
-	assert.Equal(suite.T(), "Test User", attributes["name"])
-	assert.NotContains(suite.T(), attributes, "sub")
-	assert.NotContains(suite.T(), attributes, "username")
-	assert.NotContains(suite.T(), attributes, "id")
-	assert.Equal(suite.T(), "test@example.com", execResp.RuntimeData["email"])
-}
-
 func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_RegistrationFlow_WithEmail() {
 	ctx := &providers.NodeContext{
 		ExecutionID: "flow-123",
@@ -726,36 +800,16 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_RegistrationFlo
 		Return(providers.AuthUser{}, providers.AuthenticatedClaims{
 			"sub": "new-user-sub", "email": "newuser@example.com", "name": "New User",
 		}, (*tidcommon.ServiceError)(nil))
-	expectEntityReferenceNotFound(suite.mockAuthnProvider, providers.AuthUser{})
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecComplete, execResp.Status)
 	assert.False(suite.T(), execResp.AuthUser.IsAuthenticated())
-	assert.Equal(suite.T(), "new-user-sub", execResp.RuntimeData["sub"])
-	assert.Equal(suite.T(), "newuser@example.com", execResp.RuntimeData["email"])
+	assert.Equal(suite.T(), "new-user-sub", externalSub(execResp.RuntimeData))
+	assert.Equal(suite.T(), "newuser@example.com", externalClaim(execResp.RuntimeData, "email"))
 	suite.mockAuthnProvider.AssertExpectations(suite.T())
-}
-
-func (suite *OAuthExecutorTestSuite) TestGetContextUserAttributes_WithEmail_NilRuntimeData() {
-	userInfo := map[string]string{
-		"sub":   "user-sub-123",
-		"email": "test@example.com",
-		"name":  "Test User",
-	}
-
-	execResp := &providers.ExecutorResponse{
-		RuntimeData: nil, // Explicitly nil
-	}
-
-	attributes := suite.executor.(*oAuthExecutor).getContextUserAttributes(execResp, userInfo)
-
-	assert.NotNil(suite.T(), attributes)
-	assert.Equal(suite.T(), "test@example.com", attributes["email"])
-	assert.Equal(suite.T(), "Test User", attributes["name"])
-	assert.NotNil(suite.T(), execResp.RuntimeData, "RuntimeData should be initialized")
-	assert.Equal(suite.T(), "test@example.com", execResp.RuntimeData["email"])
 }
 
 func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_AllowAuthWithoutLocalUser() {
@@ -786,15 +840,15 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_AllowAuthWithou
 		Return(providers.AuthUser{}, providers.AuthenticatedClaims{
 			"sub": "new-user-sub", "email": "newuser@example.com", "name": "New User",
 		}, (*tidcommon.ServiceError)(nil))
-	expectEntityReferenceNotFound(suite.mockAuthnProvider, providers.AuthUser{})
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecComplete, execResp.Status)
 	assert.False(suite.T(), execResp.AuthUser.IsAuthenticated())
 	assert.Equal(suite.T(), dataValueTrue, execResp.RuntimeData[common.RuntimeKeyUserEligibleForProvisioning])
-	assert.Equal(suite.T(), "new-user-sub", execResp.RuntimeData["sub"])
+	assert.Equal(suite.T(), "new-user-sub", externalSub(execResp.RuntimeData))
 	suite.mockAuthnProvider.AssertExpectations(suite.T())
 }
 
@@ -819,8 +873,8 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_PreventAuthWith
 	suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
 		mock.Anything, mock.Anything, mock.Anything).
 		Return(providers.AuthUser{}, providers.AuthenticatedClaims{}, (*tidcommon.ServiceError)(nil))
-	expectEntityReferenceNotFound(suite.mockAuthnProvider, providers.AuthUser{})
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
@@ -854,6 +908,7 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_AllowRegistrati
 		}, (*tidcommon.ServiceError)(nil))
 	expectEntityReferenceResolved(suite.mockAuthnProvider, authenticatedAuthUser)
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
@@ -889,9 +944,83 @@ func (suite *OAuthExecutorTestSuite) TestProcessAuthFlowResponse_PreventRegistra
 		}, (*tidcommon.ServiceError)(nil))
 	expectEntityReferenceResolved(suite.mockAuthnProvider, authenticatedAuthUser)
 
+	expectIdentityProviderResolved(suite.mockIDPService)
 	err := suite.executor.ProcessAuthFlowResponse(ctx, execResp)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecComplete, execResp.Status)
 	suite.mockAuthnProvider.AssertExpectations(suite.T())
+}
+
+// An authorization code belongs to the node that requested it. UserInputs persist for the whole
+// execution, so a code left behind is still there when a second federated node runs, and
+// HasRequiredInputs reads it as that node's own: the node skips its redirect and exchanges the first
+// connection's code at the second connection's token endpoint. That second node is exactly what a
+// linking node that sends a candidate to verification forwards to.
+func (suite *OAuthExecutorTestSuite) TestExecute_ClearsCodeAndState_OnceConsumed() {
+	ctx := &providers.NodeContext{
+		ExecutionID: "flow-123",
+		FlowType:    providers.FlowTypeAuthentication,
+		UserInputs: map[string]string{
+			"code":  "auth_code_123",
+			"state": "state-123",
+		},
+		NodeProperties: map[string]interface{}{
+			"idpId": "idp-123",
+		},
+		RuntimeData: map[string]string{
+			common.RuntimeKeyOAuthState: "state-123",
+		},
+	}
+
+	authenticatedAuthUser := newOAuthAuthenticatedUser()
+	suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything).
+		Return(authenticatedAuthUser, providers.AuthenticatedClaims{"sub": "sub-github"},
+			(*tidcommon.ServiceError)(nil))
+	expectEntityReferenceResolved(suite.mockAuthnProvider, authenticatedAuthUser)
+
+	expectIdentityProviderResolved(suite.mockIDPService)
+
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
+	assert.NotContains(suite.T(), ctx.UserInputs, userInputCode,
+		"the consumed code must not survive into the next federated node")
+	assert.NotContains(suite.T(), ctx.UserInputs, userInputState,
+		"the consumed state must not survive into the next federated node")
+}
+
+// An AuthUser with no entity-reference side names nobody. Resolving an entity reference from it is
+// not something to ask for: the manager rejects the call as a fault and logs it as one.
+func (suite *OAuthExecutorTestSuite) TestExecute_NoEntityReference_DoesNotResolveIt() {
+	ctx := &providers.NodeContext{
+		ExecutionID: "flow-123",
+		FlowType:    providers.FlowTypeAuthentication,
+		UserInputs: map[string]string{
+			"code": "auth_code_123",
+		},
+		NodeProperties: map[string]interface{}{
+			"idpId": "idp-123",
+		},
+	}
+
+	var authUser providers.AuthUser
+	suite.Require().NoError(authUser.UnmarshalJSON([]byte(`{"default":{"attributeToken":"tok"}}`)))
+
+	// GetEntityReference is deliberately not stubbed: the mock fails the test if it is called.
+	suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything).
+		Return(authUser, providers.AuthenticatedClaims{"sub": "sub-github"},
+			(*tidcommon.ServiceError)(nil))
+
+	expectIdentityProviderResolved(suite.mockIDPService)
+
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
+	assert.Equal(suite.T(), entityStateNotExists, resp.RuntimeData[common.RuntimeKeyEntityState])
+	suite.mockAuthnProvider.AssertNotCalled(suite.T(), "GetEntityReference", mock.Anything, mock.Anything)
 }

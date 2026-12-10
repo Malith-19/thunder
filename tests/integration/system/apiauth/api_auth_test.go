@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package apiauth
 
@@ -24,14 +9,20 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/thunder-id/thunderid/tests/integration/testutils"
 	"github.com/stretchr/testify/suite"
+	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
-const testServerURL = testutils.TestServerURL
+var testServerURL = testutils.TestServerURL
+
+// maxRequestPathLength mirrors the maximum request path length the server matches against the API
+// permission map. The server-side constant is unexported and lives in a separate module, so the
+// value is repeated here.
+const maxRequestPathLength = 4096
 
 // i18nMessage mirrors the i18n message structure returned in API error responses.
 type i18nMessage struct {
@@ -49,6 +40,9 @@ type apiErrorResponse struct {
 // APIAuthTestSuite validates both authentication and authorization behavior for protected APIs.
 type APIAuthTestSuite struct {
 	suite.Suite
+	// The regular user lives outside the default OU, and a sign-in is bounded to its application's OU, so it
+	// signs in through an application in its own OU rather than the Console.
+	signIn             testutils.OUSignInApps
 	adminClient        *http.Client
 	plainClient        *http.Client
 	invalidTokenClient *http.Client
@@ -79,7 +73,8 @@ func (suite *APIAuthTestSuite) SetupSuite() {
 	suite.ouID = ouID
 
 	entityType := testutils.UserType{
-		Name:                  fmt.Sprintf("api-auth-user-%d", time.Now().UnixNano()),
+		Handle:                fmt.Sprintf("api-auth-user-%d", time.Now().UnixNano()),
+		DisplayName:           "Api Auth User",
 		OUID:                  suite.ouID,
 		AllowSelfRegistration: true,
 		Schema: map[string]interface{}{
@@ -109,18 +104,21 @@ func (suite *APIAuthTestSuite) SetupSuite() {
 
 	userID, err := testutils.CreateUser(testutils.User{
 		OUID:       suite.ouID,
-		Type:       entityType.Name,
+		Type:       entityType.Handle,
 		Attributes: attrBytes,
 	})
 	suite.Require().NoError(err)
 	suite.regularUserID = userID
 
-	userClient, err := testutils.GetHTTPClientForUser(username, password)
+	userClient, err := suite.signIn.HTTPClientForUser(suite.ouID, username, password)
 	suite.Require().NoError(err)
 	suite.userClient = userClient
 }
 
 func (suite *APIAuthTestSuite) TearDownSuite() {
+	if err := suite.signIn.DeleteAll(); err != nil {
+		suite.T().Logf("Failed to delete the sign-in application: %v", err)
+	}
 	if suite.regularUserID != "" {
 		if err := testutils.DeleteUser(suite.regularUserID); err != nil {
 			suite.T().Logf("Failed to delete regular user: %v", err)
@@ -205,22 +203,53 @@ func (suite *APIAuthTestSuite) TestNonSystemScopeIsForbidden() {
 	suite.Empty(resp.Header.Get("WWW-Authenticate"))
 }
 
-func (suite *APIAuthTestSuite) assertSecurityError(resp *http.Response, expectedStatus int,
-	expectedCode, expectedDescription string) {
-	suite.Equal(expectedStatus, resp.StatusCode)
-
-	bodyBytes, err := io.ReadAll(resp.Body)
+// Authorization: a request path longer than the matcher limit is forbidden.
+//
+// The system token carries the root permission, so this request would be authorized had the path
+// been matched against the API permission map. The 403 is what shows it was refused on length alone,
+// and that refusing rather than matching fails closed.
+func (suite *APIAuthTestSuite) TestOversizedPathIsForbidden() {
+	req, err := http.NewRequest(http.MethodGet, suite.oversizedPathURL(), nil)
 	suite.Require().NoError(err)
 
-	var errResp apiErrorResponse
-	suite.Require().NoError(json.Unmarshal(bodyBytes, &errResp))
+	resp, err := suite.adminClient.Do(req)
+	suite.Require().NoError(err)
+	defer closeBodyQuietly(suite.T(), resp.Body)
 
-	suite.Equal(expectedCode, errResp.Code)
-	suite.Equal(expectedDescription, errResp.Description.DefaultValue)
+	suite.assertSecurityError(resp, http.StatusForbidden, "AUTH-4030",
+		"You do not have sufficient permissions to access this resource")
+	suite.Empty(resp.Header.Get("WWW-Authenticate"))
+}
+
+func (suite *APIAuthTestSuite) assertSecurityError(resp *http.Response, expectedStatus int,
+	expectedCode, expectedDescription string) {
+	assertSecurityErrorResponse(&suite.Suite, resp, expectedStatus, expectedCode, expectedDescription)
+}
+
+// assertSecurityErrorResponse asserts the status and error body the security middleware returns.
+// Shared by the suites in this package.
+func assertSecurityErrorResponse(s *suite.Suite, resp *http.Response, expectedStatus int,
+	expectedCode, expectedDescription string) {
+	s.Equal(expectedStatus, resp.StatusCode)
+
+	bodyBytes, err := io.ReadAll(resp.Body)
+	s.Require().NoError(err)
+
+	var errResp apiErrorResponse
+	s.Require().NoError(json.Unmarshal(bodyBytes, &errResp))
+
+	s.Equal(expectedCode, errResp.Code)
+	s.Equal(expectedDescription, errResp.Description.DefaultValue)
 }
 
 func (suite *APIAuthTestSuite) protectedResourceURL() string {
 	return fmt.Sprintf("%s/organization-units/%s", testServerURL, suite.ouID)
+}
+
+// oversizedPathURL returns the URL of an existing route whose path exceeds maxRequestPathLength.
+func (suite *APIAuthTestSuite) oversizedPathURL() string {
+	return fmt.Sprintf("%s/organization-units/%s", testServerURL,
+		strings.Repeat("a", maxRequestPathLength))
 }
 
 func closeBodyQuietly(t *testing.T, body io.ReadCloser) {

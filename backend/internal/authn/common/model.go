@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package common defines the common models and functions for authentication handling.
 package common
@@ -92,22 +77,16 @@ type FederatedAuthCredential struct {
 
 // OpenID4VPCredential carries the verified presentation result to the authn provider.
 type OpenID4VPCredential struct {
-	Subject string
-	Claims  map[string]interface{}
-}
-
-// FederatedAuthResult is the result of a federated authentication attempt.
-// InternalEntity is nil when no local user was found or when the user is ambiguous.
-type FederatedAuthResult struct {
-	Sub             string
-	Claims          map[string]interface{}
-	InternalEntity  *providers.Entity
-	IsAmbiguousUser bool
+	DefinitionID  string
+	Issuer        string
+	IssuerTrusted bool
+	Subject       string
+	Claims        map[string]interface{}
 }
 
 // FederatedAuthenticator defines the interface for federated authentication services.
-// Authenticate performs the full flow (code exchange, claims extraction, internal user lookup).
-// It returns an error only for actual failures; a missing internal user is NOT an error.
+// Authenticate exchanges the code, extracts the claims and builds the federated token; the entity
+// is resolved later through recorded links.
 type FederatedAuthenticator interface {
 	Authenticate(ctx context.Context, idpID string, authzData AuthorizationData) (*AuthnResult, *tidcommon.ServiceError)
 }
@@ -117,4 +96,6 @@ type FederatedAuthenticator interface {
 type AuthnResult struct {
 	Token               map[string]interface{} `json:"token"`
 	AuthenticatedClaims map[string]interface{} `json:"authenticatedClaims,omitempty"`
+	// ReceivedClaims holds a federated identity's claims as the provider sent them, before mapping.
+	ReceivedClaims map[string]interface{} `json:"-"`
 }

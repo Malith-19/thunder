@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package token provides the service for managing OAuth 2.0 token requests.
 package token
@@ -23,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -30,8 +16,12 @@ import (
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/dpop"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/granthandlers"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/model"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/tokenservice"
+	oauth2utils "github.com/thunder-id/thunderid/internal/oauth/oauth2/utils"
 	"github.com/thunder-id/thunderid/internal/oauth/scope"
 	sysContext "github.com/thunder-id/thunderid/internal/system/context"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/observability/event"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -54,6 +44,7 @@ type tokenService struct {
 	dpopVerifier         dpop.VerifierInterface
 	tokenEndpoint        string
 	dpopRequired         bool
+	bus                  eventbus.EventBusInterface
 }
 
 // newTokenService creates a new instance of tokenService.
@@ -64,6 +55,7 @@ func newTokenService(
 	dpopVerifier dpop.VerifierInterface,
 	tokenEndpoint string,
 	dpopRequired bool,
+	bus eventbus.EventBusInterface,
 ) TokenServiceInterface {
 	return &tokenService{
 		grantHandlerProvider: grantHandlerProvider,
@@ -72,15 +64,28 @@ func newTokenService(
 		dpopVerifier:         dpopVerifier,
 		tokenEndpoint:        tokenEndpoint,
 		dpopRequired:         dpopRequired,
+		bus:                  bus,
 	}
 }
 
-// ProcessTokenRequest validates and processes an OAuth 2.0 token request.
+// ProcessTokenRequest validates and processes an OAuth 2.0 token request, and publishes its audit event.
 func (ts *tokenService) ProcessTokenRequest(
 	ctx context.Context,
 	tokenRequest *model.TokenRequest,
 	oauthApp *providers.OAuthClient,
 ) (*model.TokenResponse, *model.ErrorResponse) {
+	tokenResponse, accessToken, tokenError := ts.processTokenRequest(ctx, tokenRequest, oauthApp)
+	publishTokenIssue(ctx, ts.bus, oauthApp, tokenRequest.GrantType, accessToken, tokenError)
+	return tokenResponse, tokenError
+}
+
+// processTokenRequest validates and processes an OAuth 2.0 token request without publishing its audit
+// event, and returns the issued access token with the response.
+func (ts *tokenService) processTokenRequest(
+	ctx context.Context,
+	tokenRequest *model.TokenRequest,
+	oauthApp *providers.OAuthClient,
+) (*model.TokenResponse, *model.TokenDTO, *model.ErrorResponse) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "TokenService"))
 
 	startTime := time.Now().UnixMilli()
@@ -88,13 +93,13 @@ func (ts *tokenService) ProcessTokenRequest(
 	grantTypeStr := tokenRequest.GrantType
 	scopeStr := tokenRequest.Scope
 
-	ts.publishTokenIssuanceStartedEvent(ctx, clientID, grantTypeStr, scopeStr)
+	ts.publishTokenIssuanceStartedEvent(ctx, oauthApp, clientID, grantTypeStr, scopeStr)
 
 	// Validate grant_type presence.
 	if grantTypeStr == "" {
-		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 			400, "Missing grant_type parameter", startTime)
-		return nil, &model.ErrorResponse{
+		return nil, nil, &model.ErrorResponse{
 			Error:            constants.ErrorInvalidRequest,
 			ErrorDescription: "Missing grant_type parameter",
 		}
@@ -103,9 +108,9 @@ func (ts *tokenService) ProcessTokenRequest(
 	// Validate grant_type value.
 	grantType := providers.GrantType(grantTypeStr)
 	if !grantType.IsValid() {
-		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 			400, "Invalid grant_type parameter", startTime)
-		return nil, &model.ErrorResponse{
+		return nil, nil, &model.ErrorResponse{
 			Error:            constants.ErrorUnsupportedGrantType,
 			ErrorDescription: "Invalid grant_type parameter",
 		}
@@ -115,17 +120,17 @@ func (ts *tokenService) ProcessTokenRequest(
 	grantHandler, handlerErr := ts.grantHandlerProvider.GetGrantHandler(grantType)
 	if handlerErr != nil {
 		if errors.Is(handlerErr, constants.UnSupportedGrantTypeError) {
-			publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+			publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 				400, "Unsupported grant type", startTime)
-			return nil, &model.ErrorResponse{
+			return nil, nil, &model.ErrorResponse{
 				Error:            constants.ErrorUnsupportedGrantType,
 				ErrorDescription: "Unsupported grant type",
 			}
 		}
 		logger.Error(ctx, "Failed to get grant handler", log.Error(handlerErr))
-		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 			500, "Failed to get grant handler", startTime)
-		return nil, &model.ErrorResponse{
+		return nil, nil, &model.ErrorResponse{
 			Error:            constants.ErrorServerError,
 			ErrorDescription: "Failed to process token request",
 		}
@@ -133,28 +138,38 @@ func (ts *tokenService) ProcessTokenRequest(
 
 	// Validate grant type against the application.
 	if !oauthApp.IsAllowedGrantType(grantType) {
-		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 			401, "Client not authorized for grant type", startTime)
-		return nil, &model.ErrorResponse{
+		return nil, nil, &model.ErrorResponse{
 			Error:            constants.ErrorUnauthorizedClient,
 			ErrorDescription: "The client is not authorized to use this grant type",
+		}
+	}
+
+	// Other grants carry no authorization details, so the parameter is refused rather than ignored.
+	if tokenRequest.AuthorizationDetails != "" && !acceptsAuthorizationDetails(grantType) {
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
+			400, "Unsupported authorization_details", startTime)
+		return nil, nil, &model.ErrorResponse{
+			Error:            constants.ErrorInvalidAuthorizationDetails,
+			ErrorDescription: "authorization_details is not supported for this grant type",
 		}
 	}
 
 	// Validate the token request via the grant handler.
 	tokenError := grantHandler.ValidateGrant(ctx, tokenRequest, oauthApp)
 	if tokenError != nil && tokenError.Error != "" {
-		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 			400, tokenError.ErrorDescription, startTime)
-		return nil, tokenError
+		return nil, nil, tokenError
 	}
 
 	// Validate and filter scopes.
 	validScopes, scopeError := ts.scopeValidator.ValidateScopes(ctx, tokenRequest.Scope, oauthApp.ClientID)
 	if scopeError != nil {
-		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 			400, scopeError.ErrorDescription, startTime)
-		return nil, &model.ErrorResponse{
+		return nil, nil, &model.ErrorResponse{
 			Error:            scopeError.Error,
 			ErrorDescription: scopeError.ErrorDescription,
 		}
@@ -163,48 +178,39 @@ func (ts *tokenService) ProcessTokenRequest(
 
 	dpopErr := ts.verifyDPoPProof(&ctx, oauthApp)
 	if dpopErr != nil {
-		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 			400, dpopErr.ErrorDescription, startTime)
-		return nil, dpopErr
+		return nil, nil, dpopErr
 	}
 
 	// Delegate to the grant handler for token generation.
+	ctx = tokenservice.WithIssuanceDecisions(ctx)
 	tokenRespDTO, tokenError := grantHandler.HandleGrant(ctx, tokenRequest, oauthApp)
 	if tokenError != nil {
-		if tokenError.Error != "" {
-			code := 400
-			if tokenError.Error == constants.ErrorServerError {
-				code = 500
-			}
-			publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
-				code, tokenError.ErrorDescription, startTime)
-			if tokenError.Error == constants.ErrorServerError {
-				tokenError.ErrorDescription = "Failed to process token request"
-			}
-		}
-		return nil, tokenError
+		ts.publishGrantError(ctx, oauthApp, clientID, grantTypeStr, scopeStr, tokenError, startTime)
+		return nil, nil, tokenError
 	}
 	if tokenRespDTO == nil {
-		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+		publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 			500, "Grant handler returned empty response", startTime)
-		return nil, &model.ErrorResponse{
+		return nil, nil, &model.ErrorResponse{
 			Error:            constants.ErrorServerError,
 			ErrorDescription: "Failed to process token request",
 		}
 	}
 
 	// Issue refresh token if applicable.
-	if grantType.IssuesRefreshToken() &&
+	if (grantType.IssuesRefreshToken() || tokenRespDTO.IssuesRefreshToken) &&
 		oauthApp.IsAllowedGrantType(providers.GrantTypeRefreshToken) {
 		logger.Debug(ctx, "Issuing refresh token for the token request",
-			log.String("client_id", clientID), log.String("grant_type", grantTypeStr))
+			log.String("clientID", clientID), log.String("grant_type", grantTypeStr))
 
 		refreshGrantHandler, handlerErr := ts.grantHandlerProvider.GetGrantHandler(providers.GrantTypeRefreshToken)
 		if handlerErr != nil {
 			logger.Error(ctx, "Failed to get refresh grant handler", log.Error(handlerErr))
-			publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+			publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 				500, "Failed to get refresh grant handler", startTime)
-			return nil, &model.ErrorResponse{
+			return nil, nil, &model.ErrorResponse{
 				Error:            constants.ErrorServerError,
 				ErrorDescription: "Failed to process token request",
 			}
@@ -212,10 +218,10 @@ func (ts *tokenService) ProcessTokenRequest(
 		refreshGrantHandlerTyped, ok := refreshGrantHandler.(granthandlers.RefreshTokenGrantHandlerInterface)
 		if !ok {
 			logger.Error(ctx, "Failed to cast refresh grant handler",
-				log.String("client_id", clientID), log.String("grant_type", grantTypeStr))
-			publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
+				log.String("clientID", clientID), log.String("grant_type", grantTypeStr))
+			publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantTypeStr, scopeStr,
 				500, "Internal Server Error", startTime)
-			return nil, &model.ErrorResponse{
+			return nil, nil, &model.ErrorResponse{
 				Error:            constants.ErrorServerError,
 				ErrorDescription: "Failed to process token request",
 			}
@@ -232,26 +238,25 @@ func (ts *tokenService) ProcessTokenRequest(
 			grantTypeStr, tokenRespDTO.AccessToken.Scopes, tokenRespDTO.AccessToken.ClaimsRequest,
 			tokenRespDTO.AccessToken.ClaimsLocales, tokenRespDTO.AccessToken.AttributeCacheID,
 			tokenRespDTO.AccessToken.TokenFamilyID,
+			0,
 		)
 		if refreshTokenError != nil && refreshTokenError.Error != "" {
-			publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, clientID, grantTypeStr, scopeStr,
-				500, refreshTokenError.ErrorDescription, startTime)
-			if refreshTokenError.Error == constants.ErrorServerError {
-				refreshTokenError.ErrorDescription = "Failed to process token request"
-			}
-			return nil, refreshTokenError
+			ts.publishGrantError(ctx, oauthApp, clientID, grantTypeStr, scopeStr, refreshTokenError, startTime)
+			return nil, nil, refreshTokenError
 		}
 	}
 
 	// Build token response.
 	scopes := strings.Join(tokenRespDTO.AccessToken.Scopes, " ")
 	tokenResponse := &model.TokenResponse{
-		AccessToken:  tokenRespDTO.AccessToken.Token,
-		TokenType:    tokenRespDTO.AccessToken.TokenType,
-		ExpiresIn:    tokenRespDTO.AccessToken.ExpiresIn,
-		RefreshToken: tokenRespDTO.RefreshToken.Token,
-		Scope:        scopes,
-		IDToken:      tokenRespDTO.IDToken.Token,
+		AccessToken:          tokenRespDTO.AccessToken.Token,
+		TokenType:            tokenRespDTO.AccessToken.TokenType,
+		ExpiresIn:            tokenRespDTO.AccessToken.ExpiresIn,
+		RefreshToken:         tokenRespDTO.RefreshToken.Token,
+		Scope:                scopes,
+		IDToken:              tokenRespDTO.IDToken.Token,
+		AuthorizationDetails: tokenRespDTO.AccessToken.AuthorizationDetails,
+		DeviceSecret:         tokenRespDTO.DeviceSecret.Token,
 	}
 
 	// For token exchange, determine the issued_token_type from the request.
@@ -268,11 +273,11 @@ func (ts *tokenService) ProcessTokenRequest(
 	}
 
 	logger.Debug(ctx, "Token generated successfully",
-		log.String("client_id", clientID), log.String("grant_type", grantTypeStr))
+		log.String("clientID", clientID), log.String("grant_type", grantTypeStr))
 
-	ts.publishTokenIssuedEvent(ctx, clientID, grantTypeStr, scopes, startTime)
+	ts.publishTokenIssuedEvent(ctx, oauthApp, tokenRespDTO, clientID, grantTypeStr, scopes, startTime)
 
-	return tokenResponse, nil
+	return tokenResponse, &tokenRespDTO.AccessToken, nil
 }
 
 // verifyDPoPProof validates the DPoP proof when present and stores the resulting jkt
@@ -298,20 +303,55 @@ func (ts *tokenService) verifyDPoPProof(ctx *context.Context, oauthApp *provider
 	result, err := ts.dpopVerifier.Verify(*ctx, dpop.VerifyParams{
 		Proof: proof,
 		HTM:   "POST",
-		HTU:   ts.tokenEndpoint,
+		HTU:   ts.expectedHTU(*ctx),
 	})
 	if err != nil {
+		log.GetLogger().Debug(*ctx, "DPoP proof verification failed", log.Error(err))
 		return &model.ErrorResponse{
 			Error:            constants.ErrorInvalidDPoPProof,
-			ErrorDescription: err.Error(),
+			ErrorDescription: "Invalid DPoP proof",
 		}
 	}
 	*ctx = dpop.WithJkt(*ctx, result.JKT)
 	return nil
 }
 
+// expectedHTU is the URI a proof presented at this endpoint has to be bound to.
+//
+// The path comes from the request, because one handler serves both the bare and the
+// organization-unit-scoped endpoint and a proof is bound to the URI it was sent to (RFC 9449
+// section 4.3). The scheme and host stay those of the configured endpoint: reading them off the
+// request would trust a Host header the attacker who writes the proof can also set.
+func (ts *tokenService) expectedHTU(ctx context.Context) string {
+	path := dpop.GetRequestPath(ctx)
+	if path == "" {
+		return ts.tokenEndpoint
+	}
+	endpoint, err := url.Parse(ts.tokenEndpoint)
+	if err != nil {
+		return ts.tokenEndpoint
+	}
+	// A proxy strips any published path prefix before the mux sees the request, so put it back or
+	// every proof would be compared against a URI the client never called.
+	prefix, found := strings.CutSuffix(endpoint.EscapedPath(), constants.OAuth2TokenEndpoint)
+	if !found {
+		return ts.tokenEndpoint
+	}
+	// Parsed rather than assigned: Path holds the decoded form and RawPath the escaped one, so
+	// assigning an escaped string to Path alone would escape its percent signs a second time.
+	requested, err := url.Parse(prefix + path)
+	if err != nil {
+		return ts.tokenEndpoint
+	}
+	endpoint.Path = requested.Path
+	endpoint.RawPath = requested.RawPath
+	return endpoint.String()
+}
+
 // publishTokenIssuanceStartedEvent publishes an event indicating that token issuance has started.
-func (ts *tokenService) publishTokenIssuanceStartedEvent(ctx context.Context, clientID, grantType, scope string) {
+func (ts *tokenService) publishTokenIssuanceStartedEvent(
+	ctx context.Context, oauthApp *providers.OAuthClient, clientID, grantType, scope string,
+) {
 	if ts.observabilitySvc == nil || !ts.observabilitySvc.IsEnabled() {
 		return
 	}
@@ -324,19 +364,30 @@ func (ts *tokenService) publishTokenIssuanceStartedEvent(ctx context.Context, cl
 		WithStatus(providers.StatusInProgress).
 		WithData(event.DataKey.ClientID, clientID).
 		WithData(event.DataKey.GrantType, grantType).
-		WithData(event.DataKey.Scope, scope)
+		WithData(event.DataKey.Scope, scope).
+		WithData(event.DataKey.CorrelationID, sysContext.GetTraceID(ctx))
+	addAccessingOUData(ctx, evt)
+	addActorData(evt, oauthApp)
 
 	ts.observabilitySvc.PublishEvent(ctx, evt)
 }
 
 func (ts *tokenService) publishTokenIssuedEvent(
-	ctx context.Context, clientID, grantType, scope string, startTime int64,
+	ctx context.Context, oauthApp *providers.OAuthClient, tokenRespDTO *model.TokenResponseDTO,
+	clientID, grantType, scope string, startTime int64,
 ) {
 	if ts.observabilitySvc == nil || !ts.observabilitySvc.IsEnabled() {
 		return
 	}
 
 	duration := time.Now().UnixMilli() - startTime
+
+	// A grant carries a correlation identifier only when it originated in a login flow (via the
+	// authorization code). Grants issued in a single request correlate on their own trace id.
+	correlationID := tokenRespDTO.CorrelationID
+	if correlationID == "" {
+		correlationID = sysContext.GetTraceID(ctx)
+	}
 
 	evt := event.NewEvent(
 		sysContext.GetTraceID(ctx),
@@ -347,15 +398,40 @@ func (ts *tokenService) publishTokenIssuedEvent(
 		WithData(event.DataKey.ClientID, clientID).
 		WithData(event.DataKey.GrantType, grantType).
 		WithData(event.DataKey.Scope, scope).
+		WithData(event.DataKey.CorrelationID, correlationID).
 		WithData(event.DataKey.DurationMs, fmt.Sprintf("%d", duration))
+	addAccessingOUData(ctx, evt)
+	addActorData(evt, oauthApp)
+	addSubjectData(evt, &tokenRespDTO.AccessToken)
 
 	ts.observabilitySvc.PublishEvent(ctx, evt)
 }
 
+// publishGrantError publishes a failed issuance for an error a grant handler returns, as a server error
+// when the handler reports one, and hides a server error's description from the client. An error
+// without a code publishes nothing.
+func (ts *tokenService) publishGrantError(ctx context.Context, oauthApp *providers.OAuthClient,
+	clientID, grantType, scope string, errResp *model.ErrorResponse, startTime int64) {
+	if errResp.Error == "" {
+		return
+	}
+	code := 400
+	if errResp.Error == constants.ErrorServerError {
+		code = 500
+	}
+	publishTokenIssuanceFailedEvent(ts.observabilitySvc, ctx, oauthApp, clientID, grantType, scope,
+		code, errResp.ErrorDescription, startTime)
+	if errResp.Error == constants.ErrorServerError {
+		errResp.ErrorDescription = "Failed to process token request"
+	}
+}
+
 // publishTokenIssuanceFailedEvent is a package-level helper shared by tokenService and tokenHandler.
+// oauthApp is nil when the request failed before the client was resolved.
 func publishTokenIssuanceFailedEvent(
 	svc providers.ObservabilityProvider,
-	ctx context.Context, clientID, grantType, scope string, statusCode int, message string, startTime int64,
+	ctx context.Context, oauthApp *providers.OAuthClient,
+	clientID, grantType, scope string, statusCode int, message string, startTime int64,
 ) {
 	if svc == nil || !svc.IsEnabled() {
 		return
@@ -382,7 +458,90 @@ func publishTokenIssuanceFailedEvent(
 			"type":    errorType,
 			"message": message,
 		}).
+		WithData(event.DataKey.CorrelationID, sysContext.GetTraceID(ctx)).
 		WithData(event.DataKey.DurationMs, fmt.Sprintf("%d", duration))
+	addAccessingOUData(ctx, evt)
+	addActorData(evt, oauthApp)
 
 	svc.PublishEvent(ctx, evt)
+}
+
+// publishTokenIssue publishes the audit event of a token request by oauthApp that ended with tokenError,
+// or issued accessToken. The actor is the client, set explicitly because the token endpoint runs without
+// a user, and the subject is the user the token was issued for. The grant type is recorded only when the
+// server knows it, so no text the caller chose reaches the event. The answers a polling client gets
+// while a CIBA or device grant is still pending are not outcomes, so they publish nothing.
+func publishTokenIssue(ctx context.Context, bus eventbus.EventBusInterface, oauthApp *providers.OAuthClient,
+	grantType string, accessToken *model.TokenDTO, tokenError *model.ErrorResponse) {
+	outcome := audit.OutcomeSucceeded
+	if tokenError != nil {
+		if tokenError.Error == constants.ErrorAuthorizationPending || tokenError.Error == constants.ErrorSlowDown {
+			return
+		}
+		outcome = oauth2utils.AuditOutcome(tokenError.Error)
+	}
+	payload := audit.NewPayload(ctx, audit.Ref{Type: audit.TargetTypeToken}, audit.ActionIssue, outcome).
+		WithActor(oauth2utils.AuditClientActor(oauthApp))
+	if accessToken != nil && accessToken.SubjectID != "" &&
+		accessToken.SubjectCategory == string(providers.EntityCategoryUser) {
+		payload = payload.WithSubject(audit.Ref{Type: audit.TargetTypeUser, ID: accessToken.SubjectID})
+	}
+	if providers.GrantType(grantType).IsValid() {
+		payload = payload.WithDetails(map[string]string{audit.DetailGrantType: grantType})
+	}
+	eventbus.TryPublish(ctx, bus, eventbus.NewEvent(ctx, audit.EventTokenIssue).With(payload))
+}
+
+// addAccessingOUData stamps the organization unit a token was requested for. It matters most on a
+// refusal, which deliberately names none, so the event is where an operator finds out which one a
+// request was about. The key's presence means the /ou/{ouId} form was used.
+func addAccessingOUData(ctx context.Context, evt *providers.Event) {
+	if ouID := sysContext.GetAccessingOUID(ctx); ouID != "" {
+		evt.WithData(event.DataKey.AccessingOUID, ouID)
+	}
+}
+
+// addActorData stamps the acting principal onto a token issuance event: the entity category of the
+// principal that authenticated as the client (agent or app) and its resource ID, which
+// cross-references the app_id reported by flow events for the same principal. A nil client leaves
+// the event unchanged.
+func addActorData(evt *providers.Event, oauthApp *providers.OAuthClient) {
+	if oauthApp == nil {
+		return
+	}
+	if actorType := event.PrincipalType(string(oauthApp.EntityCategory)); actorType != "" {
+		evt.WithData(event.DataKey.ActorType, actorType)
+	}
+	if oauthApp.ID != "" {
+		evt.WithData(event.DataKey.EntityID, oauthApp.ID)
+	}
+}
+
+// addSubjectData stamps the issued token's subject and its delegation relationship onto an event, so
+// an agent acting for a user is observable as the actor against that user's subject (RFC 8693). The
+// subject is reported as its entity resource ID, resolved while the token is built: the token's own
+// sub claim is configurable per application through SubjectAttribute and may be a directly
+// identifying attribute, which does not belong in the observability sinks. The actor is resolved
+// under the same rule and omitted when it names no entity, so a delegated issuance whose actor
+// cannot be identified is still reported as delegated, just without an act_sub.
+func addSubjectData(evt *providers.Event, accessToken *model.TokenDTO) {
+	if accessToken == nil {
+		return
+	}
+	if accessToken.SubjectID != "" {
+		evt.WithData(event.DataKey.Subject, accessToken.SubjectID)
+		if subjectType := event.PrincipalType(accessToken.SubjectCategory); subjectType != "" {
+			evt.WithData(event.DataKey.SubjectType, subjectType)
+		}
+	}
+	evt.WithData(event.DataKey.IsDelegated, accessToken.Delegated)
+	if accessToken.ActorSub != "" {
+		evt.WithData(event.DataKey.ActorSub, accessToken.ActorSub)
+	}
+}
+
+// acceptsAuthorizationDetails reports whether the grant type accepts authorization_details.
+func acceptsAuthorizationDetails(grantType providers.GrantType) bool {
+	return grantType == providers.GrantTypeClientCredentials || grantType == providers.GrantTypeAuthorizationCode ||
+		grantType == providers.GrantTypeRefreshToken || grantType == providers.GrantTypeCIBA
 }

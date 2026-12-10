@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
@@ -36,16 +21,19 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/system/declarative_resource/entity"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
 )
 
 type DeclarativeResourceTestSuite struct {
 	suite.Suite
 	mockValidator *FlowValidatorInterfaceMock
+	mockOU        *ouProviderMock
 }
 
 func (s *DeclarativeResourceTestSuite) SetupTest() {
 	_ = log.GetLogger()
 	s.mockValidator = NewFlowValidatorInterfaceMock(s.T())
+	s.mockOU = newOuProviderMock(s.T())
 }
 
 // TestParseToCompleteFlowDefinition tests parsing YAML to providers.CompleteFlowDefinition
@@ -94,13 +82,92 @@ func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_ValidFlow() 
 		Name:     "Basic Auth",
 		FlowType: "AUTHENTICATION",
 		Nodes:    validFlowNodes(),
+		OUID:     "ou-1",
+	}
+
+	s.mockValidator.EXPECT().ValidateFlowDefinition(mock.Anything, mock.Anything).Return(nil)
+	s.mockOU.EXPECT().ResolveOwner(mock.Anything, "ou-1", "", mock.Anything).Return("ou-1", nil)
+
+	validate := validateFlowGraphWrapper(s.mockValidator, s.mockOU)
+	err := validate(flow)
+	assert.NoError(s.T(), err)
+	assert.Equal(s.T(), "ou-1", flow.OUID)
+}
+
+// TestValidateFlowGraphWrapper_ResolvesOUHandle tests that an owner named by handle is stored as its id
+func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_ResolvesOUHandle() {
+	flow := &providers.CompleteFlowDefinition{
+		ID: "flow-001", Handle: "basic-auth", Name: "Basic Auth", FlowType: "AUTHENTICATION",
+		Nodes: validFlowNodes(), OUHandle: "default",
+	}
+
+	s.mockValidator.EXPECT().ValidateFlowDefinition(mock.Anything, mock.Anything).Return(nil)
+	s.mockOU.EXPECT().ResolveOwner(mock.Anything, "", "default", mock.Anything).Return("ou-1", nil)
+
+	err := validateFlowGraphWrapper(s.mockValidator, s.mockOU)(flow)
+	assert.NoError(s.T(), err)
+	assert.Equal(s.T(), "ou-1", flow.OUID)
+	assert.Empty(s.T(), flow.OUHandle)
+}
+
+// TestValidateFlowGraphWrapper_IDWinsOverHandle tests that the id is used when both are given
+func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_IDWinsOverHandle() {
+	flow := &providers.CompleteFlowDefinition{
+		ID: "flow-001", Handle: "basic-auth", Name: "Basic Auth", FlowType: "AUTHENTICATION",
+		Nodes: validFlowNodes(), OUID: "ou-1", OUHandle: "other",
+	}
+
+	s.mockValidator.EXPECT().ValidateFlowDefinition(mock.Anything, mock.Anything).Return(nil)
+	s.mockOU.EXPECT().ResolveOwner(mock.Anything, "ou-1", "other", mock.Anything).Return("ou-1", nil)
+
+	err := validateFlowGraphWrapper(s.mockValidator, s.mockOU)(flow)
+	assert.NoError(s.T(), err)
+	assert.Equal(s.T(), "ou-1", flow.OUID)
+}
+
+// TestValidateFlowGraphWrapper_ProjectWithoutOU tests that a flow in a project with no owner is placed in the system
+// organization unit
+func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_ProjectWithoutOU() {
+	flow := &providers.CompleteFlowDefinition{
+		ID: "flow-001", Handle: "basic-auth", Name: "Basic Auth", FlowType: "AUTHENTICATION",
+		Nodes: validFlowNodes(), ProjectID: "project-1",
+	}
+
+	s.mockValidator.EXPECT().ValidateFlowDefinition(mock.Anything, mock.Anything).Return(nil)
+	s.mockOU.EXPECT().GetSystemOUID(mock.Anything).Return("system-ou", nil)
+
+	err := validateFlowGraphWrapper(s.mockValidator, s.mockOU)(flow)
+	assert.NoError(s.T(), err)
+	assert.Equal(s.T(), "system-ou", flow.OUID)
+	assert.Equal(s.T(), "project-1", flow.ProjectID)
+}
+
+// TestValidateFlowGraphWrapper_MissingOU tests that a flow without an owner is refused
+func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_MissingOU() {
+	flow := &providers.CompleteFlowDefinition{
+		ID: "flow-001", Handle: "basic-auth", Name: "Basic Auth", FlowType: "AUTHENTICATION", Nodes: validFlowNodes(),
 	}
 
 	s.mockValidator.EXPECT().ValidateFlowDefinition(mock.Anything, mock.Anything).Return(nil)
 
-	validate := validateFlowGraphWrapper(s.mockValidator)
-	err := validate(flow)
-	assert.NoError(s.T(), err)
+	err := validateFlowGraphWrapper(s.mockValidator, s.mockOU)(flow)
+	require.Error(s.T(), err)
+	assert.Contains(s.T(), err.Error(), "needs an organization unit")
+}
+
+// TestValidateFlowGraphWrapper_UnknownOU tests that an owner that does not exist is refused
+func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_UnknownOU() {
+	flow := &providers.CompleteFlowDefinition{
+		ID: "flow-001", Handle: "basic-auth", Name: "Basic Auth", FlowType: "AUTHENTICATION",
+		Nodes: validFlowNodes(), OUHandle: "nowhere",
+	}
+
+	s.mockValidator.EXPECT().ValidateFlowDefinition(mock.Anything, mock.Anything).Return(nil)
+	s.mockOU.EXPECT().ResolveOwner(mock.Anything, "", "nowhere", mock.Anything).Return("", &ErrorInvalidFlowOU)
+
+	err := validateFlowGraphWrapper(s.mockValidator, s.mockOU)(flow)
+	require.Error(s.T(), err)
+	assert.Contains(s.T(), err.Error(), "could not be resolved")
 }
 
 // TestValidateFlowGraphWrapper_MissingHandle tests validation with missing handle
@@ -121,7 +188,7 @@ func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_MissingHandl
 			Code: "VALIDATION_ERROR", Error: tidcommon.I18nMessage{DefaultValue: "missing handle"},
 		})
 
-	validate := validateFlowGraphWrapper(s.mockValidator)
+	validate := validateFlowGraphWrapper(s.mockValidator, s.mockOU)
 	err := validate(flow)
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "validation failed")
@@ -129,7 +196,7 @@ func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_MissingHandl
 
 // TestValidateFlowGraphWrapper_InvalidType tests validation with wrong type
 func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_InvalidType() {
-	validate := validateFlowGraphWrapper(s.mockValidator)
+	validate := validateFlowGraphWrapper(s.mockValidator, s.mockOU)
 	err := validate("not a flow definition")
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "invalid type")
@@ -153,7 +220,7 @@ func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_Insufficient
 			Code: "VALIDATION_ERROR", Error: tidcommon.I18nMessage{DefaultValue: "insufficient nodes"},
 		})
 
-	validate := validateFlowGraphWrapper(s.mockValidator)
+	validate := validateFlowGraphWrapper(s.mockValidator, s.mockOU)
 	err := validate(flow)
 	assert.Error(s.T(), err)
 }
@@ -161,7 +228,7 @@ func (s *DeclarativeResourceTestSuite) TestValidateFlowGraphWrapper_Insufficient
 // TestFlowGraphExporter_GetResourceType tests resource type
 func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetResourceType() {
 	mockService := NewFlowMgtServiceInterfaceMock(s.T())
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 
 	assert.Equal(s.T(), "flow", exporter.GetResourceType())
 }
@@ -169,7 +236,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetResourceType() {
 // TestFlowGraphExporter_GetParameterizerType tests parameterizer type
 func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetParameterizerType() {
 	mockService := NewFlowMgtServiceInterfaceMock(s.T())
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 
 	assert.Equal(s.T(), "Flow", exporter.GetParameterizerType())
 }
@@ -177,7 +244,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetParameterizerTyp
 // TestFlowGraphExporter_GetResourceRules tests resource rules
 func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetResourceRules() {
 	mockService := NewFlowMgtServiceInterfaceMock(s.T())
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 
 	rules := exporter.GetResourceRules()
 	assert.NotNil(s.T(), rules)
@@ -201,7 +268,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetAllResourceIDs()
 	// Use providers.FlowType to match the service interface type
 	mockService.EXPECT().ListFlows(mock.Anything, 10000, 0, providers.FlowType("")).Return(listResponse, nil)
 
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 	ids, err := exporter.GetAllResourceIDs(context.Background())
 
 	assert.Nil(s.T(), err)
@@ -221,7 +288,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetAllResourceIDs_E
 
 	mockService.EXPECT().ListFlows(mock.Anything, 10000, 0, providers.FlowType("")).Return(nil, expectedError)
 
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 	ids, err := exporter.GetAllResourceIDs(context.Background())
 
 	assert.Nil(s.T(), ids)
@@ -239,7 +306,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetAllResourceIDs_E
 
 	mockService.EXPECT().ListFlows(mock.Anything, 10000, 0, providers.FlowType("")).Return(listResponse, nil)
 
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 	ids, err := exporter.GetAllResourceIDs(context.Background())
 
 	assert.Nil(s.T(), err)
@@ -257,11 +324,11 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetResourceByID() {
 
 	mockService.EXPECT().GetFlow(mock.Anything, "flow-001").Return(flow, nil)
 
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 	resource, name, err := exporter.GetResourceByID(context.Background(), "flow-001")
 
 	assert.Nil(s.T(), err)
-	assert.Equal(s.T(), flow, resource)
+	assert.Equal(s.T(), &flowDeclarativeResource{CompleteFlowDefinition: *flow}, resource)
 	assert.Equal(s.T(), "Auth Flow", name)
 }
 
@@ -276,7 +343,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetResourceByID_Err
 
 	mockService.EXPECT().GetFlow(mock.Anything, "flow-001").Return(nil, expectedError)
 
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 	resource, name, err := exporter.GetResourceByID(context.Background(), "flow-001")
 
 	assert.Nil(s.T(), resource)
@@ -287,7 +354,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_GetResourceByID_Err
 // TestFlowGraphExporter_ValidateResource tests resource validation
 func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_ValidateResource() {
 	mockService := NewFlowMgtServiceInterfaceMock(s.T())
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 
 	flow := &providers.CompleteFlowDefinition{
 		ID:   "flow-001",
@@ -304,7 +371,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_ValidateResource() 
 // TestFlowGraphExporter_ValidateResource_InvalidType tests validation with invalid type
 func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_ValidateResource_InvalidType() {
 	mockService := NewFlowMgtServiceInterfaceMock(s.T())
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 
 	logger := log.GetLogger()
 	_, exportErr := exporter.ValidateResource(context.Background(), "not a flow", "invalid", logger)
@@ -318,7 +385,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_ValidateResource_In
 // TestFlowGraphExporter_ValidateResource_EmptyName tests validation with empty name
 func (s *DeclarativeResourceTestSuite) TestFlowGraphExporter_ValidateResource_EmptyName() {
 	mockService := NewFlowMgtServiceInterfaceMock(s.T())
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 
 	flow := &providers.CompleteFlowDefinition{
 		ID:   "flow-001",
@@ -548,7 +615,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporterIntegration() {
 	mockService.EXPECT().ListFlows(mock.Anything, 10000, 0, providers.FlowType("")).Return(listResponse, nil)
 	mockService.EXPECT().GetFlow(mock.Anything, "flow-001").Return(flow, nil)
 
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 
 	// Get all IDs
 	ids, err := exporter.GetAllResourceIDs(context.Background())
@@ -558,7 +625,7 @@ func (s *DeclarativeResourceTestSuite) TestFlowGraphExporterIntegration() {
 	// Get resource by ID
 	resource, name, err := exporter.GetResourceByID(context.Background(), ids[0])
 	assert.Nil(s.T(), err)
-	assert.Equal(s.T(), flow, resource)
+	assert.Equal(s.T(), &flowDeclarativeResource{CompleteFlowDefinition: *flow}, resource)
 	assert.Equal(s.T(), "Authentication Flow", name)
 
 	// Validate resource
@@ -621,7 +688,7 @@ func (s *DeclarativeResourceTestSuite) TestLoadDeclarativeResources_InvalidStore
 	// Create a mock store that's not a file-based store
 	mockStore := &flowStoreInterfaceMock{}
 
-	err := loadDeclarativeResources(mockStore, s.mockValidator)
+	err := loadDeclarativeResources(mockStore, mockStore, s.mockValidator, s.mockOU)
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "failed to assert flowStore to *fileBasedStore")
 }
@@ -932,14 +999,15 @@ func (s *DeclarativeResourceTestSuite) TestFlowExport_WithComplexMeta() {
 
 	mockService.EXPECT().GetFlow(mock.Anything, "test-flow-001").Return(complexFlow, nil)
 
-	exporter := newFlowGraphExporter(mockService)
+	exporter := newFlowGraphExporter(mockService, exportSharing(s.T()))
 	resource, name, err := exporter.GetResourceByID(context.Background(), "test-flow-001")
 
 	require.Nil(s.T(), err)
 	assert.Equal(s.T(), "Test Flow with Complex Meta", name)
 
-	flow, ok := resource.(*providers.CompleteFlowDefinition)
+	exported, ok := resource.(*flowDeclarativeResource)
 	require.True(s.T(), ok)
+	flow := &exported.CompleteFlowDefinition
 
 	// Verify meta is preserved
 	assert.NotNil(s.T(), flow.Nodes[0].Meta)
@@ -1525,4 +1593,15 @@ meta: '{"key": "value with spaces", "multiline": "line1\nline2"}'
 
 func TestDeclarativeResourceTestSuite(t *testing.T) {
 	suite.Run(t, new(DeclarativeResourceTestSuite))
+}
+
+// exportSharing is a sharing service whose flows were never shared, so an export carries no policies and no values.
+func exportSharing(t interface {
+	mock.TestingT
+	Cleanup(func())
+}) *sharingmock.SharingServiceInterfaceMock {
+	m := sharingmock.NewSharingServiceInterfaceMock(t)
+	m.EXPECT().ExportPolicies(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	m.EXPECT().ListOverlayValues(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	return m
 }

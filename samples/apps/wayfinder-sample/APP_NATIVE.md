@@ -26,19 +26,7 @@ Key differences from the redirect config:
 
 ### SMTP (for Password Recovery)
 
-Update `deployment.yaml` to deliver recovery emails to the sample inbox:
-
-```yaml
-email:
-  smtp:
-    host: "127.0.0.1"
-    port: 2525
-    username: "dev"
-    password: "dev"
-    from_address: "noreply@thunderid.dev"
-    enable_start_tls: false
-    enable_authentication: true
-```
+The bundle imports a `Wayfinder Mock SMTP` email provider connection pointed at the sample inbox (`127.0.0.1:2525`) and selects it on every email step, so no SMTP configuration is needed.
 
 ## Configure the Frontend
 
@@ -59,10 +47,18 @@ VITE_AUTH_IS_VERBOSE=false
 
 ## Run
 
+From the sample root, install the dependencies of every service once. The services share one `node_modules` at the sample root, so run only one `npm install` at a time:
+
 ```bash
-cd backend     && npm install && npm run seed && npm start  # http://localhost:8787
-cd smtp-server && npm install && npm run dev                # SMTP :2525 | Inbox http://localhost:8788
-cd frontend    && npm install && npm run dev                # http://localhost:5173
+npm install
+```
+
+Then start each service in its own terminal:
+
+```bash
+cd backend     && npm start                 # http://localhost:8787
+cd smtp-server && npm run dev               # SMTP :2525 | Inbox http://localhost:8788
+cd frontend    && npm run dev               # http://localhost:5173
 ```
 
 ## Try It

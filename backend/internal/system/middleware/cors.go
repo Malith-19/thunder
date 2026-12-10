@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package middleware provides HTTP middleware functions for request processing.
 package middleware
@@ -25,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/cors"
 	"github.com/thunder-id/thunderid/internal/system/log"
 )
@@ -42,12 +28,14 @@ var DefaultAllowedHeaders = []string{"Content-Type", "Authorization"}
 //
 // AllowedMethods and AllowedHeaders are slices so the response payload is
 // data-driven rather than a parsed string. MaxAge is the preflight cache TTL
-// in seconds; zero suppresses the Access-Control-Max-Age header. The
+// in seconds; zero suppresses the Access-Control-Max-Age header.
+// ExposedHeaders lists the response headers a script may read. The
 // per-request Origin echo is decided by the global matcher and never
 // influenced by these options.
 type CORSOptions struct {
 	AllowedMethods   []string
 	AllowedHeaders   []string
+	ExposedHeaders   []string
 	AllowCredentials bool
 	MaxAge           int
 }
@@ -103,6 +91,9 @@ func applyCORSHeaders(w http.ResponseWriter, r *http.Request, opts CORSOptions) 
 	}
 
 	if !isPreflight(r) {
+		if exposed := joinHeaderList(opts.ExposedHeaders); exposed != "" {
+			w.Header().Set(serverconst.AccessControlExposeHeadersHeaderName, exposed)
+		}
 		return
 	}
 	if methods := joinHeaderList(opts.AllowedMethods); methods != "" {

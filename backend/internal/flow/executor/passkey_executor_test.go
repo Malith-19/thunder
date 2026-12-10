@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -29,6 +14,8 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/internal/authn/passkey"
+	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
+	authnprovidermgr "github.com/thunder-id/thunderid/internal/authnprovider/manager"
 	"github.com/thunder-id/thunderid/tests/mocks/authnprovider/managermock"
 	"github.com/thunder-id/thunderid/tests/mocks/flow/coremock"
 )
@@ -37,6 +24,7 @@ const (
 	testPasskeyUserID    = "test-user-123"
 	testRelyingPartyID   = "example.com"
 	testRelyingPartyName = "Example App"
+	testGateHostname     = "signin.example.org"
 	testPasskeyFlowID    = "passkey-flow-123"
 	testSessionToken     = "session-token-abc"
 	// nolint:gosec // G101: This is a test value, not an actual credential
@@ -69,7 +57,14 @@ func (suite *PasskeyAuthExecutorTestSuite) SetupTest() {
 	suite.mockFlowFactory.On("CreateExecutor", ExecutorNamePasskeyAuth, providers.ExecutorTypeAuthentication,
 		mock.Anything, mock.Anything, mock.Anything).Return(mockExec)
 
-	suite.executor = newPasskeyAuthExecutor(suite.mockFlowFactory, suite.mockAuthnProvider)
+	suite.executor = newPasskeyAuthExecutor(suite.mockFlowFactory, suite.mockAuthnProvider,
+		newAccessGuard(admitAllAccess(suite.T())), testGateHostname)
+}
+
+// executorWithoutGateHost returns an executor whose deployment has no gate host to fall back to.
+func (suite *PasskeyAuthExecutorTestSuite) executorWithoutGateHost() *passkeyAuthExecutor {
+	return newPasskeyAuthExecutor(suite.mockFlowFactory, suite.mockAuthnProvider,
+		newAccessGuard(admitAllAccess(suite.T())), "")
 }
 
 func createMockPasskeyAuthExecutor(t *testing.T) providers.Executor {
@@ -205,15 +200,25 @@ func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_MissingUserID() 
 	assert.NotEmpty(suite.T(), resp.AdditionalData[runtimePasskeyChallenge])
 }
 
-func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_MissingRelyingPartyID() {
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_NoRelyingPartyIDUsesGateHost() {
 	ctx := createPasskeyNodeContext(passkeyExecutorModeChallenge, providers.FlowTypeAuthentication)
 	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
-	ctx.NodeProperties = map[string]interface{}{} // Empty node properties
+	ctx.NodeProperties = map[string]interface{}{}
 
-	_, err := suite.executor.Execute(ctx)
+	suite.mockAuthnProvider.On("InitiateAuthentication", mock.Anything, passkey.CredentialType, mock.MatchedBy(
+		func(req *passkey.PasskeyAuthenticationStartRequest) bool {
+			return req.RelyingPartyID == testGateHostname
+		}), mock.Anything).Return(&passkey.PasskeyAuthenticationStartData{
+		SessionToken: testSessionToken,
+		PublicKeyCredentialRequestOptions: passkey.PublicKeyCredentialRequestOptions{
+			Challenge: "dGVzdC1jaGFsbGVuZ2U=",
+		},
+	}, nil)
 
-	assert.Error(suite.T(), err)
-	assert.Contains(suite.T(), err.Error(), "relying party ID is not configured")
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
 }
 
 func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_ServiceError_Client() {
@@ -235,6 +240,83 @@ func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_ServiceError_Cli
 	assert.NotNil(suite.T(), resp)
 	assert.Equal(suite.T(), providers.ExecFailure, resp.Status)
 	assert.Contains(suite.T(), resp.Error.ErrorDescription.DefaultValue, "User has no registered passkeys")
+}
+
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_HeldMatchesNoRegisteredPasskey() {
+	noPasskey := createPasskeyNodeContext(passkeyExecutorModeChallenge, providers.FlowTypeAuthentication)
+	noPasskey.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	suite.mockAuthnProvider.On("InitiateAuthentication", mock.Anything, passkey.CredentialType,
+		mock.Anything, mock.Anything).Return(nil, &tidcommon.ServiceError{
+		Type:             tidcommon.ClientErrorType,
+		Code:             authnprovidercm.ErrorCodeAuthenticationFailed,
+		ErrorDescription: passkey.ErrorNoCredentialsFound.ErrorDescription,
+	}).Once()
+	want, err := suite.executor.Execute(noPasskey)
+	suite.Require().NoError(err)
+
+	held := createPasskeyNodeContext(passkeyExecutorModeChallenge, providers.FlowTypeAuthentication)
+	held.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	suite.executor.accessGuard = newAccessGuard(expectAccess(suite.T(), testPasskeyUserID,
+		providers.AccessPlaneDispatch, providers.AuthenticationMethodPasskey, providers.AccessDecision{}, nil))
+	got, err := suite.executor.Execute(held)
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecFailure, got.Status)
+	suite.Equal(want.Status, got.Status)
+	suite.Equal(*want.Error, *got.Error)
+}
+
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_HeldStatesTheHold() {
+	ctx := createPasskeyNodeContext(passkeyExecutorModeChallenge, providers.FlowTypeAuthentication)
+	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	suite.executor.accessGuard = newAccessGuard(expectAccess(suite.T(), testPasskeyUserID,
+		providers.AccessPlaneDispatch, providers.AuthenticationMethodPasskey,
+		providers.AccessDecision{Reason: providers.AccessRefusalReasonSuspended}, nil))
+
+	resp, err := suite.executor.Execute(ctx)
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecFailure, resp.Status)
+	suite.Equal(ErrAccountSuspended.Code, resp.Error.Code)
+	suite.mockAuthnProvider.AssertNotCalled(suite.T(), "InitiateAuthentication",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+// A recovery flow checks the challenge at the recovery plane, where a lock gives way, so it is sent.
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_RecoveryFlowChecksTheRecoveryPlane() {
+	ctx := createPasskeyNodeContext(passkeyExecutorModeChallenge, providers.FlowTypeRecovery)
+	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	suite.executor.accessGuard = newAccessGuard(expectAccess(suite.T(), testPasskeyUserID,
+		providers.AccessPlaneRecovery, providers.AuthenticationMethodPasskey,
+		providers.AccessDecision{Admitted: true}, nil))
+	suite.mockAuthnProvider.On("InitiateAuthentication", mock.Anything, passkey.CredentialType,
+		mock.Anything, mock.Anything).Return(&passkey.PasskeyAuthenticationStartData{
+		SessionToken: testSessionToken,
+		PublicKeyCredentialRequestOptions: passkey.PublicKeyCredentialRequestOptions{
+			Challenge: "dGVzdC1jaGFsbGVuZ2U=",
+		},
+	}, nil).Once()
+
+	resp, err := suite.executor.Execute(ctx)
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Equal(testSessionToken, resp.RuntimeData[runtimePasskeySessionToken])
+}
+
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_GovernanceFaultIsAnError() {
+	ctx := createPasskeyNodeContext(passkeyExecutorModeChallenge, providers.FlowTypeAuthentication)
+	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	suite.executor.accessGuard = newAccessGuard(expectAccess(suite.T(), testPasskeyUserID,
+		providers.AccessPlaneDispatch, providers.AuthenticationMethodPasskey,
+		providers.AccessDecision{}, &tidcommon.InternalServerError))
+
+	resp, err := suite.executor.Execute(ctx)
+
+	suite.Error(err)
+	suite.Nil(resp)
+	suite.mockAuthnProvider.AssertNotCalled(suite.T(), "InitiateAuthentication",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
 
 func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_ServiceError_Server() {
@@ -348,6 +430,31 @@ func (suite *PasskeyAuthExecutorTestSuite) TestExecuteVerify_InvalidPasskey_Clie
 	assert.Contains(suite.T(), inputIDs, inputSignature)
 }
 
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteVerify_IdentityHeld_RepromptsWithSuspension() {
+	ctx := createPasskeyNodeContext(passkeyExecutorModeVerify, providers.FlowTypeAuthentication)
+	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	ctx.RuntimeData[runtimePasskeySessionToken] = testSessionToken
+	ctx.UserInputs = map[string]string{
+		inputCredentialID:      testCredentialIDValue,
+		inputClientDataJSON:    "client-data",
+		inputAuthenticatorData: "authenticator-data",
+		inputSignature:         "signature",
+	}
+
+	suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything).Return(
+		providers.AuthUser{}, (providers.AuthenticatedClaims)(nil),
+		&authnprovidermgr.ErrorAccountSuspended)
+
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.NotNil(suite.T(), resp)
+	assert.Equal(suite.T(), providers.ExecUserInputRequired, resp.Status)
+	assert.Equal(suite.T(), ErrAccountSuspended.Code, resp.Error.Code)
+	assert.NotEmpty(suite.T(), resp.Inputs)
+}
+
 func (suite *PasskeyAuthExecutorTestSuite) TestExecuteVerify_ServiceError_Server() {
 	ctx := createPasskeyNodeContext(passkeyExecutorModeVerify, providers.FlowTypeAuthentication)
 	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
@@ -411,15 +518,67 @@ func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterStart_MissingUserI
 	assert.Equal(suite.T(), ErrUserIDRequiredForPasskeyReg.Error.DefaultValue, resp.Error.Error.DefaultValue)
 }
 
-func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterStart_MissingRelyingPartyID() {
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterStart_NoRelyingPartyIDUsesGateHost() {
 	ctx := createPasskeyNodeContext(passkeyExecutorModeRegStart, providers.FlowTypeRegistration)
 	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
-	ctx.NodeProperties = map[string]interface{}{} // Empty
+	ctx.NodeProperties = map[string]interface{}{}
 
-	_, err := suite.executor.Execute(ctx)
+	suite.mockAuthnProvider.On("InitiateEnrollment", mock.Anything, passkey.CredentialType, mock.MatchedBy(
+		func(req *passkey.PasskeyRegistrationStartRequest) bool {
+			return req.RelyingPartyID == testGateHostname && req.RelyingPartyName == testGateHostname
+		}), mock.Anything).Return(&passkey.PasskeyRegistrationStartData{
+		SessionToken: testSessionToken,
+		PublicKeyCredentialCreationOptions: passkey.PublicKeyCredentialCreationOptions{
+			Challenge: "cmVnaXN0cmF0aW9uLWNoYWxsZW5nZQ==",
+		},
+	}, nil)
 
-	assert.Error(suite.T(), err)
-	assert.Contains(suite.T(), err.Error(), "relying party ID is not configured")
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
+}
+
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteChallenge_NoRelyingPartyIDOrGateHost() {
+	ctx := createPasskeyNodeContext(passkeyExecutorModeChallenge, providers.FlowTypeAuthentication)
+	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	ctx.NodeProperties = map[string]interface{}{}
+
+	_, err := suite.executorWithoutGateHost().Execute(ctx)
+
+	assert.ErrorContains(suite.T(), err, "relying party ID is not configured")
+}
+
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterStart_NoRelyingPartyIDOrGateHost() {
+	ctx := createPasskeyNodeContext(passkeyExecutorModeRegStart, providers.FlowTypeRegistration)
+	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	ctx.NodeProperties = map[string]interface{}{}
+
+	_, err := suite.executorWithoutGateHost().Execute(ctx)
+
+	assert.ErrorContains(suite.T(), err, "relying party ID is not configured")
+}
+
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterStart_NoRelyingPartyNameUsesApplicationName() {
+	ctx := createPasskeyNodeContext(passkeyExecutorModeRegStart, providers.FlowTypeRegistration)
+	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	ctx.NodeProperties = map[string]interface{}{"relyingPartyId": testRelyingPartyID}
+	ctx.Application.Name = "My App"
+
+	suite.mockAuthnProvider.On("InitiateEnrollment", mock.Anything, passkey.CredentialType, mock.MatchedBy(
+		func(req *passkey.PasskeyRegistrationStartRequest) bool {
+			return req.RelyingPartyName == "My App"
+		}), mock.Anything).Return(&passkey.PasskeyRegistrationStartData{
+		SessionToken: testSessionToken,
+		PublicKeyCredentialCreationOptions: passkey.PublicKeyCredentialCreationOptions{
+			Challenge: "cmVnaXN0cmF0aW9uLWNoYWxsZW5nZQ==",
+		},
+	}, nil)
+
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
 }
 
 func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterStart_ServiceError_Client() {
@@ -630,6 +789,39 @@ func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterFinish_ServiceErro
 	assert.Contains(suite.T(), inputIDs, inputAttestationObject)
 }
 
+// The start fails the step; the finish re-prompts, as a failed registration does.
+func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterStatesASuspension() {
+	start := createPasskeyNodeContext(passkeyExecutorModeRegStart, providers.FlowTypeRegistration)
+	start.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	suite.mockAuthnProvider.On("InitiateEnrollment", mock.Anything, passkey.CredentialType,
+		mock.Anything, mock.Anything).Return(nil, &authnprovidermgr.ErrorAccountSuspended).Once()
+
+	resp, err := suite.executor.Execute(start)
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecFailure, resp.Status)
+	suite.Equal(ErrAccountSuspended.Code, resp.Error.Code)
+
+	finish := createPasskeyNodeContext(passkeyExecutorModeRegFinish, providers.FlowTypeRegistration)
+	finish.RuntimeData[userAttributeUserID] = testPasskeyUserID
+	finish.RuntimeData[runtimePasskeySessionToken] = testSessionToken
+	finish.UserInputs = map[string]string{
+		inputCredentialID:      testCredentialIDValue,
+		inputClientDataJSON:    "client-data",
+		inputAttestationObject: "attestation",
+	}
+	suite.mockAuthnProvider.On("Enroll", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything).Return(
+		providers.AuthUser{}, nil, &authnprovidermgr.ErrorAccountSuspended).Once()
+
+	resp, err = suite.executor.Execute(finish)
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecUserInputRequired, resp.Status)
+	suite.Equal(ErrAccountSuspended.Code, resp.Error.Code)
+	suite.NotEmpty(resp.Inputs)
+}
+
 func (suite *PasskeyAuthExecutorTestSuite) TestExecuteRegisterFinish_ServiceError_Server() {
 	ctx := createPasskeyNodeContext(passkeyExecutorModeRegFinish, providers.FlowTypeRegistration)
 	ctx.RuntimeData[userAttributeUserID] = testPasskeyUserID
@@ -667,7 +859,7 @@ func (suite *PasskeyAuthExecutorTestSuite) TestGetRelyingPartyID_EmptyNodeProper
 
 	rpID := suite.executor.getRelyingPartyID(ctx)
 
-	assert.Empty(suite.T(), rpID)
+	assert.Equal(suite.T(), testGateHostname, rpID)
 }
 
 func (suite *PasskeyAuthExecutorTestSuite) TestGetRelyingPartyName_FromNodeProperties() {
@@ -750,7 +942,7 @@ func (suite *PasskeyAuthExecutorTestSuite) TestGetRelyingPartyID_InvalidType() {
 
 	rpID := suite.executor.getRelyingPartyID(ctx)
 
-	assert.Empty(suite.T(), rpID)
+	assert.Equal(suite.T(), testGateHostname, rpID)
 }
 
 func (suite *PasskeyAuthExecutorTestSuite) TestGetRelyingPartyID_EmptyStringValue() {
@@ -761,7 +953,7 @@ func (suite *PasskeyAuthExecutorTestSuite) TestGetRelyingPartyID_EmptyStringValu
 
 	rpID := suite.executor.getRelyingPartyID(ctx)
 
-	assert.Empty(suite.T(), rpID)
+	assert.Equal(suite.T(), testGateHostname, rpID)
 }
 
 func (suite *PasskeyAuthExecutorTestSuite) TestGetRelyingPartyName_InvalidType() {

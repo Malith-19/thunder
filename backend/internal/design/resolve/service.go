@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package resolve provides functionality for resolving design configurations.
 package resolve
@@ -30,6 +15,7 @@ import (
 	layoutmgt "github.com/thunder-id/thunderid/internal/design/layout/mgt"
 	thememgt "github.com/thunder-id/thunderid/internal/design/theme/mgt"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/security"
 )
 
 const serviceLogger = "DesignResolveService"
@@ -39,6 +25,9 @@ type DesignResolveServiceInterface interface {
 	ResolveDesign(
 		ctx context.Context, resolveType providers.DesignResolveType, id string,
 	) (*providers.DesignResponse, *tidcommon.ServiceError)
+	ResolveDesignContent(
+		ctx context.Context, themeID, colorScheme, content string,
+	) (string, *tidcommon.ServiceError)
 }
 
 // designResolveService is the default implementation of the DesignResolveServiceInterface.
@@ -88,14 +77,20 @@ func (drs *designResolveService) ResolveDesign(
 		return nil, &tidcommon.InternalServerError
 	}
 
-	app, svcErr := drs.applicationService.GetApplication(ctx, id)
+	// The design of any organization unit's application is public.
+	app, svcErr := drs.applicationService.GetApplication(security.WithRuntimeContext(ctx), id)
 	if svcErr != nil {
 		// Convert application service errors to design resolve errors
 		if svcErr.Code == application.ErrorInvalidApplicationID.Code {
 			return nil, &common.ErrorMissingResolveID
 		}
+		// This endpoint is unauthenticated, so an unknown application reports the same result as a
+		// known one with nothing configured. Distinguishing them lets an anonymous caller confirm
+		// which application IDs exist.
 		if svcErr.Code == application.ErrorApplicationNotFound.Code {
-			return nil, &common.ErrorApplicationNotFound
+			drs.logger.Debug(ctx, "No design resolved; application does not exist",
+				log.String("applicationID", id))
+			return nil, &common.ErrorApplicationHasNoDesign
 		}
 		return nil, svcErr
 	}
@@ -120,8 +115,8 @@ func (drs *designResolveService) ResolveDesign(
 				// The referenced theme has been deleted; fall back to the system default by leaving
 				// the theme unset in the response.
 				drs.logger.Warn(ctx, "Application references a deleted theme; falling back to default",
-					log.String("applicationId", id),
-					log.String("themeId", app.ThemeID))
+					log.String("applicationID", id),
+					log.String("themeID", app.ThemeID))
 			} else {
 				return nil, svcErr
 			}
@@ -143,8 +138,8 @@ func (drs *designResolveService) ResolveDesign(
 				// The referenced layout has been deleted; fall back to the system default by leaving
 				// the layout unset in the response.
 				drs.logger.Warn(ctx, "Application references a deleted layout; falling back to default",
-					log.String("applicationId", id),
-					log.String("layoutId", app.LayoutID))
+					log.String("applicationID", id),
+					log.String("layoutID", app.LayoutID))
 			} else {
 				return nil, svcErr
 			}
@@ -156,8 +151,63 @@ func (drs *designResolveService) ResolveDesign(
 	drs.logger.Debug(ctx, "Successfully resolved design configuration",
 		log.String("type", string(resolveType)),
 		log.String("id", id),
-		log.String("themeId", app.ThemeID),
-		log.String("layoutId", app.LayoutID))
+		log.String("themeID", app.ThemeID),
+		log.String("layoutID", app.LayoutID))
 
 	return designResponse, nil
+}
+
+// ResolveDesignContent replaces every "{{design(<dot.path>)}}" placeholder in content with its value
+// from the theme's color scheme. Unknown placeholders are left as-is; content with no placeholder is
+// returned unchanged without loading the theme.
+//
+// Each resolved value is HTML-escaped (see substituteDesignTokens) so it is safe inside the HTML the
+// email body places it in.
+func (drs *designResolveService) ResolveDesignContent(
+	ctx context.Context, themeID, colorScheme, content string,
+) (string, *tidcommon.ServiceError) {
+	if !designPlaceholderRegex.MatchString(content) {
+		return content, nil
+	}
+
+	tokens, svcErr := drs.resolveDesignTokens(ctx, themeID, colorScheme)
+	if svcErr != nil {
+		return "", svcErr
+	}
+
+	return substituteDesignTokens(content, tokens), nil
+}
+
+// resolveDesignTokens resolves a theme into a dot-path token map (e.g. "palette.primary.main" ->
+// "#fa7b3f"). It loads the theme, resolves the applicable theme (the root with the color scheme that
+// applies promoted onto it, the requested one or the theme's defaultColorScheme when that is empty or
+// absent), and flattens it so both scheme-level values (palette.*) and root-level values (typography.*,
+// shape.*) are addressable. It returns InternalServerError (logged with the theme ID) when the theme is
+// empty, malformed, or defines no color scheme that applies. Resolution is generic: any token present in
+// the theme resolves, and which tokens a consumer references is the consumer's concern. The values are
+// raw, theme-authored strings: a consumer must encode them for its output context before use to avoid
+// injection.
+func (drs *designResolveService) resolveDesignTokens(
+	ctx context.Context, themeID, colorScheme string,
+) (map[string]string, *tidcommon.ServiceError) {
+	if drs.themeMgtService == nil {
+		drs.logger.Error(ctx, "Theme management service is not available")
+		return nil, &tidcommon.InternalServerError
+	}
+
+	theme, svcErr := drs.themeMgtService.GetTheme(ctx, themeID)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+
+	applicableTheme, err := resolveApplicableTheme(theme.Theme, colorScheme)
+	if err != nil {
+		drs.logger.Error(ctx, "Failed to resolve applicable theme for design tokens",
+			log.String("themeID", themeID), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+
+	// rootPrefix is the starting dot-path prefix: top-level theme keys have no parent path.
+	const rootPrefix = ""
+	return flattenTokens(rootPrefix, applicableTheme), nil
 }

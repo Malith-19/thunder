@@ -1,21 +1,6 @@
 #!/usr/bin/env pwsh
-# ----------------------------------------------------------------------------
-# Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
-#
-# WSO2 LLC. licenses this file to you under the Apache License,
-# Version 2.0 (the "License"); you may not use this file except
-# in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied. See the License for the
-# specific language governing permissions and limitations
-# under the License.
-# ----------------------------------------------------------------------------
+# Copyright 2026 The ThunderID Authors
+# SPDX-License-Identifier: Apache-2.0
 
 # Setup Test Configuration
 # Generates the deployment.yaml for integration tests
@@ -32,9 +17,25 @@ $configPath = "tests/integration/resources/deployment.yaml"
 
 $header = @"
 server:
+  # The suite's mock identity providers, SMS and SMTP servers, HTTP request step targets, back-channel
+  # logout receivers and other admin-configured endpoints listen on localhost.
+  allow_private_addresses: true
   hostname: localhost
   port: 8095
+  system_ou_id: "01900000-0000-7000-8000-000000000001"
+  security:
+    # Exercised by tests/integration/managementapikey: a deployment pipeline authenticating to the
+    # import API without first obtaining OAuth client credentials. This is the SHA-256 digest of
+    # "integration-management-api-key"; the key itself is never configured here.
+    management_api_key_hash: "4955d93012fc5e2ee07b527f13ffe55de32900c410cc198f4d7a9971bb3a9a2d"
 
+
+gateway:
+  # The default of one gateway would refuse the second registration in every uniqueness test before
+  # the rule under test was reached.
+  max_gateways: 5
+  # The suite registers gateways on localhost.
+  allow_private_addresses: true
 
 tls:
   cert_file: "config/certs/server.cert"
@@ -100,7 +101,7 @@ if ($DbType -eq "postgres") {
     password: ""
     sslmode: ""
     path: "database/configdb.db"
-    options: "cache=shared"
+    options: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 
   runtime_transient:
     type: sqlite
@@ -111,7 +112,7 @@ if ($DbType -eq "postgres") {
     password: ""
     sslmode: ""
     path: "database/runtime_transient.db"
-    options: "cache=shared"
+    options: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 
   entity:
     type: sqlite
@@ -122,7 +123,7 @@ if ($DbType -eq "postgres") {
     password: ""
     sslmode: ""
     path: "database/entitydb.db"
-    options: "cache=shared"
+    options: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 
   runtime_persistent:
     type: sqlite
@@ -133,7 +134,7 @@ if ($DbType -eq "postgres") {
     password: ""
     sslmode: ""
     path: "database/runtime_persistent.db"
-    options: "cache=shared"
+    options: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 "@
 }
 
@@ -148,6 +149,7 @@ server_config:
 
 oauth:
   allow_wildcard_redirect_uri: true
+  send_server_errors_to_client: true
   auth_class:
     amrs:
       - PWD

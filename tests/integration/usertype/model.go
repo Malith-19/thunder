@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package usertype
 
@@ -24,19 +9,20 @@ import (
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
-const (
-	testServerURL = "https://localhost:8095"
-)
+var testServerURL = testutils.TestServerURL
 
 // SystemAttributes holds system-level metadata for a user type.
 type SystemAttributes struct {
-	Display string `json:"display,omitempty"`
+	Display       string `json:"display,omitempty"`
+	PrimaryEmail  string `json:"primaryEmail,omitempty"`
+	PrimaryMobile string `json:"primaryMobile,omitempty"`
 }
 
 // UserType represents the user type model for tests
 type UserType struct {
 	ID                    string            `json:"id,omitempty"`
-	Name                  string            `json:"name"`
+	Handle                string            `json:"handle"`
+	DisplayName           string            `json:"displayName"`
 	OUID                  string            `json:"ouId"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration,omitempty"`
 	SystemAttributes      *SystemAttributes `json:"systemAttributes,omitempty"`
@@ -45,7 +31,8 @@ type UserType struct {
 
 // CreateUserTypeRequest represents the request to create a user type
 type CreateUserTypeRequest struct {
-	Name                  string            `json:"name"`
+	Handle                string            `json:"handle"`
+	DisplayName           string            `json:"displayName"`
 	OUID                  string            `json:"ouId"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration,omitempty"`
 	SystemAttributes      *SystemAttributes `json:"systemAttributes,omitempty"`
@@ -54,7 +41,8 @@ type CreateUserTypeRequest struct {
 
 // UpdateUserTypeRequest represents the request to update a user type
 type UpdateUserTypeRequest struct {
-	Name                  string            `json:"name"`
+	Handle                string            `json:"handle,omitempty"`
+	DisplayName           string            `json:"displayName"`
 	OUID                  string            `json:"ouId"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration,omitempty"`
 	SystemAttributes      *SystemAttributes `json:"systemAttributes,omitempty"`
@@ -64,7 +52,8 @@ type UpdateUserTypeRequest struct {
 // UserTypeListItem represents a simplified user type for listing operations in tests
 type UserTypeListItem struct {
 	ID                    string            `json:"id,omitempty"`
-	Name                  string            `json:"name,omitempty"`
+	Handle                string            `json:"handle,omitempty"`
+	DisplayName           string            `json:"displayName,omitempty"`
 	OUID                  string            `json:"ouId"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration,omitempty"`
 	SystemAttributes      *SystemAttributes `json:"systemAttributes,omitempty"`
@@ -72,11 +61,11 @@ type UserTypeListItem struct {
 
 // UserTypeListResponse represents the response from listing user types
 type UserTypeListResponse struct {
-	TotalResults int                  `json:"totalResults"`
-	StartIndex   int                  `json:"startIndex"`
-	Count        int                  `json:"count"`
+	TotalResults int                `json:"totalResults"`
+	StartIndex   int                `json:"startIndex"`
+	Count        int                `json:"count"`
 	Types        []UserTypeListItem `json:"types"`
-	Links        []testutils.Link     `json:"links"`
+	Links        []testutils.Link   `json:"links"`
 }
 
 type I18nMessage struct {

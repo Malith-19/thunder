@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -24,8 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
@@ -71,7 +54,25 @@ func (ouh *organizationUnitHandler) HandleOUListRequest(w http.ResponseWriter, r
 		return
 	}
 
-	ouListResponse, svcErr := ouh.service.GetOrganizationUnitList(ctx, limit, offset, f)
+	// An empty projectId= still takes the project branch and lists no organization units, rather than every one.
+	var ouListResponse *OrganizationUnitListResponse
+	query := r.URL.Query()
+	switch {
+	case query.Has(projectIDQueryParam) && query.Get(placementQueryParam) == "true":
+		// The placement listing leads with the system organization unit, which a filter could not page around.
+		if f != nil {
+			ouh.handleError(ctx, w, &ErrorPlacementWithFilter)
+			return
+		}
+		ouListResponse, svcErr = ouh.service.GetOrganizationUnitPlacementList(ctx,
+			sysutils.SanitizeString(query.Get(projectIDQueryParam)),
+			sysutils.SanitizeString(query.Get(withinQueryParam)), limit, offset)
+	case query.Has(projectIDQueryParam):
+		ouListResponse, svcErr = ouh.service.GetOrganizationUnitListByProject(
+			ctx, sysutils.SanitizeString(query.Get(projectIDQueryParam)), limit, offset, f)
+	default:
+		ouListResponse, svcErr = ouh.service.GetOrganizationUnitList(ctx, limit, offset, f)
+	}
 	if svcErr != nil {
 		ouh.handleError(ctx, w, svcErr)
 		return
@@ -115,7 +116,7 @@ func (ouh *organizationUnitHandler) HandleOUPostRequest(w http.ResponseWriter, r
 
 	sysutils.WriteSuccessResponse(ctx, w, http.StatusCreated, createdOU)
 
-	logger.Debug(ctx, "Successfully created organization unit", log.String("ouId", createdOU.ID))
+	logger.Debug(ctx, "Successfully created organization unit", log.String("ouID", createdOU.ID))
 }
 
 // HandleOUGetRequest handles the get organization unit by id request.
@@ -136,7 +137,7 @@ func (ouh *organizationUnitHandler) HandleOUGetRequest(w http.ResponseWriter, r 
 
 	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, ou)
 
-	logger.Debug(ctx, "Successfully retrieved organization unit", log.String("ouId", id))
+	logger.Debug(ctx, "Successfully retrieved organization unit", log.String("ouID", id))
 }
 
 // HandleOUPutRequest handles the update organization unit request.
@@ -172,7 +173,7 @@ func (ouh *organizationUnitHandler) HandleOUPutRequest(w http.ResponseWriter, r 
 
 	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, ou)
 
-	logger.Debug(ctx, "Successfully updated organization unit", log.String("ouId", id))
+	logger.Debug(ctx, "Successfully updated organization unit", log.String("ouID", id))
 }
 
 // HandleOUDeleteRequest handles the delete organization unit request.
@@ -192,7 +193,7 @@ func (ouh *organizationUnitHandler) HandleOUDeleteRequest(w http.ResponseWriter,
 	}
 
 	sysutils.WriteSuccessResponse(ctx, w, http.StatusNoContent, nil)
-	logger.Debug(ctx, "Successfully deleted organization unit", log.String("ouId", id))
+	logger.Debug(ctx, "Successfully deleted organization unit", log.String("ouID", id))
 }
 
 // HandleOUChildrenListRequest handles the list child organization units request.
@@ -246,17 +247,14 @@ func (
 	switch svcErr.Type {
 	case tidcommon.ClientErrorType:
 		statusCode = http.StatusBadRequest
-		if svcErr.Code == ErrorOrganizationUnitNotFound.Code {
+		switch svcErr.Code {
+		case ErrorOrganizationUnitNotFound.Code:
 			statusCode = http.StatusNotFound
-		} else if svcErr.Code == ErrorOrganizationUnitNameConflict.Code ||
-			svcErr.Code == ErrorOrganizationUnitHandleConflict.Code {
+		case ErrorOrganizationUnitNameConflict.Code, ErrorOrganizationUnitHandleConflict.Code:
 			statusCode = http.StatusConflict
-		} else if svcErr.Code == ErrorInvalidLimit.Code ||
-			svcErr.Code == ErrorInvalidOffset.Code ||
-			svcErr.Code == ErrorInvalidHandlePath.Code ||
-			svcErr.Code == ErrorInvalidFilter.Code {
+		case ErrorInvalidLimit.Code, ErrorInvalidOffset.Code, ErrorInvalidHandlePath.Code, ErrorInvalidFilter.Code:
 			statusCode = http.StatusBadRequest
-		} else if svcErr.Code == tidcommon.ErrorUnauthorized.Code {
+		case tidcommon.ErrorUnauthorized.Code:
 			statusCode = http.StatusForbidden
 		}
 	default:
@@ -273,12 +271,13 @@ func (
 // sanitizeOrganizationUnitRequest sanitizes the create organization unit request input.
 func (ouh *organizationUnitHandler) sanitizeOrganizationUnitRequest(
 	request OrganizationUnitRequest,
-) providers.OrganizationUnitRequestWithID {
-	return providers.OrganizationUnitRequestWithID{
+) OrganizationUnitRequestWithID {
+	return OrganizationUnitRequestWithID{
 		Handle:                    sysutils.SanitizeString(request.Handle),
 		Name:                      sysutils.SanitizeString(request.Name),
 		Description:               sysutils.SanitizeString(request.Description),
 		Parent:                    request.Parent,
+		ProjectID:                 sysutils.SanitizeString(request.ProjectID),
 		ThemeID:                   request.ThemeID,
 		LayoutID:                  request.LayoutID,
 		AuthFlowID:                request.AuthFlowID,
@@ -365,7 +364,7 @@ func (ouh *organizationUnitHandler) handleResourceListRequest(
 	// Extract pagination info for logging based on response type
 	var totalResults, count int
 	switch resp := response.(type) {
-	case *providers.OrganizationUnitListResponse:
+	case *OrganizationUnitListResponse:
 		totalResults = resp.TotalResults
 		count = resp.Count
 	case *UserListResponse:
@@ -498,7 +497,7 @@ func (ouh *organizationUnitHandler) handleResourceListByPathRequest(
 	if logger.IsDebugEnabled() {
 		var totalResults, count int
 		switch resp := response.(type) {
-		case *providers.OrganizationUnitListResponse:
+		case *OrganizationUnitListResponse:
 			totalResults = resp.TotalResults
 			count = resp.Count
 		case *UserListResponse:

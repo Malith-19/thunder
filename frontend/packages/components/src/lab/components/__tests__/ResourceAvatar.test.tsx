@@ -1,26 +1,19 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {render, screen, fireEvent, waitFor} from '@testing-library/react';
 import {AppWindow} from '@wso2/oxygen-ui-icons-react';
 import {useState, type JSX} from 'react';
 import {describe, it, expect, vi} from 'vitest';
 import ResourceAvatar from '../ResourceAvatar';
+
+const {resolveLogoUriMock} = vi.hoisted(() => ({resolveLogoUriMock: vi.fn()}));
+
+vi.mock('@thunderid/react', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  resolveLogoUriMock.mockImplementation(actual.resolveLogoUri as (...args: unknown[]) => unknown);
+  return {...actual, resolveLogoUri: resolveLogoUriMock};
+});
 
 /**
  * Mirrors how a real caller wires `ResourceAvatar` — `onSelect` feeds back into the
@@ -56,6 +49,18 @@ describe('ResourceAvatar', () => {
       render(<ResourceAvatar fallback={<AppWindow data-testid="fallback-icon" />} />);
 
       expect(screen.getByTestId('fallback-icon')).toBeInTheDocument();
+    });
+
+    it('should render without crashing when generating the fallback avatar throws', () => {
+      resolveLogoUriMock.mockImplementationOnce(() => {
+        throw new URIError('URI malformed');
+      });
+      render(
+        <ResourceAvatar data-testid="avatar" fallback="avatar:shape=circle,variant=two_letter,colors=0,content=AB" />,
+      );
+
+      expect(screen.getByTestId('avatar')).toBeInTheDocument();
+      expect(screen.queryByRole('img')).not.toBeInTheDocument();
     });
 
     it('should render the emoji character when value is emoji:-prefixed', () => {
@@ -97,6 +102,20 @@ describe('ResourceAvatar', () => {
       render(<ResourceAvatar value="emoji:🎉" />);
 
       expect(screen.getByText('🎉')).toBeInTheDocument();
+    });
+
+    it('should render with a transparent background when transparent is true', () => {
+      render(<ResourceAvatar transparent fallback={<AppWindow data-testid="fallback-icon" />} />);
+
+      const avatar = screen.getByTestId('fallback-icon').closest('[class*="MuiAvatar-root"]');
+      expect(avatar).toHaveStyle({backgroundColor: 'transparent'});
+    });
+
+    it('should render with a filled background by default', () => {
+      render(<ResourceAvatar fallback={<AppWindow data-testid="fallback-icon" />} />);
+
+      const avatar = screen.getByTestId('fallback-icon').closest('[class*="MuiAvatar-root"]');
+      expect(avatar).not.toHaveStyle({backgroundColor: 'transparent'});
     });
   });
 

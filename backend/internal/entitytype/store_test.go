@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entitytype
 
@@ -23,11 +8,15 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
 	dbMock "github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 type StoreTestSuite struct {
@@ -38,12 +27,12 @@ type StoreTestSuite struct {
 }
 
 func (suite *StoreTestSuite) SetupTest() {
+	loadRuntimeForScope()
 	suite.mockProvider = dbMock.NewDBProviderInterfaceMock(suite.T())
 	suite.mockClient = dbMock.NewDBClientInterfaceMock(suite.T())
 
 	suite.store = &entityTypeStore{
-		dbProvider:   suite.mockProvider,
-		deploymentID: "test-node",
+		dbProvider: suite.mockProvider,
 	}
 }
 
@@ -112,8 +101,16 @@ func (suite *StoreTestSuite) TestGetEntityTypeListByOUIDs() {
 						"id": "schema-1",
 					},
 					{
+						// Invalid row missing the display name
+						"id":       "schema-3",
+						"category": "user",
+						"handle":   "schema-3",
+						"ou_id":    "ou-1",
+					},
+					{
 						"id":                      "schema-2",
 						"category":                "user",
+						"handle":                  "schema-2",
 						"name":                    "Schema 2",
 						"ou_id":                   "ou-1",
 						"allow_self_registration": true,
@@ -129,7 +126,8 @@ func (suite *StoreTestSuite) TestGetEntityTypeListByOUIDs() {
 				{
 					ID:                    "schema-2",
 					Category:              TypeCategoryUser,
-					Name:                  "Schema 2",
+					Handle:                "schema-2",
+					DisplayName:           "Schema 2",
 					OUID:                  "ou-1",
 					AllowSelfRegistration: true,
 				},
@@ -148,6 +146,7 @@ func (suite *StoreTestSuite) TestGetEntityTypeListByOUIDs() {
 					{
 						"id":                      "schema-1",
 						"category":                "user",
+						"handle":                  "schema-1",
 						"name":                    "Schema 1",
 						"ou_id":                   "ou-1",
 						"allow_self_registration": false,
@@ -163,7 +162,8 @@ func (suite *StoreTestSuite) TestGetEntityTypeListByOUIDs() {
 				{
 					ID:                    "schema-1",
 					Category:              TypeCategoryUser,
-					Name:                  "Schema 1",
+					Handle:                "schema-1",
+					DisplayName:           "Schema 1",
 					OUID:                  "ou-1",
 					AllowSelfRegistration: false,
 				},
@@ -289,4 +289,71 @@ func (suite *StoreTestSuite) TestGetEntityTypeListCountByOUIDs() {
 			suite.mockClient.AssertExpectations(suite.T())
 		})
 	}
+}
+
+// loadRuntimeForScope loads a server runtime naming the deployment these tests assert on. The store
+// resolves its deployment from the runtime rather than holding one, and other suites in this package
+// reset the runtime, so it is loaded per test rather than once for the package.
+func loadRuntimeForScope() {
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: "test-node"},
+	})
+}
+
+func (suite *StoreTestSuite) TestWriteAgentTypeOUIndexViolationReportsAgentTypeExistsInOU() {
+	violations := map[string]error{
+		"postgres": &pq.Error{Code: "23505", Constraint: agentTypeOUIndexName},
+		"sqlite":   errors.New("constraint failed: UNIQUE constraint failed: " + agentTypeOUIndexColumns + " (2067)"),
+	}
+	// The query arguments follow the context and the query: nine for a create, eight for an update.
+	writes := map[string]struct {
+		argCount int
+		write    func() error
+	}{
+		"create": {argCount: 9, write: func() error {
+			return suite.store.CreateEntityType(context.Background(),
+				EntityType{ID: "schema-1", Category: TypeCategoryAgent, Handle: "tools", OUID: "ou-1"})
+		}},
+		"update": {argCount: 8, write: func() error {
+			return suite.store.UpdateEntityTypeByID(context.Background(), TypeCategoryAgent, "schema-1",
+				EntityType{ID: "schema-1", Category: TypeCategoryAgent, Handle: "tools", OUID: "ou-1"})
+		}},
+	}
+
+	for writeName, w := range writes {
+		for dbName, violation := range violations {
+			suite.Run(writeName+" on "+dbName, func() {
+				suite.SetupTest()
+				suite.mockProvider.On("GetConfigDBClient").Return(suite.mockClient, nil).Once()
+				suite.mockClient.On("QueryContext", anyArgs(w.argCount+2)...).Return(nil, violation).Once()
+
+				err := w.write()
+
+				suite.ErrorIs(err, errAgentTypeExistsInOU)
+			})
+		}
+	}
+}
+
+func (suite *StoreTestSuite) TestWriteOtherUniqueViolationIsNotReportedAsAgentTypeExistsInOU() {
+	suite.mockProvider.On("GetConfigDBClient").Return(suite.mockClient, nil).Once()
+	suite.mockClient.On("QueryContext", anyArgs(11)...).
+		Return(nil, errors.New("UNIQUE constraint failed: ENTITY_TYPES.HANDLE, ENTITY_TYPES.CATEGORY, "+
+			"ENTITY_TYPES.DEPLOYMENT_ID (2067)")).Once()
+
+	err := suite.store.CreateEntityType(context.Background(),
+		EntityType{ID: "schema-1", Category: TypeCategoryAgent, Handle: "tools", OUID: "ou-1"})
+
+	suite.Error(err)
+	suite.NotErrorIs(err, errAgentTypeExistsInOU)
+}
+
+// anyArgs returns n mock.Anything matchers, for a variadic call whose argument values do not matter.
+func anyArgs(n int) []interface{} {
+	args := make([]interface{}, n)
+	for i := range args {
+		args[i] = mock.Anything
+	}
+	return args
 }

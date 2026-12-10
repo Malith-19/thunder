@@ -1,22 +1,8 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-return */
+import {CapabilitiesProvider} from '@thunderid/contexts';
 import {render, screen, waitFor, userEvent} from '@thunderid/test-utils';
 import type * as OxygenUI from '@wso2/oxygen-ui';
 import {type ReactElement, type ReactNode} from 'react';
@@ -32,6 +18,7 @@ const {mockLoggerError} = vi.hoisted(() => ({
 
 const mockNavigate = vi.fn();
 const mockMutateAsync = vi.fn();
+const mockRefetchUserTypes = vi.fn();
 
 type MockDataGridRow = UserTypeListItem & Record<string, unknown>;
 
@@ -129,6 +116,21 @@ vi.mock('@wso2/oxygen-ui', async () => {
         </>
       ),
       RowActions: ({children}: {children: ReactNode}): ReactElement => children as ReactElement,
+      EmptyState: ({
+        title = undefined,
+        description = undefined,
+        action = undefined,
+      }: {
+        title?: string;
+        description?: string;
+        action?: ReactNode;
+      }) => (
+        <div>
+          {title && <div>{title}</div>}
+          {description && <div>{description}</div>}
+          {action}
+        </div>
+      ),
     },
   };
 });
@@ -172,14 +174,33 @@ vi.mock('../../../organization-units/api/useGetOrganizationUnits', () => ({
   default: () => mockUseGetOrganizationUnits(),
 }));
 
+const viewOnly = {
+  can: (_resource: string, action = 'view') => action === 'view',
+  isLoading: false,
+};
+
 describe('UserTypesList', () => {
   const mockUserTypesData: UserTypeListResponse = {
     totalResults: 2,
     startIndex: 1,
     count: 2,
     types: [
-      {id: 'schema1', name: 'Employee Schema', ouId: 'root-ou', ouHandle: 'root', allowSelfRegistration: false},
-      {id: 'schema2', name: 'Contractor Schema', ouId: 'child-ou', ouHandle: 'child', allowSelfRegistration: true},
+      {
+        id: 'schema1',
+        handle: 'employee',
+        displayName: 'Employee Schema',
+        ouId: 'root-ou',
+        ouHandle: 'root',
+        allowSelfRegistration: false,
+      },
+      {
+        id: 'schema2',
+        handle: 'contractor',
+        displayName: 'Contractor Schema',
+        ouId: 'child-ou',
+        ouHandle: 'child',
+        allowSelfRegistration: true,
+      },
     ],
   };
 
@@ -199,6 +220,7 @@ describe('UserTypesList', () => {
       data: mockUserTypesData,
       isLoading: false,
       error: null,
+      refetch: mockRefetchUserTypes,
     } as unknown as ReturnType<typeof useGetUserTypesHook>);
     mockUseDeleteUserType.mockReturnValue({
       mutateAsync: mockMutateAsync,
@@ -219,6 +241,13 @@ describe('UserTypesList', () => {
 
     expect(screen.getByTestId('row-schema1')).toHaveTextContent('Employee Schema');
     expect(screen.getByTestId('row-schema2')).toHaveTextContent('Contractor Schema');
+  });
+
+  it('shows the handle under the display name', () => {
+    render(<UserTypesList />);
+
+    expect(screen.getByTestId('row-schema1')).toHaveTextContent('employee');
+    expect(screen.getByTestId('row-schema2')).toHaveTextContent('contractor');
   });
 
   it('shows organization unit names when available', () => {
@@ -270,13 +299,14 @@ describe('UserTypesList', () => {
     expect(screen.getByTestId('listing-table-provider')).toHaveAttribute('data-loading', 'true');
   });
 
-  it('displays error in snackbar', async () => {
+  it('renders a read error state in place of the grid', async () => {
     const error = new Error('Failed to load user types');
 
     mockUseGetUserTypes.mockReturnValue({
       data: undefined,
       isLoading: false,
       error,
+      refetch: mockRefetchUserTypes,
     } as unknown as ReturnType<typeof useGetUserTypesHook>);
 
     render(<UserTypesList />);
@@ -284,6 +314,26 @@ describe('UserTypesList', () => {
     await waitFor(() => {
       expect(screen.getByText('Failed to load user types')).toBeInTheDocument();
     });
+    expect(screen.queryByTestId('data-grid')).not.toBeInTheDocument();
+  });
+
+  it('retries the query when Refresh is clicked on the read error state', async () => {
+    const user = userEvent.setup();
+    const error = new Error('Failed to load user types');
+
+    mockUseGetUserTypes.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      error,
+      refetch: mockRefetchUserTypes,
+    } as unknown as ReturnType<typeof useGetUserTypesHook>);
+
+    render(<UserTypesList />);
+
+    const refreshButton = await screen.findByRole('button', {name: /refresh/i});
+    await user.click(refreshButton);
+
+    expect(mockRefetchUserTypes).toHaveBeenCalled();
   });
 
   it('renders inline delete buttons for each row', () => {
@@ -292,6 +342,18 @@ describe('UserTypesList', () => {
     // The component uses inline delete buttons instead of a menu
     const deleteButtons = screen.getAllByRole('button', {name: /delete/i});
     expect(deleteButtons.length).toBeGreaterThan(0);
+  });
+
+  it('hides the edit and delete row actions when the admin may only view user types', () => {
+    render(
+      <CapabilitiesProvider capabilities={viewOnly}>
+        <UserTypesList />
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.getByTestId('row-schema1')).toHaveTextContent('Employee Schema');
+    expect(screen.queryByRole('button', {name: /edit/i})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: /delete/i})).not.toBeInTheDocument();
   });
 
   it('navigates to edit page when row is clicked', async () => {
@@ -315,7 +377,7 @@ describe('UserTypesList', () => {
     await user.click(deleteButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText('Delete User Type')).toBeInTheDocument();
+      expect(screen.getByText('Delete user type')).toBeInTheDocument();
       expect(screen.getByText('Are you sure you want to delete this user type?')).toBeInTheDocument();
     });
   });
@@ -328,14 +390,14 @@ describe('UserTypesList', () => {
     await user.click(deleteButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText('Delete User Type')).toBeInTheDocument();
+      expect(screen.getByText('Delete user type')).toBeInTheDocument();
     });
 
     const cancelButton = screen.getByRole('button', {name: /Cancel/i});
     await user.click(cancelButton);
 
     await waitFor(() => {
-      expect(screen.queryByText('Delete User Type')).not.toBeInTheDocument();
+      expect(screen.queryByText('Delete user type')).not.toBeInTheDocument();
     });
   });
 
@@ -349,7 +411,7 @@ describe('UserTypesList', () => {
     await user.click(deleteButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText('Delete User Type')).toBeInTheDocument();
+      expect(screen.getByText('Delete user type')).toBeInTheDocument();
     });
 
     const confirmButton = screen.getByRole('button', {name: /delete/i});
@@ -377,7 +439,7 @@ describe('UserTypesList', () => {
     await user.click(deleteButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText('Failed to delete')).toBeInTheDocument();
+      expect(screen.getByText('Failed to delete user type. Please try again.')).toBeInTheDocument();
     });
   });
 
@@ -390,30 +452,6 @@ describe('UserTypesList', () => {
 
     await waitFor(() => {
       expect(mockNavigate).toHaveBeenCalledWith('/user-types/schema1');
-    });
-  });
-
-  it('closes snackbar when close button is clicked', async () => {
-    const user = userEvent.setup();
-    const error = new Error('Failed to load user types');
-
-    mockUseGetUserTypes.mockReturnValue({
-      data: undefined,
-      isLoading: false,
-      error,
-    } as unknown as ReturnType<typeof useGetUserTypesHook>);
-
-    render(<UserTypesList />);
-
-    await waitFor(() => {
-      expect(screen.getByText('Failed to load user types')).toBeInTheDocument();
-    });
-
-    const closeButton = screen.getByLabelText(/close/i);
-    await user.click(closeButton);
-
-    await waitFor(() => {
-      expect(screen.queryByText('Failed to load user types')).not.toBeInTheDocument();
     });
   });
 
@@ -465,7 +503,7 @@ describe('UserTypesList', () => {
     await user.click(deleteButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText('Delete User Type')).toBeInTheDocument();
+      expect(screen.getByText('Delete user type')).toBeInTheDocument();
     });
 
     const confirmButton = screen.getByRole('button', {name: /delete/i});
@@ -474,7 +512,7 @@ describe('UserTypesList', () => {
     await waitFor(() => {
       expect(mockMutateAsync).toHaveBeenCalledWith('schema1');
       // Dialog stays open so user can see error and retry
-      expect(screen.getByText('Delete User Type')).toBeInTheDocument();
+      expect(screen.getByText('Delete user type')).toBeInTheDocument();
     });
   });
 

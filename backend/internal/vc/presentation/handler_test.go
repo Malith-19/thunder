@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package presentation
 
@@ -78,11 +63,54 @@ func (s *DefinitionHandlerTestSuite) TestHandleCreateInvalidBody() {
 	s.Contains(rec.Body.String(), ErrorDefinitionInvalidRequest.Code)
 }
 
+// A create without ouId reaches the service, which places a definition in a project in the system organization
+// unit and refuses one outside a project.
+func (s *DefinitionHandlerTestSuite) TestHandleCreateWithoutOUIDIsLeftToTheService() {
+	s.service.EXPECT().CreatePresentationDefinition(mock.Anything,
+		mock.MatchedBy(func(dto *PresentationDefinitionDTO) bool { return dto.OUID == "" && dto.ProjectID == "" })).
+		Return(nil, &ErrorDefinitionInvalidOU)
+
+	req := httptest.NewRequest(http.MethodPost, definitionsPath,
+		strings.NewReader(`{"handle":"eudi-pid","vct":"urn:eudi:pid:1","ouHandle":"default"}`))
+	rec := httptest.NewRecorder()
+	s.handler.HandleCreate(rec, req)
+
+	s.Equal(http.StatusBadRequest, rec.Code)
+	s.Contains(rec.Body.String(), ErrorDefinitionInvalidOU.Code)
+}
+
+func (s *DefinitionHandlerTestSuite) TestHandleCreatePassesTheProject() {
+	s.service.EXPECT().CreatePresentationDefinition(mock.Anything,
+		mock.MatchedBy(func(dto *PresentationDefinitionDTO) bool { return dto.ProjectID == "proj-1" })).
+		Return(&PresentationDefinitionDTO{ID: "def-1", Handle: "h", VCT: "v", ProjectID: "proj-1"}, nil)
+
+	req := httptest.NewRequest(http.MethodPost, definitionsPath,
+		strings.NewReader(`{"handle":"h","vct":"v","projectId":"proj-1"}`))
+	rec := httptest.NewRecorder()
+	s.handler.HandleCreate(rec, req)
+
+	s.Equal(http.StatusCreated, rec.Code)
+	s.Contains(rec.Body.String(), `"projectId":"proj-1"`)
+}
+
+func (s *DefinitionHandlerTestSuite) TestHandleListByProject() {
+	s.service.EXPECT().ListPresentationDefinitionSummariesByProject(mock.Anything, "proj-1").
+		Return([]PresentationDefinitionList{{ID: "def-1", Handle: "h", ProjectID: "proj-1"}}, nil)
+
+	req := httptest.NewRequest(http.MethodGet, definitionsPath+"?projectId=proj-1", nil)
+	rec := httptest.NewRecorder()
+	s.handler.HandleList(rec, req)
+
+	s.Equal(http.StatusOK, rec.Code)
+	s.Contains(rec.Body.String(), `"projectId":"proj-1"`)
+}
+
 func (s *DefinitionHandlerTestSuite) TestHandleCreateServiceError() {
 	s.service.EXPECT().CreatePresentationDefinition(mock.Anything, mock.Anything).
 		Return(nil, &ErrorDefinitionAlreadyExists)
 
-	req := httptest.NewRequest(http.MethodPost, definitionsPath, strings.NewReader(`{"handle":"h","vct":"v"}`))
+	req := httptest.NewRequest(http.MethodPost, definitionsPath,
+		strings.NewReader(`{"handle":"h","vct":"v","ouId":"ou-1"}`))
 	rec := httptest.NewRecorder()
 	s.handler.HandleCreate(rec, req)
 
@@ -156,7 +184,7 @@ func (s *DefinitionHandlerTestSuite) TestHandleUpdateSuccess() {
 		})
 
 	req := httptest.NewRequest(http.MethodPut, definitionsPath+"/def-1",
-		strings.NewReader(`{"handle":"h","vct":"v"}`))
+		strings.NewReader(`{"handle":"h","vct":"v","ouId":"ou-1"}`))
 	req.SetPathValue("id", "def-1")
 	rec := httptest.NewRecorder()
 	s.handler.HandleUpdate(rec, req)
@@ -188,7 +216,7 @@ func (s *DefinitionHandlerTestSuite) TestHandleUpdateServiceError() {
 		Return(nil, &ErrorDefinitionImmutable)
 
 	req := httptest.NewRequest(http.MethodPut, definitionsPath+"/def-1",
-		strings.NewReader(`{"handle":"h","vct":"v"}`))
+		strings.NewReader(`{"handle":"h","vct":"v","ouId":"ou-1"}`))
 	req.SetPathValue("id", "def-1")
 	rec := httptest.NewRecorder()
 	s.handler.HandleUpdate(rec, req)
@@ -228,18 +256,16 @@ func (s *DefinitionHandlerTestSuite) TestHandleDeleteServiceError() {
 }
 
 func (s *DefinitionHandlerTestSuite) TestRequestToDTOSanitizes() {
-	enforce := true
 	dto := requestToDTO(&presentationDefinitionRequest{
-		Handle:               "  eudi-pid  ",
-		OUID:                 "ou-1",
-		Name:                 "  EUDI  ",
-		VCT:                  " v ",
-		Format:               DefaultCredentialFormat,
-		RequestedClaims:      []string{" given_name ", "family_name"},
-		MandatoryClaims:      []string{"given_name"},
-		ClaimValues:          map[string][]string{" address.country ": {" DE ", "", "AT"}, "  ": {"x"}, "empty": {""}},
-		EnforceTrustedIssuer: &enforce,
-		TrustedAuthorities:   []string{" root-a "},
+		Handle:             "  eudi-pid  ",
+		OUID:               "ou-1",
+		Name:               "  EUDI  ",
+		VCT:                " v ",
+		Format:             DefaultCredentialFormat,
+		RequestedClaims:    []string{" given_name ", "family_name"},
+		MandatoryClaims:    []string{"given_name"},
+		ClaimValues:        map[string][]string{" address.country ": {" DE ", "", "AT"}, "  ": {"x"}, "empty": {""}},
+		TrustedAuthorities: []TrustedAuthority{{Name: " root-a ", Certificate: " pem\r\n "}, {Name: "root-b"}},
 	})
 
 	s.Equal("eudi-pid", dto.Handle)
@@ -249,9 +275,7 @@ func (s *DefinitionHandlerTestSuite) TestRequestToDTOSanitizes() {
 	s.Equal([]string{"DE", "AT"}, dto.ClaimValues["address.country"])
 	// Entry with blank path is dropped; entry with only-empty values is dropped.
 	s.Len(dto.ClaimValues, 1)
-	s.Equal([]string{"root-a"}, dto.TrustedAuthorities)
-	s.Require().NotNil(dto.EnforceTrustedIssuer)
-	s.True(*dto.EnforceTrustedIssuer)
+	s.Equal([]TrustedAuthority{{Name: "root-a", Certificate: "pem"}, {Name: "root-b"}}, dto.TrustedAuthorities)
 }
 
 func (s *DefinitionHandlerTestSuite) TestSanitizeStrings() {

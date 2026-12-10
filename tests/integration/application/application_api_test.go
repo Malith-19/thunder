@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package application
 
@@ -33,9 +18,10 @@ import (
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
-const (
-	testServerURL = "https://localhost:8095"
-)
+var testServerURL = testutils.TestServerURL
+
+// systemOUID is the system organization unit the bootstrap server configuration names.
+const systemOUID = "01900000-0000-7000-8000-000000000001"
 
 var (
 	testOU = testutils.OrganizationUnit{
@@ -97,7 +83,7 @@ var (
 	appToUpdate = Application{
 		Name:                      "Updated App",
 		Description:               "Updated Description",
-		IsRegistrationFlowEnabled: false,
+		IsRegistrationFlowEnabled: true,
 		Template:                  "mobile",
 		URL:                       "https://appToUpdate.example.com",
 		LogoURL:                   "https://appToUpdate.example.com/logo.png",
@@ -487,6 +473,87 @@ func (ts *ApplicationAPITestSuite) TestApplicationUpdate() {
 	}
 
 	retrieveAndValidateApplicationDetails(ts, appToUpdateWithID)
+}
+
+func (ts *ApplicationAPITestSuite) TestApplicationUpdateReportsTheDerivedStatus() {
+	appToCreate.AuthFlowID = defaultAuthFlowID
+	appToCreate.RegistrationFlowID = defaultRegistrationFlowID
+	appID, err := createApplication(appToCreate)
+	ts.Require().NoError(err, "failed to create the application")
+	defer func() {
+		if err := deleteApplication(appID); err != nil {
+			ts.T().Logf("Failed to delete application after the status test: %v", err)
+		}
+	}()
+
+	update := appToUpdate
+	update.ID = appID
+	update.AuthFlowID = defaultAuthFlowID
+	update.RegistrationFlowID = defaultRegistrationFlowID
+	encoded, err := json.Marshal(update)
+	ts.Require().NoError(err)
+	var body map[string]interface{}
+	ts.Require().NoError(json.Unmarshal(encoded, &body))
+	body["status"] = map[string]interface{}{"value": "SUSPENDED"}
+	payload, err := json.Marshal(body)
+	ts.Require().NoError(err)
+
+	req, err := http.NewRequest(http.MethodPut, testServerURL+"/applications/"+appID, bytes.NewReader(payload))
+	ts.Require().NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := testutils.GetHTTPClient().Do(req)
+	ts.Require().NoError(err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	ts.Require().NoError(err)
+	ts.Require().Equal(http.StatusOK, resp.StatusCode, string(raw))
+
+	var updated struct {
+		Status json.RawMessage `json:"status"`
+	}
+	ts.Require().NoError(json.Unmarshal(raw, &updated))
+	ts.JSONEq(`{"value":"ACTIVE"}`, string(updated.Status), "the update must report the status value alone")
+}
+
+// An application created without an organization unit goes to the system organization unit.
+func (ts *ApplicationAPITestSuite) TestApplicationCreationWithoutOU() {
+	appID, err := createApplication(Application{Name: "App Without OU"})
+	ts.Require().NoError(err)
+	defer func() {
+		if err := deleteApplication(appID); err != nil {
+			ts.T().Logf("Failed to delete application without an OU: %v", err)
+		}
+	}()
+
+	ts.Equal(systemOUID, ts.applicationOU(appID))
+}
+
+func (ts *ApplicationAPITestSuite) TestApplicationUpdateWithoutOUKeepsOU() {
+	appID, err := createApplication(Application{Name: "App Keeping OU", OUID: testOUID})
+	ts.Require().NoError(err)
+	defer func() {
+		if err := deleteApplication(appID); err != nil {
+			ts.T().Logf("Failed to delete application keeping its OU: %v", err)
+		}
+	}()
+
+	ts.Require().NoError(updateApplication(appID, Application{Name: "App Keeping OU", Description: "updated"}))
+
+	ts.Equal(testOUID, ts.applicationOU(appID))
+}
+
+// applicationOU returns the organization unit of the application with the given ID.
+func (ts *ApplicationAPITestSuite) applicationOU(appID string) string {
+	req, err := http.NewRequest(http.MethodGet, testServerURL+"/applications/"+appID, nil)
+	ts.Require().NoError(err)
+	resp, err := testutils.GetHTTPClient().Do(req)
+	ts.Require().NoError(err)
+	defer resp.Body.Close()
+	ts.Require().Equal(http.StatusOK, resp.StatusCode)
+
+	var app Application
+	ts.Require().NoError(json.NewDecoder(resp.Body).Decode(&app))
+	return app.OUID
 }
 
 func retrieveAndValidateApplicationDetails(ts *ApplicationAPITestSuite, expectedApp Application) {
@@ -2038,17 +2105,13 @@ func (ts *ApplicationAPITestSuite) TestApplicationWithOnlyIDToken() {
 	ts.Assert().NotNil(retrievedApp.InboundAuthConfig[0].OAuthAppConfig.Token)
 	ts.Assert().NotNil(retrievedApp.InboundAuthConfig[0].OAuthAppConfig.Token.IDToken)
 	ts.Assert().Equal(int64(3600), retrievedApp.InboundAuthConfig[0].OAuthAppConfig.Token.IDToken.ValidityPeriod)
-	// The response returns the effective scope-claims mapping: the standard OIDC defaults with the
-	// app's stored overrides applied on top, so all six standard scopes are present. The overridden
-	// scopes carry the stored values; the rest carry the exact standard defaults.
+	// A mapping sent at creation is stored exactly as sent: standard scopes the app does not declare
+	// are not added to it, and openid needs no entry because it is always granted.
 	scopeClaims := retrievedApp.InboundAuthConfig[0].OAuthAppConfig.ScopeClaims
-	ts.Assert().Len(scopeClaims, 6)
+	ts.Assert().Len(scopeClaims, 2)
 	ts.Assert().Equal([]string{"name", "given_name", "family_name", "middle_name"}, scopeClaims["profile"])
 	ts.Assert().Equal([]string{"email", "email_verified"}, scopeClaims["email"])
-	ts.Assert().Equal([]string{"sub"}, scopeClaims["openid"])
-	ts.Assert().Equal([]string{"phone_number", "phone_number_verified"}, scopeClaims["phone"])
-	ts.Assert().Equal([]string{"address"}, scopeClaims["address"])
-	ts.Assert().Equal([]string{"roles"}, scopeClaims["roles"])
+	ts.Assert().NotContains(scopeClaims, "openid")
 }
 
 // TestApplicationWithBothTokenTypes tests creating application with both AccessToken and IDToken.
@@ -2280,13 +2343,25 @@ func (ts *ApplicationAPITestSuite) TestApplicationWithComplexScopeClaims() {
 	retrievedApp, err := getApplicationByID(appID)
 	ts.Require().NoError(err)
 	ts.Assert().NotNil(retrievedApp.InboundAuthConfig[0].OAuthAppConfig.Token.IDToken)
-	// The response returns the effective mapping: the six standard OIDC scopes (defaults with the
-	// app's overrides applied) plus the "custom" scope carried through.
+	// The response returns the mapping exactly as sent: the four standard OIDC scopes the app
+	// declared plus its "custom" scope, with no defaults merged in.
 	scopeClaims := retrievedApp.InboundAuthConfig[0].OAuthAppConfig.ScopeClaims
-	ts.Assert().Len(scopeClaims, 7)
-	ts.Assert().Contains(scopeClaims, "profile")
-	ts.Assert().GreaterOrEqual(len(scopeClaims["profile"]), 10)
-	ts.Assert().Equal([]string{"organization", "department", "employee_id"}, scopeClaims["custom"])
+	ts.Assert().Equal(map[string][]string{
+		"profile": {
+			"name", "given_name", "family_name", "middle_name",
+			"nickname", "preferred_username", "profile", "picture",
+			"website", "gender", "birthdate", "zoneinfo", "locale",
+			"updated_at",
+		},
+		"email": {"email", "email_verified"},
+		"address": {
+			"address.formatted", "address.street_address",
+			"address.locality", "address.region",
+			"address.postal_code", "address.country",
+		},
+		"phone":  {"phone_number", "phone_number_verified"},
+		"custom": {"organization", "department", "employee_id"},
+	}, scopeClaims)
 }
 
 // TestApplicationCertificateRollbackOnOAuthFail tests certificate rollback when OAuth creation fails.
@@ -3640,17 +3715,16 @@ func (ts *ApplicationAPITestSuite) TestApplicationCreateWithDefaultAuthFlowID() 
 }
 
 // TestApplicationCreateWithoutRegistrationFlowID tests creating an application without a
-// RegistrationFlowID when its AuthFlowID transitively references a registration flow. The server
-// must auto-fill RegistrationFlowID with the reachable target and force IsRegistrationFlowEnabled
-// to false.
+// RegistrationFlowID when the caller left IsRegistrationFlowEnabled=false. The server must
+// persist the disabled binding (empty ID) even if the AuthFlowID transitively references a
+// registration flow.
 func (ts *ApplicationAPITestSuite) TestApplicationCreateWithoutRegistrationFlowID() {
 	app := Application{
-		OUID:                      testOUID,
-		Name:                      "No Registration Flow Test",
-		Description:               "Test that registration flow is auto-filled from the referenced auth flow",
-		IsRegistrationFlowEnabled: true,
-		AuthFlowID:                defaultAuthFlowID,
-		Certificate:               nil,
+		OUID:        testOUID,
+		Name:        "No Registration Flow Test",
+		Description: "Test that a disabled registration binding is not auto-filled from the auth flow",
+		AuthFlowID:  defaultAuthFlowID,
+		Certificate: nil,
 	}
 
 	appID, err := createApplication(app)
@@ -3660,10 +3734,9 @@ func (ts *ApplicationAPITestSuite) TestApplicationCreateWithoutRegistrationFlowI
 	retrievedApp, err := getApplicationByID(appID)
 	ts.Require().NoError(err)
 
-	ts.Assert().Equal(defaultRegistrationFlowID, retrievedApp.RegistrationFlowID,
-		"auto-fill must populate RegistrationFlowID from the auth flow's reachable target")
-	ts.Assert().False(retrievedApp.IsRegistrationFlowEnabled,
-		"auto-fill must force IsRegistrationFlowEnabled to false")
+	ts.Assert().Empty(retrievedApp.RegistrationFlowID,
+		"disabled registration binding must not be auto-filled from the auth flow's reachable target")
+	ts.Assert().False(retrievedApp.IsRegistrationFlowEnabled)
 }
 
 // TestApplicationCreateWithDuplicateClientID tests creating application with duplicate client ID
@@ -3793,135 +3866,35 @@ func (ts *ApplicationAPITestSuite) TestApplicationUpdateWithNilApp() {
 	ts.Assert().Equal(http.StatusBadRequest, resp.StatusCode)
 }
 
-// Helper function to create a theme configuration for testing
+// createThemeForTest creates a theme through an import with the management API key, the only way a data
+// plane takes one, and returns its ID.
 func createThemeForTest(theme []byte) (string, error) {
-	payload, err := json.Marshal(map[string]interface{}{
+	return testutils.ImportResource("theme", map[string]interface{}{
 		"handle":      fmt.Sprintf("test-theme-%d", time.Now().UnixNano()),
 		"displayName": "Test Theme",
 		"theme":       json.RawMessage(theme),
-	})
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal theme request: %w", err)
-	}
-
-	req, err := http.NewRequest("POST", testServerURL+"/design/themes", bytes.NewReader(payload))
-	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	client := testutils.GetHTTPClient()
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to send request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusCreated {
-		responseBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("expected status 201, got %d. Response: %s", resp.StatusCode, string(responseBody))
-	}
-
-	var themeResponse map[string]interface{}
-	err = json.NewDecoder(resp.Body).Decode(&themeResponse)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse response body: %w", err)
-	}
-
-	themeID, ok := themeResponse["id"].(string)
-	if !ok {
-		return "", fmt.Errorf("response does not contain id or id is not a string")
-	}
-	return themeID, nil
+	}, false)
 }
 
-// Helper function to delete a theme configuration for testing
+// deleteThemeForTest deletes a theme through an import deletion, which tolerates an absent theme.
 func deleteThemeForTest(themeID string) error {
-	req, err := http.NewRequest("DELETE", testServerURL+"/design/themes/"+themeID, nil)
-	if err != nil {
-		return fmt.Errorf("failed to create delete request: %w", err)
-	}
-
-	client := testutils.GetHTTPClient()
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to send delete request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
-		responseBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("expected status 204 or 404, got %d. Response: %s", resp.StatusCode, string(responseBody))
-	}
-	return nil
+	return testutils.DeleteImportedResource("theme", themeID)
 }
 
-// Helper function to create a layout configuration for testing
+// createLayoutForTest creates a layout through an import with the management API key and returns its
+// ID.
 func createLayoutForTest(layout []byte, description string) (string, error) {
-	payload, err := json.Marshal(map[string]interface{}{
+	return testutils.ImportResource("layout", map[string]interface{}{
 		"handle":      fmt.Sprintf("test-layout-%d", time.Now().UnixNano()),
 		"displayName": "Test Layout",
 		"description": description,
 		"layout":      json.RawMessage(layout),
-	})
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal layout request: %w", err)
-	}
-
-	req, err := http.NewRequest("POST", testServerURL+"/design/layouts", bytes.NewReader(payload))
-	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	client := testutils.GetHTTPClient()
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to send request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusCreated {
-		responseBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("expected status 201, got %d. Response: %s", resp.StatusCode, string(responseBody))
-	}
-
-	var layoutResponse map[string]interface{}
-	err = json.NewDecoder(resp.Body).Decode(&layoutResponse)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse response body: %w", err)
-	}
-
-	layoutID, ok := layoutResponse["id"].(string)
-	if !ok {
-		return "", fmt.Errorf("response does not contain id or id is not a string")
-	}
-	return layoutID, nil
+	}, false)
 }
 
-// Helper function to delete a layout configuration for testing
+// deleteLayoutForTest deletes a layout through an import deletion, which tolerates an absent layout.
 func deleteLayoutForTest(layoutID string) error {
-	req, err := http.NewRequest("DELETE", testServerURL+"/design/layouts/"+layoutID, nil)
-	if err != nil {
-		return fmt.Errorf("failed to create delete request: %w", err)
-	}
-
-	client := testutils.GetHTTPClient()
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to send delete request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
-		responseBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("expected status 204 or 404, got %d. Response: %s", resp.StatusCode, string(responseBody))
-	}
-	return nil
+	return testutils.DeleteImportedResource("layout", layoutID)
 }
 
 // TestApplicationWithThemeAndLayoutID tests creating an application with a valid theme ID and layout ID
@@ -4220,20 +4193,10 @@ func (ts *ApplicationAPITestSuite) TestThemeAndLayoutDeletableWhenAssociatedWith
 
 	// Deleting the theme while associated with an application succeeds; the application falls back
 	// to the default theme at read time.
-	themeReq, err := http.NewRequest("DELETE", testServerURL+"/design/themes/"+themeID, nil)
-	ts.Require().NoError(err)
-	themeResp, err := client.Do(themeReq)
-	ts.Require().NoError(err)
-	themeResp.Body.Close()
-	ts.Assert().Equal(http.StatusNoContent, themeResp.StatusCode)
+	ts.Require().NoError(deleteThemeForTest(themeID))
 
 	// Deleting the layout while associated with an application succeeds similarly.
-	layoutReq, err := http.NewRequest("DELETE", testServerURL+"/design/layouts/"+layoutID, nil)
-	ts.Require().NoError(err)
-	layoutResp, err := client.Do(layoutReq)
-	ts.Require().NoError(err)
-	layoutResp.Body.Close()
-	ts.Assert().Equal(http.StatusNoContent, layoutResp.StatusCode)
+	ts.Require().NoError(deleteLayoutForTest(layoutID))
 
 	// The theme and layout are gone.
 	themeGetReq, err := http.NewRequest("GET", testServerURL+"/design/themes/"+themeID, nil)
@@ -4259,8 +4222,9 @@ func (ts *ApplicationAPITestSuite) TestThemeAndLayoutDeletableWhenAssociatedWith
 func (ts *ApplicationAPITestSuite) TestApplicationWithAllowedUserTypes() {
 	// Create test user types first
 	employeeSchema := testutils.UserType{
-		Name: "employee",
-		OUID: testOUID,
+		Handle:      "employee",
+		DisplayName: "Employee",
+		OUID:        testOUID,
 		Schema: map[string]interface{}{
 			"email": map[string]interface{}{
 				"type": "string",
@@ -4271,8 +4235,9 @@ func (ts *ApplicationAPITestSuite) TestApplicationWithAllowedUserTypes() {
 		},
 	}
 	customerSchema := testutils.UserType{
-		Name: "customer",
-		OUID: testOUID,
+		Handle:      "customer",
+		DisplayName: "Customer",
+		OUID:        testOUID,
 		Schema: map[string]interface{}{
 			"email": map[string]interface{}{
 				"type": "string",
@@ -4396,8 +4361,9 @@ func (ts *ApplicationAPITestSuite) TestApplicationWithInvalidAllowedUserTypes() 
 func (ts *ApplicationAPITestSuite) TestApplicationUpdateWithAllowedUserTypes() {
 	// Create test user types
 	employeeSchema := testutils.UserType{
-		Name: "employee_update",
-		OUID: testOUID,
+		Handle:      "employee_update",
+		DisplayName: "Employee Update",
+		OUID:        testOUID,
 		Schema: map[string]interface{}{
 			"email": map[string]interface{}{
 				"type": "string",
@@ -4405,8 +4371,9 @@ func (ts *ApplicationAPITestSuite) TestApplicationUpdateWithAllowedUserTypes() {
 		},
 	}
 	partnerSchema := testutils.UserType{
-		Name: "partner",
-		OUID: testOUID,
+		Handle:      "partner",
+		DisplayName: "Partner",
+		OUID:        testOUID,
 		Schema: map[string]interface{}{
 			"email": map[string]interface{}{
 				"type": "string",
@@ -4603,8 +4570,9 @@ func (ts *ApplicationAPITestSuite) TestApplicationWithEmptyAllowedUserTypes() {
 func (ts *ApplicationAPITestSuite) TestApplicationWithPartialInvalidAllowedUserTypes() {
 	// Create one valid user type
 	validSchema := testutils.UserType{
-		Name: "valid_user_type",
-		OUID: testOUID,
+		Handle:      "valid_user_type",
+		DisplayName: "Valid User Type",
+		OUID:        testOUID,
 		Schema: map[string]interface{}{
 			"email": map[string]interface{}{
 				"type": "string",
@@ -4866,6 +4834,71 @@ func (ts *ApplicationAPITestSuite) TestApplicationUserInfoInvalidSigningAlgRejec
 	ts.Assert().Contains(err.Error(), "400", "Expected HTTP 400 for unsupported signingAlg")
 }
 
+// TestApplicationIDTokenSigningAlgValidation verifies that ID token signing algorithm validation
+// applies on the management API, not only the DCR path, so an app cannot be created with an
+// algorithm the deployment has no signing key for.
+func (ts *ApplicationAPITestSuite) TestApplicationIDTokenSigningAlgValidation() {
+	testCases := []struct {
+		name        string
+		signingAlg  string
+		expectError bool
+	}{
+		{name: "ConfiguredAlgAccepted", signingAlg: "ES256"},
+		{name: "AlgWithoutConfiguredKeyRejected", signingAlg: "PS256", expectError: true},
+		{name: "NotAnAlgorithmRejected", signingAlg: "INVALID_ALG", expectError: true},
+	}
+
+	for i, tc := range testCases {
+		ts.Run(tc.name, func() {
+			clientID := fmt.Sprintf("idtoken_alg_client_%d", i)
+			app := Application{
+				OUID:        testOUID,
+				Name:        "App IDToken SigningAlg " + tc.name,
+				Description: "Testing ID token signingAlg validation on the management API",
+				InboundAuthConfig: []InboundAuthConfig{
+					{
+						Type: "oauth2",
+						OAuthAppConfig: &OAuthAppConfig{
+							ClientID:                clientID,
+							ClientSecret:            clientID + "_secret",
+							RedirectURIs:            []string{"http://localhost/callback"},
+							GrantTypes:              []string{"authorization_code"},
+							ResponseTypes:           []string{"code"},
+							TokenEndpointAuthMethod: "client_secret_basic",
+							Token: &OAuthTokenConfig{
+								IDToken: &IDTokenConfig{SigningAlg: tc.signingAlg},
+							},
+						},
+					},
+				},
+			}
+			app.AuthFlowID = defaultAuthFlowID
+			app.RegistrationFlowID = defaultRegistrationFlowID
+
+			appID, err := createApplication(app)
+			if tc.expectError {
+				ts.Require().Error(err, "an unsupported signingAlg must be rejected")
+				ts.Assert().Contains(err.Error(), "400", "expected HTTP 400 for unsupported signingAlg")
+				return
+			}
+
+			ts.Require().NoError(err)
+			defer func() {
+				if delErr := deleteApplication(appID); delErr != nil {
+					ts.T().Logf("failed to delete application: %v", delErr)
+				}
+			}()
+
+			retrievedApp, err := getApplicationByID(appID)
+			ts.Require().NoError(err)
+			oauth := retrievedApp.InboundAuthConfig[0].OAuthAppConfig
+			ts.Require().NotNil(oauth.Token)
+			ts.Require().NotNil(oauth.Token.IDToken)
+			ts.Assert().Equal(tc.signingAlg, oauth.Token.IDToken.SigningAlg)
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // IDToken responseType validation tests
 // ---------------------------------------------------------------------------
@@ -5054,4 +5087,427 @@ func (ts *ApplicationAPITestSuite) TestIDTokenResponseType_Empty_DefaultsToJWT()
 	retrieved, err := getApplicationByID(appID)
 	ts.Require().NoError(err)
 	ts.Assert().Equal(int64(3600), retrieved.InboundAuthConfig[0].OAuthAppConfig.Token.IDToken.ValidityPeriod)
+}
+
+// The application API answers a sharing refusal in its own vocabulary: the framework's codes stay
+// inside the framework, and the description carries what is wrong with the request.
+const (
+	ErrorInvalidSharingPolicyCode         = "APP-1051"
+	ErrorDeploymentWideSharingCode        = "APP-1060"
+	ErrorSharingPolicyNotFoundCode        = "APP-1052"
+	ErrorSharingPolicyExistsCode          = "APP-1053"
+	ErrorSharingPolicyVersionMismatchCode = "APP-1054"
+	ErrorApplicationNotSharedToOUCode     = "APP-1056"
+)
+
+// sharingPolicyJSON posts, puts or gets against the sharing endpoints of the suite's application
+// and returns the status and decoded body.
+func (ts *ApplicationAPITestSuite) sharingRequest(
+	method, path string, body interface{},
+) (int, map[string]interface{}) {
+	ts.T().Helper()
+
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		ts.Require().NoError(err)
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, testServerURL+path, reader)
+	ts.Require().NoError(err)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := testutils.GetHTTPClient().Do(req)
+	ts.Require().NoError(err)
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	ts.Require().NoError(err)
+	decoded := map[string]interface{}{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &decoded)
+	}
+	return resp.StatusCode, decoded
+}
+
+// The helpers below build the sections of a sharing policy body.
+
+// allChildUnits is the section reaching everything beneath the issuer, less what it excludes.
+func allChildUnits(excluded ...string) map[string]interface{} {
+	section := map[string]interface{}{"mode": "all"}
+	if len(excluded) > 0 {
+		section["excludedOuIds"] = excluded
+	}
+	return section
+}
+
+// selectedChildUnits is the section naming direct children of the issuer.
+func selectedChildUnits(units ...map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{"mode": "selected", "units": units}
+}
+
+// childUnit names one direct child and how far the application carries from it.
+func childUnit(ouID, reach string) map[string]interface{} {
+	return map[string]interface{}{"ouId": ouID, "reach": reach}
+}
+
+// A sharing policy is created, read, edited and deleted through the application that governs it,
+// and the organization unit it reaches can be resolved at each step.
+func (ts *ApplicationAPITestSuite) TestApplicationSharingPolicyLifecycle() {
+	childOUID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "sharing-child", Name: "Sharing Child", Parent: &testOUID,
+	})
+	ts.Require().NoError(err)
+	defer func() { _ = testutils.DeleteOrganizationUnit(childOUID) }()
+
+	base := "/applications/" + testAppID + "/sharing-policies"
+
+	// The child cannot see the application before any policy reaches it, so there is nothing to
+	// resolve for it.
+	status, overlay := ts.sharingRequest("GET",
+		"/applications/"+testAppID+"/overlay-rules?ouId="+childOUID, nil)
+	ts.Require().Equal(http.StatusNotFound, status, "body: %v", overlay)
+	ts.Equal(ErrorApplicationNotSharedToOUCode, overlay["code"])
+
+	status, created := ts.sharingRequest("POST", base, map[string]interface{}{
+		"childUnits": allChildUnits(),
+	})
+	ts.Require().Equal(http.StatusCreated, status, "body: %v", created)
+	policyID, _ := created["id"].(string)
+	ts.Require().NotEmpty(policyID)
+	ts.Equal("share", created["stage"])
+	ts.Equal(float64(1), created["version"])
+	defer func() { _, _ = ts.sharingRequest("DELETE", base+"/"+policyID, nil) }()
+
+	status, overlay = ts.sharingRequest("GET",
+		"/applications/"+testAppID+"/overlay-rules?ouId="+childOUID, nil)
+	ts.Require().Equal(http.StatusOK, status)
+	ts.True(overlay["visible"].(bool), "reaching every child unit reaches the child")
+	ts.Empty(overlay["rules"], "an application declares no overlay fields")
+
+	status, fetched := ts.sharingRequest("GET", base+"/"+policyID, nil)
+	ts.Require().Equal(http.StatusOK, status)
+	childUnits, _ := fetched["childUnits"].(map[string]interface{})
+	ts.Require().NotNil(childUnits, "the policy comes back stating its sections")
+	ts.Equal("all", childUnits["mode"])
+	ts.NotContains(fetched, "allUnits", "a section the policy does not state is left out")
+	ts.NotContains(fetched, "otherTreeRoots")
+
+	status, listed := ts.sharingRequest("GET", base, nil)
+	ts.Require().Equal(http.StatusOK, status)
+	ts.GreaterOrEqual(listed["totalResults"].(float64), float64(1))
+
+	// Excluding the child from the section withdraws it.
+	status, updated := ts.sharingRequest("PUT", base+"/"+policyID, map[string]interface{}{
+		"version":    1,
+		"childUnits": allChildUnits(childOUID),
+	})
+	ts.Require().Equal(http.StatusOK, status, "body: %v", updated)
+	ts.Equal(float64(2), updated["version"])
+
+	status, overlay = ts.sharingRequest("GET",
+		"/applications/"+testAppID+"/overlay-rules?ouId="+childOUID, nil)
+	ts.Require().Equal(http.StatusNotFound, status, "the carve-out withdrew the child")
+	ts.Equal(ErrorApplicationNotSharedToOUCode, overlay["code"])
+
+	status, _ = ts.sharingRequest("DELETE", base+"/"+policyID, nil)
+	ts.Require().Equal(http.StatusNoContent, status)
+
+	status, _ = ts.sharingRequest("GET", base+"/"+policyID, nil)
+	ts.Equal(http.StatusNotFound, status, "the policy is gone")
+
+	// A delete says what the state should be afterwards, so repeating it succeeds.
+	status, _ = ts.sharingRequest("DELETE", base+"/"+policyID, nil)
+	ts.Equal(http.StatusNoContent, status, "deleting it again is not an error")
+}
+
+// A declared application's owner policy belongs in its resource file, so the API refuses one, while
+// a unit the file shares with can still reshare through it: there is nowhere else to record that.
+func (ts *ApplicationAPITestSuite) TestApplicationSharingOnADeclaredApplication() {
+	status, refused := ts.sharingRequest("POST", "/applications/decl-app-1/sharing-policies",
+		map[string]interface{}{"childUnits": allChildUnits()})
+	ts.Require().Equal(http.StatusBadRequest, status, "body: %v", refused)
+	ts.Equal("APP-1030", refused["code"], "the owner's sharing is declared with the application")
+
+	base := "/applications/decl-m2m-selected/sharing-policies"
+	status, reshare := ts.sharingRequest("POST", base, map[string]interface{}{
+		"initiatingOuId": "decl-m2m-child-a",
+		"childUnits":     selectedChildUnits(childUnit("decl-m2m-grandchild-a", "unit"))})
+	ts.Require().Equal(http.StatusCreated, status, "body: %v", reshare)
+	reshareID, _ := reshare["id"].(string)
+	defer func() { _, _ = ts.sharingRequest("DELETE", base+"/"+reshareID, nil) }()
+	ts.Equal("reshare", reshare["stage"])
+}
+
+// An organization unit that shared the application on cannot be deleted while that policy stands:
+// the policy rests on the unit's own view of the application. Once the policy is withdrawn, the unit
+// can go.
+func (ts *ApplicationAPITestSuite) TestApplicationSharingIssuerCannotBeDeleted() {
+	issuerOUID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "sharing-issuer", Name: "Sharing Issuer", Parent: &testOUID,
+	})
+	ts.Require().NoError(err)
+	defer func() { _ = testutils.DeleteOrganizationUnit(issuerOUID) }()
+
+	base := "/applications/" + testAppID + "/sharing-policies"
+	status, owner := ts.sharingRequest("POST", base, map[string]interface{}{
+		"childUnits": selectedChildUnits(childUnit(issuerOUID, "unit"))})
+	ts.Require().Equal(http.StatusCreated, status, "body: %v", owner)
+	ownerID, _ := owner["id"].(string)
+	defer func() { _, _ = ts.sharingRequest("DELETE", base+"/"+ownerID, nil) }()
+
+	status, reshare := ts.sharingRequest("POST", base, map[string]interface{}{
+		"initiatingOuId": issuerOUID, "childUnits": allChildUnits()})
+	ts.Require().Equal(http.StatusCreated, status, "body: %v", reshare)
+	reshareID, _ := reshare["id"].(string)
+
+	ts.Require().ErrorContains(testutils.DeleteOrganizationUnit(issuerOUID), "OU-1006",
+		"the unit's own policy keeps it from being deleted")
+
+	status, _ = ts.sharingRequest("DELETE", base+"/"+reshareID, nil)
+	ts.Require().Equal(http.StatusNoContent, status)
+	ts.Require().NoError(testutils.DeleteOrganizationUnit(issuerOUID),
+		"with its policy withdrawn, the unit can go")
+}
+
+// Each refusal names a different mistake, and the status separates a malformed request from a
+// conflict with state the caller has not seen.
+func (ts *ApplicationAPITestSuite) TestApplicationSharingPolicyRefusals() {
+	childOUID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "sharing-refusals-child", Name: "Sharing Refusals Child", Parent: &testOUID,
+	})
+	ts.Require().NoError(err)
+	defer func() { _ = testutils.DeleteOrganizationUnit(childOUID) }()
+
+	base := "/applications/" + testAppID + "/sharing-policies"
+
+	for _, tc := range []struct {
+		name     string
+		body     map[string]interface{}
+		wantCode int
+		wantErr  string
+	}{
+		{
+			name:     "no section at all",
+			body:     map[string]interface{}{},
+			wantCode: http.StatusBadRequest, wantErr: ErrorInvalidSharingPolicyCode,
+		},
+		{
+			name: "all child units naming an organization unit",
+			body: map[string]interface{}{"childUnits": map[string]interface{}{
+				"mode": "all", "units": []map[string]interface{}{childUnit(childOUID, "unit")}}},
+			wantCode: http.StatusBadRequest, wantErr: ErrorInvalidSharingPolicyCode,
+		},
+		{
+			name: "a child unit naming none",
+			body: map[string]interface{}{
+				"childUnits": selectedChildUnits(map[string]interface{}{"reach": "unit"})},
+			wantCode: http.StatusBadRequest, wantErr: ErrorInvalidSharingPolicyCode,
+		},
+		{
+			name: "a child unit with no reach",
+			body: map[string]interface{}{
+				"childUnits": selectedChildUnits(map[string]interface{}{"ouId": childOUID})},
+			wantCode: http.StatusBadRequest, wantErr: ErrorInvalidSharingPolicyCode,
+		},
+		{
+			name:     "all units through the API",
+			body:     map[string]interface{}{"allUnits": map[string]interface{}{}},
+			wantCode: http.StatusBadRequest, wantErr: ErrorDeploymentWideSharingCode,
+		},
+		{
+			name:     "every other tree's root through the API",
+			body:     map[string]interface{}{"otherTreeRoots": map[string]interface{}{"mode": "all"}},
+			wantCode: http.StatusBadRequest, wantErr: ErrorDeploymentWideSharingCode,
+		},
+		{
+			name: "an organization unit named twice",
+			body: map[string]interface{}{"childUnits": selectedChildUnits(
+				childUnit(childOUID, "unit"), childUnit(childOUID, "subtree"))},
+			wantCode: http.StatusBadRequest, wantErr: ErrorInvalidSharingPolicyCode,
+		},
+		{
+			name: "overlay rules on a section",
+			body: map[string]interface{}{"childUnits": map[string]interface{}{
+				"mode": "all", "overlayRules": map[string]interface{}{
+					"isRecoveryFlowEnabled": map[string]bool{"editable": false}}}},
+			wantCode: http.StatusBadRequest, wantErr: ErrorInvalidSharingPolicyCode,
+		},
+		{
+			name: "overlay rules on a named unit",
+			body: map[string]interface{}{"childUnits": selectedChildUnits(map[string]interface{}{
+				"ouId": childOUID, "reach": "unit", "overlayRules": map[string]interface{}{
+					"isRecoveryFlowEnabled": map[string]bool{"editable": false}}})},
+			wantCode: http.StatusBadRequest, wantErr: ErrorInvalidSharingPolicyCode,
+		},
+		{
+			name: "an exclusion on a section that names its units",
+			body: map[string]interface{}{"childUnits": map[string]interface{}{
+				"mode":          "selected",
+				"units":         []map[string]interface{}{childUnit(childOUID, "unit")},
+				"excludedOuIds": []string{childOUID}}},
+			wantCode: http.StatusBadRequest, wantErr: ErrorInvalidSharingPolicyCode,
+		},
+	} {
+		ts.Run(tc.name, func() {
+			status, body := ts.sharingRequest("POST", base, tc.body)
+			ts.Equal(tc.wantCode, status, "body: %v", body)
+			ts.Equal(tc.wantErr, body["code"])
+		})
+	}
+
+	// A second policy for the same organization unit is a conflict pointing at the one to edit.
+	status, created := ts.sharingRequest("POST", base, map[string]interface{}{
+		"childUnits": selectedChildUnits(childUnit(childOUID, "unit")),
+	})
+	ts.Require().Equal(http.StatusCreated, status, "body: %v", created)
+	policyID, _ := created["id"].(string)
+	defer func() { _, _ = ts.sharingRequest("DELETE", base+"/"+policyID, nil) }()
+
+	status, conflict := ts.sharingRequest("POST", base, map[string]interface{}{
+		"childUnits": allChildUnits(),
+	})
+	ts.Equal(http.StatusConflict, status, "body: %v", conflict)
+	ts.Equal(ErrorSharingPolicyExistsCode, conflict["code"])
+
+	// An edit against a version that moved is refused rather than flattening the write.
+	status, stale := ts.sharingRequest("PUT", base+"/"+policyID, map[string]interface{}{
+		"version":    99,
+		"childUnits": selectedChildUnits(childUnit(childOUID, "unit")),
+	})
+	ts.Equal(http.StatusConflict, status, "body: %v", stale)
+	ts.Equal(ErrorSharingPolicyVersionMismatchCode, stale["code"])
+
+	// A policy id this application does not own is not reachable through its path.
+	status, _ = ts.sharingRequest("GET",
+		base+"/00000000-0000-0000-0000-000000000000", nil)
+	ts.Equal(http.StatusNotFound, status)
+
+	// Deleting one is not an error, the way deleting an application that is not there is not.
+	status, _ = ts.sharingRequest("DELETE",
+		base+"/00000000-0000-0000-0000-000000000000", nil)
+	ts.Equal(http.StatusNoContent, status)
+}
+
+// A child named with reach unit is reached and the application stops there; with reach subtree it
+// carries on below it. Same unit, same endpoint, so the difference is the reach alone.
+func (ts *ApplicationAPITestSuite) TestApplicationSharingUnitReach() {
+	childOUID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "sharing-reach-child", Name: "Sharing Reach Child", Parent: &testOUID,
+	})
+	ts.Require().NoError(err)
+	defer func() { _ = testutils.DeleteOrganizationUnit(childOUID) }()
+
+	grandOUID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "sharing-reach-grand", Name: "Sharing Reach Grand", Parent: &childOUID,
+	})
+	ts.Require().NoError(err)
+	defer func() { _ = testutils.DeleteOrganizationUnit(grandOUID) }()
+
+	base := "/applications/" + testAppID + "/sharing-policies"
+	// An organization unit the application reaches resolves; one it does not is a 404.
+	overlay := func(ouID string) bool {
+		status, body := ts.sharingRequest("GET",
+			"/applications/"+testAppID+"/overlay-rules?ouId="+ouID, nil)
+		if status == http.StatusNotFound {
+			return false
+		}
+		ts.Require().Equal(http.StatusOK, status, "body: %v", body)
+		return body["visible"].(bool)
+	}
+
+	status, created := ts.sharingRequest("POST", base, map[string]interface{}{
+		"childUnits": selectedChildUnits(childUnit(childOUID, "unit")),
+	})
+	ts.Require().Equal(http.StatusCreated, status, "body: %v", created)
+	policyID, _ := created["id"].(string)
+	version := created["version"].(float64)
+	defer func() { _, _ = ts.sharingRequest("DELETE", base+"/"+policyID, nil) }()
+
+	ts.True(overlay(childOUID), "the named child is reached")
+	ts.False(overlay(grandOUID), "reach unit stops at the unit it names")
+
+	status, updated := ts.sharingRequest("PUT", base+"/"+policyID, map[string]interface{}{
+		"version":    version,
+		"childUnits": selectedChildUnits(childUnit(childOUID, "subtree")),
+	})
+	ts.Require().Equal(http.StatusOK, status, "body: %v", updated)
+
+	ts.True(overlay(childOUID), "the named child is still reached")
+	ts.True(overlay(grandOUID), "reach subtree carries on below it")
+}
+
+// A section reaching every child unit has one set of terms for everything it reaches, so a unit
+// cannot be named beside it. An organization unit excluded from it is withheld, not handed the
+// application some other way.
+func (ts *ApplicationAPITestSuite) TestApplicationSharingBlanketSectionNamesNoUnitBesideIt() {
+	childOUID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "sharing-carve-child", Name: "Sharing Carve Child", Parent: &testOUID,
+	})
+	ts.Require().NoError(err)
+	defer func() { _ = testutils.DeleteOrganizationUnit(childOUID) }()
+
+	base := "/applications/" + testAppID + "/sharing-policies"
+
+	// Naming a unit under mode all is refused, with or without the unit excluded.
+	status, refused := ts.sharingRequest("POST", base, map[string]interface{}{
+		"childUnits": map[string]interface{}{
+			"mode":          "all",
+			"excludedOuIds": []string{childOUID},
+			"units":         []map[string]interface{}{childUnit(childOUID, "unit")},
+		},
+	})
+	ts.Require().Equal(http.StatusBadRequest, status, "body: %v", refused)
+	ts.Equal(ErrorInvalidSharingPolicyCode, refused["code"])
+
+	// The exclusion alone is accepted and stored on the section.
+	status, created := ts.sharingRequest("POST", base, map[string]interface{}{
+		"childUnits": allChildUnits(childOUID),
+	})
+	ts.Require().Equal(http.StatusCreated, status, "body: %v", created)
+	policyID, _ := created["id"].(string)
+	defer func() { _, _ = ts.sharingRequest("DELETE", base+"/"+policyID, nil) }()
+
+	childUnits, _ := created["childUnits"].(map[string]interface{})
+	ts.Require().NotNil(childUnits)
+	ts.Equal("all", childUnits["mode"])
+	ts.Equal([]interface{}{childOUID}, childUnits["excludedOuIds"])
+	ts.NotContains(childUnits, "units")
+
+	status, body := ts.sharingRequest("GET",
+		"/applications/"+testAppID+"/overlay-rules?ouId="+childOUID, nil)
+	ts.Require().Equal(http.StatusNotFound, status, "the excluded unit is withheld: %v", body)
+	ts.Equal(ErrorApplicationNotSharedToOUCode, body["code"])
+}
+
+// An organization unit no policy reaches holds no terms, so the endpoint answers that there is
+// nothing to resolve rather than returning an answer saying it may do nothing. An organization
+// unit id that names nothing answers the same way.
+func (ts *ApplicationAPITestSuite) TestOverlayRulesAreNotFoundForAnUnreachedUnit() {
+	strangerOUID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "sharing-stranger-root", Name: "Sharing Stranger Root",
+	})
+	ts.Require().NoError(err)
+	defer func() { _ = testutils.DeleteOrganizationUnit(strangerOUID) }()
+
+	for _, tc := range []struct{ name, ouID string }{
+		{"a root in another tree", strangerOUID},
+		{"an organization unit that does not exist", "no-such-ou"},
+	} {
+		ts.Run(tc.name, func() {
+			status, body := ts.sharingRequest("GET",
+				"/applications/"+testAppID+"/overlay-rules?ouId="+tc.ouID, nil)
+
+			ts.Equal(http.StatusNotFound, status, "body: %v", body)
+			ts.Equal(ErrorApplicationNotSharedToOUCode, body["code"])
+		})
+	}
+
+	// The owner needs no policy to resolve, so the refusal above is about reach.
+	status, body := ts.sharingRequest("GET",
+		"/applications/"+testAppID+"/overlay-rules?ouId="+testOUID, nil)
+	ts.Require().Equal(http.StatusOK, status, "body: %v", body)
+	ts.True(body["isOwnedByOU"].(bool))
 }

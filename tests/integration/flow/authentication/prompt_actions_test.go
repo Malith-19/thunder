@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -26,10 +11,6 @@ import (
 	"github.com/stretchr/testify/suite"
 	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
-)
-
-const (
-	mockPromptActionsNotificationServerPort = 8098
 )
 
 var (
@@ -141,7 +122,7 @@ var (
 				"type": "TASK_EXECUTION",
 				"properties": map[string]interface{}{
 					"senderId":    "placeholder-sender-id",
-					"smsTemplate": "OTP",
+					"smsTemplate": "otp",
 				},
 				"executor": map[string]interface{}{
 					"name": "SMSExecutor",
@@ -201,7 +182,7 @@ var (
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
 		AllowedUserTypes:          []string{"prompt_actions_test_person"},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 
@@ -213,7 +194,8 @@ var (
 	}
 
 	promptActionsEntityType = testutils.UserType{
-		Name: "prompt_actions_test_person",
+		Handle:      "prompt_actions_test_person",
+		DisplayName: "Prompt Actions Test Person",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -238,7 +220,7 @@ var (
 	}
 
 	testUserWithMobilePromptActions = testutils.User{
-		Type: promptActionsEntityType.Name,
+		Type: promptActionsEntityType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "promptactionsuser1",
 			"password": "testpassword",
@@ -250,7 +232,7 @@ var (
 	}
 
 	testUserWithoutMobilePromptActions = testutils.User{
-		Type: promptActionsEntityType.Name,
+		Type: promptActionsEntityType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "promptactionsuser2",
 			"password": "testpassword",
@@ -297,13 +279,11 @@ func (ts *PromptActionsAndMFAFlowTestSuite) SetupSuite() {
 	}
 	promptActionsEntityTypeID = schemaID
 
-	// Start mock notification server
-	ts.mockServer = testutils.NewMockNotificationServer(mockPromptActionsNotificationServerPort)
-	err = ts.mockServer.Start()
+	// Create mock notification server
+	ts.mockServer, err = testutils.NewMockNotificationServer()
 	if err != nil {
-		ts.T().Fatalf("Failed to start mock notification server: %v", err)
+		ts.T().Fatalf("Failed to create mock notification server: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
 	ts.T().Log("Mock notification server started successfully")
 
 	// Create test users with the created OU
@@ -403,16 +383,16 @@ func (ts *PromptActionsAndMFAFlowTestSuite) TearDownSuite() {
 		}
 	}
 
+	if promptActionsEntityTypeID != "" {
+		if err := testutils.DeleteUserType(promptActionsEntityTypeID); err != nil {
+			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
+		}
+	}
+
 	// Delete test organization unit
 	if promptActionsTestOUID != "" {
 		if err := testutils.DeleteOrganizationUnit(promptActionsTestOUID); err != nil {
 			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
-	if promptActionsEntityTypeID != "" {
-		if err := testutils.DeleteUserType(promptActionsEntityTypeID); err != nil {
-			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
 		}
 	}
 }
@@ -513,7 +493,7 @@ func (ts *PromptActionsAndMFAFlowTestSuite) TestCredentialsAuthWithMobileUserSMS
 	jwtClaims, err := testutils.ValidateJWTAssertionFields(
 		completeFlowStep.Assertion,
 		promptActionsTestAppID,
-		promptActionsEntityType.Name,
+		promptActionsEntityType.Handle,
 		promptActionsTestOUID,
 		promptActionsTestOU.Name,
 		promptActionsTestOU.Handle,
@@ -636,7 +616,7 @@ func (ts *PromptActionsAndMFAFlowTestSuite) TestCredentialsAuthWithoutMobileUser
 		jwtClaims, err := testutils.ValidateJWTAssertionFields(
 			completeFlowStep.Assertion,
 			promptActionsTestAppID,
-			promptActionsEntityType.Name,
+			promptActionsEntityType.Handle,
 			promptActionsTestOUID,
 			promptActionsTestOU.Name,
 			promptActionsTestOU.Handle,
@@ -746,7 +726,7 @@ func (ts *PromptActionsAndMFAFlowTestSuite) TestCredentialsAuthWithoutMobileUser
 		jwtClaims, err := testutils.ValidateJWTAssertionFields(
 			completeFlowStep.Assertion,
 			promptActionsTestAppID,
-			promptActionsEntityType.Name,
+			promptActionsEntityType.Handle,
 			promptActionsTestOUID,
 			promptActionsTestOU.Name,
 			promptActionsTestOU.Handle,
@@ -854,7 +834,7 @@ func (ts *PromptActionsAndMFAFlowTestSuite) TestSMSOTPAuthWithValidMobile() {
 	jwtClaims, err := testutils.ValidateJWTAssertionFields(
 		completeFlowStep.Assertion,
 		promptActionsTestAppID,
-		promptActionsEntityType.Name,
+		promptActionsEntityType.Handle,
 		promptActionsTestOUID,
 		promptActionsTestOU.Name,
 		promptActionsTestOU.Handle,

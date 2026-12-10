@@ -1,85 +1,105 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 
-	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	flowconfig "github.com/thunder-id/thunderid/internal/flow/config"
 	"github.com/thunder-id/thunderid/internal/flow/core"
-	"github.com/thunder-id/thunderid/internal/flow/executor"
 	"github.com/thunder-id/thunderid/internal/flow/graphbuilder"
 	"github.com/thunder-id/thunderid/internal/flow/interceptor"
+	"github.com/thunder-id/thunderid/internal/sharing"
 
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 )
 
-// serverConfigProvider is the minimal subset of serverconfig.ServerConfigService consumed by flowmgt.
-type serverConfigProvider interface {
-	GetMergedConfig(ctx context.Context, name string) (any, *tidcommon.ServiceError)
-}
-
-// Initialize initializes the flow management service and registers HTTP routes.
+// Initialize initializes the flow management service and registers HTTP routes. withSystemFlows loads
+// the system flows, for a server that executes flows. bus is required: the service publishes the audit
+// event of every flow it creates, updates, deletes or restores on it. projectValidator is nil on a
+// deployment that serves no projects, where a project ID is kept unchecked.
 func Initialize(
 	mux *http.ServeMux,
 	mcpServer *mcp.Server,
 	cacheManager cache.CacheManagerInterface,
 	flowFactory core.FlowFactoryInterface,
-	executorRegistry executor.ExecutorRegistryInterface,
+	executorRegistry core.ExecutorMetadataProvider,
 	interceptorRegistry interceptor.InterceptorRegistryInterface,
 	graphBuilder graphbuilder.GraphBuilderInterface,
-	serverConfigSvc serverConfigProvider,
+	serverConfigSvc flowconfig.ServerConfigReader,
 	ouSvc ouProvider,
+	templateResolver notificationTemplateProvider,
+	connectionProvider httpConnectionProvider,
 	configHandler *FlowConfigHandler,
+	idpProvider idpProvider,
+	groupProvider groupProvider,
+	roleProvider roleProvider,
+	withSystemFlows bool,
+	sharingSvc sharing.SharingServiceInterface,
+	bus eventbus.EventBusInterface,
+	projectValidator projectOUValidator,
+	authzService sysauthz.SystemAuthorizationServiceInterface,
 ) (FlowMgtServiceInterface, declarativeresource.ResourceExporter, error) {
-	flowValidator := newFlowValidator(executorRegistry, interceptorRegistry, graphBuilder)
-	store, compositeStore, transactioner, err := initializeStore(cacheManager, flowValidator)
+	if bus == nil {
+		return nil, nil, errNilEventBus
+	}
+	flowValidator := newFlowValidator(executorRegistry, interceptorRegistry, graphBuilder, connectionProvider,
+		idpProvider, groupProvider, roleProvider)
+	store, compositeStore, transactioner, err := initializeStore(cacheManager, flowValidator, ouSvc)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	// Registered before the declarative flows load, because loading seeds the sharing policies they declare.
+	sharingSvc.RegisterResourceType(newFlowSharingDeclaration(store, sharingSvc))
+
+	// A server that executes no flows has no system flows to load.
+	var systemFlows map[string]json.RawMessage
+	if withSystemFlows {
+		// Startup has no request to take a context from.
+		systemFlows, err = loadSystemFlows(context.Background(), systemFlowFiles, flowValidator)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	inferenceService := newFlowInferenceService()
 	service := newFlowMgtService(
 		store, inferenceService, graphBuilder, executorRegistry,
 		interceptorRegistry, flowValidator, compositeStore, transactioner, serverConfigSvc, ouSvc,
+		templateResolver, systemFlows, sharingSvc, idpProvider, bus, projectValidator, authzService,
 	)
+	service.managed = managedresource.GetStore()
+	if err := service.loadDeclarativeSharing(); err != nil {
+		return nil, nil, err
+	}
 
 	// TODO: Check whether this can be improved to avoid injecting configHandler to flow mgt service
 	if configHandler != nil {
 		configHandler.SetHandleValidator(func(ctx context.Context, handle string, flowType providers.FlowType) bool {
-			_, svcErr := service.GetFlowByHandle(ctx, handle, flowType)
+			_, svcErr := service.getFlowByHandle(ctx, handle, flowType)
 			return svcErr == nil
 		})
 	}
 
 	handler := newFlowMgtHandler(service)
 	registerRoutes(mux, handler)
+	registerSharingRoutes(mux, handler)
 
 	// Register MCP tools
 	if mcpServer != nil {
@@ -87,8 +107,7 @@ func Initialize(
 	}
 
 	// Create and return exporter
-	exporter := newFlowGraphExporter(service)
-	return service, exporter, nil
+	return service, newFlowGraphExporter(service, sharingSvc), nil
 }
 
 // Store Selection (based on flow.store configuration):
@@ -112,7 +131,9 @@ func Initialize(
 //   - Declarative flows cannot be updated or deleted
 func initializeStore(
 	cacheManager cache.CacheManagerInterface,
-	flowValidator FlowValidatorInterface) (flowStoreInterface, *compositeFlowStore, providers.Transactioner, error) {
+	validator FlowValidatorInterface,
+	ouSvc ouProvider,
+) (flowStoreInterface, *compositeFlowStore, providers.Transactioner, error) {
 	var compositeStore *compositeFlowStore
 
 	storeMode := getFlowStoreMode()
@@ -128,14 +149,14 @@ func initializeStore(
 			return nil, nil, nil, err
 		}
 		compositeStore = newCompositeFlowStore(fileStore, dbStore)
-		if err := loadDeclarativeResources(fileStore, flowValidator); err != nil {
+		if err := loadDeclarativeResources(fileStore, compositeStore, validator, ouSvc); err != nil {
 			return nil, nil, nil, err
 		}
 		return compositeStore, compositeStore, transactioner, nil
 
 	case serverconst.StoreModeDeclarative:
 		fileStore, transactioner := newFileBasedStore()
-		if err := loadDeclarativeResources(fileStore, flowValidator); err != nil {
+		if err := loadDeclarativeResources(fileStore, fileStore, validator, ouSvc); err != nil {
 			return nil, nil, nil, err
 		}
 		return fileStore, nil, transactioner, nil
@@ -144,6 +165,9 @@ func initializeStore(
 		store, transactioner, err := newCacheBackedFlowStore(flowByIDCache, flowByHandleCache)
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		if flowValidator, ok := validator.(*flowValidator); ok {
+			flowValidator.flowStore = store
 		}
 		return store, nil, transactioner, nil
 	}

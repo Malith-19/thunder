@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
@@ -26,11 +11,15 @@ import (
 
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 	_ "modernc.org/sqlite"
 
 	"github.com/thunder-id/thunderid/internal/system/config"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	"github.com/thunder-id/thunderid/tests/mocks/oumock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
+	"github.com/thunder-id/thunderid/tests/mocks/sysauthzmock"
 )
 
 // fakeTransactioner is a test double for providers.Transactioner
@@ -86,12 +75,23 @@ func TestInitTestSuite(t *testing.T) {
 	suite.Run(t, new(InitTestSuite))
 }
 
+// sharingForInit returns a sharing service that accepts the registration Initialize makes, and the declared
+// policies it loads when resource servers load from files.
+func (suite *InitTestSuite) sharingForInit() *sharingmock.SharingServiceInterfaceMock {
+	sharingService := sharingmock.NewSharingServiceInterfaceMock(suite.T())
+	sharingService.On("RegisterResourceType", mock.AnythingOfType("*resource.resourceServerSharingDeclaration")).
+		Once()
+	sharingService.On("LoadDeclarativeResources", mock.Anything, mock.Anything).Return(nil).Maybe()
+	return sharingService
+}
+
 // TestInitialize tests the Initialize function
 func (suite *InitTestSuite) TestInitialize() {
 	mux := http.NewServeMux()
 
 	// Execute
-	service, exporter, err := Initialize(mux, suite.mockOUService)
+	service, exporter, err := Initialize(mux, suite.mockOUService, nil, nil, nil, discardingBus{},
+		allowAllAuthz(suite.T()), suite.sharingForInit())
 
 	// Assert
 	suite.NoError(err)
@@ -320,7 +320,8 @@ func (suite *InitTestSuite) TestNewResourceService() {
 	// Execute
 	mockTransactioner := &fakeTransactioner{}
 	service, err := newResourceService(
-		suite.mockOUService, mockStore, mockTransactioner,
+		suite.mockOUService, mockStore, mockTransactioner, nil, nil, nil, discardingBus{}, allowAllAuthz(suite.T()),
+		sharingmock.NewSharingServiceInterfaceMock(suite.T()),
 	)
 
 	// Assert
@@ -329,10 +330,8 @@ func (suite *InitTestSuite) TestNewResourceService() {
 	suite.Implements((*ResourceServiceInterface)(nil), service)
 
 	// Verify dependencies are set correctly
-	resSvc, ok := service.(*resourceService)
-	suite.True(ok)
-	suite.Equal(mockStore, resSvc.resourceStore)
-	suite.Equal(suite.mockOUService, resSvc.ouService)
+	suite.Equal(mockStore, service.resourceStore)
+	suite.Equal(suite.mockOUService, service.ouService)
 }
 
 // TestNewResourceStore tests the newResourceStore constructor
@@ -348,7 +347,6 @@ func (suite *InitTestSuite) TestNewResourceStore() {
 	resStore, ok := store.(*resourceStore)
 	suite.True(ok)
 	suite.NotNil(resStore.dbProvider)
-	suite.Equal("test-deployment", resStore.deploymentID)
 }
 
 // TestRegisterRoutes_AllOPTIONSRoutes tests that all OPTIONS routes return NoContent
@@ -391,7 +389,8 @@ func (suite *InitTestSuite) TestInitialize_IntegrationFlow() {
 	mux := http.NewServeMux()
 
 	// Execute
-	service, _, err := Initialize(mux, suite.mockOUService)
+	service, _, err := Initialize(mux, suite.mockOUService, nil, nil, nil, discardingBus{}, allowAllAuthz(suite.T()),
+		suite.sharingForInit())
 
 	// Assert service is created
 	suite.NoError(err)
@@ -700,4 +699,17 @@ func (suite *InitTestSuite) TestInitializeStore_FallbackToGlobalConfig() {
 			}
 		})
 	}
+}
+
+// allowAllAuthz returns an authorization mock that allows every action and every list, so tests not
+// about authorization reach the logic they cover.
+func allowAllAuthz(t interface {
+	mock.TestingT
+	Cleanup(func())
+}) *sysauthzmock.SystemAuthorizationServiceInterfaceMock {
+	m := sysauthzmock.NewSystemAuthorizationServiceInterfaceMock(t)
+	m.On("IsActionAllowed", mock.Anything, mock.Anything, mock.Anything).Return(true, nil).Maybe()
+	m.On("GetAccessibleResources", mock.Anything, mock.Anything, mock.Anything).
+		Return(&sysauthz.AccessibleResources{AllAllowed: true}, nil).Maybe()
+	return m
 }

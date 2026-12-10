@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package inboundclient
 
@@ -43,6 +28,10 @@ var (
 	// SyncOAuthProfile/Delete) when the targeted entity is sourced from a declarative file.
 	// Callers translate this into their own "declarative resource is read-only" error.
 	ErrCannotModifyDeclarative = errors.New("cannot modify declarative inbound client")
+
+	// errRevocationFailed is returned when revoking what a client issued failed before its deletion. Nothing
+	// is deleted.
+	errRevocationFailed = errors.New("revocation before the inbound client deletion failed")
 )
 
 var (
@@ -54,6 +43,10 @@ var (
 	ErrFKInvalidRecoveryFlow = errors.New("invalid recovery flow ID")
 	// ErrFKInvalidSignOutFlow is returned when the sign-out flow ID does not exist.
 	ErrFKInvalidSignOutFlow = errors.New("invalid sign-out flow ID")
+	// ErrFKInvalidDeviceGrantFlow is returned when a Device Grant flow ID is invalid.
+	ErrFKInvalidDeviceGrantFlow = errors.New("invalid Device Grant flow ID")
+	// ErrFKDeviceGrantFlowRequired is returned when Device Code is enabled without an assigned flow.
+	ErrFKDeviceGrantFlowRequired = errors.New("device grant flow is required when Device Code grant is enabled")
 	// ErrFKFlowDefinitionRetrievalFailed is returned when a flow definition cannot be retrieved.
 	ErrFKFlowDefinitionRetrievalFailed = errors.New("error retrieving flow definition")
 	// ErrFKFlowServerError is returned when a server error occurs while resolving a flow.
@@ -64,10 +57,25 @@ var (
 	ErrFKLayoutNotFound = errors.New("layout not found")
 	// ErrFKInvalidUserType is returned when the specified user type is invalid.
 	ErrFKInvalidUserType = errors.New("invalid user type")
+	// ErrFKInvalidSubjectAttributeMapping is returned when the specified subject attribute mapping is invalid.
+	ErrFKInvalidSubjectAttributeMapping = errors.New("invalid subject attribute mapping")
+	// ErrFKInvalidAgentType is returned when the specified agent type is invalid.
+	ErrFKInvalidAgentType = errors.New("invalid agent type")
+	// ErrFKAnyAgentTypeNotAlone is returned when the any agent type entry is combined with other allowed agent
+	// types.
+	ErrFKAnyAgentTypeNotAlone = errors.New("any agent type combined with other allowed agent types")
 	// ErrUserSchemaLookupFailed is returned when the user-schema service fails (e.g. DB outage)
 	// while validating allowed user types. Distinct from ErrFKInvalidUserType so the handler
 	// can map it to a server error instead of a client validation error.
 	ErrUserSchemaLookupFailed = errors.New("user schema lookup failed")
+	// ErrAgentSchemaLookupFailed is returned when the agent-schema service fails (e.g. DB outage)
+	// while validating allowed agent types. Distinct from ErrFKInvalidAgentType so the handler
+	// can map it to a server error instead of a client validation error.
+	ErrAgentSchemaLookupFailed = errors.New("agent schema lookup failed")
+	// ErrUniqueAttributeLookupFailed is returned when the user-schema service fails (e.g. DB outage)
+	// while retrieving unique attributes for validation. Distinct from ErrFKInvalidSubjectAttributeMapping
+	// so the handler can map it to a server error instead of a client validation error.
+	ErrUniqueAttributeLookupFailed = errors.New("unique attribute lookup failed")
 	// ErrInvalidUserAttribute is returned when a user attribute is not valid for any of the allowed user types.
 	ErrInvalidUserAttribute = errors.New("invalid user attribute")
 
@@ -77,6 +85,15 @@ var (
 	ErrOAuthRedirectURIFragmentNotAllowed = errors.New("redirect URI must not contain a fragment")
 	// ErrOAuthAuthCodeRequiresRedirectURIs is returned when authorization_code grant has no redirect URIs.
 	ErrOAuthAuthCodeRequiresRedirectURIs = errors.New("authorization_code grant requires redirect URIs")
+	// ErrOAuthInvalidBackchannelLogoutURI is returned when the back-channel logout URI is not an absolute
+	// http or https URL, or carries userinfo, a fragment or a wildcard.
+	ErrOAuthInvalidBackchannelLogoutURI = errors.New("invalid backchannel logout URI")
+	// ErrOAuthBackchannelLogoutURIRequiresHTTPS is returned when a public client registers a plain http
+	// back-channel logout URI.
+	ErrOAuthBackchannelLogoutURIRequiresHTTPS = errors.New("backchannel logout URI must use https for a public client")
+	// ErrOAuthBackchannelLogoutURIPrivateHost is returned when private addresses are rejected by
+	// configuration and the back-channel logout URI names one.
+	ErrOAuthBackchannelLogoutURIPrivateHost = errors.New("backchannel logout URI must not name a private address")
 	// ErrOAuthInvalidGrantType is returned when an unsupported grant type is specified.
 	ErrOAuthInvalidGrantType = errors.New("invalid grant type")
 	// ErrOAuthInvalidResponseType is returned when an unsupported response type is specified.
@@ -103,12 +120,10 @@ var (
 	ErrOAuthCertificateRequiresClientID = errors.New("certificate requires an OAuth client ID")
 	// ErrOAuthPrivateKeyJWTCannotHaveClientSecret is returned when private_key_jwt is used with a client secret.
 	ErrOAuthPrivateKeyJWTCannotHaveClientSecret = errors.New("private_key_jwt cannot have a client secret")
-	// ErrOAuthClientSecretCannotHaveCertificate is returned when client-secret auth is used with a certificate.
-	ErrOAuthClientSecretCannotHaveCertificate = errors.New("client secret auth cannot have a certificate")
 	// ErrOAuthNoneAuthRequiresPublicClient is returned when none auth method is used without a public client.
 	ErrOAuthNoneAuthRequiresPublicClient = errors.New("none auth method requires a public client")
-	// ErrOAuthNoneAuthCannotHaveCertOrSecret is returned when none auth method is used with a certificate or secret.
-	ErrOAuthNoneAuthCannotHaveCertOrSecret = errors.New("none auth method cannot have certificate or secret")
+	// ErrOAuthNoneAuthCannotHaveSecret is returned when none auth method is used with a client secret.
+	ErrOAuthNoneAuthCannotHaveSecret = errors.New("none auth method cannot have a client secret")
 	// ErrOAuthClientCredentialsCannotUseNoneAuth is returned when client_credentials uses none auth method.
 	ErrOAuthClientCredentialsCannotUseNoneAuth = errors.New("client_credentials cannot use none auth method")
 	// ErrOAuthClientJWTBearerCannotUseNoneAuth is returned when the jwt-bearer grant uses none auth method.
@@ -117,6 +132,13 @@ var (
 	// ErrOAuthClientIDJAGCannotUseNoneAuth is returned when an ID-JAG configuration uses none auth method.
 	// Requesting ID-JAGs requires a confidential client.
 	ErrOAuthClientIDJAGCannotUseNoneAuth = errors.New("ID-JAG configuration cannot use none auth method")
+	// ErrOAuthClientIDJAGRequiresTokenExchange is returned when an ID-JAG configuration is enabled without
+	// the token-exchange grant, the only grant that issues ID-JAGs.
+	ErrOAuthClientIDJAGRequiresTokenExchange = errors.New("ID-JAG configuration requires the token-exchange grant")
+	// ErrOAuthClientIDJAGRequiresAllowedAudience is returned when an ID-JAG configuration is enabled
+	// without an allowed audience, so no ID-JAG request can be granted, or with a blank one.
+	ErrOAuthClientIDJAGRequiresAllowedAudience = errors.New(
+		"ID-JAG configuration requires at least one allowed audience and no blank ones")
 	// ErrOAuthPublicClientMustUseNoneAuth is returned when a public client uses an auth method other than none.
 	ErrOAuthPublicClientMustUseNoneAuth = errors.New("public client must use none auth method")
 	// ErrOAuthPublicClientMustHavePKCE is returned when a public client does not have PKCE required.
@@ -148,19 +170,20 @@ var (
 	ErrOAuthUserInfoJWKSURINotSSRFSafe = errors.New("userinfo JWKS URI must be a publicly reachable HTTPS URL")
 	// ErrOAuthUserInfoUnsupportedResponseType is returned when an unsupported userinfo response type is specified.
 	ErrOAuthUserInfoUnsupportedResponseType = errors.New("unsupported userinfo response type")
-	// ErrOAuthUserInfoJWSRequiresSigningAlg is returned when responseType is JWS but signingAlg is not set.
-	ErrOAuthUserInfoJWSRequiresSigningAlg = errors.New("signingAlg is required when userinfo responseType is JWS")
 	// ErrOAuthUserInfoJWERequiresEncryption is returned when responseType is JWE but encryption fields are missing.
 	ErrOAuthUserInfoJWERequiresEncryption = errors.New(
 		"encryptionAlg and encryptionEnc are required when userinfo responseType is JWE")
-	// ErrOAuthUserInfoNestedJWTRequiresAll is returned when responseType is NESTED_JWT but fields are missing.
+	// ErrOAuthUserInfoNestedJWTRequiresAll is returned when responseType is NESTED_JWT but encryption is missing.
 	ErrOAuthUserInfoNestedJWTRequiresAll = errors.New(
-		"signingAlg, encryptionAlg, and encryptionEnc are required when userinfo responseType is NESTED_JWT")
+		"encryptionAlg and encryptionEnc are required when userinfo responseType is NESTED_JWT")
 	// ErrOAuthUserInfoAlgRequiresResponseType is returned when algorithm fields
 	// are set without an explicit responseType.
 	ErrOAuthUserInfoAlgRequiresResponseType = errors.New(
 		"userinfo responseType is required when signingAlg or encryptionAlg is set")
 
+	// ErrOAuthIDTokenUnsupportedSigningAlg is returned when the ID token signing algorithm has no
+	// matching signing key configured for the deployment.
+	ErrOAuthIDTokenUnsupportedSigningAlg = errors.New("unsupported ID token signing algorithm")
 	// ErrOAuthIDTokenUnsupportedEncryptionAlg is returned when the ID token encryption algorithm is not supported.
 	ErrOAuthIDTokenUnsupportedEncryptionAlg = errors.New("unsupported ID token encryption algorithm")
 	// ErrOAuthIDTokenUnsupportedEncryptionEnc is returned when the ID token content-encryption
@@ -213,10 +236,20 @@ func (e *CertOperationError) IsClientError() bool {
 	return e.Underlying != nil && e.Underlying.Type == tidcommon.ClientErrorType
 }
 
-// FlowMismatchError is returned when a flow reached from one of the inbound client's configured flows
-// does not align with the inbound client's per-type flow ID (registration/recovery). SourceFlowType
-// is the type of the client-level flow whose flow reached the mismatched reference; FlowType
-// is the type of the referenced flow.
+// CIMDValidationError wraps a Client ID Metadata Document rule violation, so every consumer reports
+// the same error.
+type CIMDValidationError struct {
+	Underlying *tidcommon.ServiceError
+}
+
+// Error implements the error interface.
+func (e *CIMDValidationError) Error() string {
+	return e.Underlying.ErrorDescription.DefaultValue
+}
+
+// FlowMismatchError is returned when a flow reachable from one of the inbound client's configured
+// flows does not match the inbound client's assigned flow for that type. SourceFlowType is the type
+// of the configured flow that reaches the mismatch; FlowType is the type of the referenced flow.
 type FlowMismatchError struct {
 	SourceFlowType providers.FlowType
 	FlowType       providers.FlowType

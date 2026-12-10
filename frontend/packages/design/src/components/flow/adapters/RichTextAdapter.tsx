@@ -1,27 +1,12 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {EmbeddedFlowComponentType, EmbeddedFlowEventType, type EmbeddedFlowComponent} from '@thunderid/react';
 import {cn, containsMetaTemplate, replaceMetaTemplate} from '@thunderid/utils';
 import {Box} from '@wso2/oxygen-ui';
 import DOMPurify from 'dompurify';
 import type {JSX, MouseEvent as ReactMouseEvent} from 'react';
-import useDesign from '../../../contexts/Design/useDesign';
+import useOptionalDesign from '../../../contexts/Design/useOptionalDesign';
 import type {FlowComponent} from '../../../models/flow';
 
 /** The meta key used by the server to embed the application's access URL. */
@@ -88,7 +73,8 @@ export default function RichTextAdapter({
   values = undefined,
   onSubmit = undefined,
 }: RichTextAdapterProps): JSX.Element | null {
-  const {isDesignEnabled} = useDesign();
+  // The console mounts no DesignProvider, so the adapter reads the design without requiring one.
+  const isDesignEnabled = useOptionalDesign()?.isDesignEnabled ?? false;
   const rawLabel = typeof component.label === 'string' ? component.label : undefined;
   const richTextAction = component.action;
 

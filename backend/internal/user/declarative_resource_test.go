@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package user
 
@@ -24,16 +9,22 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"gopkg.in/yaml.v3"
 
 	entitypkg "github.com/thunder-id/thunderid/internal/entity"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/cryptolib"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 	"github.com/thunder-id/thunderid/tests/mocks/entitymock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
 )
 
 // DeclarativeResourceTestSuite tests user declarative resource parsing and export.
@@ -180,26 +171,9 @@ func (suite *DeclarativeResourceTestSuite) TestParseToUserWrapper() {
 	suite.NotEmpty(user.ID)
 }
 
-func (suite *DeclarativeResourceTestSuite) TestUserExporter_GetResourceByID() {
-	mockSvc := NewUserServiceInterfaceMock(suite.T())
-	exporter := newUserExporter(mockSvc, entitymock.NewEntityServiceInterfaceMock(suite.T()))
-
-	attrs := json.RawMessage(`{"username":"alice"}`)
-	mockSvc.On("GetUser", context.Background(), "user-1", false).
-		Return(&User{ID: "user-1", Type: "person", OUID: "ou-1", Attributes: attrs}, nil)
-
-	resource, name, err := exporter.GetResourceByID(context.Background(), "user-1")
-	suite.Nil(err)
-	suite.Equal("alice", name)
-
-	userResource, ok := resource.(*userDeclarativeResource)
-	suite.True(ok)
-	suite.Empty(userResource.Credentials)
-}
-
 func (suite *DeclarativeResourceTestSuite) TestUserExporter_Metadata() {
 	exporter := newUserExporter(
-		NewUserServiceInterfaceMock(suite.T()), entitymock.NewEntityServiceInterfaceMock(suite.T()))
+		NewUserServiceInterfaceMock(suite.T()), entitymock.NewEntityServiceInterfaceMock(suite.T()), nil)
 
 	suite.Equal(resourceTypeUser, exporter.GetResourceType())
 	suite.Equal(paramTypeUser, exporter.GetParameterizerType())
@@ -209,15 +183,16 @@ func (suite *DeclarativeResourceTestSuite) TestUserExporter_GetAllResourceIDs() 
 	ctx := context.Background()
 	mockSvc := NewUserServiceInterfaceMock(suite.T())
 	entityServiceMock := entitymock.NewEntityServiceInterfaceMock(suite.T())
-	exporter := newUserExporter(mockSvc, entityServiceMock)
+	exporter := newUserExporter(
+		mockSvc, entityServiceMock, nil)
 
-	users := []User{{ID: "user-1"}, {ID: "user-2"}}
+	users := []providers.User{{ID: "user-1"}, {ID: "user-2"}}
 	mockSvc.On("GetUserList", ctx, serverconst.MaxPageSize, 0, mock.Anything, false).
 		Return(&UserListResponse{Users: users}, nil)
 	entityServiceMock.On("IsEntityDeclarative", ctx, "user-1").Return(true, nil)
 	entityServiceMock.On("IsEntityDeclarative", ctx, "user-2").Return(false, nil)
 	mockSvc.On("GetUserList", ctx, serverconst.MaxPageSize, 2, mock.Anything, false).
-		Return(&UserListResponse{Users: []User{}}, nil)
+		Return(&UserListResponse{Users: []providers.User{}}, nil)
 
 	ids, err := exporter.GetAllResourceIDs(ctx)
 	suite.Nil(err)
@@ -255,27 +230,64 @@ func (suite *DeclarativeResourceTestSuite) TestMakeUserParser_ParsesYAMLToEntity
 	suite.NotEmpty(systemCreds)
 }
 
+func (suite *DeclarativeResourceTestSuite) TestMakeUserParser_ReadsTheProject() {
+	userYAML := []byte("" +
+		"id: user-1\n" +
+		"type: person\n" +
+		"ouId: ou-1\n" +
+		"projectId: project-1\n" +
+		"attributes:\n" +
+		"  username: alice\n")
+
+	e, _, _, err := makeUserParser(nil)(userYAML)
+
+	suite.NoError(err)
+	suite.Equal("project-1", e.ProjectID)
+}
+
 func (suite *DeclarativeResourceTestSuite) TestGetResourceRules_IncludesCredentials() {
 	exporter := newUserExporter(
-		NewUserServiceInterfaceMock(suite.T()), entitymock.NewEntityServiceInterfaceMock(suite.T()))
+		NewUserServiceInterfaceMock(suite.T()), entitymock.NewEntityServiceInterfaceMock(suite.T()), nil)
 
 	rules := exporter.GetResourceRules()
 	suite.Contains(rules.DynamicPropertyFields, "Credentials")
 }
 
-func (suite *DeclarativeResourceTestSuite) TestValidateResource_MissingUsername() {
+// A user whose type has no username, such as one known only by email, is exported under its ID.
+func (suite *DeclarativeResourceTestSuite) TestValidateResource_MissingUsernameNamesTheFileAfterTheID() {
 	exporter := newUserExporter(
-		NewUserServiceInterfaceMock(suite.T()), entitymock.NewEntityServiceInterfaceMock(suite.T()))
+		NewUserServiceInterfaceMock(suite.T()), entitymock.NewEntityServiceInterfaceMock(suite.T()), nil)
 
 	resource := &userDeclarativeResource{
 		ID:         "user-1",
 		Type:       "person",
 		OUID:       "ou-1",
-		Attributes: map[string]interface{}{},
+		Attributes: map[string]interface{}{"email": "nameless@example.com"},
 	}
 
-	_, err := exporter.ValidateResource(context.Background(), resource, "user-1", log.GetLogger())
-	suite.NotNil(err)
+	name, err := exporter.ValidateResource(context.Background(), resource, "user-1", log.GetLogger())
+	suite.Nil(err)
+	suite.Equal("user-1", name)
+}
+
+func (suite *DeclarativeResourceTestSuite) TestMakeUserValidator_AcceptsAUserWithoutAUsername() {
+	attrs, err := json.Marshal(map[string]interface{}{"email": "nameless@example.com"})
+	suite.Require().NoError(err)
+
+	e := &providers.Entity{
+		ID:         "user-1",
+		Type:       "person",
+		OUID:       "ou-1",
+		Attributes: attrs,
+	}
+
+	svcMock := entitymock.NewEntityServiceInterfaceMock(suite.T())
+	svcMock.On("GetEntityProfile", context.Background(), "user-1").
+		Return((*providers.Entity)(nil), entitypkg.ErrEntityNotFound)
+
+	validator := makeUserValidator()
+	err = validator(e, svcMock)
+	suite.NoError(err)
 }
 
 func (suite *DeclarativeResourceTestSuite) TestMakeUserValidator_Success() {
@@ -290,7 +302,7 @@ func (suite *DeclarativeResourceTestSuite) TestMakeUserValidator_Success() {
 	}
 
 	svcMock := entitymock.NewEntityServiceInterfaceMock(suite.T())
-	svcMock.On("GetEntity", context.Background(), "user-1").
+	svcMock.On("GetEntityProfile", context.Background(), "user-1").
 		Return((*providers.Entity)(nil), entitypkg.ErrEntityNotFound)
 
 	validator := makeUserValidator()
@@ -310,7 +322,7 @@ func (suite *DeclarativeResourceTestSuite) TestMakeUserValidator_DuplicateEntity
 	}
 
 	svcMock := entitymock.NewEntityServiceInterfaceMock(suite.T())
-	svcMock.On("GetEntity", context.Background(), "user-1").
+	svcMock.On("GetEntityProfile", context.Background(), "user-1").
 		Return(&providers.Entity{Category: providers.EntityCategoryUser, ID: "user-1"}, nil)
 
 	validator := makeUserValidator()
@@ -331,7 +343,7 @@ func (suite *DeclarativeResourceTestSuite) TestMakeUserValidator_DBError() {
 	}
 
 	svcMock := entitymock.NewEntityServiceInterfaceMock(suite.T())
-	svcMock.On("GetEntity", context.Background(), "user-1").
+	svcMock.On("GetEntityProfile", context.Background(), "user-1").
 		Return((*providers.Entity)(nil), errors.New("db error"))
 
 	validator := makeUserValidator()
@@ -413,4 +425,191 @@ func (suite *DeclarativeResourceTestSuite) TestBuildHashCfgForUser_UnrecognizedA
 	_, err = buildHashCfgForUser()
 	suite.Error(err)
 	suite.Contains(err.Error(), "BCRYPT")
+}
+
+// sharedUserYAML is a user document that declares one policy, its unit named by ouID or ouHandle.
+func sharedUserYAML(unit string) []byte {
+	return []byte("" +
+		"id: user-1\n" +
+		"type: person\n" +
+		unit + "\n" +
+		"attributes:\n" +
+		"  username: alice\n" +
+		"sharingPolicies:\n" +
+		"  - id: user-1-policy-1\n" +
+		"    childUnits:\n" +
+		"      mode: selected\n" +
+		"      units:\n" +
+		"        - ouId: ou-eu\n" +
+		"          reach: unit\n")
+}
+
+// A document that declares no sharing hands the framework nothing to hold, without consulting the
+// service.
+func (suite *DeclarativeResourceTestSuite) TestMakeUserSharingParser_DeclaresNothingWithoutPolicies() {
+	parser := makeUserSharingParser(NewUserServiceInterfaceMock(suite.T()))
+
+	declared, err := parser([]byte("id: user-1\ntype: person\nouId: ou-1\nattributes:\n  username: alice\n"))
+
+	suite.Require().NoError(err)
+	suite.Equal("user-1", declared.ResourceID)
+	suite.Empty(declared.Policies)
+}
+
+// The policies are declared on the user, against the unit the user lives in.
+func (suite *DeclarativeResourceTestSuite) TestMakeUserSharingParser_ReadsThePoliciesAgainstTheUsersUnit() {
+	userSvc := NewUserServiceInterfaceMock(suite.T())
+	userSvc.On("ResolveUserOUHandle", mock.Anything, mock.Anything).Return((*tidcommon.ServiceError)(nil))
+
+	declared, err := makeUserSharingParser(userSvc)(sharedUserYAML("ouId: ou-1"))
+
+	suite.Require().NoError(err)
+	suite.Equal("user-1", declared.ResourceID)
+	suite.Equal("alice", declared.ResourceName)
+	suite.Equal("ou-1", declared.OwningOUID)
+	suite.Equal([]sharing.PolicyRequest{{
+		ID: "user-1-policy-1",
+		ChildUnits: &sharing.ChildUnitsRequest{
+			Mode:  sharing.ChildUnitsSelected,
+			Units: []sharing.ChildUnitRequest{{OUID: "ou-eu", Reach: sharing.ReachUnit}},
+		},
+	}}, declared.Policies)
+}
+
+// A unit named by handle is resolved to the id the policies are declared against.
+func (suite *DeclarativeResourceTestSuite) TestMakeUserSharingParser_ResolvesAUnitNamedByHandle() {
+	userSvc := NewUserServiceInterfaceMock(suite.T())
+	userSvc.On("ResolveUserOUHandle", mock.Anything, mock.MatchedBy(func(u *providers.User) bool {
+		return u.OUHandle == "acme/customers"
+	})).Run(func(args mock.Arguments) {
+		args.Get(1).(*providers.User).OUID = "ou-customers"
+	}).Return((*tidcommon.ServiceError)(nil))
+
+	declared, err := makeUserSharingParser(userSvc)(sharedUserYAML("ouHandle: acme/customers"))
+
+	suite.Require().NoError(err)
+	suite.Equal("ou-customers", declared.OwningOUID)
+}
+
+// A handle no unit holds stops the load rather than declaring policies against no unit.
+func (suite *DeclarativeResourceTestSuite) TestMakeUserSharingParser_RefusesAnUnknownHandle() {
+	userSvc := NewUserServiceInterfaceMock(suite.T())
+	userSvc.On("ResolveUserOUHandle", mock.Anything, mock.Anything).Return(&ErrorInvalidRequestFormat)
+
+	_, err := makeUserSharingParser(userSvc)(sharedUserYAML("ouHandle: nowhere"))
+
+	suite.Error(err)
+	suite.Contains(err.Error(), "nowhere")
+}
+
+func (suite *DeclarativeResourceTestSuite) TestMakeUserSharingParser_RefusesMalformedYAML() {
+	_, err := makeUserSharingParser(NewUserServiceInterfaceMock(suite.T()))([]byte("id: [unclosed"))
+
+	suite.Error(err)
+}
+
+// sharingAnswers sets what the framework says the user's sharing is when the export asks.
+func (c *credentialExport) sharingAnswers(
+	t *testing.T, replayable []sharing.ReplayablePolicy, svcErr *tidcommon.ServiceError,
+) {
+	t.Helper()
+	c.sharing = sharingmock.NewSharingServiceInterfaceMock(t)
+	c.exporter = newUserExporter(c.users, c.entities, c.sharing)
+	c.sharing.On("ExportPolicies", context.Background(), UserSharingType, "user-1").
+		Return(replayable, svcErr).Once()
+}
+
+// A user's sharing travels with it, the owner's policy and the reshares alike, so an import elsewhere
+// shares it the same way.
+func TestAUsersSharingPoliciesAreExported(t *testing.T) {
+	c := newCredentialExport(t, "alice")
+	c.userHolds()
+	share := sharing.PolicyRequest{ChildUnits: &sharing.ChildUnitsRequest{
+		Mode:  sharing.ChildUnitsSelected,
+		Units: []sharing.ChildUnitRequest{{OUID: "ou-eu", Reach: sharing.ReachUnit}},
+	}}
+	reshare := sharing.PolicyRequest{
+		InitiatingOUID: "ou-eu",
+		ChildUnits:     &sharing.ChildUnitsRequest{Mode: sharing.ChildUnitsAll},
+	}
+	c.sharingAnswers(t, []sharing.ReplayablePolicy{
+		{InitiatingOUID: "ou-1", Request: share},
+		{InitiatingOUID: "ou-eu", Request: reshare},
+	}, nil)
+
+	user := c.exportUser(t)
+
+	assert.Equal(t, []sharing.PolicyRequest{share, reshare}, user.SharingPolicies)
+}
+
+// The roles a share mandates travel with the user's export, in the shape an import replays.
+func (suite *DeclarativeResourceTestSuite) TestAUsersMandatedRolesAreExported() {
+	c := newCredentialExport(suite.T(), "alice")
+	c.userHolds()
+	roles := []string{"role-a"}
+	share := sharing.PolicyRequest{ChildUnits: &sharing.ChildUnitsRequest{
+		Mode: sharing.ChildUnitsSelected,
+		Units: []sharing.ChildUnitRequest{{OUID: "ou-eu", Reach: sharing.ReachUnit,
+			OverlayRules: map[string]sharing.OverlayRule{RolesFieldKey: {Value: &roles}}}},
+	}}
+	c.sharingAnswers(suite.T(), []sharing.ReplayablePolicy{{InitiatingOUID: "ou-1", Request: share}}, nil)
+
+	doc, err := yaml.Marshal(c.exportUser(suite.T()))
+	suite.Require().NoError(err)
+	var reimported userDeclarativeResource
+	suite.Require().NoError(yaml.Unmarshal(doc, &reimported))
+
+	suite.Assert().Contains(string(doc), "editable: false")
+	suite.Require().Len(reimported.SharingPolicies, 1)
+	units := reimported.SharingPolicies[0].ChildUnits.Units
+	suite.Require().Len(units, 1)
+	suite.Assert().Equal(sharing.ReachUnit, units[0].Reach)
+	rule := units[0].OverlayRules[RolesFieldKey]
+	suite.Assert().False(rule.Editable)
+	suite.Require().NotNil(rule.Value)
+	suite.Assert().Equal(roles, *rule.Value)
+}
+
+// A user shared nowhere is exported with no sharing section.
+func TestAUserSharedNowhereExportsNoSharingPolicies(t *testing.T) {
+	c := newCredentialExport(t, "alice")
+	c.userHolds()
+
+	user := c.exportUser(t)
+
+	assert.Nil(t, user.SharingPolicies)
+}
+
+// A failure to read the user's sharing fails the export, rather than exporting a user that would
+// re-import shared nowhere.
+func TestUnreadableSharingFailsTheUsersExport(t *testing.T) {
+	c := newCredentialExport(t, "alice")
+	c.userHolds()
+	c.sharingAnswers(t, nil, &tidcommon.InternalServerError)
+
+	_, _, svcErr := c.exporter.GetResourceByID(context.Background(), "user-1")
+
+	require.NotNil(t, svcErr)
+	assert.Equal(t, tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+// A user's project travels with its export, so a deploy scoped to the project carries the user.
+func TestAUsersProjectIsExported(t *testing.T) {
+	users := NewUserServiceInterfaceMock(t)
+	entities := entitymock.NewEntityServiceInterfaceMock(t)
+	sharingMock := sharingmock.NewSharingServiceInterfaceMock(t)
+	users.On("GetUser", context.Background(), "user-1", false).Return(&providers.User{ID: "user-1",
+		Type: "person", OUID: "ou-1", ProjectID: "project-1", Attributes: json.RawMessage(`{"username":"alice"}`)},
+		(*tidcommon.ServiceError)(nil)).Once()
+	entities.On("GetHeldCredentialTypes", context.Background(), "user-1").Return([]string{}, nil).Once()
+	sharingMock.On("ExportPolicies", context.Background(), UserSharingType, "user-1").
+		Return([]sharing.ReplayablePolicy(nil), (*tidcommon.ServiceError)(nil)).Once()
+
+	resource, _, svcErr := newUserExporter(users, entities, sharingMock).
+		GetResourceByID(context.Background(), "user-1")
+
+	require.Nil(t, svcErr)
+	doc, err := yaml.Marshal(resource)
+	require.NoError(t, err)
+	assert.Contains(t, string(doc), "projectId: project-1")
 }

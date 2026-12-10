@@ -1,38 +1,40 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package credential
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/thunder-id/thunderid/internal/ou"
+	"github.com/thunder-id/thunderid/internal/system/config"
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
+	"github.com/thunder-id/thunderid/internal/system/projectscope"
+	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
+
 	"github.com/thunder-id/thunderid/tests/mocks/oumock"
 )
 
+const testOUID = "ou-1"
+
 type ConfigurationServiceTestSuite struct {
 	suite.Suite
+}
+
+// SetupTest pins the store mode to mutable so the service's declarative-mode guard has a
+// runtime to read. Suites in this package reset the runtime, so it is re-initialized here.
+func (s *ConfigurationServiceTestSuite) SetupTest() {
+	config.ResetServerRuntime()
+	s.Require().NoError(config.InitializeServerRuntime("", &config.Config{
+		OpenID4VCI: config.OpenID4VCIConfig{Store: string(serverconst.StoreModeMutable)},
+	}))
 }
 
 func TestConfigurationServiceTestSuite(t *testing.T) {
@@ -84,6 +86,36 @@ func newStatefulCredentialStore(t *testing.T) *credentialStoreInterfaceMock {
 			}
 			return out, nil
 		}).Maybe()
+	m.EXPECT().ListCredentialConfigurationSummariesByOUID(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, ouID string) ([]CredentialConfigurationList, error) {
+			out := make([]CredentialConfigurationList, 0, len(byID))
+			for _, dto := range byID {
+				if dto.OUID == ouID {
+					out = append(out, toConfigSummary(dto))
+				}
+			}
+			return out, nil
+		}).Maybe()
+	m.EXPECT().ListCredentialConfigurationSummariesByProject(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, projectID string) ([]CredentialConfigurationList, error) {
+			out := make([]CredentialConfigurationList, 0, len(byID))
+			for _, dto := range byID {
+				if dto.ProjectID == projectID {
+					out = append(out, toConfigSummary(dto))
+				}
+			}
+			return out, nil
+		}).Maybe()
+	m.EXPECT().CountCredentialConfigurationsByProject(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, projectID string) (int, error) {
+			count := 0
+			for _, dto := range byID {
+				if dto.ProjectID == projectID {
+					count++
+				}
+			}
+			return count, nil
+		}).Maybe()
 	m.EXPECT().UpdateCredentialConfiguration(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, dto CredentialConfigurationDTO) error {
 			byID[dto.ID] = dto
@@ -102,7 +134,7 @@ func newStatefulCredentialStore(t *testing.T) *credentialStoreInterfaceMock {
 }
 
 func (s *ConfigurationServiceTestSuite) newService() CredentialConfigurationServiceInterface {
-	return newCredentialConfigurationService(newStatefulCredentialStore(s.T()), nil)
+	return newCredentialConfigurationService(newStatefulCredentialStore(s.T()), nil, allowAllAuthz(s.T()), nil, false)
 }
 
 // newOUServiceMock returns an OrganizationUnitServiceInterface mock backed by the
@@ -117,12 +149,12 @@ func newOUServiceMock(
 			return exists[id], nil
 		}).Maybe()
 	m.EXPECT().GetOrganizationUnitByPath(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, handlePath string) (providers.OrganizationUnit, *tidcommon.ServiceError) {
+		func(_ context.Context, handlePath string) (ou.OrganizationUnit, *tidcommon.ServiceError) {
 			id, ok := byPath[handlePath]
 			if !ok {
-				return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+				return ou.OrganizationUnit{}, &tidcommon.InternalServerError
 			}
-			return providers.OrganizationUnit{ID: id}, nil
+			return ou.OrganizationUnit{ID: id}, nil
 		}).Maybe()
 	m.EXPECT().GetOrganizationUnitHandlesByIDs(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, ids []string) (map[string]string, *tidcommon.ServiceError) {
@@ -178,6 +210,40 @@ func (s *ConfigurationServiceTestSuite) TestCreateRejectsDuplicateHandle() {
 	s.Equal(ErrorConfigurationAlreadyExists.Code, err.Code)
 }
 
+func (s *ConfigurationServiceTestSuite) TestCreateKeepsSuppliedID() {
+	svc := s.newService()
+	dto := s.validDTO()
+	dto.ID = "imported-id"
+	created, err := svc.CreateCredentialConfiguration(context.Background(), dto)
+	s.Require().Nil(err)
+	s.Equal("imported-id", created.ID)
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateRejectsTakenID() {
+	svc := s.newService()
+	created, err := svc.CreateCredentialConfiguration(context.Background(), s.validDTO())
+	s.Require().Nil(err)
+
+	dto := s.validDTO()
+	dto.ID = created.ID
+	dto.Handle = "another-handle"
+	_, err = svc.CreateCredentialConfiguration(context.Background(), dto)
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationIDConflict.Code, err.Code)
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateIDCheckStoreError() {
+	m := newCredentialStoreInterfaceMock(s.T())
+	m.EXPECT().GetCredentialConfigurationByHandle(mock.Anything, mock.Anything).Return(nil, ErrNotFound)
+	m.EXPECT().GetCredentialConfigurationByID(mock.Anything, "imported-id").Return(nil, errors.New("boom"))
+	svc := newCredentialConfigurationService(m, nil, allowAllAuthz(s.T()), nil, false)
+	dto := s.validDTO()
+	dto.ID = "imported-id"
+	_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
+	s.Require().NotNil(err)
+	s.Equal(tidcommon.InternalServerError.Code, err.Code)
+}
+
 func (s *ConfigurationServiceTestSuite) TestGetByHandleAndDelete() {
 	svc := s.newService()
 	created, err := svc.CreateCredentialConfiguration(context.Background(), s.validDTO())
@@ -200,13 +266,14 @@ func (s *ConfigurationServiceTestSuite) TestDeleteIsIdempotent() {
 
 func (s *ConfigurationServiceTestSuite) TestListAndListSummaries() {
 	resolver := newOUServiceMock(s.T(),
-		map[string]bool{"ou-1": true},
-		map[string]string{"default": "ou-1"},
-		map[string]string{"ou-1": "default"})
-	svc := newCredentialConfigurationService(newStatefulCredentialStore(s.T()), resolver)
+		map[string]bool{testOUID: true},
+		map[string]string{"default": testOUID},
+		map[string]string{testOUID: "default"})
+	svc := newCredentialConfigurationService(
+		newStatefulCredentialStore(s.T()), resolver, allowAllAuthz(s.T()), nil, false)
 
 	dto := s.validDTO()
-	dto.OUHandle = "default"
+	dto.OUID = testOUID
 	_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
 	s.Require().Nil(err)
 
@@ -282,7 +349,7 @@ func (s *ConfigurationServiceTestSuite) TestGetByHandleNotFound() {
 
 func (s *ConfigurationServiceTestSuite) TestUpdateImmutableMapsToImmutableError() {
 	store := s.newImmutableStore()
-	svc := newCredentialConfigurationService(store, nil)
+	svc := newCredentialConfigurationService(store, nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.UpdateCredentialConfiguration(context.Background(), "cfg-1", s.validDTO())
 	s.Require().NotNil(err)
 	s.Equal(ErrorConfigurationImmutable.Code, err.Code)
@@ -290,7 +357,7 @@ func (s *ConfigurationServiceTestSuite) TestUpdateImmutableMapsToImmutableError(
 
 func (s *ConfigurationServiceTestSuite) TestDeleteImmutableMapsToImmutableError() {
 	store := s.newImmutableStore()
-	svc := newCredentialConfigurationService(store, nil)
+	svc := newCredentialConfigurationService(store, nil, allowAllAuthz(s.T()), nil, false)
 	err := svc.DeleteCredentialConfiguration(context.Background(), "cfg-1")
 	s.Require().NotNil(err)
 	s.Equal(ErrorConfigurationImmutable.Code, err.Code)
@@ -327,6 +394,9 @@ func (s *ConfigurationServiceTestSuite) newErrorStore(err error) *credentialStor
 	m.EXPECT().GetCredentialConfigurationByHandle(mock.Anything, mock.Anything).Return(nil, err).Maybe()
 	m.EXPECT().ListCredentialConfigurations(mock.Anything).Return(nil, err).Maybe()
 	m.EXPECT().ListCredentialConfigurationSummaries(mock.Anything).Return(nil, err).Maybe()
+	m.EXPECT().ListCredentialConfigurationSummariesByOUID(mock.Anything, mock.Anything).Return(nil, err).Maybe()
+	m.EXPECT().ListCredentialConfigurationSummariesByProject(mock.Anything, mock.Anything).Return(nil, err).Maybe()
+	m.EXPECT().CountCredentialConfigurationsByProject(mock.Anything, mock.Anything).Return(0, err).Maybe()
 	m.EXPECT().UpdateCredentialConfiguration(mock.Anything, mock.Anything).Return(err).Maybe()
 	m.EXPECT().DeleteCredentialConfiguration(mock.Anything, mock.Anything).Return(err).Maybe()
 	m.EXPECT().IsCredentialConfigurationDeclarative(mock.Anything, mock.Anything).Return(false, err).Maybe()
@@ -344,7 +414,7 @@ func (s *ConfigurationServiceTestSuite) TestCreateRejectsNegativeValidity() {
 }
 
 func (s *ConfigurationServiceTestSuite) TestCreateHandleCheckStoreError() {
-	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil)
+	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.CreateCredentialConfiguration(context.Background(), s.validDTO())
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -355,7 +425,7 @@ func (s *ConfigurationServiceTestSuite) TestCreateStoreError() {
 	m.EXPECT().GetCredentialConfigurationByHandle(mock.Anything, mock.Anything).Return(nil, ErrNotFound).Maybe()
 	m.EXPECT().CreateCredentialConfiguration(mock.Anything, mock.Anything).
 		Return(errors.New("insert failed")).Maybe()
-	svc := newCredentialConfigurationService(m, nil)
+	svc := newCredentialConfigurationService(m, nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.CreateCredentialConfiguration(context.Background(), s.validDTO())
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -365,20 +435,21 @@ func (s *ConfigurationServiceTestSuite) TestCreateOUVerificationError() {
 	resolver := oumock.NewOrganizationUnitServiceInterfaceMock(s.T())
 	resolver.EXPECT().IsOrganizationUnitExists(mock.Anything, mock.Anything).
 		Return(false, &tidcommon.InternalServerError).Maybe()
-	svc := newCredentialConfigurationService(newStatefulCredentialStore(s.T()), resolver)
+	svc := newCredentialConfigurationService(
+		newStatefulCredentialStore(s.T()), resolver, allowAllAuthz(s.T()), nil, false)
 	dto := s.validDTO()
-	dto.OUID = "ou-1"
+	dto.OUID = testOUID
 	_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
 }
 
-func (s *ConfigurationServiceTestSuite) TestCreateOUResolveByPathError() {
+func (s *ConfigurationServiceTestSuite) TestCreateRejectsMissingOUID() {
 	resolver := newOUServiceMock(s.T(),
 		map[string]bool{}, map[string]string{}, map[string]string{})
-	svc := newCredentialConfigurationService(newStatefulCredentialStore(s.T()), resolver)
+	svc := newCredentialConfigurationService(
+		newStatefulCredentialStore(s.T()), resolver, allowAllAuthz(s.T()), nil, false)
 	dto := s.validDTO()
-	dto.OUHandle = "unknown-path"
 	_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
 	s.Require().NotNil(err)
 	s.Equal(ErrorConfigurationInvalidOU.Code, err.Code)
@@ -392,21 +463,21 @@ func (s *ConfigurationServiceTestSuite) TestGetEmptyID() {
 }
 
 func (s *ConfigurationServiceTestSuite) TestGetStoreError() {
-	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil)
+	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.GetCredentialConfiguration(context.Background(), "cfg-1")
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
 }
 
 func (s *ConfigurationServiceTestSuite) TestGetByHandleStoreError() {
-	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil)
+	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.GetCredentialConfigurationByHandle(context.Background(), "h")
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
 }
 
 func (s *ConfigurationServiceTestSuite) TestListStoreError() {
-	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil)
+	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.ListCredentialConfigurations(context.Background())
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -414,14 +485,14 @@ func (s *ConfigurationServiceTestSuite) TestListStoreError() {
 
 func (s *ConfigurationServiceTestSuite) TestListResultLimitExceeded() {
 	svc := newCredentialConfigurationService(
-		s.newErrorStore(ErrResultLimitExceededInCompositeMode), nil)
+		s.newErrorStore(ErrResultLimitExceededInCompositeMode), nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.ListCredentialConfigurations(context.Background())
 	s.Require().NotNil(err)
 	s.Equal(ErrorConfigurationResultLimitExceeded.Code, err.Code)
 }
 
 func (s *ConfigurationServiceTestSuite) TestListSummariesStoreError() {
-	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil)
+	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.ListCredentialConfigurationSummaries(context.Background())
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -429,7 +500,7 @@ func (s *ConfigurationServiceTestSuite) TestListSummariesStoreError() {
 
 func (s *ConfigurationServiceTestSuite) TestListSummariesResultLimitExceeded() {
 	svc := newCredentialConfigurationService(
-		s.newErrorStore(ErrResultLimitExceededInCompositeMode), nil)
+		s.newErrorStore(ErrResultLimitExceededInCompositeMode), nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.ListCredentialConfigurationSummaries(context.Background())
 	s.Require().NotNil(err)
 	s.Equal(ErrorConfigurationResultLimitExceeded.Code, err.Code)
@@ -439,7 +510,7 @@ func (s *ConfigurationServiceTestSuite) TestUpdateLoadStoreError() {
 	m := newCredentialStoreInterfaceMock(s.T())
 	m.EXPECT().GetCredentialConfigurationByID(mock.Anything, mock.Anything).
 		Return(nil, errors.New("boom")).Maybe()
-	svc := newCredentialConfigurationService(m, nil)
+	svc := newCredentialConfigurationService(m, nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.UpdateCredentialConfiguration(context.Background(), "cfg-1", s.validDTO())
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -457,7 +528,7 @@ func (s *ConfigurationServiceTestSuite) TestUpdateHandleClashCheckStoreError() {
 		}).Maybe()
 	m.EXPECT().GetCredentialConfigurationByHandle(mock.Anything, mock.Anything).
 		Return(nil, errors.New("boom")).Maybe()
-	svc := newCredentialConfigurationService(m, nil)
+	svc := newCredentialConfigurationService(m, nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.UpdateCredentialConfiguration(context.Background(), "cfg-1", s.validDTO())
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -475,7 +546,7 @@ func (s *ConfigurationServiceTestSuite) TestUpdateStoreError() {
 		}).Maybe()
 	m.EXPECT().UpdateCredentialConfiguration(mock.Anything, mock.Anything).
 		Return(errors.New("update failed")).Maybe()
-	svc := newCredentialConfigurationService(m, nil)
+	svc := newCredentialConfigurationService(m, nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.UpdateCredentialConfiguration(context.Background(), "cfg-1", s.validDTO())
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -500,7 +571,7 @@ func (s *ConfigurationServiceTestSuite) TestDeleteLoadStoreError() {
 	m := newCredentialStoreInterfaceMock(s.T())
 	m.EXPECT().GetCredentialConfigurationByID(mock.Anything, mock.Anything).
 		Return(nil, errors.New("boom")).Maybe()
-	svc := newCredentialConfigurationService(m, nil)
+	svc := newCredentialConfigurationService(m, nil, allowAllAuthz(s.T()), nil, false)
 	err := svc.DeleteCredentialConfiguration(context.Background(), "cfg-1")
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -516,14 +587,14 @@ func (s *ConfigurationServiceTestSuite) TestDeleteStoreError() {
 		}).Maybe()
 	m.EXPECT().DeleteCredentialConfiguration(mock.Anything, mock.Anything).
 		Return(errors.New("delete failed")).Maybe()
-	svc := newCredentialConfigurationService(m, nil)
+	svc := newCredentialConfigurationService(m, nil, allowAllAuthz(s.T()), nil, false)
 	err := svc.DeleteCredentialConfiguration(context.Background(), "cfg-1")
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
 }
 
 func (s *ConfigurationServiceTestSuite) TestIsDeclarativeStoreError() {
-	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil)
+	svc := newCredentialConfigurationService(s.newErrorStore(errors.New("boom")), nil, allowAllAuthz(s.T()), nil, false)
 	_, err := svc.IsCredentialConfigurationDeclarative(context.Background(), "cfg-1")
 	s.Require().NotNil(err)
 	s.Equal(tidcommon.InternalServerError.Code, err.Code)
@@ -533,22 +604,23 @@ func (s *ConfigurationServiceTestSuite) TestPopulateOUHandleResolveError() {
 	resolver := oumock.NewOrganizationUnitServiceInterfaceMock(s.T())
 	resolver.EXPECT().IsOrganizationUnitExists(mock.Anything, mock.Anything).Return(true, nil).Maybe()
 	resolver.EXPECT().GetOrganizationUnitByPath(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, _ string) (providers.OrganizationUnit, *tidcommon.ServiceError) {
-			return providers.OrganizationUnit{ID: "ou-1"}, nil
+		func(_ context.Context, _ string) (ou.OrganizationUnit, *tidcommon.ServiceError) {
+			return ou.OrganizationUnit{ID: testOUID}, nil
 		}).Maybe()
 	resolver.EXPECT().GetOrganizationUnitHandlesByIDs(mock.Anything, mock.Anything).
 		Return(nil, &tidcommon.InternalServerError).Maybe()
-	svc := newCredentialConfigurationService(newStatefulCredentialStore(s.T()), resolver)
+	svc := newCredentialConfigurationService(
+		newStatefulCredentialStore(s.T()), resolver, allowAllAuthz(s.T()), nil, false)
 
 	dto := s.validDTO()
-	dto.OUID = "ou-1"
+	dto.OUID = testOUID
 	created, err := svc.CreateCredentialConfiguration(context.Background(), dto)
 	s.Require().Nil(err)
 
 	// Resolution failure is logged and swallowed; the call still succeeds.
 	got, err := svc.GetCredentialConfiguration(context.Background(), created.ID)
 	s.Require().Nil(err)
-	s.Equal("ou-1", got.OUID)
+	s.Equal(testOUID, got.OUID)
 
 	summaries, err := svc.ListCredentialConfigurationSummaries(context.Background())
 	s.Require().Nil(err)
@@ -557,10 +629,11 @@ func (s *ConfigurationServiceTestSuite) TestPopulateOUHandleResolveError() {
 
 func (s *ConfigurationServiceTestSuite) TestCreateResolvesAndValidatesOU() {
 	resolver := newOUServiceMock(s.T(),
-		map[string]bool{"ou-1": true},
-		map[string]string{"default": "ou-1"},
-		map[string]string{"ou-1": "default"})
-	svc := newCredentialConfigurationService(newStatefulCredentialStore(s.T()), resolver)
+		map[string]bool{testOUID: true},
+		map[string]string{"default": testOUID},
+		map[string]string{testOUID: "default"})
+	svc := newCredentialConfigurationService(
+		newStatefulCredentialStore(s.T()), resolver, allowAllAuthz(s.T()), nil, false)
 
 	dto := s.validDTO()
 	_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
@@ -568,13 +641,361 @@ func (s *ConfigurationServiceTestSuite) TestCreateResolvesAndValidatesOU() {
 	s.Equal(ErrorConfigurationInvalidOU.Code, err.Code)
 
 	dto = s.validDTO()
-	dto.OUHandle = "default"
+	dto.OUID = testOUID
 	created, err := svc.CreateCredentialConfiguration(context.Background(), dto)
 	s.Require().Nil(err)
-	s.Equal("ou-1", created.OUID)
+	s.Equal(testOUID, created.OUID)
 
 	got, err := svc.GetCredentialConfiguration(context.Background(), created.ID)
 	s.Require().Nil(err)
-	s.Equal("ou-1", got.OUID)
+	s.Equal(testOUID, got.OUID)
 	s.Equal("default", got.OUHandle)
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateRejectsDuplicateClaimName() {
+	svc := s.newService()
+	dto := s.validDTO()
+	dto.Claims = []ClaimMapping{
+		{Name: "full_name", DisplayName: "Full Name"},
+		{Name: "tier", DisplayName: "Tier"},
+		{Name: "full_name", DisplayName: "Full Name Again"},
+	}
+
+	_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationDuplicateClaim.Code, err.Code)
+	s.Equal("full_name", err.ErrorDescription.Params["claim"])
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateRejectsReservedClaimName() {
+	reserved := []string{
+		"iss", "nbf", "exp", "cnf", "vct", "status",
+		"_sd", "_sd_alg", "...",
+		"sub", "iat",
+	}
+	for _, name := range reserved {
+		svc := s.newService()
+		dto := s.validDTO()
+		dto.Claims = []ClaimMapping{{Name: name, DisplayName: "Reserved"}}
+
+		_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
+		s.Require().NotNil(err, "claim %q must be rejected", name)
+		s.Equal(ErrorConfigurationReservedClaim.Code, err.Code)
+		s.Equal(name, err.ErrorDescription.Params["claim"])
+	}
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateRejectsEmptyClaimName() {
+	svc := s.newService()
+	dto := s.validDTO()
+	dto.Claims = []ClaimMapping{{Name: "   ", DisplayName: "Blank"}}
+
+	_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationEmptyClaimName.Code, err.Code)
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateAcceptsDistinctClaimNames() {
+	svc := s.newService()
+	dto := s.validDTO()
+	dto.Claims = []ClaimMapping{
+		{Name: "full_name", DisplayName: "Full Name"},
+		{Name: "Full_Name", DisplayName: "Case Differs"},
+		{Name: "tier", DisplayName: "Tier"},
+	}
+
+	created, err := svc.CreateCredentialConfiguration(context.Background(), dto)
+	s.Require().Nil(err)
+	s.Len(created.Claims, 3)
+}
+
+func (s *ConfigurationServiceTestSuite) TestListSummariesByOUID() {
+	resolver := newOUServiceMock(s.T(),
+		map[string]bool{"ou-1": true, "ou-2": true},
+		map[string]string{},
+		map[string]string{"ou-1": "default"})
+	svc := newCredentialConfigurationService(
+		newStatefulCredentialStore(s.T()), resolver, allowAllAuthz(s.T()), nil, false)
+	ctx := context.Background()
+	first := s.validDTO()
+	first.OUID = "ou-1"
+	_, svcErr := svc.CreateCredentialConfiguration(ctx, first)
+	s.Require().Nil(svcErr)
+	second := s.validDTO()
+	second.Handle = "second-handle"
+	second.VCT = "urn:second"
+	second.OUID = "ou-2"
+	_, svcErr = svc.CreateCredentialConfiguration(ctx, second)
+	s.Require().Nil(svcErr)
+
+	summaries, svcErr := svc.ListCredentialConfigurationSummariesByOUID(ctx, "ou-1")
+	s.Require().Nil(svcErr)
+	s.Require().Len(summaries, 1)
+	s.Equal(first.Handle, summaries[0].Handle)
+	s.Equal("default", summaries[0].OUHandle)
+
+	summaries, svcErr = svc.ListCredentialConfigurationSummariesByOUID(ctx, "ou-missing")
+	s.Require().Nil(svcErr)
+	s.Empty(summaries)
+}
+
+func (s *ConfigurationServiceTestSuite) TestListSummariesByOUIDErrors() {
+	testCases := []struct {
+		name         string
+		ouID         string
+		storeErr     error
+		expectedCode string
+	}{
+		{name: "EmptyOUID", ouID: "", expectedCode: ErrorConfigurationInvalidRequest.Code},
+		{name: "StoreError", ouID: "ou-1", storeErr: errors.New("boom"),
+			expectedCode: tidcommon.InternalServerError.Code},
+		{name: "ResultLimitExceeded", ouID: "ou-1", storeErr: ErrResultLimitExceededInCompositeMode,
+			expectedCode: ErrorConfigurationResultLimitExceeded.Code},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			svc := newCredentialConfigurationService(
+				s.newErrorStore(tc.storeErr), nil, allowAllAuthz(s.T()), nil, false)
+			_, svcErr := svc.ListCredentialConfigurationSummariesByOUID(context.Background(), tc.ouID)
+			s.Require().NotNil(svcErr)
+			s.Equal(tc.expectedCode, svcErr.Code)
+		})
+	}
+}
+
+func (s *ConfigurationServiceTestSuite) TestGetResourceDependencies_OUReportsOwnedConfigurations() {
+	store := newCredentialStoreInterfaceMock(s.T())
+	store.EXPECT().ListCredentialConfigurationSummariesByOUID(mock.Anything, "ou-1").Return(
+		[]CredentialConfigurationList{{ID: "cc-1", Handle: "employee-badge"}, {ID: "cc-2", Handle: "membership"}},
+		nil)
+	svc := newCredentialConfigurationService(store, nil, allowAllAuthz(s.T()), nil, false)
+
+	deps, err := svc.GetResourceDependencies(context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	s.Require().NoError(err)
+	s.Equal([]resourcedependency.ResourceDependency{
+		{
+			ResourceType:     resourcedependency.ResourceTypeVCIConfiguration,
+			ID:               "cc-1",
+			DisplayName:      "employee-badge",
+			BehaviorOnDelete: resourcedependency.BehaviorRestrict,
+		},
+		{
+			ResourceType:     resourcedependency.ResourceTypeVCIConfiguration,
+			ID:               "cc-2",
+			DisplayName:      "membership",
+			BehaviorOnDelete: resourcedependency.BehaviorRestrict,
+		},
+	}, deps)
+}
+
+func (s *ConfigurationServiceTestSuite) TestGetResourceDependencies_OUWithoutConfigurations() {
+	store := newCredentialStoreInterfaceMock(s.T())
+	store.EXPECT().ListCredentialConfigurationSummariesByOUID(mock.Anything, "ou-1").
+		Return([]CredentialConfigurationList{}, nil)
+	svc := newCredentialConfigurationService(store, nil, allowAllAuthz(s.T()), nil, false)
+
+	deps, err := svc.GetResourceDependencies(context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	s.Require().NoError(err)
+	s.NotNil(deps)
+	s.Empty(deps)
+}
+
+func (s *ConfigurationServiceTestSuite) TestGetResourceDependencies_OUStoreError() {
+	store := newCredentialStoreInterfaceMock(s.T())
+	store.EXPECT().ListCredentialConfigurationSummariesByOUID(mock.Anything, "ou-1").
+		Return(nil, errors.New("boom"))
+	svc := newCredentialConfigurationService(store, nil, allowAllAuthz(s.T()), nil, false)
+
+	deps, err := svc.GetResourceDependencies(context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	s.Require().EqualError(err, "boom")
+	s.Nil(deps)
+}
+
+func (s *ConfigurationServiceTestSuite) TestGetResourceDependencies_OtherResourceTypes() {
+	store := newCredentialStoreInterfaceMock(s.T())
+	svc := newCredentialConfigurationService(store, nil, allowAllAuthz(s.T()), nil, false)
+
+	deps, err := svc.GetResourceDependencies(
+		context.Background(), resourcedependency.ResourceTypeVCIConfiguration, "cc-1")
+
+	s.Require().NoError(err)
+	s.NotNil(deps)
+	s.Empty(deps)
+	store.AssertNotCalled(s.T(), "ListCredentialConfigurationSummariesByOUID", mock.Anything, mock.Anything)
+}
+
+// testProjectID is the project the project tests place credential configurations in.
+const testProjectID = "proj-1"
+
+// newProjectService builds a service on a deployment that serves projects, where the system organization unit
+// is sys-ou and the given validator checks projects.
+func (s *ConfigurationServiceTestSuite) newProjectService(validator *projectOUValidatorMock) *configurationService {
+	ouMock := newOUServiceMock(s.T(), map[string]bool{"sys-ou": true, testOUID: true}, nil, nil)
+	ouMock.EXPECT().GetSystemOUID(mock.Anything).Return("sys-ou", nil).Maybe()
+	return newCredentialConfigurationService(
+		newStatefulCredentialStore(s.T()), ouMock, allowAllAuthz(s.T()), validator, true)
+}
+
+// inProject returns a valid configuration in the test project.
+func (s *ConfigurationServiceTestSuite) inProject(projectID string) *CredentialConfigurationDTO {
+	dto := s.validDTO()
+	dto.ProjectID = projectID
+	return dto
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateInProjectPlacesTheConfigurationInTheSystemOU() {
+	validator := newProjectOUValidatorMock(s.T())
+	validator.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, "sys-ou").Return(nil)
+	svc := s.newProjectService(validator)
+
+	created, err := svc.CreateCredentialConfiguration(context.Background(), s.inProject(testProjectID))
+	s.Require().Nil(err)
+	s.Equal("sys-ou", created.OUID)
+	s.Equal(testProjectID, created.ProjectID)
+
+	summaries, err := svc.ListCredentialConfigurationSummariesByProject(context.Background(), testProjectID)
+	s.Require().Nil(err)
+	s.Require().Len(summaries, 1)
+	s.Equal(testProjectID, summaries[0].ProjectID)
+
+	has, err := svc.ProjectHasCredentialConfigurations(context.Background(), testProjectID)
+	s.Require().Nil(err)
+	s.True(has)
+	has, err = svc.ProjectHasCredentialConfigurations(context.Background(), "proj-2")
+	s.Require().Nil(err)
+	s.False(has)
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateRefusesTheProjectsTheValidatorRefuses() {
+	for code, expected := range map[string]string{
+		"PRJ-1002": ErrorConfigurationInvalidProject.Code,
+		"PRJ-1010": ErrorConfigurationOUNotInProject.Code,
+		"PRJ-9999": tidcommon.InternalServerError.Code,
+	} {
+		validator := newProjectOUValidatorMock(s.T())
+		validator.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, testOUID).
+			Return(&tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: code})
+		svc := s.newProjectService(validator)
+
+		dto := s.inProject(testProjectID)
+		dto.OUID = testOUID
+		_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
+		s.Require().NotNil(err, code)
+		s.Equal(expected, err.Code, code)
+	}
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateRequiresAProjectWhereProjectsAreServed() {
+	svc := s.newProjectService(newProjectOUValidatorMock(s.T()))
+
+	dto := s.validDTO()
+	dto.OUID = testOUID
+	_, err := svc.CreateCredentialConfiguration(context.Background(), dto)
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationProjectRequired.Code, err.Code)
+
+	err = svc.ResolveCredentialConfigurationOUHandle(context.Background(), &CredentialConfigurationDTO{OUID: testOUID})
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationProjectRequired.Code, err.Code)
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateFailsWhenTheSystemOUCannotBeRead() {
+	ouMock := oumock.NewOrganizationUnitServiceInterfaceMock(s.T())
+	ouMock.EXPECT().GetSystemOUID(mock.Anything).Return("", &tidcommon.InternalServerError)
+	svc := newCredentialConfigurationService(newStatefulCredentialStore(s.T()), ouMock, allowAllAuthz(s.T()),
+		newProjectOUValidatorMock(s.T()), true)
+
+	_, err := svc.CreateCredentialConfiguration(context.Background(), s.inProject(testProjectID))
+	s.Require().NotNil(err)
+	s.Equal(tidcommon.InternalServerError.Code, err.Code)
+}
+
+func (s *ConfigurationServiceTestSuite) TestCreateWithoutProjectsKeepsTheProjectUnchecked() {
+	svc := s.newService()
+
+	created, err := svc.CreateCredentialConfiguration(context.Background(), s.inProject(testProjectID))
+	s.Require().Nil(err)
+	s.Equal(testProjectID, created.ProjectID)
+
+	overlong := s.inProject(fmt.Sprintf("%037d", 0))
+	overlong.Handle = "eudi-pid-2"
+	_, err = svc.CreateCredentialConfiguration(context.Background(), overlong)
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationInvalidProject.Code, err.Code)
+}
+
+// An update that moves a configuration to another organization unit of the same project checks the project again.
+func (s *ConfigurationServiceTestSuite) TestUpdateToAnotherOUInTheProjectIsChecked() {
+	validator := newProjectOUValidatorMock(s.T())
+	validator.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, "sys-ou").Return(nil).Once()
+	validator.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, testOUID).
+		Return(&tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: projectscope.OUNotInProjectErrorCode}).
+		Once()
+	svc := s.newProjectService(validator)
+	ctx := context.Background()
+	created, err := svc.CreateCredentialConfiguration(ctx, s.inProject(testProjectID))
+	s.Require().Nil(err)
+
+	moved := s.inProject(testProjectID)
+	moved.OUID = testOUID
+	_, err = svc.UpdateCredentialConfiguration(ctx, created.ID, moved)
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationOUNotInProject.Code, err.Code)
+
+	stored, err := svc.GetCredentialConfiguration(ctx, created.ID)
+	s.Require().Nil(err)
+	s.Equal("sys-ou", stored.OUID)
+}
+
+func (s *ConfigurationServiceTestSuite) TestUpdateKeepsOrMovesTheProject() {
+	validator := newProjectOUValidatorMock(s.T())
+	validator.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, "sys-ou").Return(nil).Once()
+	validator.EXPECT().ValidateProjectOU(mock.Anything, "proj-2", "sys-ou").Return(nil).Once()
+	validator.EXPECT().ValidateProjectOU(mock.Anything, "proj-gone", "sys-ou").
+		Return(&tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: "PRJ-1002"}).Once()
+	svc := s.newProjectService(validator)
+	ctx := context.Background()
+	created, err := svc.CreateCredentialConfiguration(ctx, s.inProject(testProjectID))
+	s.Require().Nil(err)
+
+	renamed := s.validDTO()
+	renamed.Name = "Renamed"
+	updated, err := svc.UpdateCredentialConfiguration(ctx, created.ID, renamed)
+	s.Require().Nil(err)
+	s.Equal(testProjectID, updated.ProjectID, "an update without a project keeps it")
+	s.Equal("sys-ou", updated.OUID, "an update without an organization unit keeps it")
+
+	updated, err = svc.UpdateCredentialConfiguration(ctx, created.ID, s.inProject("proj-2"))
+	s.Require().Nil(err)
+	s.Equal("proj-2", updated.ProjectID)
+
+	_, err = svc.UpdateCredentialConfiguration(ctx, created.ID, s.inProject("proj-gone"))
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationInvalidProject.Code, err.Code)
+}
+
+func (s *ConfigurationServiceTestSuite) TestListByProject() {
+	svc := s.newService()
+
+	summaries, err := svc.ListCredentialConfigurationSummariesByProject(context.Background(), "")
+	s.Require().Nil(err)
+	s.Empty(summaries, "an empty project lists no configuration")
+
+	errSvc := newCredentialConfigurationService(
+		s.newErrorStore(errors.New("db boom")), nil, allowAllAuthz(s.T()), nil, false)
+	_, err = errSvc.ListCredentialConfigurationSummariesByProject(context.Background(), testProjectID)
+	s.Require().NotNil(err)
+	s.Equal(tidcommon.InternalServerError.Code, err.Code)
+	_, err = errSvc.ProjectHasCredentialConfigurations(context.Background(), testProjectID)
+	s.Require().NotNil(err)
+
+	limitSvc := newCredentialConfigurationService(
+		s.newErrorStore(ErrResultLimitExceededInCompositeMode), nil, allowAllAuthz(s.T()), nil, false)
+	_, err = limitSvc.ListCredentialConfigurationSummariesByProject(context.Background(), testProjectID)
+	s.Require().NotNil(err)
+	s.Equal(ErrorConfigurationResultLimitExceeded.Code, err.Code)
 }

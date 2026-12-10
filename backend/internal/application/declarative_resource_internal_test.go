@@ -1,26 +1,13 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package application
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,7 +16,14 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/internal/application/model"
+	"github.com/thunder-id/thunderid/internal/entity"
+	"github.com/thunder-id/thunderid/internal/sharing"
+	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/log"
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
+	"github.com/thunder-id/thunderid/tests/mocks/entitymock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
 )
 
 // ValidateApplicationWrapperTestSuite tests the validateApplicationWrapper function.
@@ -49,6 +43,8 @@ id: test-app-001
 name: Test Application
 description: A test application
 authFlowId: flow-123
+deviceGrantFlowId: device-grant-flow-123
+deviceGrantFlowHandle: custom-device-grant
 registrationFlowId: flow-reg-456
 isRegistrationFlowEnabled: true
 themeId: theme-blue
@@ -88,6 +84,8 @@ passkeyAllowedOrigins:
 	assert.Equal(s.T(), "Test Application", appDTO.Name)
 	assert.Equal(s.T(), "A test application", appDTO.Description)
 	assert.Equal(s.T(), "flow-123", appDTO.AuthFlowID)
+	assert.Equal(s.T(), "device-grant-flow-123", appDTO.DeviceGrantFlowID)
+	assert.Equal(s.T(), "custom-device-grant", appDTO.DeviceGrantFlowHandle)
 	assert.Equal(s.T(), "flow-reg-456", appDTO.RegistrationFlowID)
 	assert.True(s.T(), appDTO.IsRegistrationFlowEnabled)
 	assert.Equal(s.T(), "theme-blue", appDTO.ThemeID)
@@ -370,6 +368,27 @@ inboundAuthConfig:
 	assert.Equal(s.T(), "public-client-id-123", sysAttrs[fieldClientID])
 }
 
+// A declared application keeps its project, which a Data Plane stores without checking.
+func (s *ParseToApplicationDTOTestSuite) TestMakeAppEntityParser_KeepsProject() {
+	yamlData := []byte(`
+id: project-app
+name: Project Application
+ouId: ou-1
+projectId: project-1
+`)
+
+	mockAppService := NewApplicationServiceInterfaceMock(s.T())
+	mockAppService.EXPECT().ValidateApplication(mock.Anything,
+		mock.MatchedBy(func(dto *model.ApplicationDTO) bool { return dto.ProjectID == testProjectID })).Return(
+		&model.ApplicationProcessedDTO{ID: "project-app", Name: "Project Application"}, nil, nil)
+
+	entityObj, _, _, err := makeAppEntityParser(mockAppService)(yamlData)
+
+	s.Require().NoError(err)
+	assert.Equal(s.T(), testProjectID, entityObj.ProjectID)
+	assert.Equal(s.T(), "ou-1", entityObj.OUID)
+}
+
 func (s *ParseToApplicationDTOTestSuite) TestMakeAppEntityParser_ConfidentialClientStoresSecretAndClientID() {
 	yamlData := []byte(`
 id: confidential-oauth-app
@@ -561,4 +580,301 @@ func (s *ParseToApplicationDTOTestSuite) TestParseToApplicationDTO_PasskeyAllowe
 
 	assert.NoError(s.T(), err)
 	assert.Nil(s.T(), appDTO.PasskeyAllowedOrigins)
+}
+
+// The sharing half of an application document is read by its own parser, because the policies are
+// declared with the sharing framework rather than stored with the application.
+
+// The owner is taken from the validated application, not from the raw document. A document may name
+// its organization unit by handle, and only the service resolves that to the id a policy has to be
+// declared against; reading the unresolved field would declare the policy against no owner at all.
+func (s *ParseToApplicationDTOTestSuite) TestSharingParserTakesTheOwnerFromTheValidatedApplication() {
+	yamlData := []byte(`
+id: sharing-app
+name: Sharing App
+ouHandle: acme-root
+sharingPolicies:
+  - id: p1
+    childUnits:
+      mode: all
+`)
+	mockAppService := NewApplicationServiceInterfaceMock(s.T())
+	mockAppService.EXPECT().ValidateApplication(mock.Anything, mock.Anything).Return(
+		&model.ApplicationProcessedDTO{ID: "sharing-app", Name: "Sharing App", OUID: "resolved-ou-id"},
+		nil, nil).Once()
+
+	declared, err := makeAppSharingParser(mockAppService)(yamlData)
+
+	s.Require().NoError(err)
+	s.Equal("sharing-app", declared.ResourceID)
+	s.Equal("Sharing App", declared.ResourceName)
+	s.Equal("resolved-ou-id", declared.OwningOUID, "the handle is resolved before the policy is declared")
+	s.Require().Len(declared.Policies, 1)
+	s.Require().NotNil(declared.Policies[0].ChildUnits)
+	s.Equal(sharing.ChildUnitsAll, declared.Policies[0].ChildUnits.Mode)
+}
+
+// Most documents declare no policy. That answer costs nothing: the parser returns the resource id
+// alone and never reaches the service, so the common case pays for no extra validation pass.
+func (s *ParseToApplicationDTOTestSuite) TestSharingParserSkipsValidationWithoutPolicies() {
+	yamlData := []byte(`
+id: plain-app
+name: Plain App
+ouId: acme-root
+`)
+	mockAppService := NewApplicationServiceInterfaceMock(s.T())
+
+	declared, err := makeAppSharingParser(mockAppService)(yamlData)
+
+	s.Require().NoError(err)
+	s.Equal("plain-app", declared.ResourceID)
+	s.Empty(declared.Policies)
+	s.Empty(declared.OwningOUID)
+	mockAppService.AssertNotCalled(s.T(), "ValidateApplication", mock.Anything, mock.Anything)
+}
+
+// A document the service refuses stops the load, and the failure names the application so the
+// operator is not left searching the directory for it.
+func (s *ParseToApplicationDTOTestSuite) TestSharingParserReportsAValidationFailure() {
+	yamlData := []byte(`
+id: sharing-app
+name: Sharing App
+ouId: acme-root
+sharingPolicies:
+  - id: p1
+    childUnits:
+      mode: all
+`)
+	mockAppService := NewApplicationServiceInterfaceMock(s.T())
+	mockAppService.EXPECT().ValidateApplication(mock.Anything, mock.Anything).Return(
+		nil, nil, &ErrorInvalidRequestFormat).Once()
+
+	_, err := makeAppSharingParser(mockAppService)(yamlData)
+
+	s.Require().Error(err)
+	s.Contains(err.Error(), "Sharing App")
+}
+
+// Malformed YAML is reported as a parse failure rather than reaching the service.
+func (s *ParseToApplicationDTOTestSuite) TestSharingParserReportsMalformedYAML() {
+	mockAppService := NewApplicationServiceInterfaceMock(s.T())
+
+	_, err := makeAppSharingParser(mockAppService)([]byte("id: [unclosed"))
+
+	s.Require().Error(err)
+	s.Contains(err.Error(), "failed to parse application YAML")
+}
+
+// ApplicationExportInternalTestSuite tests what the application exporter writes for an application.
+type ApplicationExportInternalTestSuite struct {
+	suite.Suite
+	appService  *ApplicationServiceInterfaceMock
+	sharingMock *sharingmock.SharingServiceInterfaceMock
+	entityMock  *entitymock.EntityServiceInterfaceMock
+}
+
+func TestApplicationExportInternalTestSuite(t *testing.T) {
+	suite.Run(t, new(ApplicationExportInternalTestSuite))
+}
+
+func (s *ApplicationExportInternalTestSuite) SetupTest() {
+	s.appService = NewApplicationServiceInterfaceMock(s.T())
+	s.sharingMock = sharingmock.NewSharingServiceInterfaceMock(s.T())
+	s.entityMock = entitymock.NewEntityServiceInterfaceMock(s.T())
+}
+
+func (s *ApplicationExportInternalTestSuite) SetupSubTest() {
+	s.SetupTest()
+}
+
+// exporter returns an exporter that reads from the suite's mocks.
+func (s *ApplicationExportInternalTestSuite) exporter() *applicationExporter {
+	return NewApplicationExporterForTest(s.appService, s.entityMock, s.sharingMock)
+}
+
+// expectApplication answers a read of the application, and of its sharing with the given policies.
+func (s *ApplicationExportInternalTestSuite) expectApplication(app *providers.Application,
+	policies []sharing.ReplayablePolicy) {
+	s.appService.EXPECT().GetApplication(mock.Anything, app.ID).Return(app, nil)
+	s.sharingMock.EXPECT().ExportPolicies(mock.Anything, ApplicationSharingType, app.ID).Return(policies, nil)
+}
+
+// expectNoFlowSecretHeld answers that the application holds no Flow Secret.
+func (s *ApplicationExportInternalTestSuite) expectNoFlowSecretHeld(appID string) {
+	s.entityMock.EXPECT().GetCredentialsByType(mock.Anything, appID, fieldFlowSecret).
+		Return([]entity.StoredCredential{}, nil)
+}
+
+// An export writes the application as a read returns it, and leaves the sharing out when the
+// application holds no policy, so the document does not declare an empty list.
+func (s *ApplicationExportInternalTestSuite) TestExportWritesTheApplicationWithoutSharingWhenItHoldsNone() {
+	app := &providers.Application{ID: "app1", Name: "Test App"}
+	s.expectApplication(app, nil)
+	s.expectNoFlowSecretHeld("app1")
+
+	resource, _, err := s.exporter().GetResourceByID(context.Background(), "app1")
+
+	s.Require().Nil(err)
+	s.Equal(&applicationDeclarativeResource{Application: *app}, resource)
+}
+
+// An export carries the sharing alongside the application, so a re-import records the same
+// policies rather than producing an application no organization unit can act for.
+func (s *ApplicationExportInternalTestSuite) TestExportCarriesTheSharingPolicies() {
+	app := &providers.Application{ID: "app1", Name: "Test App"}
+	replayable := []sharing.ReplayablePolicy{{
+		InitiatingOUID: "acme-root",
+		Request: sharing.PolicyRequest{
+			ID:             "policy-1",
+			InitiatingOUID: "acme-root",
+			ChildUnits:     &sharing.ChildUnitsRequest{Mode: sharing.ChildUnitsAll},
+		},
+	}}
+	s.expectApplication(app, replayable)
+	s.expectNoFlowSecretHeld("app1")
+
+	resource, _, err := s.exporter().GetResourceByID(context.Background(), "app1")
+
+	s.Require().Nil(err)
+	exported, ok := resource.(*applicationDeclarativeResource)
+	s.Require().True(ok)
+	s.Equal([]sharing.PolicyRequest{replayable[0].Request}, exported.SharingPolicies)
+}
+
+// The export pipeline hands the exporter back what GetResourceByID returned, so validation and the
+// per-resource rules read the application out of the document rather than refusing its type.
+func (s *ApplicationExportInternalTestSuite) TestExporterReadsTheApplicationOutOfTheDocument() {
+	exporter := s.exporter()
+	document := &applicationDeclarativeResource{Application: providers.Application{
+		ID: "app1", Name: "Public App",
+		InboundAuthConfig: []providers.InboundAuthConfigWithSecret{{
+			OAuthConfig: &providers.OAuthConfigWithSecret{ClientID: "client-id-1", PublicClient: true},
+		}},
+	}}
+
+	name, validationErr := exporter.ValidateResource(context.Background(), document, "app1", log.GetLogger())
+	s.Require().Nil(validationErr)
+	s.Equal("Public App", name)
+
+	var ruler declarativeresource.PerResourceRuler = exporter
+	rules := ruler.GetResourceRulesForResource(document)
+	s.Require().NotNil(rules)
+	s.Contains(rules.Variables, "InboundAuthConfig[].OAuthConfig.ClientID")
+}
+
+// An export refers to an application's Flow Secret only when the application holds one, so an import
+// is given the value the control plane holds rather than generating one of its own, and is never asked
+// for a value nothing holds.
+func (s *ApplicationExportInternalTestSuite) TestExportRefersToAFlowSecretOnlyWhenTheApplicationHoldsOne() {
+	embedded := providers.Application{ID: "app1", Name: "Embedded App", Type: string(model.ApplicationTypeCustom)}
+	browser := providers.Application{
+		ID: "app1", Name: "Browser App", Type: string(model.ApplicationTypeBrowser),
+		InboundAuthConfig: []providers.InboundAuthConfigWithSecret{{
+			Type:        providers.OAuthInboundAuthType,
+			OAuthConfig: &providers.OAuthConfigWithSecret{ClientID: "client-id-1", PublicClient: true},
+		}},
+	}
+	cases := []struct {
+		name          string
+		app           providers.Application
+		lookedUp      bool
+		held          []entity.StoredCredential
+		lookupErr     error
+		wantReference bool
+	}{
+		{name: "an application that holds one", app: embedded, lookedUp: true,
+			held: []entity.StoredCredential{{Value: "hashed"}}, wantReference: true},
+		{name: "an application that may hold one but holds none", app: embedded, lookedUp: true,
+			held: []entity.StoredCredential{}},
+		{name: "an application with no entity", app: embedded, lookedUp: true, lookupErr: entity.ErrEntityNotFound},
+		{name: "an application that cannot hold one is not asked", app: browser},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.expectApplication(&tc.app, nil)
+			if tc.lookedUp {
+				s.entityMock.EXPECT().GetCredentialsByType(mock.Anything, tc.app.ID, fieldFlowSecret).
+					Return(tc.held, tc.lookupErr)
+			}
+			exporter := s.exporter()
+
+			resource, _, err := exporter.GetResourceByID(context.Background(), tc.app.ID)
+			s.Require().Nil(err)
+			exported, ok := resource.(*applicationDeclarativeResource)
+			s.Require().True(ok)
+
+			s.Empty(exported.FlowSecret, "a read holds no Flow Secret, so none is exported in the clear")
+			s.Equal(tc.wantReference,
+				slices.Contains(exporter.GetResourceRulesForResource(exported).SecretVariables, "FlowSecret"))
+		})
+	}
+}
+
+// A client with no client secret, such as one using private_key_jwt with token exchange, may still hold
+// a Flow Secret, so its export refers to the Flow Secret alone.
+func (s *ApplicationExportInternalTestSuite) TestExportOfAClientWithoutAClientSecretRefersOnlyToItsFlowSecret() {
+	app := &providers.Application{
+		ID: "app1", Name: "Token Exchange App", Type: string(model.ApplicationTypeCustom),
+		InboundAuthConfig: []providers.InboundAuthConfigWithSecret{{
+			Type: providers.OAuthInboundAuthType,
+			OAuthConfig: &providers.OAuthConfigWithSecret{
+				ClientID:                "client-id-1",
+				TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodPrivateKeyJWT,
+				GrantTypes:              []providers.GrantType{providers.GrantTypeTokenExchange},
+			},
+		}},
+	}
+	s.expectApplication(app, nil)
+	s.entityMock.EXPECT().GetCredentialsByType(mock.Anything, "app1", fieldFlowSecret).
+		Return([]entity.StoredCredential{{Value: "hashed"}}, nil)
+	exporter := s.exporter()
+
+	resource, _, err := exporter.GetResourceByID(context.Background(), "app1")
+	s.Require().Nil(err)
+
+	s.Equal([]string{"FlowSecret"}, exporter.GetResourceRulesForResource(resource).SecretVariables)
+}
+
+// A failure to read the Flow Secret fails the export rather than dropping the reference, which would
+// leave the importing deployment to generate a value of its own.
+func (s *ApplicationExportInternalTestSuite) TestExportFailsWhenTheFlowSecretCannotBeRead() {
+	app := &providers.Application{ID: "app1", Name: "Embedded App", Type: string(model.ApplicationTypeCustom)}
+	s.expectApplication(app, nil)
+	s.entityMock.EXPECT().GetCredentialsByType(mock.Anything, "app1", fieldFlowSecret).
+		Return(nil, errors.New("store unavailable"))
+
+	_, _, err := s.exporter().GetResourceByID(context.Background(), "app1")
+
+	s.Require().NotNil(err)
+	s.Equal(tidcommon.InternalServerError.Code, err.Code)
+}
+
+// A capture carries the Flow Secret a write set, and its rules name it as a secret, so the value is
+// kept under the name the export refers to it by. A capture of a write that set none names none.
+func (s *ApplicationExportInternalTestSuite) TestACapturedFlowSecretIsASecretVariable() {
+	cases := []struct {
+		name          string
+		flowSecret    string
+		wantReference bool
+	}{
+		{name: "a write that set one", flowSecret: "the-flow-secret", wantReference: true},
+		{name: "a write that set none"},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			captured := &applicationDeclarativeResource{
+				Application: providers.Application{ID: "app1", Name: "Embedded App"},
+				FlowSecret:  tc.flowSecret,
+			}
+
+			rules := s.exporter().GetResourceRulesForResource(captured)
+
+			s.Equal(tc.wantReference, slices.Contains(rules.SecretVariables, "FlowSecret"))
+		})
+	}
+}
+
+// The Flow Secret is a field a secret reference may stand in, so an import resolves it.
+func (s *ApplicationExportInternalTestSuite) TestSecretFieldsNameTheFlowSecret() {
+	s.Contains(s.exporter().SecretFields(), "flowSecret")
 }

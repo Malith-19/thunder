@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package role
 
@@ -52,9 +37,11 @@ func (t AssigneeType) IsEntityType() bool {
 
 // AssignmentResponse represents an assignment of a role to a user or group.
 type AssignmentResponse struct {
-	ID      string       `json:"id"`
-	Type    AssigneeType `json:"type"`
-	Display string       `json:"display,omitempty"`
+	ID         string       `json:"id"`
+	Type       AssigneeType `json:"type"`
+	OUID       string       `json:"ouId"`
+	Display    string       `json:"display,omitempty"`
+	IsReadOnly bool         `json:"isReadOnly"`
 }
 
 // AssignmentRequest represents an assignment of a role to a user or group.
@@ -70,7 +57,9 @@ type RoleSummaryResponse struct {
 	Description string `json:"description,omitempty"`
 	OUID        string `json:"ouId"`
 	OUHandle    string `json:"ouHandle,omitempty"`
+	ProjectID   string `json:"projectId,omitempty"`
 	IsReadOnly  bool   `json:"isReadOnly"`
+	IsOwnedByOU bool   `json:"isOwnedByOU"`
 }
 
 // RoleResponse represents a complete role with permissions.
@@ -80,14 +69,18 @@ type RoleResponse struct {
 	Description string                `json:"description,omitempty"`
 	OUID        string                `json:"ouId"`
 	OUHandle    string                `json:"ouHandle,omitempty"`
+	ProjectID   string                `json:"projectId,omitempty"`
+	IsOwnedByOU bool                  `json:"isOwnedByOU"`
+	IsReadOnly  bool                  `json:"isReadOnly"`
 	Permissions []ResourcePermissions `json:"permissions"`
 }
 
 // CreateRoleRequest represents the request body for creating a role.
 type CreateRoleRequest struct {
-	Name        string                `json:"name"                  native:"required,min=3,max=64"`
+	Name        string                `json:"name"                  native:"required,min=1,max=100"`
 	Description string                `json:"description,omitempty"`
-	OUID        string                `json:"ouId"                  native:"required"`
+	OUID        string                `json:"ouId,omitempty"`
+	ProjectID   string                `json:"projectId,omitempty"`
 	Permissions []ResourcePermissions `json:"permissions"`
 	Assignments []AssignmentRequest   `json:"assignments,omitempty"`
 }
@@ -99,20 +92,24 @@ type CreateRoleResponse struct {
 	Description string                `json:"description,omitempty"`
 	OUID        string                `json:"ouId"`
 	OUHandle    string                `json:"ouHandle,omitempty"`
+	ProjectID   string                `json:"projectId,omitempty"`
 	Permissions []ResourcePermissions `json:"permissions"`
 	Assignments []AssignmentResponse  `json:"assignments,omitempty"`
 }
 
 // UpdateRoleRequest represents the request body for updating a role.
 type UpdateRoleRequest struct {
-	Name        string                `json:"name"                  native:"required,min=3,max=64"`
+	Name        string                `json:"name"                  native:"required,min=1,max=100"`
 	Description string                `json:"description,omitempty"`
-	OUID        string                `json:"ouId"                  native:"required"`
+	OUID        string                `json:"ouId,omitempty"`
+	ProjectID   string                `json:"projectId,omitempty"`
 	Permissions []ResourcePermissions `json:"permissions"`
 }
 
 // AssignmentsRequest represents the request body for adding or removing assignments.
+// OUID names the organization unit the assignments are made in; empty means the role's owner.
 type AssignmentsRequest struct {
+	OUID        string              `json:"ouId,omitempty"`
 	Assignments []AssignmentRequest `json:"assignments" native:"required,min=1,dive"`
 }
 
@@ -149,6 +146,7 @@ type RoleCreationDetail struct {
 	Name        string
 	Description string
 	OUID        string
+	ProjectID   string
 	Permissions []ResourcePermissions
 	Assignments []RoleAssignment
 }
@@ -160,21 +158,51 @@ type RoleWithPermissionsAndAssignments struct {
 	Description string
 	OUID        string
 	OUHandle    string
+	ProjectID   string
 	Permissions []ResourcePermissions
 	Assignments []RoleAssignment
 }
 
-// RoleAssignment represents an assignment used internally by the service layer.
+// RoleAssignment represents an assignment used internally by the service layer. OUID is the
+// organization unit the assignment is made in. A resource file may leave it out, and the assignment
+// is then made in the organization unit owning the assignee.
 type RoleAssignment struct {
 	ID   string       `yaml:"id"`
 	Type AssigneeType `yaml:"type"`
+	OUID string       `yaml:"ouId,omitempty"`
+	// PolicyID is the sharing policy that mandates the assignment. Empty for a direct assignment.
+	PolicyID string `yaml:"-"`
+}
+
+// MandatedAssignment is a role assignment written by a sharing policy.
+type MandatedAssignment struct {
+	RoleID     string
+	Assignment RoleAssignment
+}
+
+// MandatedFilter narrows a policy's mandated assignments; an empty OUID matches every unit.
+type MandatedFilter struct {
+	OUID   string
+	RoleID string
+}
+
+// MandatedRoleUnit is one role a sharing policy mandates in one organization unit.
+type MandatedRoleUnit struct {
+	PolicyID string
+	RoleID   string
+	OUID     string
 }
 
 // RoleAssignmentWithDisplay represents an assignment used internally by the service layer.
 type RoleAssignmentWithDisplay struct {
 	ID      string
 	Type    AssigneeType
+	OUID    string
 	Display string
+	// PolicyID is the sharing policy that mandates the assignment. Empty for a direct assignment.
+	PolicyID string
+	// IsManaged marks an assignment a control plane deployed, which only it can remove.
+	IsManaged bool
 }
 
 // Role represents basic role information used internally by the service layer.
@@ -184,7 +212,9 @@ type Role struct {
 	Description string
 	OUID        string
 	OUHandle    string
+	ProjectID   string
 	IsReadOnly  bool
+	IsOwnedByOU bool
 }
 
 // RoleWithPermissions represents complete role details used internally by the service layer.
@@ -194,6 +224,10 @@ type RoleWithPermissions struct {
 	Description string
 	OUID        string
 	OUHandle    string
+	ProjectID   string
+	IsOwnedByOU bool
+	// IsReadOnly marks a role a control plane deployed.
+	IsReadOnly  bool
 	Permissions []ResourcePermissions
 }
 
@@ -202,6 +236,7 @@ type RoleUpdateDetail struct {
 	Name        string
 	Description string
 	OUID        string
+	ProjectID   string
 	Permissions []ResourcePermissions
 }
 

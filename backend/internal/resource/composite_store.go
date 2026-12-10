@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
 import (
 	"context"
+	"slices"
 
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
@@ -55,6 +41,25 @@ func (c *compositeResourceStore) CreateResourceServer(
 	return c.dbStore.CreateResourceServer(ctx, id, rs)
 }
 
+// GetResourceServersByIDs retrieves the resource servers with the given IDs from both stores, the declared ones read
+// only.
+func (c *compositeResourceStore) GetResourceServersByIDs(
+	ctx context.Context, ids []string,
+) ([]providers.ResourceServer, error) {
+	dbServers, err := c.dbStore.GetResourceServersByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	fileServers, err := c.fileStore.GetResourceServersByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range fileServers {
+		fileServers[i].IsReadOnly = true
+	}
+	return slices.Concat(dbServers, fileServers), nil
+}
+
 // GetResourceServer retrieves a resource server from the composite store.
 func (c *compositeResourceStore) GetResourceServer(ctx context.Context, id string) (providers.ResourceServer, error) {
 	server, err := declarativeresource.CompositeGetHelper(
@@ -75,6 +80,26 @@ func (c *compositeResourceStore) GetResourceServer(ctx context.Context, id strin
 		errResourceServerNotFound,
 	)
 	return server, err
+}
+
+// GetDeclaredPermissions combines the covered permission names from both stores.
+func (c *compositeResourceStore) GetDeclaredPermissions(
+	ctx context.Context, resServerID string, roots []string, delimiter string,
+) ([]string, error) {
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	dbPermissions, err := c.dbStore.GetDeclaredPermissions(ctx, resServerID, roots, delimiter)
+	if err != nil {
+		return nil, err
+	}
+	filePermissions, err := c.fileStore.GetDeclaredPermissions(ctx, resServerID, roots, delimiter)
+	if err != nil {
+		return nil, err
+	}
+	permissions := slices.Concat(dbPermissions, filePermissions)
+	slices.Sort(permissions)
+	return slices.Compact(permissions), nil
 }
 
 // GetResourceServerList returns a paginated, deduplicated list of resource servers from both stores.
@@ -156,6 +181,163 @@ func (c *compositeResourceStore) GetResourceServerListCount(ctx context.Context)
 		return 0, errResultLimitExceededInCompositeMode
 	}
 	return len(merged), nil
+}
+
+// GetResourceServerListOutsideProjects returns a paginated, deduplicated list of the resource servers that
+// belong to no project from both stores.
+func (c *compositeResourceStore) GetResourceServerListOutsideProjects(
+	ctx context.Context, limit, offset int) ([]providers.ResourceServer, error) {
+	resourceServers, err := c.resourceServersOutsideProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	start := offset
+	if start > len(resourceServers) {
+		return []providers.ResourceServer{}, nil
+	}
+	end := min(start+limit, len(resourceServers))
+	return resourceServers[start:end], nil
+}
+
+// GetResourceServerListCountOutsideProjects returns the deduplicated count of the resource servers that
+// belong to no project across both stores.
+func (c *compositeResourceStore) GetResourceServerListCountOutsideProjects(ctx context.Context) (int, error) {
+	merged, err := c.resourceServersOutsideProjects(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return len(merged), nil
+}
+
+// resourceServersOutsideProjects returns the deduplicated resource servers that belong to no project across
+// both stores, failing when they exceed the composite store record limit.
+func (c *compositeResourceStore) resourceServersOutsideProjects(
+	ctx context.Context,
+) ([]providers.ResourceServer, error) {
+	dbCount, err := c.dbStore.GetResourceServerListCountOutsideProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	fileCount, err := c.fileStore.GetResourceServerListCountOutsideProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if dbCount == 0 && fileCount == 0 {
+		return []providers.ResourceServer{}, nil
+	}
+
+	// Fetch all from both stores, then deduplicate before applying the cap.
+	dbServers, err := c.dbStore.GetResourceServerListOutsideProjects(ctx, dbCount, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	fileServers, err := c.fileStore.GetResourceServerListOutsideProjects(ctx, fileCount, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	merged := mergeAndDeduplicateResourceServers(dbServers, fileServers)
+	if len(merged) > serverconst.MaxCompositeStoreRecords {
+		return nil, errResultLimitExceededInCompositeMode
+	}
+	return merged, nil
+}
+
+// GetResourceServerListByOUID returns a paginated, deduplicated list of the resource servers an
+// organization unit owns from both stores.
+func (c *compositeResourceStore) GetResourceServerListByOUID(
+	ctx context.Context, ouID string, limit, offset int,
+) ([]providers.ResourceServer, error) {
+	resourceServers, limitExceeded, err := declarativeresource.CompositeMergeListHelperWithLimit(
+		func() (int, error) { return c.dbStore.GetResourceServerListCountByOUID(ctx, ouID) },
+		func() (int, error) { return c.fileStore.GetResourceServerListCountByOUID(ctx, ouID) },
+		func(count int) ([]providers.ResourceServer, error) {
+			return c.dbStore.GetResourceServerListByOUID(ctx, ouID, count, 0)
+		},
+		func(count int) ([]providers.ResourceServer, error) {
+			return c.fileStore.GetResourceServerListByOUID(ctx, ouID, count, 0)
+		},
+		mergeAndDeduplicateResourceServers,
+		limit,
+		offset,
+		serverconst.MaxCompositeStoreRecords,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if limitExceeded {
+		return nil, errResultLimitExceededInCompositeMode
+	}
+	return resourceServers, nil
+}
+
+// GetResourceServerListCountByOUID returns the count of the resource servers an organization unit owns
+// across both stores. A resource server ID is unique across the stores, so the counts add up exactly.
+func (c *compositeResourceStore) GetResourceServerListCountByOUID(ctx context.Context, ouID string) (int, error) {
+	dbCount, err := c.dbStore.GetResourceServerListCountByOUID(ctx, ouID)
+	if err != nil {
+		return 0, err
+	}
+	fileCount, err := c.fileStore.GetResourceServerListCountByOUID(ctx, ouID)
+	if err != nil {
+		return 0, err
+	}
+	if dbCount+fileCount > serverconst.MaxCompositeStoreRecords {
+		return 0, errResultLimitExceededInCompositeMode
+	}
+	return dbCount + fileCount, nil
+}
+
+// GetResourceServerListByProject returns a paginated, deduplicated list of the resource servers of a
+// project from both stores, narrowed to the ones an organization unit owns when ouID is set.
+func (c *compositeResourceStore) GetResourceServerListByProject(
+	ctx context.Context, projectID, ouID string, limit, offset int,
+) ([]providers.ResourceServer, error) {
+	resourceServers, limitExceeded, err := declarativeresource.CompositeMergeListHelperWithLimit(
+		func() (int, error) { return c.dbStore.GetResourceServerListCountByProject(ctx, projectID, ouID) },
+		func() (int, error) { return c.fileStore.GetResourceServerListCountByProject(ctx, projectID, ouID) },
+		func(count int) ([]providers.ResourceServer, error) {
+			return c.dbStore.GetResourceServerListByProject(ctx, projectID, ouID, count, 0)
+		},
+		func(count int) ([]providers.ResourceServer, error) {
+			return c.fileStore.GetResourceServerListByProject(ctx, projectID, ouID, count, 0)
+		},
+		mergeAndDeduplicateResourceServers,
+		limit,
+		offset,
+		serverconst.MaxCompositeStoreRecords,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if limitExceeded {
+		return nil, errResultLimitExceededInCompositeMode
+	}
+	return resourceServers, nil
+}
+
+// GetResourceServerListCountByProject returns the count of the resource servers of a project across both
+// stores, narrowed to the ones an organization unit owns when ouID is set. A resource server ID is unique
+// across the stores, so the counts add up exactly.
+func (c *compositeResourceStore) GetResourceServerListCountByProject(
+	ctx context.Context, projectID, ouID string,
+) (int, error) {
+	dbCount, err := c.dbStore.GetResourceServerListCountByProject(ctx, projectID, ouID)
+	if err != nil {
+		return 0, err
+	}
+	fileCount, err := c.fileStore.GetResourceServerListCountByProject(ctx, projectID, ouID)
+	if err != nil {
+		return 0, err
+	}
+	if dbCount+fileCount > serverconst.MaxCompositeStoreRecords {
+		return 0, errResultLimitExceededInCompositeMode
+	}
+	return dbCount + fileCount, nil
 }
 
 // UpdateResourceServer updates a resource server in the database store.

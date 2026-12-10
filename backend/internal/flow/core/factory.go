@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
@@ -72,6 +57,8 @@ func (f *flowFactory) CreateNode(id, _type string, properties map[string]interfa
 		return newRepresentationNode(id, nodeType, properties, isStartNode, isFinalNode), nil
 	case common.NodeTypeCall:
 		return newCallNode(id, properties, isStartNode, isFinalNode), nil
+	case common.NodeTypeVariables:
+		return newVariablesNode(id, properties, isStartNode, isFinalNode), nil
 	default:
 		return nil, errors.New("unsupported node type: " + _type)
 	}
@@ -95,6 +82,9 @@ func (f *flowFactory) CreateGraph(id string, _type providers.FlowType, version i
 		version: version,
 		nodes:   make(map[string]NodeInterface),
 		edges:   make(map[string][]string),
+
+		constantInputs: make(map[string]struct{}),
+		plainInputs:    make(map[string]struct{}),
 	}
 }
 
@@ -183,6 +173,14 @@ func (f *flowFactory) CloneNode(source NodeInterface) (NodeInterface, error) {
 			promptCopy.SetMessage(promptSource.GetMessage())
 		} else {
 			return nil, errors.New("mismatch in node types during cloning. copy is not a prompt node")
+		}
+	}
+
+	// Copy onSuccess and onFailure if the node is a variables node
+	if variablesSource, ok := source.(VariablesNodeInterface); ok {
+		if variablesCopy, ok := nodeCopy.(VariablesNodeInterface); ok {
+			variablesCopy.SetOnSuccess(variablesSource.GetOnSuccess())
+			variablesCopy.SetOnFailure(variablesSource.GetOnFailure())
 		}
 	}
 

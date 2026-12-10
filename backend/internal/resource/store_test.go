@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
@@ -23,12 +8,16 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 var (
@@ -57,11 +46,11 @@ func TestResourceStoreTestSuite(t *testing.T) {
 
 // SetupTest sets up the test suite.
 func (suite *ResourceStoreTestSuite) SetupTest() {
+	loadRuntimeForScope()
 	suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 	suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 	suite.store = &resourceStore{
-		dbProvider:   suite.mockDBProvider,
-		deploymentID: "test-deployment",
+		dbProvider: suite.mockDBProvider,
 	}
 }
 
@@ -89,7 +78,7 @@ func (suite *ResourceStoreTestSuite) TestCreateResourceServer() {
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", context.Background(),
-					queryCreateResourceServer, "rs1", "ou1", "Test Server",
+					queryCreateResourceServer, "rs1", "ou1", nil, "Test Server",
 					"Test Description", "test-identifier", nil,
 					[]byte(`{"delimiter":":"}`), "test-deployment").
 					Return(int64(1), nil)
@@ -105,12 +94,13 @@ func (suite *ResourceStoreTestSuite) TestCreateResourceServer() {
 				Description: "Test Description",
 				Identifier:  "test-identifier",
 				Type:        providers.ResourceServerTypeMCP,
+				ProjectID:   "proj1",
 				Delimiter:   ":",
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", context.Background(),
-					queryCreateResourceServer, "rs1", "ou1", "Test Server",
+					queryCreateResourceServer, "rs1", "ou1", "proj1", "Test Server",
 					"Test Description", "test-identifier", "MCP",
 					[]byte(`{"delimiter":":"}`), "test-deployment").
 					Return(int64(1), nil)
@@ -130,7 +120,7 @@ func (suite *ResourceStoreTestSuite) TestCreateResourceServer() {
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", context.Background(),
-					queryCreateResourceServer, "rs1", "ou1", "Test Server",
+					queryCreateResourceServer, "rs1", "ou1", nil, "Test Server",
 					"Test Description", "test-identifier", nil,
 					[]byte(`{"delimiter":":"}`), "test-deployment").
 					Return(int64(0), errors.New("insert failed"))
@@ -167,8 +157,7 @@ func (suite *ResourceStoreTestSuite) TestCreateResourceServer() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -268,8 +257,7 @@ func (suite *ResourceStoreTestSuite) TestGetResourceServer() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -298,6 +286,44 @@ func (suite *ResourceStoreTestSuite) TestGetResourceServer() {
 			}
 		})
 	}
+}
+
+// The resource servers with several IDs are read with one query, which takes the IDs as a JSON array.
+func (suite *ResourceStoreTestSuite) TestGetResourceServersByIDs() {
+	suite.Run("reads them in one query", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+		suite.mockDBClient.On("QueryContext", context.Background(), queryGetResourceServersByIDs,
+			`["rs1","rs2"]`, "test-deployment").Return([]map[string]interface{}{
+			{"id": "rs1", "ou_id": "ou1", "name": "One", "identifier": "one", "properties": []byte(`{}`)},
+		}, nil).Once()
+
+		servers, err := suite.store.GetResourceServersByIDs(context.Background(), []string{"rs1", "rs2"})
+
+		suite.Require().NoError(err)
+		suite.Require().Len(servers, 1)
+		suite.Equal("rs1", servers[0].ID)
+	})
+	suite.Run("no IDs reads nothing", func() {
+		suite.SetupTest()
+
+		servers, err := suite.store.GetResourceServersByIDs(context.Background(), nil)
+
+		suite.NoError(err)
+		suite.Empty(servers)
+		suite.mockDBProvider.AssertNotCalled(suite.T(), "GetConfigDBClient")
+	})
+	suite.Run("a query failure", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+		suite.mockDBClient.On("QueryContext", context.Background(), queryGetResourceServersByIDs,
+			`["rs1"]`, "test-deployment").Return(nil, errors.New("db down")).Once()
+
+		servers, err := suite.store.GetResourceServersByIDs(context.Background(), []string{"rs1"})
+
+		suite.Error(err)
+		suite.Nil(servers)
+	})
 }
 
 func (suite *ResourceStoreTestSuite) TestGetResourceServerList() {
@@ -386,8 +412,7 @@ func (suite *ResourceStoreTestSuite) TestGetResourceServerList() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -409,6 +434,105 @@ func (suite *ResourceStoreTestSuite) TestGetResourceServerList() {
 					suite.Equal(expected.Name, servers[i].Name)
 				}
 			}
+		})
+	}
+}
+
+func (suite *ResourceStoreTestSuite) TestGetResourceServerListByOUID() {
+	testCases := []struct {
+		name        string
+		rows        []map[string]interface{}
+		queryErr    error
+		expectedIDs []string
+		shouldErr   bool
+	}{
+		{
+			name: "Success",
+			rows: []map[string]interface{}{
+				{"id": "rs1", "ou_id": "ou1", "name": "Server 1", "identifier": "identifier-1"},
+				{"id": "rs2", "ou_id": "ou1", "name": "Server 2", "identifier": "identifier-2"},
+			},
+			expectedIDs: []string{"rs1", "rs2"},
+		},
+		{
+			name:      "QueryError",
+			queryErr:  errors.New("query error"),
+			shouldErr: true,
+		},
+		{
+			name:      "InvalidRowData",
+			rows:      []map[string]interface{}{{"id": 123, "ou_id": "ou1", "name": "Server 1"}},
+			shouldErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
+			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
+			suite.store = &resourceStore{dbProvider: suite.mockDBProvider}
+
+			suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+			suite.mockDBClient.On("QueryContext", context.Background(),
+				queryGetResourceServerListByOUID, "ou1", 10, 5, "test-deployment").
+				Return(tc.rows, tc.queryErr)
+
+			servers, err := suite.store.GetResourceServerListByOUID(context.Background(), "ou1", 10, 5)
+
+			if tc.shouldErr {
+				suite.Error(err)
+				suite.Nil(servers)
+				return
+			}
+			suite.NoError(err)
+			suite.Len(servers, len(tc.expectedIDs))
+			for i, id := range tc.expectedIDs {
+				suite.Equal(id, servers[i].ID)
+				suite.Equal("ou1", servers[i].OUID)
+			}
+		})
+	}
+}
+
+func (suite *ResourceStoreTestSuite) TestGetResourceServerListCountByOUID() {
+	testCases := []struct {
+		name          string
+		rows          []map[string]interface{}
+		queryErr      error
+		expectedCount int
+		shouldErr     bool
+	}{
+		{
+			name:          "Success",
+			rows:          []map[string]interface{}{{"total": int64(3)}},
+			expectedCount: 3,
+		},
+		{
+			name:      "QueryError",
+			queryErr:  errors.New("query error"),
+			shouldErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
+			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
+			suite.store = &resourceStore{dbProvider: suite.mockDBProvider}
+
+			suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+			suite.mockDBClient.On("QueryContext", context.Background(),
+				queryGetResourceServerListCountByOUID, "ou1", "test-deployment").
+				Return(tc.rows, tc.queryErr)
+
+			count, err := suite.store.GetResourceServerListCountByOUID(context.Background(), "ou1")
+
+			if tc.shouldErr {
+				suite.Error(err)
+				return
+			}
+			suite.NoError(err)
+			suite.Equal(tc.expectedCount, count)
 		})
 	}
 }
@@ -452,8 +576,7 @@ func (suite *ResourceStoreTestSuite) TestGetResourceServerListCount() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -488,12 +611,13 @@ func (suite *ResourceStoreTestSuite) TestUpdateResourceServer() {
 				Description: "Updated Description",
 				Identifier:  "updated-identifier",
 				Type:        providers.ResourceServerTypeAPI,
+				ProjectID:   "proj1",
 				Delimiter:   "-",
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", context.Background(),
-					queryUpdateResourceServer, "ou1", "Updated Server",
+					queryUpdateResourceServer, "ou1", "proj1", "Updated Server",
 					"Updated Description", "updated-identifier", "API",
 					[]byte(`{"delimiter":"-"}`), "rs1", "test-deployment").
 					Return(int64(1), nil)
@@ -514,7 +638,7 @@ func (suite *ResourceStoreTestSuite) TestUpdateResourceServer() {
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", context.Background(),
-					queryUpdateResourceServer, "ou1", "Updated Server",
+					queryUpdateResourceServer, "ou1", nil, "Updated Server",
 					"Updated Description", "updated-identifier", "API",
 					[]byte(`{"delimiter":"-"}`), "rs1", "test-deployment").
 					Return(int64(0), errors.New("update failed"))
@@ -533,8 +657,7 @@ func (suite *ResourceStoreTestSuite) TestUpdateResourceServer() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -596,8 +719,7 @@ func (suite *ResourceStoreTestSuite) TestDeleteResourceServer() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -678,8 +800,7 @@ func (suite *ResourceStoreTestSuite) TestCheckResourceServerNameExists() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -712,8 +833,7 @@ func (suite *ResourceStoreTestSuite) runBoolCheckTest(
 		suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 		suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 		suite.store = &resourceStore{
-			dbProvider:   suite.mockDBProvider,
-			deploymentID: "test-deployment",
+			dbProvider: suite.mockDBProvider,
 		}
 
 		setupMocks()
@@ -729,62 +849,97 @@ func (suite *ResourceStoreTestSuite) runBoolCheckTest(
 	})
 }
 
-// nolint:dupl
 func (suite *ResourceStoreTestSuite) TestCheckResourceServerIdentifierExists() {
 	testCases := []struct {
 		name           string
 		identifier     string
-		setupMocks     func()
+		withSlash      string
+		withoutSlash   string
+		results        []map[string]interface{}
+		queryErr       error
 		expectedExists bool
 		shouldErr      bool
 	}{
 		{
-			name:       "Exists",
-			identifier: "test-identifier",
-			setupMocks: func() {
-				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("QueryContext", context.Background(),
-					queryCheckResourceServerIdentifierExists,
-					"test-identifier", "test-deployment").Return([]map[string]interface{}{
-					{"count": int64(1)},
-				}, nil)
-			},
+			name:           "ExactMatch",
+			identifier:     "orders-api",
+			withSlash:      "orders-api",
+			withoutSlash:   "orders-api",
+			results:        []map[string]interface{}{{"identifier": "orders-api"}},
 			expectedExists: true,
-			shouldErr:      false,
 		},
 		{
-			name:       "NotExists",
-			identifier: "nonexistent-identifier",
-			setupMocks: func() {
-				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("QueryContext", context.Background(),
-					queryCheckResourceServerIdentifierExists,
-					"nonexistent-identifier", "test-deployment").Return([]map[string]interface{}{
-					{"count": int64(0)},
-				}, nil)
-			},
-			expectedExists: false,
-			shouldErr:      false,
+			name:           "HostCaseAndEmptyPath",
+			identifier:     "https://API.example.com",
+			withSlash:      "https://api.example.com/",
+			withoutSlash:   "https://api.example.com",
+			results:        []map[string]interface{}{{"identifier": "https://api.example.com/"}},
+			expectedExists: true,
 		},
 		{
-			name:       "QueryError",
-			identifier: "test-identifier",
-			setupMocks: func() {
-				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("QueryContext", context.Background(),
-					queryCheckResourceServerIdentifierExists,
-					"test-identifier", "test-deployment").Return(nil, errors.New("query error"))
-			},
-			expectedExists: false,
-			shouldErr:      true,
+			name:         "PathCase",
+			identifier:   "https://api.example.com/Orders",
+			withSlash:    "https://api.example.com/orders",
+			withoutSlash: "https://api.example.com/orders",
+			results:      []map[string]interface{}{{"identifier": "https://api.example.com/orders"}},
+		},
+		{
+			name:         "NonURICase",
+			identifier:   "Orders-API",
+			withSlash:    "orders-api",
+			withoutSlash: "orders-api",
+			results:      []map[string]interface{}{{"identifier": "orders-api"}},
+		},
+		{
+			name:           "CharactersKeptAsTyped",
+			identifier:     "https://API.example.com/{tenant} café",
+			withSlash:      "https://api.example.com/{tenant} café",
+			withoutSlash:   "https://api.example.com/{tenant} café",
+			results:        []map[string]interface{}{{"identifier": "https://api.example.com/{tenant} café"}},
+			expectedExists: true,
+		},
+		{
+			name:           "NonASCIIExactMatch",
+			identifier:     "Ärzte-API",
+			withSlash:      "ärzte-api",
+			withoutSlash:   "ärzte-api",
+			results:        []map[string]interface{}{{"identifier": "Ärzte-API"}},
+			expectedExists: true,
+		},
+		{
+			name:         "NoMatch",
+			identifier:   "orders-api",
+			withSlash:    "orders-api",
+			withoutSlash: "orders-api",
+			results:      []map[string]interface{}{},
+		},
+		{
+			name:         "QueryError",
+			identifier:   "orders-api",
+			withSlash:    "orders-api",
+			withoutSlash: "orders-api",
+			queryErr:     errors.New("query error"),
+			shouldErr:    true,
+		},
+		{
+			name:         "InvalidIdentifierField",
+			identifier:   "orders-api",
+			withSlash:    "orders-api",
+			withoutSlash: "orders-api",
+			results:      []map[string]interface{}{{"identifier": 123}},
+			shouldErr:    true,
 		},
 	}
 
 	for _, tc := range testCases {
-		suite.runBoolCheckTest(tc.name, tc.setupMocks,
+		suite.runBoolCheckTest(tc.name,
+			func() {
+				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+				suite.mockDBClient.On("QueryContext", context.Background(), queryCheckResourceServerIdentifierExists,
+					tc.identifier, tc.withSlash, tc.withoutSlash, "test-deployment").Return(tc.results, tc.queryErr)
+			},
 			func() (bool, error) {
-				return suite.store.CheckResourceServerIdentifierExists(context.Background(),
-					tc.identifier)
+				return suite.store.CheckResourceServerIdentifierExists(context.Background(), tc.identifier)
 			},
 			tc.expectedExists, tc.shouldErr)
 	}
@@ -936,8 +1091,7 @@ func (suite *ResourceStoreTestSuite) TestCreateResource() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.parentID)
@@ -1023,8 +1177,7 @@ func (suite *ResourceStoreTestSuite) TestGetResource() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1153,8 +1306,7 @@ func (suite *ResourceStoreTestSuite) TestGetResourceList() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1267,8 +1419,7 @@ func (suite *ResourceStoreTestSuite) TestGetResourceListByParent() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.parentID)
@@ -1336,8 +1487,7 @@ func (suite *ResourceStoreTestSuite) TestGetResourceListCount() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1415,8 +1565,7 @@ func (suite *ResourceStoreTestSuite) TestGetResourceListCountByParent() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.parentID)
@@ -1504,8 +1653,7 @@ func (suite *ResourceStoreTestSuite) TestUpdateResource() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1570,8 +1718,7 @@ func (suite *ResourceStoreTestSuite) TestDeleteResource() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1671,8 +1818,7 @@ func (suite *ResourceStoreTestSuite) TestCheckResourceHandleExists() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.parentID)
@@ -1748,8 +1894,7 @@ func (suite *ResourceStoreTestSuite) TestCheckResourceHasDependencies() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1827,8 +1972,7 @@ func (suite *ResourceStoreTestSuite) TestCheckCircularDependency() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1953,8 +2097,7 @@ func (suite *ResourceStoreTestSuite) TestCreateAction() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.resourceID)
@@ -2075,8 +2218,7 @@ func (suite *ResourceStoreTestSuite) TestGetAction() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.resourceID)
@@ -2274,8 +2416,7 @@ func (suite *ResourceStoreTestSuite) TestGetActionList() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.resourceID, tc.limit, tc.offset)
@@ -2412,8 +2553,7 @@ func (suite *ResourceStoreTestSuite) TestGetActionListCount() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.resourceID)
@@ -2531,8 +2671,7 @@ func (suite *ResourceStoreTestSuite) TestUpdateAction() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.resourceID)
@@ -2644,8 +2783,7 @@ func (suite *ResourceStoreTestSuite) TestDeleteAction() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.resourceID)
@@ -2753,8 +2891,7 @@ func (suite *ResourceStoreTestSuite) TestIsActionExist() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.resourceID)
@@ -2863,8 +3000,7 @@ func (suite *ResourceStoreTestSuite) TestCheckActionHandleExists() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks(tc.resourceID)
@@ -3787,8 +3923,7 @@ func (suite *ResourceStoreTestSuite) TestValidatePermissions() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &resourceStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: "test-deployment",
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -3886,4 +4021,189 @@ func (suite *ResourceStoreTestSuite) TestBuildPropertiesJSONFunction() {
 			suite.NotNil(result)
 		})
 	}
+}
+
+// loadRuntimeForScope loads a server runtime naming the deployment these tests assert on. The store
+// resolves its deployment from the runtime rather than holding one, and other suites in this package
+// reset the runtime, so it is loaded per test rather than once for the package.
+func loadRuntimeForScope() {
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: "test-deployment"},
+	})
+}
+
+// projectQueryClient gives the store a fresh database client mock for a project query test.
+func (suite *ResourceStoreTestSuite) projectQueryClient() *providermock.DBClientInterfaceMock {
+	suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
+	suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
+	suite.store = &resourceStore{dbProvider: suite.mockDBProvider}
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	return suite.mockDBClient
+}
+
+func (suite *ResourceStoreTestSuite) TestGetResourceServerListByProject() {
+	ctx := context.Background()
+
+	suite.Run("Success", func() {
+		suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListByProject,
+			"proj1", 10, 5, "test-deployment").Return([]map[string]interface{}{
+			{"id": "rs1", "ou_id": "ou1", "project_id": "proj1", "name": "Server 1"},
+			{"id": "rs2", "ou_id": "ou2", "project_id": "proj1", "name": "Server 2"},
+		}, nil)
+
+		servers, err := suite.store.GetResourceServerListByProject(ctx, "proj1", "", 10, 5)
+
+		suite.NoError(err)
+		suite.Require().Len(servers, 2)
+		suite.Equal("rs1", servers[0].ID)
+		suite.Equal("proj1", servers[0].ProjectID)
+		suite.Equal("ou2", servers[1].OUID)
+	})
+
+	suite.Run("QueryError", func() {
+		suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListByProject,
+			"proj1", 10, 5, "test-deployment").Return(nil, errors.New("query error"))
+
+		servers, err := suite.store.GetResourceServerListByProject(ctx, "proj1", "", 10, 5)
+
+		suite.Error(err)
+		suite.Nil(servers)
+	})
+
+	suite.Run("NarrowedToOU", func() {
+		suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListByProjectAndOUID,
+			"proj1", "ou2", 10, 5, "test-deployment").Return([]map[string]interface{}{
+			{"id": "rs2", "ou_id": "ou2", "project_id": "proj1", "name": "Server 2"},
+		}, nil)
+
+		servers, err := suite.store.GetResourceServerListByProject(ctx, "proj1", "ou2", 10, 5)
+
+		suite.NoError(err)
+		suite.Require().Len(servers, 1)
+		suite.Equal("ou2", servers[0].OUID)
+	})
+
+	suite.Run("InvalidRowData", func() {
+		suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListByProject,
+			"proj1", 10, 5, "test-deployment").Return([]map[string]interface{}{{"id": 123}}, nil)
+
+		_, err := suite.store.GetResourceServerListByProject(ctx, "proj1", "", 10, 5)
+
+		suite.Error(err)
+	})
+}
+
+func (suite *ResourceStoreTestSuite) TestGetResourceServerListCountByProject() {
+	ctx := context.Background()
+
+	suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListCountByProject,
+		"proj1", "test-deployment").Return([]map[string]interface{}{{"total": int64(3)}}, nil)
+	count, err := suite.store.GetResourceServerListCountByProject(ctx, "proj1", "")
+	suite.NoError(err)
+	suite.Equal(3, count)
+
+	suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListCountByProject,
+		"proj1", "test-deployment").Return(nil, errors.New("query error"))
+	_, err = suite.store.GetResourceServerListCountByProject(ctx, "proj1", "")
+	suite.Error(err)
+
+	suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListCountByProjectAndOUID,
+		"proj1", "ou2", "test-deployment").Return([]map[string]interface{}{{"total": int64(1)}}, nil)
+	count, err = suite.store.GetResourceServerListCountByProject(ctx, "proj1", "ou2")
+	suite.NoError(err)
+	suite.Equal(1, count)
+}
+
+func (suite *ResourceStoreTestSuite) TestGetResourceServerListOutsideProjects() {
+	ctx := context.Background()
+
+	suite.Run("Success", func() {
+		suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListOutsideProjects,
+			10, 5, "test-deployment").Return([]map[string]interface{}{
+			{"id": "rs1", "ou_id": "ou1", "name": "Server 1"},
+		}, nil)
+
+		servers, err := suite.store.GetResourceServerListOutsideProjects(ctx, 10, 5)
+
+		suite.NoError(err)
+		suite.Require().Len(servers, 1)
+		suite.Equal("rs1", servers[0].ID)
+		suite.Empty(servers[0].ProjectID)
+	})
+
+	suite.Run("QueryError", func() {
+		suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListOutsideProjects,
+			10, 5, "test-deployment").Return(nil, errors.New("query error"))
+
+		servers, err := suite.store.GetResourceServerListOutsideProjects(ctx, 10, 5)
+
+		suite.Error(err)
+		suite.Nil(servers)
+	})
+
+	suite.Run("InvalidRowData", func() {
+		suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListOutsideProjects,
+			10, 5, "test-deployment").Return([]map[string]interface{}{{"id": 123}}, nil)
+
+		_, err := suite.store.GetResourceServerListOutsideProjects(ctx, 10, 5)
+
+		suite.Error(err)
+	})
+}
+
+func (suite *ResourceStoreTestSuite) TestGetResourceServerListCountOutsideProjects() {
+	ctx := context.Background()
+
+	suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListCountOutsideProjects,
+		"test-deployment").Return([]map[string]interface{}{{"total": int64(4)}}, nil)
+	count, err := suite.store.GetResourceServerListCountOutsideProjects(ctx)
+	suite.NoError(err)
+	suite.Equal(4, count)
+
+	suite.projectQueryClient().On("QueryContext", ctx, queryGetResourceServerListCountOutsideProjects,
+		"test-deployment").Return(nil, errors.New("query error"))
+	_, err = suite.store.GetResourceServerListCountOutsideProjects(ctx)
+	suite.Error(err)
+}
+
+func (suite *ResourceStoreTestSuite) TestGetDeclaredPermissionsUsesOneScopedQuery() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetDeclaredPermissions,
+		"api", "test-deployment", `["reports","invoices"]`, "_").Return([]map[string]interface{}{
+		{"permission": "invoices"}, {"permission": "reports"}, {"permission": "reports_view"},
+	}, nil).Once()
+	permissions, err := suite.store.GetDeclaredPermissions(context.Background(), "api",
+		[]string{"reports", "invoices"}, "_")
+	suite.NoError(err)
+	suite.Equal([]string{"invoices", "reports", "reports_view"}, permissions)
+}
+
+func (suite *ResourceStoreTestSuite) TestGetDeclaredPermissionsRejectsReadFailures() {
+	for _, test := range []struct {
+		name string
+		rows []map[string]interface{}
+		err  error
+	}{
+		{name: "database", err: errors.New("query failed")},
+		{name: "malformed row", rows: []map[string]interface{}{{"permission": 3}}},
+	} {
+		suite.Run(test.name, func() {
+			suite.SetupTest()
+			suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+			suite.mockDBClient.On("QueryContext", mock.Anything, queryGetDeclaredPermissions,
+				"api", "test-deployment", `["reports"]`, ":").Return(test.rows, test.err).Once()
+			permissions, err := suite.store.GetDeclaredPermissions(
+				context.Background(), "api", []string{"reports"}, ":")
+			suite.Error(err)
+			suite.Empty(permissions)
+		})
+	}
+}
+
+func (suite *ResourceStoreTestSuite) TestGetDeclaredPermissionsSkipsEmptyRoots() {
+	permissions, err := suite.store.GetDeclaredPermissions(context.Background(), "api", nil, ":")
+	suite.NoError(err)
+	suite.Empty(permissions)
+	suite.mockDBProvider.AssertNotCalled(suite.T(), "GetConfigDBClient")
 }

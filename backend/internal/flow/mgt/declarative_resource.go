@@ -1,33 +1,22 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
+	"github.com/thunder-id/thunderid/internal/sharing"
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/security"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,17 +28,51 @@ const (
 
 // flowGraphExporter implements declarativeresource.ResourceExporter for flow graphs.
 type flowGraphExporter struct {
-	service FlowMgtServiceInterface
+	service    FlowMgtServiceInterface
+	sharingSvc sharing.SharingServiceInterface
+}
+
+// FlowUnitValues are the values one organization unit saved for the variables of a flow, as a document carries them,
+// keyed by the identifier of each variable.
+type FlowUnitValues struct {
+	OUID   string                 `yaml:"ouId" json:"ouId"`
+	Values map[string]interface{} `yaml:"values" json:"values"`
+}
+
+// flowDeclarativeResource is a flow as an export writes it, with the sharing policies that govern it and the values
+// the organization units it is shared with saved carried alongside.
+type flowDeclarativeResource struct {
+	providers.CompleteFlowDefinition `yaml:",inline"`
+
+	SharingPolicies []sharing.PolicyRequest `yaml:"sharingPolicies,omitempty" json:"sharingPolicies,omitempty"`
+	VariableValues  []FlowUnitValues        `yaml:"variableValues,omitempty" json:"variableValues,omitempty"`
+}
+
+// flowOf reads the flow out of either shape the export pipeline hands around: the document this package writes, and
+// the bare flow.
+func flowOf(resource interface{}) (*providers.CompleteFlowDefinition, bool) {
+	switch v := resource.(type) {
+	case *flowDeclarativeResource:
+		return &v.CompleteFlowDefinition, true
+	case *providers.CompleteFlowDefinition:
+		return v, true
+	default:
+		return nil, false
+	}
 }
 
 // newFlowGraphExporter creates a new flow graph exporter.
-func newFlowGraphExporter(service FlowMgtServiceInterface) *flowGraphExporter {
-	return &flowGraphExporter{service: service}
+func newFlowGraphExporter(
+	service FlowMgtServiceInterface, sharingSvc sharing.SharingServiceInterface,
+) *flowGraphExporter {
+	return &flowGraphExporter{service: service, sharingSvc: sharingSvc}
 }
 
 // NewFlowGraphExporterForTest creates a new flow graph exporter for testing purposes.
-func NewFlowGraphExporterForTest(service FlowMgtServiceInterface) *flowGraphExporter {
-	return newFlowGraphExporter(service)
+func NewFlowGraphExporterForTest(
+	service FlowMgtServiceInterface, sharingSvc sharing.SharingServiceInterface,
+) *flowGraphExporter {
+	return newFlowGraphExporter(service, sharingSvc)
 }
 
 // GetResourceType returns the resource type for flow graphs.
@@ -75,7 +98,8 @@ func (e *flowGraphExporter) GetAllResourceIDs(ctx context.Context) ([]string, *t
 	return ids, nil
 }
 
-// GetResourceByID retrieves a flow graph by its ID.
+// GetResourceByID retrieves a flow graph by its ID, with the sharing policies recorded for it and the values the
+// organization units it is shared with saved.
 func (e *flowGraphExporter) GetResourceByID(ctx context.Context, id string) (
 	interface{}, string, *tidcommon.ServiceError,
 ) {
@@ -83,14 +107,60 @@ func (e *flowGraphExporter) GetResourceByID(ctx context.Context, id string) (
 	if err != nil {
 		return nil, "", err
 	}
-	return flow, flow.Name, nil
+	exported := &flowDeclarativeResource{CompleteFlowDefinition: *flow}
+	// A document that silently lost its sharing would re-import as a flow nobody else can use, so this fails the
+	// export rather than thinning it.
+	replayable, sharingErr := e.sharingSvc.ExportPolicies(ctx, FlowSharingType, id)
+	if sharingErr != nil {
+		return nil, "", translateSharingError(sharingErr)
+	}
+	for _, r := range replayable {
+		exported.SharingPolicies = append(exported.SharingPolicies, r.Request)
+	}
+
+	// The values are what a unit chose within the terms of those policies, so a document that left them out would
+	// import as a flow every unit has to be set up for again.
+	exported.VariableValues, sharingErr = e.unitValues(ctx, id)
+	if sharingErr != nil {
+		return nil, "", sharingErr
+	}
+	return exported, flow.Name, nil
+}
+
+// unitValues reads the values each organization unit saved for a flow, in the order of the units.
+func (e *flowGraphExporter) unitValues(ctx context.Context, flowID string) (
+	[]FlowUnitValues, *tidcommon.ServiceError,
+) {
+	held, sharingErr := e.sharingSvc.ListOverlayValues(ctx, FlowSharingType, flowID)
+	if sharingErr != nil {
+		return nil, translateSharingError(sharingErr)
+	}
+	ouIDs := make([]string, 0, len(held))
+	for ouID, byField := range held {
+		if len(byField) > 0 {
+			ouIDs = append(ouIDs, ouID)
+		}
+	}
+	slices.Sort(ouIDs)
+
+	var out []FlowUnitValues
+	for _, ouID := range ouIDs {
+		saved, svcErr := e.service.GetVariables(ctx, flowID, ouID)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+		if len(saved.Values) > 0 {
+			out = append(out, FlowUnitValues{OUID: ouID, Values: saved.Values})
+		}
+	}
+	return out, nil
 }
 
 // ValidateResource validates a flow graph resource.
 func (e *flowGraphExporter) ValidateResource(ctx context.Context,
 	resource interface{}, id string, logger *log.Logger,
 ) (string, *declarativeresource.ExportError) {
-	flow, ok := resource.(*providers.CompleteFlowDefinition)
+	flow, ok := flowOf(resource)
 	if !ok {
 		return "", declarativeresource.CreateTypeError(resourceTypeFlow, id)
 	}
@@ -109,8 +179,19 @@ func (e *flowGraphExporter) GetResourceRules() *declarativeresource.ResourceRule
 	return &declarativeresource.ResourceRules{}
 }
 
+// ViewResource shows an exported flow as a read of it returns it. A flow has no parts: an export
+// carries only the active version and nothing of what uses the flow.
+func (e *flowGraphExporter) ViewResource(_ context.Context, document *yaml.Node) (interface{}, error) {
+	return declarativeresource.DecodeView(document, func(flow *providers.CompleteFlowDefinition) (
+		interface{}, error) {
+		return flow, nil
+	})
+}
+
 // loadDeclarativeResources loads immutable flow graph resources from files.
-func loadDeclarativeResources(flowStore flowStoreInterface, flowValidator FlowValidatorInterface) error {
+func loadDeclarativeResources(
+	flowStore, referenceStore flowStoreInterface, validator FlowValidatorInterface, ouSvc ouProvider,
+) error {
 	// Type assert to access Storer interface for resource loading
 	fileBasedStore, ok := flowStore.(*fileBasedStore)
 	if !ok {
@@ -121,7 +202,7 @@ func loadDeclarativeResources(flowStore flowStoreInterface, flowValidator FlowVa
 		ResourceType:  "Flow",
 		DirectoryName: "flows",
 		Parser:        parseToCompleteFlowDefinition,
-		Validator:     validateFlowGraphWrapper(flowValidator),
+		Validator:     validateFlowGraphWrapper(validator, ouSvc),
 		IDExtractor: func(data interface{}) string {
 			flow, ok := data.(*providers.CompleteFlowDefinition)
 			if !ok || flow == nil {
@@ -134,6 +215,26 @@ func loadDeclarativeResources(flowStore flowStoreInterface, flowValidator FlowVa
 	loader := declarativeresource.NewResourceLoader(resourceConfig, fileBasedStore)
 	if err := loader.LoadResources(); err != nil {
 		return fmt.Errorf("failed to load flow graph resources: %w", err)
+	}
+
+	deviceGrantValidator, ok := validator.(*flowValidator)
+	if !ok {
+		return nil
+	}
+	deviceGrantValidator.flowStore = referenceStore
+	flows, err := fileBasedStore.ListActiveFlowsWithNodes(context.Background())
+	if err != nil {
+		return fmt.Errorf("failed to validate declarative flow references: %w", err)
+	}
+	for _, flow := range flows {
+		if flow.FlowType != providers.FlowTypeDeviceGrant {
+			continue
+		}
+		if svcErr := deviceGrantValidator.validateDeviceGrantCallTargetTypes(
+			context.Background(), flow.Nodes); svcErr != nil {
+			return fmt.Errorf("validation failed for declarative Device Grant flow %q: %s - %s",
+				flow.ID, svcErr.Code, svcErr.Error)
+		}
 	}
 
 	return nil
@@ -150,8 +251,10 @@ func parseToCompleteFlowDefinition(data []byte) (interface{}, error) {
 }
 
 // validateFlowGraphWrapper returns a validator closure that uses the flowValidator
-// to validate flow definitions, matching the ResourceConfig.Validator signature.
-func validateFlowGraphWrapper(v FlowValidatorInterface) func(interface{}) error {
+// to validate flow definitions, matching the ResourceConfig.Validator signature. A flow has to name its
+// organization unit by ouId or ouHandle. The handle is resolved to the unit's id, so the flow is stored with the id.
+// A flow in a project that names no organization unit is placed in the system organization unit.
+func validateFlowGraphWrapper(v FlowValidatorInterface, ouSvc ouProvider) func(interface{}) error {
 	return func(dto interface{}) error {
 		flowDef, ok := dto.(*providers.CompleteFlowDefinition)
 		if !ok {
@@ -171,6 +274,102 @@ func validateFlowGraphWrapper(v FlowValidatorInterface) func(interface{}) error 
 			return fmt.Errorf("validation failed: %s - %s", svcErr.Code, svcErr.Error)
 		}
 
+		// Declarative resources load at startup with no authenticated subject, so the owner is resolved with the
+		// runtime context.
+		ouID, err := resolveDocumentOU(security.WithRuntimeContext(context.Background()), ouSvc,
+			flowDef.ID, flowDef.OUID, flowDef.OUHandle, flowDef.ProjectID)
+		if err != nil {
+			return err
+		}
+		flowDef.OUID = ouID
+		flowDef.OUHandle = ""
+
 		return nil
 	}
+}
+
+// resolveDocumentOU returns the organization unit a flow document is owned by: the one it names by ouId or ouHandle,
+// or the system organization unit when it names none but gives a project.
+func resolveDocumentOU(ctx context.Context, ouSvc ouProvider, flowID, ouID, ouHandle, projectID string) (
+	string, error) {
+	if ouID == "" && ouHandle == "" {
+		if projectID == "" {
+			return "", fmt.Errorf("flow resource %q needs an organization unit, give its ouId or ouHandle", flowID)
+		}
+		systemOUID, svcErr := ouSvc.GetSystemOUID(ctx)
+		if svcErr != nil {
+			return "", fmt.Errorf("system organization unit of flow resource %q could not be resolved: %s",
+				flowID, svcErr.ErrorDescription.DefaultValue)
+		}
+		return systemOUID, nil
+	}
+	resolved, svcErr := ouSvc.ResolveOwner(ctx, ouID, ouHandle, flowOwnerErrors)
+	if svcErr != nil {
+		return "", fmt.Errorf("organization unit of flow resource %q could not be resolved: %s",
+			flowID, svcErr.ErrorDescription.DefaultValue)
+	}
+	return resolved, nil
+}
+
+// ParseFlowSharing decodes the sharing policies a flow document carries and the values the organization units saved.
+// Used by the runtime import service, which applies them once the flow itself is written.
+func ParseFlowSharing(node *yaml.Node) ([]sharing.PolicyRequest, []FlowUnitValues, error) {
+	var doc flowDeclarativeResource
+	if err := node.Decode(&doc); err != nil {
+		return nil, nil, fmt.Errorf("failed to parse flow document: %w", err)
+	}
+	return doc.SharingPolicies, doc.VariableValues, nil
+}
+
+// makeFlowSharingConfig creates the loader config the sharing framework reads a flow's declared policies with. It names
+// the flows directory, because a policy is carried inside the flow that declares it rather than in a document of its
+// own.
+func (s *flowMgtService) makeFlowSharingConfig() sharing.DeclarativeLoaderConfig {
+	return sharing.DeclarativeLoaderConfig{
+		ResourceType:  FlowSharingType,
+		DirectoryName: "flows",
+		Parser:        s.parseFlowSharing,
+	}
+}
+
+// parseFlowSharing reads the sharing half of one flow document. The organization unit is resolved here because a
+// document may name it by handle, and the terms are checked against the variables the document declares.
+func (s *flowMgtService) parseFlowSharing(data []byte) (*sharing.DeclaredResourcePolicies, error) {
+	var doc flowDeclarativeResource
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("failed to parse flow YAML: %w", err)
+	}
+	// Most documents declare no policy, and checking one that has nothing to declare would be a second pass for an
+	// answer already known.
+	if len(doc.SharingPolicies) == 0 {
+		return &sharing.DeclaredResourcePolicies{ResourceID: doc.ID}, nil
+	}
+
+	ctx := security.WithRuntimeContext(context.Background())
+	ouID, err := resolveDocumentOU(ctx, s.ouSvc, doc.ID, doc.OUID, doc.OUHandle, doc.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	doc.OUID = ouID
+	for _, policy := range doc.SharingPolicies {
+		if svcErr := s.validatePolicyVariables(ctx, &doc.CompleteFlowDefinition, policy); svcErr != nil {
+			return nil, fmt.Errorf("error validating the sharing policies of flow '%s': %s",
+				doc.Name, svcErr.ErrorDescription.DefaultValue)
+		}
+	}
+	return &sharing.DeclaredResourcePolicies{
+		ResourceID:   doc.ID,
+		ResourceName: doc.Name,
+		OwningOUID:   doc.OUID,
+		Policies:     doc.SharingPolicies,
+	}, nil
+}
+
+// loadDeclarativeSharing seeds the sharing policies the flow files declare. It runs under the same condition as the
+// flows themselves.
+func (s *flowMgtService) loadDeclarativeSharing() error {
+	if mode := getFlowStoreMode(); mode != serverconst.StoreModeComposite && mode != serverconst.StoreModeDeclarative {
+		return nil
+	}
+	return s.sharingSvc.LoadDeclarativeResources(context.Background(), s.makeFlowSharingConfig())
 }

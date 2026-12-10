@@ -1,27 +1,15 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package utils
 
 import (
 	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -64,12 +52,9 @@ func GenerateUUIDv7() (string, error) {
 	unixMillis := uint64(unixMilli)
 
 	// Set timestamp in first 48 bits (6 bytes)
-	uuid[0] = byte(unixMillis >> 40)
-	uuid[1] = byte(unixMillis >> 32)
-	uuid[2] = byte(unixMillis >> 24)
-	uuid[3] = byte(unixMillis >> 16)
-	uuid[4] = byte(unixMillis >> 8)
-	uuid[5] = byte(unixMillis)
+	var ts [8]byte
+	binary.BigEndian.PutUint64(ts[:], unixMillis)
+	copy(uuid[:6], ts[2:])
 
 	// Fill remaining bytes with random data
 	_, err := rand.Read(uuid[6:])
@@ -95,4 +80,24 @@ func GenerateUUIDv7() (string, error) {
 // IsValidUUID checks if the input string is a valid UUID.
 func IsValidUUID(input string) bool {
 	return uuidRegex.MatchString(input)
+}
+
+// uuidBytes returns the 16 bytes a UUID string holds. It returns false when the input is not a valid UUID.
+func uuidBytes(input string) ([]byte, bool) {
+	if !IsValidUUID(input) {
+		return nil, false
+	}
+	raw, err := hex.DecodeString(strings.ReplaceAll(input, "-", ""))
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// uuidFromBytes returns the lowercase UUID string for 16 bytes. It returns false for any other length.
+func uuidFromBytes(raw []byte) (string, bool) {
+	if len(raw) != 16 {
+		return "", false
+	}
+	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:]), true
 }

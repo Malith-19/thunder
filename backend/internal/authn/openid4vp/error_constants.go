@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package openid4vp
 
@@ -68,20 +53,6 @@ var (
 		},
 	}
 
-	// ErrorExpiredState is distinct from ErrorUnknownState: state exists but is past its TTL.
-	ErrorExpiredState = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "EUDI-1005",
-		Error: tidcommon.I18nMessage{
-			Key:          "error.eudi.expired_state",
-			DefaultValue: "Expired request",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.eudi.expired_state_description",
-			DefaultValue: "The request associated with the supplied state value has expired",
-		},
-	}
-
 	// ErrorUnknownDefinition indicates the requested presentation_definition_id is not registered.
 	ErrorUnknownDefinition = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
@@ -95,6 +66,66 @@ var (
 			DefaultValue: "No presentation definition is registered for the supplied id",
 		},
 	}
+
+	// ErrorNoHolderIdentifier indicates the presentation carries nothing that identifies the holder, so
+	// no user can be resolved or provisioned for it.
+	ErrorNoHolderIdentifier = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "EUDI-1005",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.eudi.no_holder_identifier",
+			DefaultValue: "Holder not identifiable",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.eudi.no_holder_identifier_description",
+			DefaultValue: "The credential does not carry a stable identifier for the holder",
+		},
+	}
+
+	// ErrorUntrustedHolderIssuer indicates the credential's issuer was not verified, so its subject cannot
+	// identify a user at sign-in.
+	ErrorUntrustedHolderIssuer = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "EUDI-1006",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.eudi.untrusted_holder_issuer",
+			DefaultValue: "Credential issuer not trusted for sign-in",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.eudi.untrusted_holder_issuer_description",
+			DefaultValue: "Sign-in requires a credential whose issuer matches its certificate",
+		},
+	}
+
+	// ErrorDefinitionNotForSignIn indicates the presentation definition names no subject claim, so it verifies
+	// presentations but cannot sign users in.
+	ErrorDefinitionNotForSignIn = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "EUDI-1007",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.eudi.definition_not_for_sign_in",
+			DefaultValue: "Presentation definition not set up for sign-in",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.eudi.definition_not_for_sign_in_description",
+			DefaultValue: "Set a subject claim on the presentation definition to sign users in with it",
+		},
+	}
+
+	// ErrorDefinitionWithoutTrustedIssuers indicates the presentation definition trusts no issuer
+	// certificate, so every presentation would fail verification.
+	ErrorDefinitionWithoutTrustedIssuers = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "EUDI-1008",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.eudi.definition_without_trusted_issuers",
+			DefaultValue: "Presentation definition trusts no issuer",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.eudi.definition_without_trusted_issuers_description",
+			DefaultValue: "Add a trusted issuer certificate to the presentation definition",
+		},
+	}
 )
 
 // Sentinel errors returned by the verifier. HTTP-facing service errors live in error_constants.go.
@@ -103,13 +134,13 @@ var (
 	ErrUnexpectedVCT         = errors.New("openid4vp: unexpected credential type (vct)")
 	ErrUnrequestedClaim      = errors.New("openid4vp: disclosed claim was not requested")
 	ErrMissingMandatoryClaim = errors.New("openid4vp: mandatory claim missing")
+	ErrInvalidSubjectClaim   = errors.New("openid4vp: subject claim missing or not a string")
 	ErrClaimValueNotAllowed  = errors.New("openid4vp: disclosed claim value not in the allowed set")
 	ErrInvalidPresentation   = errors.New("openid4vp: invalid presentation")
 	ErrInvalidResponse       = errors.New("openid4vp: invalid authorization response")
 	ErrPolicy                = errors.New("openid4vp: invalid verification policy")
 	ErrUnknownDefinition     = errors.New("openid4vp: unknown presentation definition")
 	ErrUnknownState          = errors.New("openid4vp: unknown or expired request state")
-	ErrExpiredState          = errors.New("openid4vp: request state expired")
 	ErrStateMismatch         = errors.New("openid4vp: response state mismatch")
 )
 
@@ -118,8 +149,6 @@ func toServiceError(err error) *tidcommon.ServiceError {
 	switch {
 	case errors.Is(err, ErrUnknownState):
 		return &ErrorUnknownState
-	case errors.Is(err, ErrExpiredState):
-		return &ErrorExpiredState
 	case errors.Is(err, ErrUnknownDefinition):
 		return &ErrorUnknownDefinition
 	case errors.Is(err, ErrPolicy):
@@ -131,6 +160,7 @@ func toServiceError(err error) *tidcommon.ServiceError {
 		errors.Is(err, ErrUnexpectedVCT),
 		errors.Is(err, ErrUnrequestedClaim),
 		errors.Is(err, ErrMissingMandatoryClaim),
+		errors.Is(err, ErrInvalidSubjectClaim),
 		errors.Is(err, ErrClaimValueNotAllowed):
 		return &ErrorVerificationFailed
 	default:

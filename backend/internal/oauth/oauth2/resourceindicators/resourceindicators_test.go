@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resourceindicators
 
@@ -30,7 +15,9 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
+	syscontext "github.com/thunder-id/thunderid/internal/system/context"
 	"github.com/thunder-id/thunderid/tests/mocks/resourcemock"
+	"github.com/thunder-id/thunderid/tests/mocks/resourceserverprovidermock"
 )
 
 type ResourceIndicatorsTestSuite struct {
@@ -353,7 +340,7 @@ func (suite *ResourceIndicatorsTestSuite) TestResolveTargetResourceServer_Invali
 // ResolveAudienceBinding tests
 
 func (suite *ResourceIndicatorsTestSuite) TestResolveAudienceBinding_NoResourceNoPermissionScopes_ReturnsNil() {
-	rs, err := ResolveAudienceBinding(context.Background(), suite.mockResourceService, nil, nil)
+	rs, err := ResolveAudienceBinding(context.Background(), suite.mockResourceService, nil, nil, false)
 
 	assert.Nil(suite.T(), rs)
 	assert.Nil(suite.T(), err)
@@ -364,7 +351,7 @@ func (suite *ResourceIndicatorsTestSuite) TestResolveAudienceBinding_PermissionS
 		Return(&providers.ResourceServer{ID: "rs-1", Identifier: "https://api.example.com"}, nil)
 
 	rs, err := ResolveAudienceBinding(context.Background(), suite.mockResourceService,
-		nil, []string{"read"})
+		nil, []string{"read"}, false)
 
 	assert.Nil(suite.T(), err)
 	assert.NotNil(suite.T(), rs)
@@ -377,8 +364,170 @@ func (suite *ResourceIndicatorsTestSuite) TestResolveAudienceBinding_ExplicitRes
 		Return(&rs, nil)
 
 	resolved, err := ResolveAudienceBinding(context.Background(), suite.mockResourceService,
-		[]string{"https://api.example.com"}, nil)
+		[]string{"https://api.example.com"}, nil, false)
 
 	assert.Nil(suite.T(), err)
 	assert.Equal(suite.T(), &rs, resolved)
+}
+
+func (suite *ResourceIndicatorsTestSuite) TestResolveAudienceBinding_AuthorizationDetailsOnly_ResolvesDefault() {
+	suite.mockResourceService.On("GetResourceServerByIdentifier", mock.Anything, "").
+		Return(&providers.ResourceServer{ID: "rs-default", Identifier: "https://default.example.com"}, nil)
+
+	rs, err := ResolveAudienceBinding(context.Background(), suite.mockResourceService, nil, nil, true)
+
+	assert.Nil(suite.T(), err)
+	assert.NotNil(suite.T(), rs)
+	assert.Equal(suite.T(), "https://default.example.com", rs.Identifier)
+}
+
+func (suite *ResourceIndicatorsTestSuite) TestResolveAudienceBinding_AuthorizationDetailsNoDefault_InvalidTarget() {
+	svcErr := &tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: "RSE-4041"}
+	suite.mockResourceService.On("GetResourceServerByIdentifier", mock.Anything, "").Return(nil, svcErr)
+
+	rs, err := ResolveAudienceBinding(context.Background(), suite.mockResourceService, nil, nil, true)
+
+	assert.Nil(suite.T(), rs)
+	assert.NotNil(suite.T(), err)
+	assert.Equal(suite.T(), constants.ErrorInvalidTarget, err.Error)
+}
+
+func (suite *ResourceIndicatorsTestSuite) TestResolveAudienceBinding_AuthorizationDetailsExplicitResource_Resolves() {
+	rs := providers.ResourceServer{ID: "rs02", Identifier: "https://payments.example.com"}
+	suite.mockResourceService.On("GetResourceServerByIdentifier", mock.Anything, "https://payments.example.com").
+		Return(&rs, nil)
+
+	resolved, err := ResolveAudienceBinding(context.Background(), suite.mockResourceService,
+		[]string{"https://payments.example.com"}, nil, true)
+
+	assert.Nil(suite.T(), err)
+	assert.Equal(suite.T(), &rs, resolved)
+}
+
+// Requests acting for an organization unit
+
+const (
+	testAccessingOU = "ou-customer"
+	testOURS        = "rs-ou"
+	testOURSURI     = "https://api.example.com/ou"
+)
+
+func (suite *ResourceIndicatorsTestSuite) forUnit() context.Context {
+	return syscontext.WithAccessingOUID(context.Background(), testAccessingOU)
+}
+
+func (suite *ResourceIndicatorsTestSuite) resolvesOURS() {
+	suite.mockResourceService.On("GetResourceServerByIdentifier", mock.Anything, testOURSURI).
+		Return(&providers.ResourceServer{ID: testOURS, Identifier: testOURSURI}, nil)
+}
+
+func (suite *ResourceIndicatorsTestSuite) availableToUnit(available bool, svcErr *tidcommon.ServiceError) {
+	suite.mockResourceService.On("IsResourceServerAvailableInOU", mock.Anything, testOURS, testAccessingOU).
+		Return(available, svcErr)
+}
+
+func (suite *ResourceIndicatorsTestSuite) TestResolveTargetResourceServer_ForAUnit() {
+	suite.Run("a resource server the unit may use", func() {
+		suite.SetupTest()
+		suite.resolvesOURS()
+		suite.availableToUnit(true, nil)
+
+		rs, errResp := ResolveTargetResourceServer(suite.forUnit(), suite.mockResourceService, []string{testOURSURI})
+
+		suite.Nil(errResp)
+		suite.Equal(testOURS, rs.ID)
+	})
+	suite.Run("a resource server the unit may not use answers as an unknown one", func() {
+		suite.SetupTest()
+		suite.resolvesOURS()
+		suite.availableToUnit(false, nil)
+
+		_, errResp := ResolveTargetResourceServer(suite.forUnit(), suite.mockResourceService, []string{testOURSURI})
+
+		suite.Require().NotNil(errResp)
+		suite.Equal(constants.ErrorInvalidTarget, errResp.Error)
+		suite.Equal("The resource parameter does not match any registered resource server", errResp.ErrorDescription)
+	})
+	suite.Run("a default resource server the unit may not use", func() {
+		suite.SetupTest()
+		suite.mockResourceService.On("GetResourceServerByIdentifier", mock.Anything, "").
+			Return(&providers.ResourceServer{ID: testOURS, Identifier: testOURSURI}, nil)
+		suite.availableToUnit(false, nil)
+
+		_, errResp := ResolveTargetResourceServer(suite.forUnit(), suite.mockResourceService, nil)
+
+		suite.Require().NotNil(errResp)
+		suite.Equal(constants.ErrorInvalidTarget, errResp.Error)
+		suite.Equal("No resource parameter supplied and no default resource server is available",
+			errResp.ErrorDescription, "the answer fits a default that exists but the unit may not use")
+	})
+	suite.Run("the check fails", func() {
+		suite.SetupTest()
+		suite.resolvesOURS()
+		suite.availableToUnit(false, &tidcommon.InternalServerError)
+
+		_, errResp := ResolveTargetResourceServer(suite.forUnit(), suite.mockResourceService, []string{testOURSURI})
+
+		suite.Require().NotNil(errResp)
+		suite.Equal(constants.ErrorServerError, errResp.Error)
+	})
+	suite.Run("a provider that cannot tell is not bound", func() {
+		provider := resourceserverprovidermock.NewResourceServerProviderMock(suite.T())
+		provider.On("GetResourceServerByIdentifier", mock.Anything, testOURSURI).
+			Return(&providers.ResourceServer{ID: testOURS, Identifier: testOURSURI}, nil)
+
+		rs, errResp := ResolveTargetResourceServer(suite.forUnit(), provider, []string{testOURSURI})
+
+		suite.Nil(errResp)
+		suite.Equal(testOURS, rs.ID)
+	})
+	suite.Run("a request acting for no unit is not checked", func() {
+		suite.SetupTest()
+		suite.resolvesOURS()
+
+		rs, errResp := ResolveTargetResourceServer(context.Background(), suite.mockResourceService,
+			[]string{testOURSURI})
+
+		suite.Nil(errResp)
+		suite.Equal(testOURS, rs.ID)
+		suite.mockResourceService.AssertNotCalled(suite.T(), "IsResourceServerAvailableInOU",
+			mock.Anything, mock.Anything, mock.Anything)
+	})
+}
+
+func (suite *ResourceIndicatorsTestSuite) TestDownscopeToResourceServer_ForAUnit() {
+	suite.Run("a resource server the unit may not use keeps none of its scopes", func() {
+		suite.SetupTest()
+		suite.availableToUnit(false, nil)
+
+		scopes, errResp := DownscopeToResourceServer(suite.forUnit(), suite.mockResourceService, testOURS,
+			[]string{"orders:read"})
+
+		suite.Nil(errResp)
+		suite.Empty(scopes)
+		suite.mockResourceService.AssertNotCalled(suite.T(), "ValidatePermissions",
+			mock.Anything, mock.Anything, mock.Anything)
+	})
+	suite.Run("a resource server the unit may use", func() {
+		suite.SetupTest()
+		suite.availableToUnit(true, nil)
+		suite.mockResourceService.On("ValidatePermissions", mock.Anything, testOURS, []string{"orders:read"}).
+			Return([]string{}, nil)
+
+		scopes, errResp := DownscopeToResourceServer(suite.forUnit(), suite.mockResourceService, testOURS,
+			[]string{"orders:read"})
+
+		suite.Nil(errResp)
+		suite.Equal([]string{"orders:read"}, scopes)
+	})
+	suite.Run("the check fails", func() {
+		suite.SetupTest()
+		suite.availableToUnit(false, &tidcommon.InternalServerError)
+
+		_, errResp := DownscopeToResourceServer(suite.forUnit(), suite.mockResourceService, testOURS,
+			[]string{"orders:read"})
+
+		suite.Require().NotNil(errResp)
+		suite.Equal(constants.ErrorServerError, errResp.Error)
+	})
 }

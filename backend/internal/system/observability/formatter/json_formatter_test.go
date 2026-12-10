@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package formatter
 
@@ -165,6 +150,47 @@ func TestJSONFormatter_Format(t *testing.T) {
 				if result["status"] != tt.event.Status {
 					t.Errorf("status = %v, want %v", result["status"], tt.event.Status)
 				}
+			}
+		})
+	}
+}
+
+func TestJSONFormatter_FormatServerIdentifier(t *testing.T) {
+	f := newJSONFormatter()
+
+	tests := []struct {
+		name             string
+		serverIdentifier string
+	}{
+		{name: "set", serverIdentifier: "org-1:development"},
+		{name: "unset", serverIdentifier: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := f.Format(&providers.Event{
+				TraceID:          "trace-123",
+				EventID:          "event-456",
+				Type:             string(event.EventTypeTokenIssued),
+				Component:        "TestComponent",
+				Status:           providers.StatusSuccess,
+				ServerIdentifier: tt.serverIdentifier,
+			})
+			if err != nil {
+				t.Fatalf("Format() error = %v", err)
+			}
+
+			var result map[string]interface{}
+			if err := json.Unmarshal(data, &result); err != nil {
+				t.Fatalf("Format() produced invalid JSON: %v", err)
+			}
+
+			value, present := result["server_identifier"]
+			if !present {
+				t.Fatal("server_identifier missing from output")
+			}
+			if value != tt.serverIdentifier {
+				t.Errorf("server_identifier = %v, want %v", value, tt.serverIdentifier)
 			}
 		})
 	}

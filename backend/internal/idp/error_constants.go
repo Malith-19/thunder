@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package idp
 
@@ -204,4 +189,55 @@ var (
 				"Remove or reassign them first.",
 		},
 	}
+	// ErrorInvalidIDPOU is the error returned when the organization unit given for an identity provider does not
+	// exist.
+	ErrorInvalidIDPOU = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "IDP-1014",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.idpservice.invalid_idp_ou",
+			DefaultValue: "Invalid organization unit",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.idpservice.invalid_idp_ou_description",
+			DefaultValue: "The organization unit given for the identity provider does not exist",
+		},
+	}
+	// ErrorIDPOUUpdateNotAllowed is the error returned when attempting to change the organization unit of an
+	// identity provider.
+	ErrorIDPOUUpdateNotAllowed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "IDP-1015",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.idpservice.idp_ou_update_not_allowed",
+			DefaultValue: "Organization unit update not allowed",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.idpservice.idp_ou_update_not_allowed_description",
+			DefaultValue: "The organization unit of an identity provider cannot be changed",
+		},
+	}
+	// ErrorIDPOURequired is the error returned when an identity provider is created without an organization unit.
+	ErrorIDPOURequired = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "IDP-1016",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.idpservice.idp_ou_required",
+			DefaultValue: "Organization unit required",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.idpservice.idp_ou_required_description",
+			DefaultValue: "An identity provider needs an organization unit. Give its ouId in the request",
+		},
+	}
 )
+
+// errNilEventBus is returned when the service is initialized without the event bus it audits on.
+var errNilEventBus = errors.New("the identity provider service needs an event bus")
+
+// errIDPNotFoundNoop is returned by deleteIdentityProvider when the identity provider does not exist.
+// DeleteIdentityProvider turns it into a success, so it never reaches a caller.
+var errIDPNotFoundNoop = &tidcommon.ServiceError{
+	Type: tidcommon.ClientErrorType,
+	Code: ErrorIDPNotFound.Code,
+}

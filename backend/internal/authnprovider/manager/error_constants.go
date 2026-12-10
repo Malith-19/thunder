@@ -1,25 +1,12 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package manager coordinates authentication provider registration and dispatch.
 package manager
 
 import (
+	"errors"
+
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 )
 
@@ -128,4 +115,79 @@ var (
 			DefaultValue: "The entity reference fetch was rejected by the provider",
 		},
 	}
+
+	// ErrorSubjectNotAllowed is returned when the authenticated entity's category and type are not
+	// accepted as a subject by the application/agent driving the authentication.
+	ErrorSubjectNotAllowed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "AUTHN-MGR-1011",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.subject_not_allowed",
+			DefaultValue: "Subject not allowed",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.subject_not_allowed_description",
+			DefaultValue: "The authenticated subject is not allowed to sign in to this application",
+		},
+	}
+
+	// ErrorLinkAccountFailed is returned when the provider rejects recording a federated
+	// identity link for a client-side reason other than not supporting the operation.
+	ErrorLinkAccountFailed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "AUTHN-MGR-1012",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.link_account_failed",
+			DefaultValue: "Failed to link account",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.link_account_failed_description",
+			DefaultValue: "The account could not be linked to the user",
+		},
+	}
+
+	// ErrorAccountLocked is returned when authentication is refused because the account is locked.
+	ErrorAccountLocked = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "AUTHN-MGR-1013",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.account_locked",
+			DefaultValue: "Account locked",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.account_locked_description",
+			DefaultValue: "Sign-in is locked. Try again later or contact an administrator.",
+		},
+	}
+
+	// ErrorAccountSuspended is returned when authentication is refused because the account is suspended.
+	ErrorAccountSuspended = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "AUTHN-MGR-1014",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.account_suspended",
+			DefaultValue: "Account suspended",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.account_suspended_description",
+			DefaultValue: "This account is suspended. Contact an administrator",
+		},
+	}
+	// ErrorFederatedSyncFailed is the error returned when a federated sign-in cannot be synced to the
+	// account holding its link.
+	ErrorFederatedSyncFailed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "AUTHN-MGR-1015",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.federated_sync_failed",
+			DefaultValue: "Federated sync failed",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.authnmgrservice.federated_sync_failed_description",
+			DefaultValue: "The account could not be updated with the identity provider's data",
+		},
+	}
 )
+
+// errNilEventBus is returned when the manager is initialized without the event bus it audits on.
+var errNilEventBus = errors.New("the authn provider manager needs an event bus")

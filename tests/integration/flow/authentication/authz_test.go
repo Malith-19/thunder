@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -37,7 +22,8 @@ var (
 	}
 
 	authzTestEntityType = testutils.UserType{
-		Name: "authz-test-person",
+		Handle:      "authz-test-person",
+		DisplayName: "Authz Test Person",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -148,7 +134,7 @@ var (
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
 		AllowedUserTypes:          []string{"authz-test-person"},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 
@@ -328,15 +314,15 @@ func (ts *FlowAuthzTestSuite) TearDownSuite() {
 		}
 	}
 
-	if authzTestOUID != "" {
-		if err := testutils.DeleteOrganizationUnit(authzTestOUID); err != nil {
-			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
 	if authzEntityTypeID != "" {
 		if err := testutils.DeleteUserType(authzEntityTypeID); err != nil {
 			ts.T().Logf("Failed to delete user type during teardown: %v", err)
+		}
+	}
+
+	if authzTestOUID != "" {
+		if err := testutils.DeleteOrganizationUnit(authzTestOUID); err != nil {
+			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
 		}
 	}
 }
@@ -385,6 +371,29 @@ func (ts *FlowAuthzTestSuite) TestAuthorizationFlow_UserWithDirectRoleAssignment
 	ts.Require().Len(authorizedPerms, 2, "Should have 2 authorized permissions")
 	ts.Require().Contains(authorizedPerms, "read", "Should contain read")
 	ts.Require().Contains(authorizedPerms, "write", "Should contain write")
+}
+
+// TestAuthorizationFlow_PermissionsSentOnContinuationAreIgnored tests that requested permissions are only taken from
+// the request that starts the flow.
+func (ts *FlowAuthzTestSuite) TestAuthorizationFlow_PermissionsSentOnContinuationAreIgnored() {
+	flowStep, err := common.InitiateAuthenticationFlow(authzTestAppID, false,
+		map[string]string{"applicationId": authzTestAppID}, "")
+	ts.Require().NoError(err, "Failed to initiate flow")
+	ts.Require().Equal("INCOMPLETE", flowStep.FlowStatus, "Expected flow status to be INCOMPLETE")
+
+	flowStep, err = common.CompleteFlow(flowStep.ExecutionID, map[string]string{
+		"username":                   "authorized_user",
+		"password":                   "SecurePass123!",
+		"requested_permissions":      "read write",
+		"resource_server_identifier": "document-mgmt",
+	}, "action_001", flowStep.ChallengeToken)
+	ts.Require().NoError(err, "Failed to complete authentication")
+	ts.Require().Equal("COMPLETE", flowStep.FlowStatus, "Flow should be complete")
+
+	claims, err := testutils.DecodeJWT(flowStep.Assertion)
+	ts.Require().NoError(err, "Failed to decode JWT")
+	_, ok := claims.Additional["authorized_permissions"]
+	ts.False(ok, "Permissions requested on a continuation should not be authorized")
 }
 
 // TestAuthorizationFlow_UserWithNoRole tests authorization when user has no role/permissions

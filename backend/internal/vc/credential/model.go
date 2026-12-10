@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package credential implements management (CRUD, persistence, and the REST API)
 // of OpenID4VCI credential configurations. The issuer engine in the parent
@@ -47,6 +32,7 @@ type CredentialConfigurationDTO struct {
 	Handle          string             `json:"handle" yaml:"handle"`
 	OUID            string             `json:"ouId" yaml:"ouId,omitempty"`
 	OUHandle        string             `json:"ouHandle,omitempty" yaml:"ouHandle,omitempty"`
+	ProjectID       string             `json:"projectId,omitempty" yaml:"projectId,omitempty"`
 	Name            string             `json:"name,omitempty" yaml:"name,omitempty"`
 	Description     string             `json:"description,omitempty" yaml:"description,omitempty"`
 	Format          string             `json:"format,omitempty" yaml:"format,omitempty"`
@@ -56,11 +42,12 @@ type CredentialConfigurationDTO struct {
 	ValiditySeconds *int               `json:"validitySeconds,omitempty" yaml:"validitySeconds,omitempty"`
 }
 
-// credentialConfigurationRequest is the API request body for create/update.
+// credentialConfigurationRequest is the API request body for create/update. A configuration in a project may
+// leave ouId out to be placed in the system organization unit.
 type credentialConfigurationRequest struct {
 	Handle          string             `json:"handle"`
 	OUID            string             `json:"ouId"`
-	OUHandle        string             `json:"ouHandle"`
+	ProjectID       string             `json:"projectId"`
 	Name            string             `json:"name"`
 	Description     string             `json:"description"`
 	Format          string             `json:"format"`
@@ -76,6 +63,7 @@ type credentialConfigurationResponse struct {
 	Handle          string             `json:"handle"`
 	OUID            string             `json:"ouId"`
 	OUHandle        string             `json:"ouHandle,omitempty"`
+	ProjectID       string             `json:"projectId,omitempty"`
 	Name            string             `json:"name,omitempty"`
 	Description     string             `json:"description,omitempty"`
 	Format          string             `json:"format"`
@@ -93,24 +81,26 @@ func toResponse(dto CredentialConfigurationDTO) credentialConfigurationResponse 
 // CredentialConfigurationList is the minimal projection returned by the list
 // endpoint. It contains only the fields the management UI renders in the table.
 type CredentialConfigurationList struct {
-	ID       string `json:"id"`
-	Handle   string `json:"handle"`
-	OUID     string `json:"ouId"`
-	OUHandle string `json:"ouHandle,omitempty"`
-	Format   string `json:"format"`
-	VCT      string `json:"vct"`
-	Name     string `json:"name,omitempty"`
+	ID        string `json:"id"`
+	Handle    string `json:"handle"`
+	OUID      string `json:"ouId"`
+	OUHandle  string `json:"ouHandle,omitempty"`
+	ProjectID string `json:"projectId,omitempty"`
+	Format    string `json:"format"`
+	VCT       string `json:"vct"`
+	Name      string `json:"name,omitempty"`
 }
 
 // toConfigSummary projects a full DTO to a list summary.
 func toConfigSummary(dto CredentialConfigurationDTO) CredentialConfigurationList {
 	return CredentialConfigurationList{
-		ID:       dto.ID,
-		Handle:   dto.Handle,
-		OUID:     dto.OUID,
-		OUHandle: dto.OUHandle,
-		Format:   dto.Format,
-		VCT:      dto.VCT,
-		Name:     dto.Name,
+		ID:        dto.ID,
+		Handle:    dto.Handle,
+		OUID:      dto.OUID,
+		OUHandle:  dto.OUHandle,
+		ProjectID: dto.ProjectID,
+		Format:    dto.Format,
+		VCT:       dto.VCT,
+		Name:      dto.Name,
 	}
 }

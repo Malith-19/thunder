@@ -1,26 +1,14 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entity
 
 import (
+	"fmt"
+
 	"github.com/thunder-id/thunderid/internal/entitytype"
 	"github.com/thunder-id/thunderid/internal/ou"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	"github.com/thunder-id/thunderid/internal/system/cryptolib"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -35,13 +23,16 @@ func Initialize(
 	hashService cryptolib.HashServiceInterface,
 	entityTypeService entitytype.EntityTypeServiceInterface,
 	ouService ou.OrganizationUnitServiceInterface,
+	sharingService sharing.SharingServiceInterface,
+	observabilitySvc providers.ObservabilityProvider,
 ) (EntityServiceInterface, error) {
 	store, transactioner, err := initializeStore(cacheManager)
 	if err != nil {
 		return nil, err
 	}
 
-	svc := newEntityService(store, hashService, entityTypeService, ouService, transactioner)
+	svc := newEntityService(store, newEntityRuntimeDBStore(), hashService, entityTypeService, ouService,
+		transactioner, sharingService, observabilitySvc)
 	return svc, nil
 }
 
@@ -61,4 +52,16 @@ func initializeStore(cacheManager cache.CacheManagerInterface) (
 	cacheBackedEntityStore := newCacheBackedEntityStore(dbStore, entityByIDCache,
 		entityWithCredsByIDCache, entityIDByIdentifierCache)
 	return newEntityCompositeStore(fileStore, cacheBackedEntityStore), transactioner, nil
+}
+
+// SetSystemFlowProvider gives the entity service the engine that runs the system flows around its changes. It is
+// bound after the service, once the engine exists, and only on a server that issues tokens. A service that
+// cannot take it is reported rather than left without one.
+func SetSystemFlowProvider(service EntityServiceInterface, provider systemFlowProvider) error {
+	es, ok := service.(*entityService)
+	if !ok {
+		return fmt.Errorf("entity service does not support system flow provider injection")
+	}
+	es.systemFlows = provider
+	return nil
 }

@@ -1,37 +1,28 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {SettingsCard} from '@thunderid/components';
 import {useResolveDisplayName} from '@thunderid/hooks';
 import type {User} from '@thunderid/types';
+import {orderAttributes} from '@thunderid/utils';
 import {Box, CircularProgress, Typography} from '@wso2/oxygen-ui';
 import {useEffect, useRef, type JSX} from 'react';
 import {useForm, useWatch} from 'react-hook-form';
 import {useTranslation} from 'react-i18next';
 import AttributesSummarySection from './AttributesSummarySection';
+import SendVerificationLinkButton from './SendVerificationLinkButton';
+import VerificationStatus from './VerificationStatus';
 import useGetUserType from '../../api/useGetUserType';
 import useGetUserTypes from '../../api/useGetUserTypes';
+import UserConstants from '../../constants/user-constants';
+import getVerifiableAttributes from '../../utils/getVerifiableAttributes';
 import renderSchemaField from '../../utils/renderSchemaField';
 
 interface EditUserAttributesProps {
   user: User;
   editedUser: Partial<User>;
   onFieldChange: (field: keyof User, value: unknown) => void;
+  readOnly?: boolean;
 }
 
 type AttributeFormData = Record<string, unknown>;
@@ -39,31 +30,27 @@ type AttributeFormData = Record<string, unknown>;
 const filterAttributes = (data: AttributeFormData): AttributeFormData =>
   Object.fromEntries(Object.entries(data).filter(([, v]) => v !== '' && v !== undefined && v !== null));
 
-// Order-independent equality check — the watched form values and the original attributes can
-// have their keys in different orders, which would make a plain JSON.stringify comparison
-// report a false difference even when nothing actually changed.
-const areAttributesEqual = (a: AttributeFormData, b: AttributeFormData): boolean => {
-  const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) return false;
-  return aKeys.every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]));
-};
-
 /**
  * Every field edit stages directly into the page's shared editedUser state via onFieldChange —
  * the page-level Save/Reset bar is the only thing that ever persists it, same as every other
  * section. The parent remounts this component (via a `key` bumped on Save/Reset) so its local
  * react-hook-form state always starts fresh from the current attributes.
  */
-export default function EditUserAttributes({user, editedUser, onFieldChange}: EditUserAttributesProps): JSX.Element {
+export default function EditUserAttributes({
+  user,
+  readOnly = false,
+  editedUser,
+  onFieldChange,
+}: EditUserAttributesProps): JSX.Element {
   const {t} = useTranslation();
   const {resolveDisplayName} = useResolveDisplayName({handlers: {t}});
 
   const {data: userTypeList} = useGetUserTypes();
-  const matchedSchema = userTypeList?.types?.find((s) => s.name === user.type);
+  const matchedSchema = userTypeList?.types?.find((s) => s.handle === user.type);
   const {data: userTypeDetails, isLoading} = useGetUserType(matchedSchema?.id);
 
   const attributes = (editedUser.attributes ?? user.attributes ?? {}) as AttributeFormData;
+  const verifiable = getVerifiableAttributes(user, userTypeDetails?.schema);
 
   const {
     control,
@@ -74,18 +61,17 @@ export default function EditUserAttributes({user, editedUser, onFieldChange}: Ed
   });
 
   const watchedValues = useWatch({control});
-  // Frozen at mount (the parent remounts this component via a `key` on Save/Reset) — the
-  // baseline every subsequent watched value is compared against to detect a real edit.
-  const baselineRef = useRef(filterAttributes(attributes));
+
+  // Staging re-renders the page, which can recreate onFieldChange. Keying the effect on the
+  // callback would restage and loop, so keep it keyed on the watched values only.
+  const onFieldChangeRef = useRef(onFieldChange);
+  useEffect(() => {
+    onFieldChangeRef.current = onFieldChange;
+  }, [onFieldChange]);
 
   useEffect(() => {
-    const filtered = filterAttributes(watchedValues);
-    // react-hook-form's useWatch fires again shortly after mount as each dynamically-rendered
-    // field registers, even without any user interaction — only propagate once the values
-    // actually diverge from the baseline, or the Save/Reset bar would show up unprompted.
-    if (areAttributesEqual(filtered, baselineRef.current)) return;
-    onFieldChange('attributes', filtered);
-  }, [watchedValues, onFieldChange]);
+    onFieldChangeRef.current('attributes', filterAttributes(watchedValues));
+  }, [watchedValues]);
 
   if (isLoading) {
     return (
@@ -97,12 +83,12 @@ export default function EditUserAttributes({user, editedUser, onFieldChange}: Ed
 
   // A read-only user can't be edited at all, so there's nothing for a form to do here — fall
   // back to the same summary shown on the General tab.
-  if (user.isReadOnly) {
+  if (readOnly) {
     return <AttributesSummarySection user={user} />;
   }
 
   const schemaFields = userTypeDetails?.schema
-    ? Object.entries(userTypeDetails.schema).filter(
+    ? orderAttributes(userTypeDetails.schema).filter(
         ([, fieldDef]) => !((fieldDef.type === 'string' || fieldDef.type === 'number') && fieldDef.credential),
       )
     : [];
@@ -114,9 +100,35 @@ export default function EditUserAttributes({user, editedUser, onFieldChange}: Ed
     >
       <Box sx={{display: 'flex', flexDirection: 'column', gap: 2}}>
         {schemaFields.length > 0 ? (
-          schemaFields.map(([fieldName, fieldDef]) =>
-            renderSchemaField(fieldName, fieldDef, control, errors, resolveDisplayName),
-          )
+          schemaFields.map(([fieldName, fieldDef]) => {
+            // The status is for the stored value, so it hides while the field holds an edited one.
+            const value = watchedValues[fieldName];
+            const edited = value !== user.attributes?.[fieldName];
+            const showStatus = verifiable.has(fieldName) && !edited;
+            // An unverified value can be sent a link, and a non-blank edited one once saved.
+            const sendable = edited ? typeof value === 'string' && value.trim() !== '' : !verifiable.get(fieldName);
+            const resolvedLabel = fieldDef.displayName ? resolveDisplayName(fieldDef.displayName) : '';
+            const showAction =
+              verifiable.has(fieldName) && UserConstants.ADMIN_VERIFIABLE_TYPES.includes(fieldDef.type) && sendable;
+
+            return renderSchemaField(
+              fieldName,
+              fieldDef,
+              control,
+              errors,
+              resolveDisplayName,
+              showStatus ? <VerificationStatus verifiedAt={verifiable.get(fieldName)} /> : undefined,
+              showAction ? (
+                <SendVerificationLinkButton
+                  userId={user.id}
+                  attribute={fieldName}
+                  label={resolvedLabel !== '' ? resolvedLabel : fieldName}
+                  accessStatus={user.status?.value}
+                  edited={edited}
+                />
+              ) : undefined,
+            );
+          })
         ) : (
           <Typography variant="body2" color="text.secondary">
             {t('users:manageUser.sections.attributes.noSchema', 'No schema available for editing')}

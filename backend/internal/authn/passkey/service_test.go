@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package passkey
 
@@ -33,10 +18,12 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/thunder-id/thunderid/internal/authn/common"
 	"github.com/thunder-id/thunderid/internal/entity"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/tests/mocks/entitymock"
+	"github.com/thunder-id/thunderid/tests/mocks/identitygovernancemock"
 )
 
 const (
@@ -80,6 +67,7 @@ func (suite *WebAuthnServiceTestSuite) SetupTest() {
 	suite.service = &passkeyService{
 		entityService: suite.mockEntityService,
 		sessionStore:  suite.mockSessionStore,
+		governance:    suite.admitAll(),
 		logger:        log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentName)),
 	}
 }
@@ -124,7 +112,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartRegistration_UserNotFound() {
 		RelyingPartyID: testRelyingPartyID,
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(nil, entity.ErrEntityNotFound).Once()
 
 	result, svcErr := suite.service.StartRegistration(context.Background(), req)
@@ -134,13 +122,27 @@ func (suite *WebAuthnServiceTestSuite) TestStartRegistration_UserNotFound() {
 	suite.Equal(ErrorUserNotFound.Code, svcErr.Code)
 }
 
+func (suite *WebAuthnServiceTestSuite) TestStartRegistration_UnknownUserIsNotAskedAbout() {
+	governance := identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(suite.T())
+	suite.service.governance = governance
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
+		Return(nil, entity.ErrEntityNotFound).Once()
+
+	_, svcErr := suite.service.StartRegistration(context.Background(),
+		&PasskeyRegistrationStartRequest{UserID: testUserID, RelyingPartyID: testRelyingPartyID})
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorUserNotFound.Code, svcErr.Code)
+	governance.AssertNotCalled(suite.T(), "AccessHold", mock.Anything, mock.Anything)
+}
+
 func (suite *WebAuthnServiceTestSuite) TestStartRegistration_UserServiceServerError() {
 	req := &PasskeyRegistrationStartRequest{
 		UserID:         testUserID,
 		RelyingPartyID: testRelyingPartyID,
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(nil, assert.AnError).Once()
 
 	result, svcErr := suite.service.StartRegistration(context.Background(), req)
@@ -162,7 +164,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartRegistration_GetCredentialsError
 		Type:     "person",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, assert.AnError).Once()
@@ -282,7 +284,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_EmptyRelyingParty
 }
 
 func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_UserNotFound() {
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(nil, entity.ErrEntityNotFound).Once()
 
 	req := &PasskeyAuthenticationStartRequest{
@@ -297,7 +299,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_UserNotFound() {
 }
 
 func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_UserServiceServerError() {
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(nil, assert.AnError).Once()
 
 	req := &PasskeyAuthenticationStartRequest{
@@ -318,7 +320,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_GetCredentialsErr
 		Type:     "person",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, assert.AnError).Once()
@@ -342,7 +344,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_NoCredentialsFoun
 		OUID:     "org123",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, nil).Once()
@@ -815,7 +817,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartRegistration_StoreSessionError()
 		OUID:     "org123",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, nil).Once()
@@ -897,7 +899,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_GetUserError() {
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(nil, assert.AnError).Once()
 
 	req := &PasskeyAuthenticationFinishRequest{
@@ -932,7 +934,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_GetCredentialsEr
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, assert.AnError).Once()
@@ -969,7 +971,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_NoCredentialsErr
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, nil).Once()
@@ -1012,7 +1014,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_InvalidAssertion
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1052,7 +1054,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_CredentialsValida
 		Type:     "person",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1093,7 +1095,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_CredentialWithZer
 		Type:     "person",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1138,7 +1140,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartRegistration_WithExistingValidCr
 		Type:     "person",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1184,7 +1186,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_UpdateCredential
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1227,7 +1229,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_SkipAssertion() 
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1275,7 +1277,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_UsernameBasedFlo
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1332,7 +1334,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_ValidatePasskeyL
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1385,7 +1387,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_ValidateLogin_Re
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1437,7 +1439,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartRegistration_WebAuthnInitError()
 		Type:     "person",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, nil).Once()
@@ -1479,7 +1481,7 @@ func (suite *WebAuthnServiceTestSuite) TestStartAuthentication_UsernameStoreSess
 		Type:     "person",
 	}
 
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1516,7 +1518,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishRegistration_WebAuthnInitError(
 
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, nil).Once()
@@ -1568,7 +1570,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishRegistration_CreateCredentialEr
 
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return(nil, nil).Once()
@@ -1660,7 +1662,7 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_WebAuthnInitErro
 
 	suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
 		Return(sessionData, nil).Once()
-	suite.mockEntityService.On("GetEntity", mock.Anything, testUserID).
+	suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).
 		Return(testEntity, nil).Once()
 	suite.mockEntityService.On("GetCredentialsByType", mock.Anything, testUserID, "passkey").
 		Return([]entity.StoredCredential{{Value: string(credentialJSON)}}, nil).Once()
@@ -1679,4 +1681,92 @@ func (suite *WebAuthnServiceTestSuite) TestFinishAuthentication_WebAuthnInitErro
 	suite.Nil(result)
 	suite.NotNil(svcErr)
 	suite.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+// admitAll returns a governance mock that reports no identity as held.
+func (suite *WebAuthnServiceTestSuite) admitAll() *identitygovernancemock.IdentityGovernanceServiceInterfaceMock {
+	governance := identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(suite.T())
+	governance.EXPECT().AccessHold(mock.Anything, mock.Anything).Return("", nil).Maybe()
+	return governance
+}
+
+// expectHold answers the enrolment check for testUserID.
+func (suite *WebAuthnServiceTestSuite) expectHold(hold providers.AccessRefusalReason, fault *tidcommon.ServiceError) {
+	governance := identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(suite.T())
+	governance.EXPECT().AccessHold(mock.Anything, testUserID).Return(hold, fault).Once()
+	suite.service.governance = governance
+}
+
+// heldEnrolmentCases returns the governance answers that refuse an enrolment and the code each gets.
+func heldEnrolmentCases() []struct {
+	name     string
+	hold     providers.AccessRefusalReason
+	fault    *tidcommon.ServiceError
+	wantCode string
+} {
+	return []struct {
+		name     string
+		hold     providers.AccessRefusalReason
+		fault    *tidcommon.ServiceError
+		wantCode string
+	}{
+		{name: "suspended", hold: providers.AccessRefusalReasonSuspended, wantCode: common.ErrorAccountSuspended.Code},
+		{name: "expired", hold: providers.AccessRefusalReasonExpired, wantCode: common.ErrorAccountExpired.Code},
+		{name: "fault", fault: &tidcommon.InternalServerError, wantCode: tidcommon.InternalServerError.Code},
+	}
+}
+
+func (suite *WebAuthnServiceTestSuite) TestStartRegistration_RefusesAHeldIdentity() {
+	for _, tc := range heldEnrolmentCases() {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).Return(&providers.Entity{
+				ID: testUserID, Category: providers.EntityCategoryUser, Type: "person"}, nil).Once()
+			suite.expectHold(tc.hold, tc.fault)
+
+			result, svcErr := suite.service.StartRegistration(context.Background(),
+				&PasskeyRegistrationStartRequest{UserID: testUserID, RelyingPartyID: testRelyingPartyID})
+
+			suite.Nil(result)
+			suite.Require().NotNil(svcErr)
+			suite.Equal(tc.wantCode, svcErr.Code)
+			suite.mockEntityService.AssertNotCalled(suite.T(), "GetCredentialsByType",
+				mock.Anything, mock.Anything, mock.Anything)
+			suite.mockSessionStore.AssertNotCalled(suite.T(), "storeSession",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func (suite *WebAuthnServiceTestSuite) TestFinishRegistration_RefusesAHeldIdentity() {
+	for _, tc := range heldEnrolmentCases() {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			suite.mockSessionStore.On("retrieveSession", mock.Anything, testSessionToken).
+				Return(&sessionData{
+					Challenge:      "W8GzFU8pGjhoRbWrLDlamAfq_y4S1CZG1VuoeRLARrE",
+					UserID:         []byte(testUserID),
+					RelyingPartyID: testRelyingPartyID,
+				}, nil).Once()
+			suite.mockEntityService.On("GetEntityProfile", mock.Anything, testUserID).Return(&providers.Entity{
+				ID: testUserID, Category: providers.EntityCategoryUser, Type: "person"}, nil).Once()
+			suite.expectHold(tc.hold, tc.fault)
+
+			result, svcErr := suite.service.FinishRegistration(context.Background(),
+				&PasskeyRegistrationFinishRequest{
+					SessionToken:      testSessionToken,
+					CredentialID:      validAttestationCredentialID,
+					CredentialType:    "public-key",
+					ClientDataJSON:    validAttestationClientDataJSON,
+					AttestationObject: validAttestationObject,
+				})
+
+			suite.Nil(result)
+			suite.Require().NotNil(svcErr)
+			suite.Equal(tc.wantCode, svcErr.Code)
+			suite.mockEntityService.AssertNotCalled(suite.T(), "UpdateSystemCredentials",
+				mock.Anything, mock.Anything, mock.Anything)
+			suite.mockSessionStore.AssertNotCalled(suite.T(), "deleteSession", mock.Anything, mock.Anything)
+		})
+	}
 }

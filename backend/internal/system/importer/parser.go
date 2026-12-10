@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package importer
 
@@ -25,26 +10,39 @@ import (
 	"io"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 )
 
 const (
-	resourceTypeOrganizationUnit        = "organization_unit"
-	resourceTypeEntityType              = "user_type"
-	resourceTypeResourceServer          = "resource_server"
-	resourceTypeRole                    = "role"
-	resourceTypeGroup                   = "group"
-	resourceTypeConnection              = "connection"
-	resourceTypeFlow                    = "flow"
-	resourceTypeTheme                   = "theme"
-	resourceTypeLayout                  = "layout"
-	resourceTypeApplication             = "application"
-	resourceTypeUser                    = "user"
-	resourceTypeTranslation             = "translation"
-	resourceTypeAgent                   = "agent"
-	resourceTypePresentationDefinition  = "presentation_definition"
-	resourceTypeCredentialConfiguration = "credential_configuration" //nolint:gosec
-	resourceTypeServerConfig            = "server_config"
+	resourceTypeOrganizationUnit        = managedresource.TypeOrganizationUnit
+	resourceTypeProject                 = managedresource.TypeProject
+	resourceTypeEntityType              = managedresource.TypeUserType
+	resourceTypeAgentType               = managedresource.TypeAgentType
+	resourceTypeResourceServer          = managedresource.TypeResourceServer
+	resourceTypeAuthorizationDetailType = managedresource.TypeAuthorizationDetailType
+	resourceTypeRole                    = managedresource.TypeRole
+	resourceTypeGroup                   = managedresource.TypeGroup
+	resourceTypeConnection              = managedresource.TypeConnection
+	resourceTypeFlow                    = managedresource.TypeFlow
+	resourceTypeTheme                   = managedresource.TypeTheme
+	resourceTypeLayout                  = managedresource.TypeLayout
+	resourceTypeApplication             = managedresource.TypeApplication
+	resourceTypeUser                    = managedresource.TypeUser
+	resourceTypeTranslation             = managedresource.TypeTranslation
+	resourceTypeAgent                   = managedresource.TypeAgent
+	resourceTypePresentationDefinition  = managedresource.TypePresentationDefinition
+	resourceTypeCredentialConfiguration = managedresource.TypeCredentialConfiguration
+	resourceTypeServerConfig            = managedresource.TypeServerConfig
+	resourceTypeGateway                 = managedresource.TypeGateway
+	resourceTypeNotificationTemplate    = managedresource.TypeNotificationTemplate
 	resourceTypeUnknown                 = "unknown"
+)
+
+// Removal types that take assignees off a role or members off a group, leaving the role or group.
+const (
+	removalTypeRoleAssignment = "role_assignment"
+	removalTypeGroupMember    = "group_member"
 )
 
 type parsedDocument struct {
@@ -107,8 +105,11 @@ func resourceTypeFromField(node *yaml.Node) string {
 func isKnownResourceType(resourceType string) bool {
 	knownTypes := map[string]struct{}{
 		resourceTypeOrganizationUnit:        {},
+		resourceTypeProject:                 {},
 		resourceTypeEntityType:              {},
+		resourceTypeAgentType:               {},
 		resourceTypeResourceServer:          {},
+		resourceTypeAuthorizationDetailType: {},
 		resourceTypeRole:                    {},
 		resourceTypeConnection:              {},
 		resourceTypeFlow:                    {},
@@ -122,6 +123,8 @@ func isKnownResourceType(resourceType string) bool {
 		resourceTypePresentationDefinition:  {},
 		resourceTypeCredentialConfiguration: {},
 		resourceTypeServerConfig:            {},
+		resourceTypeGateway:                 {},
+		resourceTypeNotificationTemplate:    {},
 	}
 
 	_, exists := knownTypes[resourceType]

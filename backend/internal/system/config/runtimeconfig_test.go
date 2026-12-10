@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package config
 
@@ -159,4 +144,36 @@ func (suite *RuntimeConfigTestSuite) TestInitializeServerRuntime_InvalidCallback
 
 	assert.Equal(suite.T(), "/callback", runtime.GateClientCallbackURL.Path)
 	assert.Equal(suite.T(), "https://localhost:8443/callback", runtime.GateClientCallbackURL.String())
+}
+
+func (suite *RuntimeConfigTestSuite) TestServerModeDefaultsToDataPlane() {
+	assert.NoError(suite.T(), InitializeServerRuntime("/test/thunderid/home", &Config{}))
+
+	assert.Equal(suite.T(), ServerModeDataPlane, GetServerMode())
+	assert.Equal(suite.T(), ServerModeDataPlane, GetServerRuntime().Mode)
+}
+
+func (suite *RuntimeConfigTestSuite) TestServerModeIsSetByTheEntryPoint() {
+	assert.NoError(suite.T(),
+		InitializeServerRuntime("/test/thunderid/home", &Config{}, WithMode(ServerModeControlPlane)))
+
+	assert.Equal(suite.T(), ServerModeControlPlane, GetServerMode())
+}
+
+func (suite *RuntimeConfigTestSuite) TestServerModeCannotChangeOnceInitialized() {
+	assert.NoError(suite.T(),
+		InitializeServerRuntime("/test/thunderid/home", &Config{}, WithMode(ServerModeControlPlane)))
+	assert.NoError(suite.T(), InitializeServerRuntime("/other/home", &Config{}, WithMode(ServerModeDataPlane)))
+
+	assert.Equal(suite.T(), ServerModeControlPlane, GetServerMode(), "a second initialization must not change the mode")
+}
+
+func (suite *RuntimeConfigTestSuite) TestServerModeIsClearedByAReset() {
+	assert.NoError(suite.T(),
+		InitializeServerRuntime("/test/thunderid/home", &Config{}, WithMode(ServerModeControlPlane)))
+
+	ResetServerRuntime()
+	assert.NoError(suite.T(), InitializeServerRuntime("/test/thunderid/home", &Config{}))
+
+	assert.Equal(suite.T(), ServerModeDataPlane, GetServerMode())
 }

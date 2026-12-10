@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
@@ -46,6 +31,8 @@ func (f *fileBasedStore) Create(id string, data interface{}) error {
 		FlowType:     flow.FlowType,
 		Interceptors: flow.Interceptors,
 		Nodes:        flow.Nodes,
+		OUID:         flow.OUID,
+		ProjectID:    flow.ProjectID,
 	})
 	return err
 }
@@ -61,6 +48,8 @@ func (f *fileBasedStore) CreateFlow(_ context.Context, flowID string, flow *Flow
 		ActiveVersion: 1,
 		Interceptors:  flow.Interceptors,
 		Nodes:         flow.Nodes,
+		OUID:          flow.OUID,
+		ProjectID:     flow.ProjectID,
 		CreatedAt:     "",
 		UpdatedAt:     "",
 	}
@@ -89,6 +78,8 @@ func (f *fileBasedStore) ListFlows(_ context.Context, limit, offset int, flowTyp
 				FlowType:      flow.FlowType,
 				Name:          flow.Name,
 				ActiveVersion: flow.ActiveVersion,
+				OUID:          flow.OUID,
+				ProjectID:     flow.ProjectID,
 			}
 			flows = append(flows, basicFlow)
 		}
@@ -106,6 +97,77 @@ func (f *fileBasedStore) ListFlows(_ context.Context, limit, offset int, flowTyp
 	}
 
 	return flows[offset:endIndex], totalCount, nil
+}
+
+// ListFlowsByOU implements flowStoreInterface.
+func (f *fileBasedStore) ListFlowsByOU(ctx context.Context, ouID string, limit, offset int, flowType string) (
+	[]BasicFlowDefinition, int, error) {
+	flows, err := f.ownedFlows(ctx, ouID, flowType)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	total := len(flows)
+	if offset >= total {
+		return []BasicFlowDefinition{}, total, nil
+	}
+	return flows[offset:min(offset+limit, total)], total, nil
+}
+
+// ownedFlows lists the flows an organization unit owns, of one type when flowType is set.
+func (f *fileBasedStore) ownedFlows(ctx context.Context, ouID, flowType string) ([]BasicFlowDefinition, error) {
+	all, _, err := f.ListFlows(ctx, int(^uint(0)>>1), 0, flowType)
+	if err != nil {
+		return nil, err
+	}
+	owned := make([]BasicFlowDefinition, 0)
+	for _, flow := range all {
+		if flow.OUID == ouID {
+			owned = append(owned, flow)
+		}
+	}
+	return owned, nil
+}
+
+// ListFlowsByProject implements flowStoreInterface.
+func (f *fileBasedStore) ListFlowsByProject(ctx context.Context, projectID, ouID string, limit, offset int,
+	flowType string) ([]BasicFlowDefinition, int, error) {
+	all, _, err := f.ListFlows(ctx, int(^uint(0)>>1), 0, flowType)
+	if err != nil {
+		return nil, 0, err
+	}
+	flows := make([]BasicFlowDefinition, 0)
+	for _, flow := range all {
+		if flow.ProjectID == projectID && (ouID == "" || flow.OUID == ouID) {
+			flows = append(flows, flow)
+		}
+	}
+
+	total := len(flows)
+	if offset >= total {
+		return []BasicFlowDefinition{}, total, nil
+	}
+	return flows[offset:min(offset+limit, total)], total, nil
+}
+
+// ListFlowsByIDs implements flowStoreInterface.
+func (f *fileBasedStore) ListFlowsByIDs(ctx context.Context, ids []string, flowType string) (
+	[]BasicFlowDefinition, error) {
+	all, _, err := f.ListFlows(ctx, int(^uint(0)>>1), 0, flowType)
+	if err != nil {
+		return nil, err
+	}
+	wanted := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+	found := make([]BasicFlowDefinition, 0, len(ids))
+	for _, flow := range all {
+		if _, ok := wanted[flow.ID]; ok {
+			found = append(found, flow)
+		}
+	}
+	return found, nil
 }
 
 // ListActiveFlowsWithNodes implements flowStoreInterface. File-based flows already carry their node

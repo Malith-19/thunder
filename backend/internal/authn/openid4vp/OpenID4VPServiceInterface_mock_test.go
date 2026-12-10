@@ -18,10 +18,19 @@ func NewOpenID4VPServiceInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *OpenID4VPServiceInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &OpenID4VPServiceInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -77,7 +86,7 @@ type OpenID4VPServiceInterfaceMock_Authenticate_Call struct {
 // Authenticate is a helper method to define mock.On call
 //   - ctx context.Context
 //   - cred *common.OpenID4VPCredential
-func (_e *OpenID4VPServiceInterfaceMock_Expecter) Authenticate(ctx interface{}, cred interface{}) *OpenID4VPServiceInterfaceMock_Authenticate_Call {
+func (_e *OpenID4VPServiceInterfaceMock_Expecter) Authenticate(ctx any, cred any) *OpenID4VPServiceInterfaceMock_Authenticate_Call {
 	return &OpenID4VPServiceInterfaceMock_Authenticate_Call{Call: _e.mock.On("Authenticate", ctx, cred)}
 }
 
@@ -147,7 +156,7 @@ type OpenID4VPServiceInterfaceMock_GetResult_Call struct {
 // GetResult is a helper method to define mock.On call
 //   - ctx context.Context
 //   - state string
-func (_e *OpenID4VPServiceInterfaceMock_Expecter) GetResult(ctx interface{}, state interface{}) *OpenID4VPServiceInterfaceMock_GetResult_Call {
+func (_e *OpenID4VPServiceInterfaceMock_Expecter) GetResult(ctx any, state any) *OpenID4VPServiceInterfaceMock_GetResult_Call {
 	return &OpenID4VPServiceInterfaceMock_GetResult_Call{Call: _e.mock.On("GetResult", ctx, state)}
 }
 
@@ -180,8 +189,8 @@ func (_c *OpenID4VPServiceInterfaceMock_GetResult_Call) RunAndReturn(run func(ct
 }
 
 // Initiate provides a mock function for the type OpenID4VPServiceInterfaceMock
-func (_mock *OpenID4VPServiceInterfaceMock) Initiate(ctx context.Context, definitionID string) (*Initiation, *common0.ServiceError) {
-	ret := _mock.Called(ctx, definitionID)
+func (_mock *OpenID4VPServiceInterfaceMock) Initiate(ctx context.Context, definitionID string, forSignIn bool) (*Initiation, *common0.ServiceError) {
+	ret := _mock.Called(ctx, definitionID, forSignIn)
 
 	if len(ret) == 0 {
 		panic("no return value specified for Initiate")
@@ -189,18 +198,18 @@ func (_mock *OpenID4VPServiceInterfaceMock) Initiate(ctx context.Context, defini
 
 	var r0 *Initiation
 	var r1 *common0.ServiceError
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (*Initiation, *common0.ServiceError)); ok {
-		return returnFunc(ctx, definitionID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, bool) (*Initiation, *common0.ServiceError)); ok {
+		return returnFunc(ctx, definitionID, forSignIn)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string) *Initiation); ok {
-		r0 = returnFunc(ctx, definitionID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, bool) *Initiation); ok {
+		r0 = returnFunc(ctx, definitionID, forSignIn)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*Initiation)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string) *common0.ServiceError); ok {
-		r1 = returnFunc(ctx, definitionID)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, bool) *common0.ServiceError); ok {
+		r1 = returnFunc(ctx, definitionID, forSignIn)
 	} else {
 		if ret.Get(1) != nil {
 			r1 = ret.Get(1).(*common0.ServiceError)
@@ -217,11 +226,12 @@ type OpenID4VPServiceInterfaceMock_Initiate_Call struct {
 // Initiate is a helper method to define mock.On call
 //   - ctx context.Context
 //   - definitionID string
-func (_e *OpenID4VPServiceInterfaceMock_Expecter) Initiate(ctx interface{}, definitionID interface{}) *OpenID4VPServiceInterfaceMock_Initiate_Call {
-	return &OpenID4VPServiceInterfaceMock_Initiate_Call{Call: _e.mock.On("Initiate", ctx, definitionID)}
+//   - forSignIn bool
+func (_e *OpenID4VPServiceInterfaceMock_Expecter) Initiate(ctx any, definitionID any, forSignIn any) *OpenID4VPServiceInterfaceMock_Initiate_Call {
+	return &OpenID4VPServiceInterfaceMock_Initiate_Call{Call: _e.mock.On("Initiate", ctx, definitionID, forSignIn)}
 }
 
-func (_c *OpenID4VPServiceInterfaceMock_Initiate_Call) Run(run func(ctx context.Context, definitionID string)) *OpenID4VPServiceInterfaceMock_Initiate_Call {
+func (_c *OpenID4VPServiceInterfaceMock_Initiate_Call) Run(run func(ctx context.Context, definitionID string, forSignIn bool)) *OpenID4VPServiceInterfaceMock_Initiate_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -231,9 +241,14 @@ func (_c *OpenID4VPServiceInterfaceMock_Initiate_Call) Run(run func(ctx context.
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
+		var arg2 bool
+		if args[2] != nil {
+			arg2 = args[2].(bool)
+		}
 		run(
 			arg0,
 			arg1,
+			arg2,
 		)
 	})
 	return _c
@@ -244,7 +259,7 @@ func (_c *OpenID4VPServiceInterfaceMock_Initiate_Call) Return(initiation *Initia
 	return _c
 }
 
-func (_c *OpenID4VPServiceInterfaceMock_Initiate_Call) RunAndReturn(run func(ctx context.Context, definitionID string) (*Initiation, *common0.ServiceError)) *OpenID4VPServiceInterfaceMock_Initiate_Call {
+func (_c *OpenID4VPServiceInterfaceMock_Initiate_Call) RunAndReturn(run func(ctx context.Context, definitionID string, forSignIn bool) (*Initiation, *common0.ServiceError)) *OpenID4VPServiceInterfaceMock_Initiate_Call {
 	_c.Call.Return(run)
 	return _c
 }

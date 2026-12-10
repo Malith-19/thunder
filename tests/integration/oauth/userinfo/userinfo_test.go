@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package userinfo
 
@@ -31,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
@@ -38,7 +24,6 @@ import (
 )
 
 const (
-	testServerURL                           = "https://localhost:8095"
 	clientID                                = "userinfo_test_client_123"
 	clientSecret                            = "userinfo_test_secret_123"
 	appName                                 = "UserInfoTestApp"
@@ -46,9 +31,12 @@ const (
 	userInfoDefaultResourceServerIdentifier = "https://userinfo-default.example.com"
 )
 
+var testServerURL = testutils.TestServerURL
+
 var (
 	testUserType = testutils.UserType{
-		Name: "userinfo-person",
+		Handle:      "userinfo-person",
+		DisplayName: "Userinfo Person",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -147,16 +135,16 @@ func (ts *UserInfoTestSuite) TearDownSuite() {
 		testutils.DeleteUser(ts.userID)
 	}
 
-	// Clean up organization unit
-	if ts.ouID != "" {
-		testutils.DeleteOrganizationUnit(ts.ouID)
-	}
-
 	// Clean up user type
 	if ts.entityTypeID != "" {
 		if err := testutils.DeleteUserType(ts.entityTypeID); err != nil {
 			ts.T().Logf("Failed to delete user type during teardown: %v", err)
 		}
+	}
+
+	// Clean up organization unit
+	if ts.ouID != "" {
+		testutils.DeleteOrganizationUnit(ts.ouID)
 	}
 }
 
@@ -758,6 +746,59 @@ func (ts *UserInfoTestSuite) TestUserInfo_InvalidToken() {
 	assert.Equal(ts.T(), "invalid_token", errorResp["error"], "Error should be invalid_token")
 }
 
+// TestUserInfo_ExpiredToken_Rejected calls UserInfo with an access token past its exp but still inside the
+// server's JWT leeway, which must not keep the token usable.
+func (ts *UserInfoTestSuite) TestUserInfo_ExpiredToken_Rejected() {
+	const (
+		shortClientID     = "userinfo_short_lived_client"
+		shortClientSecret = "userinfo_short_lived_secret"
+		validitySeconds   = 1
+		jwtLeewaySeconds  = 30
+	)
+	config := map[string]interface{}{
+		"clientId":      shortClientID,
+		"clientSecret":  shortClientSecret,
+		"redirectUris":  []string{redirectURI},
+		"grantTypes":    []string{"authorization_code"},
+		"responseTypes": []string{"code"},
+		"scopes":        []string{"openid", "profile", "email"},
+		"token": map[string]interface{}{
+			"accessToken": map[string]interface{}{
+				"userConfig": map[string]interface{}{"validityPeriod": validitySeconds},
+			},
+		},
+	}
+	appID := ts.createApplicationWithConfig("UserInfoShortLivedTokenApp", config)
+	defer ts.deleteApplication(appID)
+
+	accessToken, err := ts.getAuthorizationCodeTokenWithClient("openid profile email", shortClientID, shortClientSecret)
+	ts.Require().NoError(err)
+
+	claims, err := testutils.DecodeJWTPayloadMap(accessToken)
+	ts.Require().NoError(err)
+	exp, ok := claims["exp"].(float64)
+	ts.Require().True(ok, "the access token must carry a numeric exp claim")
+	iat, ok := claims["iat"].(float64)
+	ts.Require().True(ok, "the access token must carry a numeric iat claim")
+	ts.Require().EqualValues(validitySeconds, int64(exp)-int64(iat), "the registered validityPeriod was not applied")
+
+	if remaining := time.Until(time.Unix(int64(exp)+1, 0)); remaining > 0 {
+		time.Sleep(remaining)
+	}
+	now := time.Now().Unix()
+	ts.Require().Greater(now, int64(exp), "the token must be expired before it is used")
+	ts.Require().Less(now, int64(exp)+jwtLeewaySeconds, "the token must still be inside the leeway window")
+
+	resp, err := ts.callUserInfo(accessToken)
+	ts.Require().NoError(err)
+	defer resp.Body.Close()
+
+	assert.Equal(ts.T(), http.StatusUnauthorized, resp.StatusCode, "an expired access token must be rejected")
+	var errorResp map[string]interface{}
+	ts.Require().NoError(json.NewDecoder(resp.Body).Decode(&errorResp))
+	assert.Equal(ts.T(), "invalid_token", errorResp["error"])
+}
+
 func (ts *UserInfoTestSuite) TestUserInfo_MissingToken() {
 	// Call UserInfo endpoint without token
 	req, err := http.NewRequest("GET", testServerURL+"/oauth2/userinfo", nil)
@@ -889,10 +930,10 @@ func (ts *UserInfoTestSuite) TestUserInfo_DefaultClaims() {
 			},
 		},
 		"userInfo": map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouHandle", "ouName", "email"},
+			"userAttributes": []string{"userTypeHandle", "userTypeName", "ouId", "ouHandle", "ouName", "email"},
 		},
 		"scopeClaims": map[string][]string{
-			"profile": {"given_name", "family_name", "userType", "ouId", "ouHandle", "ouName"},
+			"profile": {"given_name", "family_name", "userTypeHandle", "userTypeName", "ouId", "ouHandle", "ouName"},
 		},
 	}
 
@@ -920,16 +961,65 @@ func (ts *UserInfoTestSuite) TestUserInfo_DefaultClaims() {
 	assert.Contains(ts.T(), userInfo, "sub")
 
 	// Verify default claims are present
-	assert.Contains(ts.T(), userInfo, "userType", "userType should be in response")
+	assert.Contains(ts.T(), userInfo, "userTypeHandle", "userTypeHandle should be in response")
+	assert.Contains(ts.T(), userInfo, "userTypeName", "userTypeName should be in response")
+	assert.NotContains(ts.T(), userInfo, "userType", "userType should not be in response when not configured")
 	assert.Contains(ts.T(), userInfo, "ouId", "ouId should be in response")
 	assert.Contains(ts.T(), userInfo, "ouHandle", "ouHandle should be in response")
 	assert.Contains(ts.T(), userInfo, "ouName", "ouName should be in response")
 
 	// Verify the values match the test user's OU
-	assert.Equal(ts.T(), "userinfo-person", userInfo["userType"])
+	assert.Equal(ts.T(), testUserType.Handle, userInfo["userTypeHandle"])
+	assert.Equal(ts.T(), testUserType.DisplayName, userInfo["userTypeName"])
 	assert.Equal(ts.T(), ts.ouID, userInfo["ouId"])
 	assert.Equal(ts.T(), "userinfo-test-ou", userInfo["ouHandle"])
 	assert.Equal(ts.T(), "UserInfo Test OU", userInfo["ouName"])
+}
+
+// TestUserInfo_LegacyUserTypeClaim tests that an app configured with the legacy userType attribute
+// keeps receiving the user type's display name in the UserInfo response.
+func (ts *UserInfoTestSuite) TestUserInfo_LegacyUserTypeClaim() {
+	config := map[string]interface{}{
+		"clientId":      "userinfo_legacy_user_type_client",
+		"clientSecret":  "userinfo_legacy_user_type_secret",
+		"redirectUris":  []string{redirectURI},
+		"grantTypes":    []string{"authorization_code"},
+		"responseTypes": []string{"code"},
+		"scopes":        []string{"openid", "profile"},
+		"token": map[string]interface{}{
+			"idToken": map[string]interface{}{
+				"userAttributes": []string{"email"},
+			},
+		},
+		"userInfo": map[string]interface{}{
+			"userAttributes": []string{"userType"},
+		},
+		"scopeClaims": map[string][]string{
+			"profile": {"userType"},
+		},
+	}
+
+	appID := ts.createApplicationWithConfig("UserInfoLegacyUserTypeApp", config)
+	defer ts.deleteApplication(appID)
+
+	accessToken, err := ts.getAuthorizationCodeTokenWithClient(
+		"openid profile", "userinfo_legacy_user_type_client", "userinfo_legacy_user_type_secret")
+	ts.Require().NoError(err, "Failed to get authorization_code token")
+
+	resp, err := ts.callUserInfo(accessToken)
+	ts.Require().NoError(err, "Failed to call UserInfo endpoint")
+	defer resp.Body.Close()
+
+	assert.Equal(ts.T(), http.StatusOK, resp.StatusCode)
+
+	var userInfo map[string]interface{}
+	err = json.NewDecoder(resp.Body).Decode(&userInfo)
+	ts.Require().NoError(err)
+
+	assert.Equal(ts.T(), testUserType.DisplayName, userInfo["userType"],
+		"userType should carry the user type's display name")
+	assert.NotContains(ts.T(), userInfo, "userTypeHandle", "userTypeHandle should not be in response when not configured")
+	assert.NotContains(ts.T(), userInfo, "userTypeName", "userTypeName should not be in response when not configured")
 }
 
 // createApplicationWithConfig creates an OAuth application with the given config

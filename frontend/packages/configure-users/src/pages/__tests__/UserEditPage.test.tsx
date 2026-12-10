@@ -1,21 +1,7 @@
-/**
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import {CapabilitiesProvider, ProjectScopeProvider} from '@thunderid/contexts';
 import {render, screen, waitFor, within, userEvent} from '@thunderid/test-utils';
 import type {User} from '@thunderid/types';
 import type {ReactNode} from 'react';
@@ -23,14 +9,28 @@ import {describe, it, expect, vi, beforeEach} from 'vitest';
 import type {ApiUserType, UserTypeListResponse} from '../../models/users';
 import UserEditPage from '../UserEditPage';
 
-const {mockLoggerError} = vi.hoisted(() => ({
+const {mockLoggerError, signedIn, stagingCallbackIdentities} = vi.hoisted(() => ({
   mockLoggerError: vi.fn(),
+  // The signed-in user's profile, as the SDK exposes it.
+  signedIn: {user: null as Record<string, unknown> | null},
+  // Every distinct onFieldChange the Attributes tab is handed.
+  stagingCallbackIdentities: new Set<unknown>(),
 }));
 
 vi.mock('@thunderid/components', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@thunderid/components')>();
   return {
     ...actual,
+    AccountStatusAction: ({listQueryKey, onChanged}: {listQueryKey: unknown; onChanged: () => void}) => (
+      <button
+        type="button"
+        data-testid="account-status-action"
+        data-list-query-key={JSON.stringify(listQueryKey)}
+        onClick={onChanged}
+      >
+        status action
+      </button>
+    ),
     CopyableId: vi.fn(() => null),
   };
 });
@@ -41,6 +41,15 @@ const mockDeleteMutate = vi.fn();
 const mockResetDeleteError = vi.fn();
 
 // Mock logger
+vi.mock('@thunderid/react', async (importOriginal) => {
+  const actual = await importOriginal();
+
+  return {
+    ...(actual as object),
+    useThunderID: () => ({http: {request: vi.fn()}, user: signedIn.user}),
+  };
+});
+
 vi.mock('@thunderid/logger/react', () => ({
   useLogger: () => ({
     info: vi.fn(),
@@ -84,6 +93,7 @@ interface UseGetUserTypesReturn {
   data: UserTypeListResponse | undefined;
   isLoading: boolean;
   error: Error | null;
+  refetch: ReturnType<typeof vi.fn>;
 }
 
 interface UseGetUserTypeReturn {
@@ -117,6 +127,7 @@ interface UseDeleteUserReturn {
 }
 
 const mockRefetch = vi.fn();
+const mockRefetchUserTypes = vi.fn();
 const mockUseGetUser = vi.fn<() => UseGetUserReturn>();
 const mockUseGetUserTypes = vi.fn<() => UseGetUserTypesReturn>();
 const mockUseGetUserType = vi.fn<() => UseGetUserTypeReturn>();
@@ -153,29 +164,86 @@ vi.mock('@/components/edit-user/AttributesSummarySection', () => ({
   default: () => <div data-testid="attributes-summary" />,
 }));
 
+vi.mock('@/components/edit-user/UserRolesSection', () => ({
+  default: ({userId}: {userId: string}) => <div data-testid="user-roles" data-user-id={userId} />,
+}));
+
+vi.mock('@/components/edit-user/OwnedAgentsSection', () => ({
+  default: ({userId}: {userId: string}) => <div data-testid="owned-agents" data-user-id={userId} />,
+}));
+
 vi.mock('@/components/edit-user/EditUserAttributes', () => ({
-  default: ({onFieldChange}: {onFieldChange: (field: string, value: unknown) => void}) => (
-    <div data-testid="edit-user-attributes">
-      <button type="button" onClick={() => onFieldChange('attributes', {department: 'sales'})}>
-        Edit an attribute
-      </button>
-    </div>
-  ),
+  default: ({onFieldChange}: {onFieldChange: (field: string, value: unknown) => void}) => {
+    stagingCallbackIdentities.add(onFieldChange);
+    return (
+      <div data-testid="edit-user-attributes">
+        <button type="button" onClick={() => onFieldChange('attributes', {department: 'sales'})}>
+          Edit an attribute
+        </button>
+        {/* Emits the original saved attributes, so the page treats it as no change. */}
+        <button
+          type="button"
+          onClick={() =>
+            onFieldChange('attributes', {username: 'john_doe', email: 'john@example.com', age: 30, active: true})
+          }
+        >
+          Revert attributes
+        </button>
+      </div>
+    );
+  },
+}));
+
+// The Affiliations tab has its own tests. The page holds its access state and saves it through its own bar.
+vi.mock('@/components/edit-user/organization-access/EditOrganizationAccessSettings', () => ({
+  default: () => <div data-testid="user-organization-access" />,
+}));
+
+const mockAccess: {
+  hasChanges: boolean;
+  isSaving: boolean;
+  saveError: Error | null;
+  save: ReturnType<typeof vi.fn>;
+  reset: ReturnType<typeof vi.fn>;
+} = {hasChanges: false, isSaving: false, saveError: null, save: vi.fn(), reset: vi.fn()};
+
+vi.mock('@thunderid/configure-resource-sharing', () => ({
+  useOrganizationAccess: () => mockAccess,
 }));
 
 vi.mock('@/components/edit-user/CredentialsTabPanel', () => ({
-  default: ({userId, credentialFields}: {userId: string; credentialFields: {fieldName: string}[]}) => (
-    <div data-testid="credentials-tab-panel" data-user-id={userId}>
+  default: ({
+    userId,
+    credentialFields,
+    resetLinkFieldNames = [],
+    accessStatus = undefined,
+  }: {
+    userId: string;
+    credentialFields: {fieldName: string}[];
+    resetLinkFieldNames?: string[];
+    accessStatus?: string;
+  }) => (
+    <div
+      data-testid="credentials-tab-panel"
+      data-user-id={userId}
+      data-reset-link-fields={resetLinkFieldNames.join(',')}
+      data-access-status={accessStatus ?? ''}
+    >
       {credentialFields.map((field) => field.fieldName).join(',')}
     </div>
   ),
 }));
 
+const viewOnly = {
+  can: (_resource: string, action = 'view') => action === 'view',
+  isLoading: false,
+};
+
 describe('UserEditPage', () => {
   const mockUserData: User = {
     id: 'user123',
     ouId: 'test-ou',
-    type: 'Employee',
+    type: 'employee',
     attributes: {
       username: 'john_doe',
       email: 'john@example.com',
@@ -188,12 +256,13 @@ describe('UserEditPage', () => {
     totalResults: 1,
     startIndex: 1,
     count: 1,
-    types: [{id: 'employee', name: 'Employee', ouId: 'test-ou'}],
+    types: [{id: 'employee', handle: 'employee', displayName: 'Employee', ouId: 'test-ou'}],
   };
 
   const mockSchemaData: ApiUserType = {
     id: 'employee',
-    name: 'Employee',
+    handle: 'employee',
+    displayName: 'Employee',
     schema: {
       username: {type: 'string', required: true},
       email: {type: 'string', required: true},
@@ -226,6 +295,10 @@ describe('UserEditPage', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    signedIn.user = null;
+    mockAccess.hasChanges = false;
+    mockAccess.saveError = null;
+    stagingCallbackIdentities.clear();
     mockNavigate.mockResolvedValue(undefined);
     mockUpdateMutateAsync.mockResolvedValue(mockUserData);
     mockRefetch.mockResolvedValue({});
@@ -242,14 +315,67 @@ describe('UserEditPage', () => {
       data: mockSchemasData,
       isLoading: false,
       error: null,
+      refetch: mockRefetchUserTypes,
     });
     mockUseGetUserType.mockReturnValue({
       data: mockSchemaData,
       isLoading: false,
       error: null,
     });
-    mockUseUpdateUser.mockReturnValue({...defaultUpdateReturn});
+    // A fresh object per call, like useMutation. A stable stand-in hides identity churn.
+    mockUseUpdateUser.mockImplementation(() => ({...defaultUpdateReturn}));
     mockUseDeleteUser.mockReturnValue({...defaultDeleteReturn});
+  });
+
+  describe('inside a project', () => {
+    it('returns to the list for a user of another project', async () => {
+      mockUseGetUser.mockReturnValue({
+        data: {...mockUserData, projectId: 'project-2'},
+        isLoading: false,
+        error: null,
+        refetch: mockRefetch,
+      });
+
+      render(
+        <ProjectScopeProvider project={{id: 'project-1'}}>
+          <UserEditPage />
+        </ProjectScopeProvider>,
+      );
+
+      await waitFor(() => {
+        expect(mockNavigate).toHaveBeenCalledWith('/users', {replace: true});
+      });
+    });
+
+    it('returns to the list for a user of the organization', async () => {
+      render(
+        <ProjectScopeProvider project={{id: 'project-1'}}>
+          <UserEditPage />
+        </ProjectScopeProvider>,
+      );
+
+      await waitFor(() => {
+        expect(mockNavigate).toHaveBeenCalledWith('/users', {replace: true});
+      });
+    });
+
+    it('shows a user of the selected project', () => {
+      mockUseGetUser.mockReturnValue({
+        data: {...mockUserData, projectId: 'project-1'},
+        isLoading: false,
+        error: null,
+        refetch: mockRefetch,
+      });
+
+      render(
+        <ProjectScopeProvider project={{id: 'project-1'}}>
+          <UserEditPage />
+        </ProjectScopeProvider>,
+      );
+
+      expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+      expect(mockNavigate).not.toHaveBeenCalledWith('/users', {replace: true});
+    });
   });
 
   describe('Loading and Error States', () => {
@@ -278,6 +404,50 @@ describe('UserEditPage', () => {
       expect(screen.getByRole('progressbar')).toBeInTheDocument();
     });
 
+    it('displays loading spinner when the user type list is loading', () => {
+      mockUseGetUserTypes.mockReturnValue({
+        data: undefined,
+        isLoading: true,
+        error: null,
+        refetch: mockRefetchUserTypes,
+      });
+
+      render(<UserEditPage />);
+
+      expect(screen.getByRole('progressbar')).toBeInTheDocument();
+    });
+
+    it('displays error alert when the user type list fails to load', () => {
+      mockUseGetUserTypes.mockReturnValue({
+        data: undefined,
+        isLoading: false,
+        error: new Error('User types list failed'),
+        refetch: mockRefetchUserTypes,
+      });
+
+      render(<UserEditPage />);
+
+      // Resolved through the i18n catalog, not the raw (unlocalized) error message.
+      expect(screen.getByText('Failed to load user information')).toBeInTheDocument();
+      expect(screen.getByRole('button', {name: /back to users/i})).toBeInTheDocument();
+    });
+
+    it('retries the user type list query when Refresh is clicked', async () => {
+      const user = userEvent.setup();
+      mockUseGetUserTypes.mockReturnValue({
+        data: undefined,
+        isLoading: false,
+        error: new Error('User types list failed'),
+        refetch: mockRefetchUserTypes,
+      });
+
+      render(<UserEditPage />);
+
+      await user.click(screen.getByRole('button', {name: /refresh/i}));
+
+      expect(mockRefetchUserTypes).toHaveBeenCalledTimes(1);
+    });
+
     it('displays error alert when user fails to load', () => {
       mockUseGetUser.mockReturnValue({
         data: undefined,
@@ -288,7 +458,8 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
-      expect(screen.getByRole('alert')).toHaveTextContent('User not found');
+      // Resolved through the i18n catalog, not the raw (unlocalized) error message.
+      expect(screen.getByText('Failed to load user information')).toBeInTheDocument();
       expect(screen.getByRole('button', {name: /back to users/i})).toBeInTheDocument();
     });
 
@@ -326,10 +497,11 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
-      expect(screen.getByRole('alert')).toHaveTextContent('Schema not found');
+      // Resolved through the i18n catalog, not the raw (unlocalized) error message.
+      expect(screen.getByText('Failed to load user information')).toBeInTheDocument();
     });
 
-    it('displays generic error message when error message is empty', () => {
+    it('displays the generic fallback message when the error has no mapped code', () => {
       mockUseGetUser.mockReturnValue({
         data: undefined,
         isLoading: false,
@@ -339,7 +511,7 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
-      expect(screen.getByRole('alert')).toHaveTextContent('');
+      expect(screen.getByText('Failed to load user information')).toBeInTheDocument();
     });
 
     it('displays warning when user is null but no error', () => {
@@ -395,7 +567,110 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
-      expect(screen.getByRole('alert')).toBeInTheDocument();
+      expect(screen.getByText('Failed to load user information')).toBeInTheDocument();
+    });
+  });
+
+  describe('Access status', () => {
+    const renderUser = (user: Record<string, unknown>): void => {
+      mockUseGetUser.mockReturnValue({
+        data: {...mockUserData, ...user},
+        isLoading: false,
+        error: null,
+        refetch: mockRefetch,
+      });
+      render(<UserEditPage />);
+    };
+
+    it('shows the lock banner for a locked user', () => {
+      renderUser({status: {value: 'LOCKED'}});
+
+      expect(screen.getByRole('status')).toHaveTextContent('Locked');
+      expect(screen.getByRole('status')).toHaveTextContent('The account is locked');
+    });
+
+    it('shows no banner for an active user', () => {
+      renderUser({});
+
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    });
+
+    it('offers the lifecycle action on a writable user', () => {
+      renderUser({});
+
+      expect(screen.getByTestId('account-status-action')).toBeInTheDocument();
+    });
+
+    // The lifecycle flows change only runtime state, which a declared record keeps too.
+    it('offers the lifecycle action on a read-only user', () => {
+      renderUser({isReadOnly: true});
+
+      expect(screen.getByTestId('account-status-action')).toBeInTheDocument();
+    });
+
+    it('shows the banner below the read-only notice and above the header', () => {
+      renderUser({isReadOnly: true, status: {value: 'LOCKED'}});
+
+      const notice = screen.getByText('This resource is read-only and cannot be modified.');
+      const banner = screen.getByRole('status');
+      expect(banner).toHaveTextContent('Locked');
+      expect(notice.compareDocumentPosition(banner) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(
+        banner.compareDocumentPosition(screen.getByTestId('account-status-action')) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    });
+
+    describe('for the signed-in user', () => {
+      const signedInAs = (signedInUser: Record<string, unknown>): void => {
+        signedIn.user = signedInUser;
+      };
+
+      // The server refuses every lifecycle operation on one's own account.
+      it('hides the lifecycle actions on the signed-in user, matched by the token subject', () => {
+        signedInAs({sub: 'user123'});
+        renderUser({});
+
+        expect(screen.queryByTestId('account-status-action')).not.toBeInTheDocument();
+      });
+
+      it('hides the lifecycle actions on the signed-in user, matched by the profile id', () => {
+        signedInAs({id: 'user123'});
+        renderUser({});
+
+        expect(screen.queryByTestId('account-status-action')).not.toBeInTheDocument();
+      });
+
+      it('offers the lifecycle actions on another user', () => {
+        signedInAs({id: 'admin-1', sub: 'admin-1'});
+        renderUser({});
+
+        expect(screen.getByTestId('account-status-action')).toBeInTheDocument();
+      });
+    });
+
+    it('hands the users list query to the lifecycle action', () => {
+      renderUser({});
+
+      expect(screen.getByTestId('account-status-action')).toHaveAttribute('data-list-query-key', '["users"]');
+    });
+
+    it('refetches the user after a lifecycle operation', async () => {
+      const user = userEvent.setup();
+      renderUser({});
+
+      await user.click(screen.getByTestId('account-status-action'));
+
+      expect(mockRefetch).toHaveBeenCalled();
+    });
+
+    it('keeps a suspended user editable', async () => {
+      const user = userEvent.setup();
+      renderUser({status: {value: 'SUSPENDED'}});
+
+      await user.click(screen.getByRole('tab', {name: 'Attributes'}));
+      await user.click(screen.getByText('Edit an attribute'));
+
+      expect(screen.getByRole('button', {name: 'Save'})).toBeEnabled();
     });
   });
 
@@ -414,11 +689,60 @@ describe('UserEditPage', () => {
       expect(screen.getByText('Employee')).toBeInTheDocument();
     });
 
-    it('renders the General and Attributes tabs, and the Delete button', () => {
+    it('renders the General, Attributes, and Advanced tabs, and the Delete button', async () => {
+      const user = userEvent.setup();
       render(<UserEditPage />);
 
-      expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['General', 'Attributes']);
+      expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
+        'General',
+        'Attributes',
+        'Roles',
+        'Agents',
+        'Affiliations',
+        'Advanced',
+      ]);
+
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
       expect(screen.getByRole('button', {name: /^delete$/i})).toBeInTheDocument();
+    });
+
+    it("shows the user's roles on the Roles tab", async () => {
+      const user = userEvent.setup();
+      render(<UserEditPage />);
+
+      expect(screen.queryByTestId('user-roles')).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('tab', {name: 'Roles'}));
+      expect(screen.getByTestId('user-roles')).toHaveAttribute('data-user-id', 'user123');
+    });
+
+    it('omits the Advanced tab and disables Save when the admin may only view users', async () => {
+      const user = userEvent.setup();
+      render(
+        <CapabilitiesProvider capabilities={viewOnly}>
+          <UserEditPage />
+        </CapabilitiesProvider>,
+      );
+
+      expect(screen.queryByRole('tab', {name: 'Advanced'})).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('tab', {name: 'Attributes'}));
+      await user.click(screen.getByText('Edit an attribute'));
+      expect(screen.getByRole('button', {name: 'Save'})).toBeDisabled();
+    });
+
+    it('shows the sessions the host app renders on the Sessions tab', async () => {
+      const user = userEvent.setup();
+      render(<UserEditPage renderSessions={(userId) => <div data-testid="sessions-panel">{userId}</div>} />);
+
+      await user.click(screen.getByRole('tab', {name: 'Sessions'}));
+      expect(screen.getByTestId('sessions-panel')).toHaveTextContent('user123');
+    });
+
+    it('omits the Sessions tab when the host app renders no sessions', () => {
+      render(<UserEditPage />);
+
+      expect(screen.queryByRole('tab', {name: 'Sessions'})).not.toBeInTheDocument();
     });
 
     it('shows the read-only attributes summary and QuickCopy on the General tab', () => {
@@ -427,6 +751,19 @@ describe('UserEditPage', () => {
       expect(screen.getByTestId('quick-copy')).toBeInTheDocument();
       expect(screen.getByTestId('attributes-summary')).toBeInTheDocument();
       expect(screen.queryByTestId('edit-user-attributes')).not.toBeInTheDocument();
+    });
+
+    it("lists the user's owned agents on an Agents tab before Affiliations", async () => {
+      const user = userEvent.setup();
+      render(<UserEditPage />);
+
+      const names = screen.getAllByRole('tab').map((tab) => tab.textContent);
+      expect(names.indexOf('Agents')).toBe(names.indexOf('Affiliations') - 1);
+      expect(screen.queryByTestId('owned-agents')).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('tab', {name: 'Agents'}));
+
+      expect(screen.getByTestId('owned-agents')).toHaveAttribute('data-user-id', 'user123');
     });
 
     it('navigates back when Back button is clicked', async () => {
@@ -481,6 +818,18 @@ describe('UserEditPage', () => {
       expect(screen.getByRole('button', {name: 'Reset'})).toBeInTheDocument();
     });
 
+    it('hides the unsaved-changes bar when attributes are manually reverted to the saved values', async () => {
+      const user = userEvent.setup();
+      render(<UserEditPage />);
+
+      await user.click(screen.getByRole('tab', {name: 'Attributes'}));
+      await user.click(screen.getByText('Edit an attribute'));
+      expect(screen.getByText('You have unsaved changes')).toBeInTheDocument();
+
+      await user.click(screen.getByText('Revert attributes'));
+      expect(screen.queryByText('You have unsaved changes')).not.toBeInTheDocument();
+    });
+
     it('does not submit if user ouId is missing', async () => {
       const user = userEvent.setup();
       mockUseGetUser.mockReturnValue({
@@ -488,11 +837,6 @@ describe('UserEditPage', () => {
         isLoading: false,
         error: null,
         refetch: mockRefetch,
-      });
-      mockUseGetUserTypes.mockReturnValue({
-        data: {...mockSchemasData, types: [{...mockSchemasData.types[0], ouId: ''}]},
-        isLoading: false,
-        error: null,
       });
 
       render(<UserEditPage />);
@@ -539,7 +883,7 @@ describe('UserEditPage', () => {
           userId: 'user123',
           data: {
             ouId: 'test-ou',
-            type: 'Employee',
+            type: 'employee',
             attributes: {department: 'sales'},
           },
         });
@@ -564,7 +908,7 @@ describe('UserEditPage', () => {
       await waitFor(() => {
         expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
           userId: 'user123',
-          data: {ouId: 'test-ou', type: 'Employee', attributes: {}},
+          data: {ouId: 'test-ou', type: 'employee', attributes: {}},
         });
       });
     });
@@ -587,23 +931,24 @@ describe('UserEditPage', () => {
       await waitFor(() => {
         expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
           userId: 'user123',
-          data: {ouId: 'test-ou', type: 'Employee', attributes: {department: 'sales'}},
+          data: {ouId: 'test-ou', type: 'employee', attributes: {department: 'sales'}},
         });
       });
     });
 
-    it('uses schema organization unit when updating user', async () => {
+    it('keeps the user organization unit when the user type declares a different one', async () => {
       const user = userEvent.setup();
       mockUseGetUser.mockReturnValue({
-        data: {...mockUserData, ouId: 'stale-ou'},
+        data: {...mockUserData, ouId: 'sub-ou'},
         isLoading: false,
         error: null,
         refetch: mockRefetch,
       });
       mockUseGetUserTypes.mockReturnValue({
-        data: {...mockSchemasData, types: [{...mockSchemasData.types[0], ouId: 'schema-ou'}]},
+        data: {...mockSchemasData, types: [{...mockSchemasData.types[0], ouId: 'default-ou'}]},
         isLoading: false,
         error: null,
+        refetch: mockRefetchUserTypes,
       });
 
       render(<UserEditPage />);
@@ -613,18 +958,24 @@ describe('UserEditPage', () => {
       await user.click(screen.getByRole('button', {name: 'Save'}));
 
       await waitFor(() => {
-        expect(mockUpdateMutateAsync).toHaveBeenCalled();
-        const callArgs = mockUpdateMutateAsync.mock.calls[0][0] as {data: {ouId: string}};
-        expect(callArgs.data.ouId).toBe('schema-ou');
+        expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
+          userId: 'user123',
+          data: {
+            ouId: 'sub-ou',
+            type: 'employee',
+            attributes: {department: 'sales'},
+          },
+        });
       });
     });
 
-    it('falls back to user organization unit when schema does not provide one', async () => {
+    it('sends the user organization unit when the user type declares none', async () => {
       const user = userEvent.setup();
       mockUseGetUserTypes.mockReturnValue({
         data: {...mockSchemasData, types: [{...mockSchemasData.types[0], ouId: ''}]},
         isLoading: false,
         error: null,
+        refetch: mockRefetchUserTypes,
       });
 
       render(<UserEditPage />);
@@ -634,10 +985,45 @@ describe('UserEditPage', () => {
       await user.click(screen.getByRole('button', {name: 'Save'}));
 
       await waitFor(() => {
-        expect(mockUpdateMutateAsync).toHaveBeenCalled();
-        const callArgs = mockUpdateMutateAsync.mock.calls[0][0] as {data: {ouId: string}};
-        expect(callArgs.data.ouId).toBe('test-ou');
+        expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
+          userId: 'user123',
+          data: {
+            ouId: 'test-ou',
+            type: 'employee',
+            attributes: {department: 'sales'},
+          },
+        });
       });
+    });
+
+    it('hands the Attributes tab one stable onFieldChange across re-renders', async () => {
+      // A new callback per render refired the tab's staging effect until React stopped
+      // committing renders at all, which is what broke navigation.
+      const user = userEvent.setup();
+      render(<UserEditPage />);
+
+      await user.click(screen.getByRole('tab', {name: 'Attributes'}));
+      await user.click(screen.getByText('Edit an attribute'));
+
+      expect(stagingCallbackIdentities.size).toBe(1);
+    });
+
+    it('resets a failed save mutation as soon as another field changes', async () => {
+      const user = userEvent.setup();
+      const mockReset = vi.fn();
+      mockUseUpdateUser.mockImplementation(() => ({
+        ...defaultUpdateReturn,
+        error: new Error('Boom'),
+        isError: true,
+        reset: mockReset,
+      }));
+
+      render(<UserEditPage />);
+
+      await user.click(screen.getByRole('tab', {name: 'Attributes'}));
+      await user.click(screen.getByText('Edit an attribute'));
+
+      expect(mockReset).toHaveBeenCalled();
     });
 
     it('hides the unsaved-changes bar after a successful save', async () => {
@@ -647,6 +1033,32 @@ describe('UserEditPage', () => {
       await user.click(screen.getByRole('tab', {name: 'Attributes'}));
       await user.click(screen.getByText('Edit an attribute'));
       await user.click(screen.getByRole('button', {name: 'Save'}));
+
+      await waitFor(() => {
+        expect(screen.queryByText('You have unsaved changes')).not.toBeInTheDocument();
+      });
+    });
+
+    it('keeps the bar up, saving, until the refetch after the update has finished', async () => {
+      const user = userEvent.setup();
+      let finishRefetch: () => void = () => undefined;
+      mockRefetch.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishRefetch = () => resolve({});
+          }),
+      );
+      render(<UserEditPage />);
+
+      await user.click(screen.getByRole('tab', {name: 'Attributes'}));
+      await user.click(screen.getByText('Edit an attribute'));
+      await user.click(screen.getByRole('button', {name: 'Save'}));
+
+      await waitFor(() => expect(mockRefetch).toHaveBeenCalled());
+      expect(screen.getByText('You have unsaved changes')).toBeInTheDocument();
+      expect(screen.getByRole('button', {name: 'Saving…'})).toBeDisabled();
+
+      finishRefetch();
 
       await waitFor(() => {
         expect(screen.queryByText('You have unsaved changes')).not.toBeInTheDocument();
@@ -706,7 +1118,8 @@ describe('UserEditPage', () => {
   describe('Credentials tab', () => {
     const schemaWithCredentials: ApiUserType = {
       id: 'employee',
-      name: 'Employee',
+      handle: 'employee',
+      displayName: 'Employee',
       schema: {
         username: {type: 'string', required: true},
         password: {type: 'string', required: true, credential: true},
@@ -733,6 +1146,10 @@ describe('UserEditPage', () => {
         'General',
         'Attributes',
         'Credentials',
+        'Roles',
+        'Agents',
+        'Affiliations',
+        'Advanced',
       ]);
     });
 
@@ -754,6 +1171,24 @@ describe('UserEditPage', () => {
       expect(screen.queryByRole('tab', {name: 'Credentials'})).not.toBeInTheDocument();
     });
 
+    it('keeps the Credentials tab for a suspended user', () => {
+      mockUseGetUser.mockReturnValue({
+        data: {...mockUserData, status: {value: 'SUSPENDED'}},
+        isLoading: false,
+        error: null,
+        refetch: mockRefetch,
+      });
+      mockUseGetUserType.mockReturnValue({
+        data: schemaWithCredentials,
+        isLoading: false,
+        error: null,
+      });
+
+      render(<UserEditPage />);
+
+      expect(screen.getByRole('tab', {name: 'Credentials'})).toBeInTheDocument();
+    });
+
     it('passes the userId and derived credential fields to CredentialsTabPanel when selected', async () => {
       const user = userEvent.setup();
       mockUseGetUserType.mockReturnValue({
@@ -770,6 +1205,103 @@ describe('UserEditPage', () => {
       expect(panel).toHaveAttribute('data-user-id', 'user123');
       expect(panel).toHaveTextContent('password,pin');
     });
+
+    // The flow resets only a text credential, so a number credential gets no reset link.
+    it('offers a reset link only for text credentials, and passes the access status', async () => {
+      const user = userEvent.setup();
+      mockUseGetUser.mockReturnValue({
+        data: {...mockUserData, status: {value: 'SUSPENDED'}},
+        isLoading: false,
+        error: null,
+        refetch: mockRefetch,
+      });
+      mockUseGetUserType.mockReturnValue({
+        data: {
+          ...schemaWithCredentials,
+          schema: {...schemaWithCredentials.schema, pin: {type: 'number', credential: true}},
+        },
+        isLoading: false,
+        error: null,
+      });
+
+      render(<UserEditPage />);
+
+      await user.click(screen.getByRole('tab', {name: 'Credentials'}));
+
+      const panel = screen.getByTestId('credentials-tab-panel');
+      expect(panel).toHaveTextContent('password,pin');
+      expect(panel).toHaveAttribute('data-reset-link-fields', 'password');
+      expect(panel).toHaveAttribute('data-access-status', 'SUSPENDED');
+    });
+  });
+
+  describe('Affiliations tab', () => {
+    it('shows the Affiliations tab for a read-only user, since a declared user can still be shared on', () => {
+      mockUseGetUser.mockReturnValue({
+        data: {...mockUserData, isReadOnly: true},
+        isLoading: false,
+        error: null,
+        refetch: mockRefetch,
+      });
+
+      render(<UserEditPage />);
+
+      expect(screen.getByRole('tab', {name: 'Affiliations'})).toBeInTheDocument();
+    });
+
+    it('shows the affiliation settings when the tab is opened', async () => {
+      const user = userEvent.setup();
+      render(<UserEditPage />);
+
+      await user.click(screen.getByRole('tab', {name: 'Affiliations'}));
+
+      expect(screen.getByRole('tab', {name: 'Affiliations'})).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByTestId('user-organization-access')).toBeInTheDocument();
+    });
+
+    it('saves a sharing change through the page bar, without touching the user', async () => {
+      const user = userEvent.setup();
+      mockAccess.hasChanges = true;
+      mockAccess.save.mockResolvedValue(undefined);
+
+      render(<UserEditPage />);
+      await user.click(screen.getByRole('button', {name: 'Save'}));
+
+      expect(mockAccess.save).toHaveBeenCalled();
+      expect(mockUpdateMutateAsync).not.toHaveBeenCalled();
+    });
+
+    it('discards the sharing draft on Reset', async () => {
+      const user = userEvent.setup();
+      mockAccess.hasChanges = true;
+
+      render(<UserEditPage />);
+      await user.click(screen.getByRole('button', {name: 'Reset'}));
+
+      expect(mockAccess.reset).toHaveBeenCalled();
+    });
+
+    it('keeps Save and Reset disabled until the whole save has finished', async () => {
+      const user = userEvent.setup();
+      mockAccess.hasChanges = true;
+      let finishSave: () => void = () => undefined;
+      mockAccess.save.mockReturnValueOnce(
+        new Promise<void>((resolve) => {
+          finishSave = resolve;
+        }),
+      );
+
+      render(<UserEditPage />);
+      await user.click(screen.getByRole('button', {name: 'Save'}));
+
+      // A Reset now would discard a draft the running save still sends; a second Save would send it twice.
+      expect(screen.getByRole('button', {name: 'Reset'})).toBeDisabled();
+      expect(screen.getByRole('button', {name: /Saving/})).toBeDisabled();
+
+      finishSave();
+      await waitFor(() => expect(screen.getByRole('button', {name: 'Reset'})).not.toBeDisabled());
+      expect(mockAccess.save).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('Delete Functionality', () => {
@@ -777,13 +1309,15 @@ describe('UserEditPage', () => {
       const user = userEvent.setup();
       render(<UserEditPage />);
 
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
+
       const deleteButton = screen.getByRole('button', {name: /^delete$/i});
       await user.click(deleteButton);
 
       await waitFor(() => {
         const dialog = screen.getByRole('dialog');
         expect(dialog).toBeInTheDocument();
-        expect(within(dialog).getByText('Delete User')).toBeInTheDocument();
+        expect(within(dialog).getByText('Delete user')).toBeInTheDocument();
         expect(within(dialog).getByText(/Are you sure you want to delete this user/i)).toBeInTheDocument();
       });
     });
@@ -793,6 +1327,7 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
       await user.click(screen.getByRole('button', {name: /^delete$/i}));
 
       const dialog = screen.getByRole('dialog');
@@ -808,6 +1343,7 @@ describe('UserEditPage', () => {
       const user = userEvent.setup();
       render(<UserEditPage />);
 
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
       await user.click(screen.getByRole('button', {name: /^delete$/i}));
 
       const dialog = screen.getByRole('dialog');
@@ -824,6 +1360,7 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
       await user.click(screen.getByRole('button', {name: /^delete$/i}));
 
       const dialog = screen.getByRole('dialog');
@@ -845,6 +1382,7 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
       await user.click(screen.getByRole('button', {name: /^delete$/i}));
 
       const dialog = screen.getByRole('dialog');
@@ -852,7 +1390,7 @@ describe('UserEditPage', () => {
       await user.click(confirmButton);
 
       await waitFor(() => {
-        expect(within(dialog).getByText('Failed to delete user')).toBeInTheDocument();
+        expect(within(dialog).getByText('Failed to delete user. Please try again.')).toBeInTheDocument();
       });
     });
 
@@ -866,6 +1404,7 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
       await user.click(screen.getByRole('button', {name: /^delete$/i}));
 
       const dialog = screen.getByRole('dialog');
@@ -883,6 +1422,7 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
       await user.click(screen.getByRole('button', {name: /^delete$/i}));
 
       const dialog = screen.getByRole('dialog');
@@ -890,7 +1430,7 @@ describe('UserEditPage', () => {
       await user.click(confirmButton);
 
       await waitFor(() => {
-        expect(within(dialog).getByText('Delete failed')).toBeInTheDocument();
+        expect(within(dialog).getByText('Failed to delete user. Please try again.')).toBeInTheDocument();
       });
     });
 
@@ -902,6 +1442,7 @@ describe('UserEditPage', () => {
 
       render(<UserEditPage />);
 
+      await user.click(screen.getByRole('tab', {name: 'Advanced'}));
       await user.click(screen.getByRole('button', {name: /^delete$/i}));
 
       const dialog = screen.getByRole('dialog');
@@ -910,7 +1451,7 @@ describe('UserEditPage', () => {
 
       await waitFor(() => {
         expect(screen.getByRole('dialog')).toBeInTheDocument();
-        expect(within(dialog).getByText('Delete failed')).toBeInTheDocument();
+        expect(within(dialog).getByText('Failed to delete user. Please try again.')).toBeInTheDocument();
       });
     });
   });

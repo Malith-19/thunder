@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {
   Alert,
@@ -40,11 +25,14 @@ import useGetServerActions from '../../api/useGetServerActions';
 import useSubtreePermissions from '../../api/useSubtreePermissions';
 import type {Resource, ResourcePermissions, ResourceServer} from '../../models/resource-server';
 import {
+  ancestorPermissions,
   getSubtreeSelectionState,
+  isPermissionCovered,
   isPermissionSelected,
   mergePermissions,
   removePermissions,
   togglePermission,
+  toggleSubtreePermission,
   type SelectionState,
 } from '../../utils/permissionSelection';
 
@@ -52,6 +40,8 @@ export interface PermissionCatalogProps {
   selected: ResourcePermissions[];
   onChange: (selected: ResourcePermissions[]) => void;
   readOnly?: boolean;
+  /** Lists only the resource servers this organization unit owns or is shared. */
+  ouId?: string;
 }
 
 /* ---------- Row ---------- */
@@ -111,6 +101,10 @@ export interface CatalogResourceNodeProps {
   selected: ResourcePermissions[];
   readOnly: boolean;
   delimiter: string;
+  /**
+   * Stores a selected root when hierarchical; exact mode lists each selected descendant.
+   */
+  hierarchical: boolean;
   onChange: (selected: ResourcePermissions[]) => void;
   collectSubtree: (resource: Resource) => Promise<string[]>;
   getCachedSubtree: (resource: Resource) => string[] | null;
@@ -123,6 +117,7 @@ export function CatalogResourceNode({
   selected,
   readOnly,
   delimiter,
+  hierarchical,
   onChange,
   collectSubtree,
   getCachedSubtree,
@@ -139,8 +134,23 @@ export function CatalogResourceNode({
   const resourceActions = resourceActionsData?.actions ?? [];
 
   const cached = getCachedSubtree(resource);
-  let state: SelectionState;
-  if (cached !== null) {
+
+  // Hierarchical rows reflect root coverage; exact rows reflect their materialized subtree.
+  let state: SelectionState = 'none';
+  let coveredByAncestor = false;
+  if (hierarchical) {
+    const covered = isPermissionCovered(selected, resourceServerId, resource.permission, delimiter);
+    const serverEntry = selected.find((e) => e.resourceServerId === resourceServerId);
+    const anyUnder = serverEntry?.permissions.some((p) => p.startsWith(`${resource.permission}${delimiter}`)) ?? false;
+    if (covered) {
+      state = 'all';
+    } else if (anyUnder) {
+      state = 'some';
+    }
+    coveredByAncestor = ancestorPermissions(resource.permission, delimiter).some((ancestor) =>
+      isPermissionSelected(selected, resourceServerId, ancestor),
+    );
+  } else if (cached !== null) {
     state = getSubtreeSelectionState(selected, resourceServerId, cached);
   } else {
     const serverEntry = selected.find((e) => e.resourceServerId === resourceServerId);
@@ -151,7 +161,11 @@ export function CatalogResourceNode({
     state = anyUnder ? 'some' : 'none';
   }
 
-  const handleCascadeToggle = (): void => {
+  const handleToggle = (): void => {
+    if (hierarchical) {
+      onChange(toggleSubtreePermission(selected, resourceServerId, resource.permission, delimiter));
+      return;
+    }
     if (state === 'all' && cached !== null) {
       onChange(removePermissions(selected, resourceServerId, cached));
       return;
@@ -177,9 +191,9 @@ export function CatalogResourceNode({
         depth={depth}
         checked={state === 'all'}
         indeterminate={state === 'some'}
-        disabled={readOnly}
+        disabled={readOnly || coveredByAncestor}
         loading={cascading}
-        onToggle={handleCascadeToggle}
+        onToggle={handleToggle}
         expandControl={
           <IconButton size="small" onClick={() => setExpanded((v) => !v)} aria-label={resource.handle}>
             {isOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
@@ -198,9 +212,13 @@ export function CatalogResourceNode({
             name={action.name}
             permission={action.permission}
             depth={depth + 1}
-            checked={isPermissionSelected(selected, resourceServerId, action.permission)}
-            disabled={readOnly}
-            onToggle={() => onChange(togglePermission(selected, resourceServerId, action.permission))}
+            checked={
+              hierarchical
+                ? isPermissionCovered(selected, resourceServerId, action.permission, delimiter)
+                : isPermissionSelected(selected, resourceServerId, action.permission)
+            }
+            disabled={readOnly || (hierarchical && state === 'all')}
+            onToggle={() => onChange(togglePermission(selected, resourceServerId, action.permission, delimiter))}
           />
         ))}
         {childResources.map((child) => (
@@ -212,6 +230,7 @@ export function CatalogResourceNode({
             selected={selected}
             readOnly={readOnly}
             delimiter={delimiter}
+            hierarchical={hierarchical}
             onChange={onChange}
             collectSubtree={collectSubtree}
             getCachedSubtree={getCachedSubtree}
@@ -286,7 +305,7 @@ function DefaultServerSectionContent({
           depth={1}
           checked={isPermissionSelected(selected, server.id, action.permission)}
           disabled={readOnly}
-          onToggle={() => onChange(togglePermission(selected, server.id, action.permission))}
+          onToggle={() => onChange(togglePermission(selected, server.id, action.permission, delimiter))}
         />
       ))}
       {resources.map((resource) => (
@@ -298,6 +317,7 @@ function DefaultServerSectionContent({
           selected={selected}
           readOnly={readOnly}
           delimiter={delimiter}
+          hierarchical={server.hierarchicalPermissions ?? false}
           onChange={onChange}
           collectSubtree={collectSubtree}
           getCachedSubtree={getCachedSubtree}
@@ -402,6 +422,9 @@ function ServerSection({server, selected, readOnly, onChange}: ServerSectionProp
           </Tooltip>
         )}
         <Typography variant="subtitle2">{server.name}</Typography>
+        {server.isOwnedByOU === false && (
+          <Chip size="small" variant="outlined" label={t('resourceServers:permissionCatalog.shared', 'Shared')} />
+        )}
         {selectedCount > 0 && <Chip size="small" label={selectedCount} />}
       </Stack>
       {cascadeError && (
@@ -429,11 +452,17 @@ function ServerSection({server, selected, readOnly, onChange}: ServerSectionProp
 
 function UnknownServerGroups({
   entries,
+  unitScoped,
+  listComplete,
   readOnly,
   selected,
   onChange,
 }: {
   entries: ResourcePermissions[];
+  /** The list is limited to one organization unit, so a server missing from it may exist but be unavailable to it. */
+  unitScoped: boolean;
+  /** Every server was listed, so a server missing from it is really absent. A partial page says nothing. */
+  listComplete: boolean;
   readOnly: boolean;
   selected: ResourcePermissions[];
   onChange: (selected: ResourcePermissions[]) => void;
@@ -445,11 +474,17 @@ function UnknownServerGroups({
         <Box key={entry.resourceServerId} sx={{borderBottom: '1px solid', borderColor: 'divider', py: 0.5}}>
           <Stack direction="row" alignItems="center" spacing={1} sx={{pl: 1}}>
             <Typography variant="subtitle2">{entry.resourceServerId}</Typography>
-            <Chip
-              size="small"
-              color="warning"
-              label={t('resourceServers:permissionCatalog.serverNotFound', 'Resource server not found')}
-            />
+            {(listComplete || !unitScoped) && (
+              <Chip
+                size="small"
+                color="warning"
+                label={
+                  unitScoped
+                    ? t('resourceServers:permissionCatalog.serverUnavailable', 'Unavailable')
+                    : t('resourceServers:permissionCatalog.serverNotFound', 'Resource server not found')
+                }
+              />
+            )}
           </Stack>
           {entry.permissions.map((permission) => (
             <CatalogRow
@@ -459,7 +494,8 @@ function UnknownServerGroups({
               depth={1}
               checked
               disabled={readOnly}
-              onToggle={() => onChange(togglePermission(selected, entry.resourceServerId, permission))}
+              // The server is gone, so its delimiter is unknowable and no ancestor can be derived.
+              onToggle={() => onChange(togglePermission(selected, entry.resourceServerId, permission, ''))}
             />
           ))}
         </Box>
@@ -470,10 +506,19 @@ function UnknownServerGroups({
 
 /* ---------- Catalog ---------- */
 
-export default function PermissionCatalog({selected, onChange, readOnly = false}: PermissionCatalogProps): JSX.Element {
+export default function PermissionCatalog({
+  selected,
+  onChange,
+  readOnly = false,
+  ouId = undefined,
+}: PermissionCatalogProps): JSX.Element {
   const {t} = useTranslation();
 
-  const {data: serversData, isLoading: loadingServers, error: serversError} = useGetResourceServers({limit: 100});
+  const {
+    data: serversData,
+    isLoading: loadingServers,
+    error: serversError,
+  } = useGetResourceServers({limit: 100, ouId, includeAll: true});
   const servers = serversData?.resourceServers ?? [];
 
   if (serversError) {
@@ -510,7 +555,14 @@ export default function PermissionCatalog({selected, onChange, readOnly = false}
       {servers.map((server) => (
         <ServerSection key={server.id} server={server} selected={selected} readOnly={readOnly} onChange={onChange} />
       ))}
-      <UnknownServerGroups entries={unknownEntries} readOnly={readOnly} selected={selected} onChange={onChange} />
+      <UnknownServerGroups
+        entries={unknownEntries}
+        unitScoped={Boolean(ouId)}
+        listComplete={(serversData?.totalResults ?? 0) <= servers.length}
+        readOnly={readOnly}
+        selected={selected}
+        onChange={onChange}
+      />
     </Paper>
   );
 }

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package role
 
@@ -23,13 +8,23 @@ import (
 	"testing"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"gopkg.in/yaml.v3"
 
+	"github.com/thunder-id/thunderid/internal/group"
+	resourcepkg "github.com/thunder-id/thunderid/internal/resource"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/tests/mocks/entitymock"
+	"github.com/thunder-id/thunderid/tests/mocks/groupmock"
+	"github.com/thunder-id/thunderid/tests/mocks/resourcemock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
 )
 
 // RoleExporterTestSuite contains tests for the roleExporter.
@@ -37,6 +32,7 @@ type RoleExporterTestSuite struct {
 	suite.Suite
 	mockService           *RoleServiceInterfaceMock
 	mockAssignmentService *RoleAssignmentServiceInterfaceMock
+	mockSharingService    *sharingmock.SharingServiceInterfaceMock
 	exporter              declarativeresource.ResourceExporter
 	ctx                   context.Context
 }
@@ -48,7 +44,11 @@ func TestRoleExporterTestSuite(t *testing.T) {
 func (suite *RoleExporterTestSuite) SetupTest() {
 	suite.mockService = NewRoleServiceInterfaceMock(suite.T())
 	suite.mockAssignmentService = NewRoleAssignmentServiceInterfaceMock(suite.T())
-	suite.exporter = newRoleExporter(suite.mockService, suite.mockAssignmentService)
+	suite.mockSharingService = sharingmock.NewSharingServiceInterfaceMock(suite.T())
+	// A role records no sharing policy unless a test says otherwise.
+	suite.mockSharingService.EXPECT().ExportPolicies(mock.Anything, RoleSharingType, mock.Anything).
+		Return(nil, nil).Maybe()
+	suite.exporter = newRoleExporter(suite.mockService, suite.mockAssignmentService, suite.mockSharingService)
 	suite.ctx = context.Background()
 }
 
@@ -80,10 +80,10 @@ func (suite *RoleExporterTestSuite) TestGetAllResourceIDs_SinglePage() {
 		TotalResults: 2,
 	}
 
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0).Return(
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0, mock.Anything).Return(
 		roleList, nil,
 	)
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 2).Return(
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 2, mock.Anything).Return(
 		&RoleList{Roles: []Role{}, TotalResults: 2}, nil,
 	)
 	suite.mockService.On("IsRoleDeclarative", suite.ctx, "role1").Return(false, nil)
@@ -117,9 +117,9 @@ func (suite *RoleExporterTestSuite) TestGetAllResourceIDs_MultiplePages() {
 		TotalResults: 2,
 	}
 
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0).Return(page1, nil)
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 1).Return(page2, nil)
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 2).Return(emptyPage, nil)
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0, mock.Anything).Return(page1, nil)
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 1, mock.Anything).Return(page2, nil)
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 2, mock.Anything).Return(emptyPage, nil)
 	suite.mockService.On("IsRoleDeclarative", suite.ctx, "role1").Return(false, nil)
 	suite.mockService.On("IsRoleDeclarative", suite.ctx, "role2").Return(false, nil)
 
@@ -140,10 +140,10 @@ func (suite *RoleExporterTestSuite) TestGetAllResourceIDs_ExcludesDeclarativeRol
 		TotalResults: 2,
 	}
 
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0).Return(
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0, mock.Anything).Return(
 		roleList, nil,
 	)
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 2).Return(
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 2, mock.Anything).Return(
 		&RoleList{Roles: []Role{}, TotalResults: 2}, nil,
 	)
 	suite.mockService.On("IsRoleDeclarative", suite.ctx, "role1").Return(false, nil)
@@ -162,7 +162,7 @@ func (suite *RoleExporterTestSuite) TestGetAllResourceIDs_ExcludesDeclarativeRol
 // Test GetAllResourceIDs - error on GetRoleList
 func (suite *RoleExporterTestSuite) TestGetAllResourceIDs_ErrorOnGetRoleList() {
 	serviceErr := &tidcommon.ServiceError{Code: "500"}
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0).Return(nil, serviceErr)
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0, mock.Anything).Return(nil, serviceErr)
 
 	ids, err := suite.exporter.GetAllResourceIDs(suite.ctx)
 
@@ -181,7 +181,7 @@ func (suite *RoleExporterTestSuite) TestGetAllResourceIDs_ErrorOnIsRoleDeclarati
 	}
 	serviceErr := &tidcommon.ServiceError{Code: "500"}
 
-	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0).Return(roleList, nil)
+	suite.mockService.On("GetRoleList", suite.ctx, serverconst.MaxPageSize, 0, mock.Anything).Return(roleList, nil)
 	suite.mockService.On("IsRoleDeclarative", suite.ctx, "role1").Return(false, serviceErr)
 
 	ids, err := suite.exporter.GetAllResourceIDs(suite.ctx)
@@ -198,6 +198,7 @@ func (suite *RoleExporterTestSuite) TestGetResourceByID_Success() {
 		Name:        "Admin",
 		Description: "Admin role",
 		OUID:        "ou1",
+		ProjectID:   "project-1",
 		Permissions: []ResourcePermissions{
 			{ResourceServerID: "rs1", Permissions: []string{"read", "write"}},
 		},
@@ -206,17 +207,18 @@ func (suite *RoleExporterTestSuite) TestGetResourceByID_Success() {
 	suite.mockService.On("GetRoleWithPermissions", suite.ctx, "role1").Return(
 		roleWithPerms, nil,
 	)
+	// Assignments are read across every organization unit and keep the one they were made in.
 	suite.mockAssignmentService.On(
-		"GetRoleAssignments", suite.ctx, "role1", serverconst.MaxPageSize, 0, false,
+		"GetRoleAssignments", suite.ctx, "role1", "", serverconst.MaxPageSize, 0, false,
 	).Return(&AssignmentList{
 		Assignments: []RoleAssignmentWithDisplay{
-			{ID: "user1", Type: assigneeTypeEntity},
-			{ID: "group1", Type: AssigneeTypeGroup},
+			{ID: "user1", Type: AssigneeTypeUser, OUID: "ou1"},
+			{ID: "group1", Type: AssigneeTypeGroup, OUID: "ou-child"},
 		},
 		TotalResults: 2,
 	}, nil)
 	suite.mockAssignmentService.On(
-		"GetRoleAssignments", suite.ctx, "role1", serverconst.MaxPageSize, 2, false,
+		"GetRoleAssignments", suite.ctx, "role1", "", serverconst.MaxPageSize, 2, false,
 	).Return(&AssignmentList{
 		Assignments:  []RoleAssignmentWithDisplay{},
 		TotalResults: 2,
@@ -231,7 +233,85 @@ func (suite *RoleExporterTestSuite) TestGetResourceByID_Success() {
 	role, ok := resource.(*roleDeclarativeResource)
 	assert.True(suite.T(), ok)
 	assert.Equal(suite.T(), "role1", role.ID)
-	assert.Len(suite.T(), role.Assignments, 2)
+	assert.Equal(suite.T(), "project-1", role.ProjectID)
+	assert.Equal(suite.T(), []RoleAssignment{
+		{ID: "user1", Type: AssigneeTypeUser, OUID: "ou1"},
+		{ID: "group1", Type: AssigneeTypeGroup, OUID: "ou-child"},
+	}, role.Assignments)
+}
+
+// A mandated assignment follows its sharing policy, so the export leaves it out and an import of the
+// document writes back only the direct assignments.
+func (suite *RoleExporterTestSuite) TestGetResourceByID_LeavesMandatedAssignmentsOut() {
+	suite.exportingPolicies(nil, nil)
+	suite.mockAssignmentService.On(
+		"GetRoleAssignments", suite.ctx, "role1", "", serverconst.MaxPageSize, 0, false,
+	).Return(&AssignmentList{Assignments: []RoleAssignmentWithDisplay{
+		{ID: "user1", Type: AssigneeTypeUser, OUID: "ou-child"},
+		{ID: "user1", Type: AssigneeTypeUser, OUID: "ou-child", PolicyID: "policy-1"},
+		{ID: "user2", Type: AssigneeTypeUser, OUID: "ou-child", PolicyID: "policy-2"},
+	}, TotalResults: 3}, nil)
+	suite.mockAssignmentService.On(
+		"GetRoleAssignments", suite.ctx, "role1", "", serverconst.MaxPageSize, 3, false,
+	).Return(&AssignmentList{Assignments: []RoleAssignmentWithDisplay{}, TotalResults: 3}, nil)
+
+	resource, _, err := suite.exporter.GetResourceByID(suite.ctx, "role1")
+
+	suite.Require().Nil(err)
+	role, ok := resource.(*roleDeclarativeResource)
+	suite.Require().True(ok)
+	suite.Equal([]RoleAssignment{{ID: "user1", Type: AssigneeTypeUser, OUID: "ou-child"}}, role.Assignments)
+
+	document, marshalErr := yaml.Marshal(role)
+	suite.Require().NoError(marshalErr)
+	var imported roleDeclarativeResource
+	suite.Require().NoError(yaml.Unmarshal(document, &imported))
+	suite.Equal(role.Assignments, imported.Assignments)
+}
+
+// exportingPolicies rebuilds the exporter around a sharing service that answers the role's policies.
+func (suite *RoleExporterTestSuite) exportingPolicies(
+	policies []sharing.ReplayablePolicy, svcErr *tidcommon.ServiceError) {
+	sharingService := sharingmock.NewSharingServiceInterfaceMock(suite.T())
+	sharingService.EXPECT().ExportPolicies(mock.Anything, RoleSharingType, "role1").Return(policies, svcErr)
+	suite.exporter = newRoleExporter(suite.mockService, suite.mockAssignmentService, sharingService)
+	suite.mockService.On("GetRoleWithPermissions", suite.ctx, "role1").
+		Return(&RoleWithPermissions{ID: "role1", Name: "Admin", OUID: "ou1"}, nil)
+}
+
+// The document carries the role's sharing policies, so it re-imports as a role shared as it was.
+func (suite *RoleExporterTestSuite) TestGetResourceByID_ExportsTheSharingPolicies() {
+	request := sharing.PolicyRequest{
+		ID:         "role1-policy-ou1",
+		ChildUnits: &sharing.ChildUnitsRequest{Mode: sharing.ChildUnitsAll},
+	}
+	suite.exportingPolicies([]sharing.ReplayablePolicy{{InitiatingOUID: "ou1", Request: request}}, nil)
+	suite.mockAssignmentService.On(
+		"GetRoleAssignments", suite.ctx, "role1", mock.Anything, serverconst.MaxPageSize, 0, false,
+	).Return(&AssignmentList{Assignments: []RoleAssignmentWithDisplay{}}, nil)
+
+	resource, _, err := suite.exporter.GetResourceByID(suite.ctx, "role1")
+
+	suite.Require().Nil(err)
+	role, ok := resource.(*roleDeclarativeResource)
+	suite.Require().True(ok)
+	suite.Equal([]sharing.PolicyRequest{request}, role.SharingPolicies)
+}
+
+// A failure to read the policies fails the export rather than writing a document that silently
+// shares with nobody, and it is answered in this package's own codes.
+func (suite *RoleExporterTestSuite) TestGetResourceByID_SharingFailureFailsTheExport() {
+	suite.exportingPolicies(nil, &tidcommon.ServiceError{Type: tidcommon.ServerErrorType, Code: "SHR-5000"})
+	suite.mockAssignmentService.On(
+		"GetRoleAssignments", suite.ctx, "role1", mock.Anything, serverconst.MaxPageSize, 0, false,
+	).Return(&AssignmentList{Assignments: []RoleAssignmentWithDisplay{}}, nil)
+
+	resource, name, err := suite.exporter.GetResourceByID(suite.ctx, "role1")
+
+	suite.Nil(resource)
+	suite.Empty(name)
+	suite.Require().NotNil(err)
+	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
 }
 
 // Test GetResourceByID - error on GetRoleWithPermissions
@@ -279,6 +359,7 @@ id: role1
 name: Admin
 description: Admin role
 ouId: ou1
+projectId: project-1
 permissions:
   - resourceServerId: rs1
     permissions:
@@ -297,6 +378,7 @@ assignments:
 	assert.Equal(suite.T(), "Admin", role.Name)
 	assert.Equal(suite.T(), "Admin role", role.Description)
 	assert.Equal(suite.T(), "ou1", role.OUID)
+	assert.Equal(suite.T(), "project-1", role.ProjectID)
 	assert.Len(suite.T(), role.Permissions, 1)
 	assert.Len(suite.T(), role.Assignments, 1)
 }
@@ -345,7 +427,7 @@ func (suite *RoleExporterTestSuite) TestValidateRoleWrapper_ValidRole() {
 	}
 
 	// Pass nil for fileStore to skip duplicate check (for unit test purposes)
-	err := validateRoleWrapper(role, nil, nil, nil)
+	err := validateRoleWrapper(role, nil, nil, nil, nil)
 
 	assert.NoError(suite.T(), err)
 }
@@ -357,7 +439,7 @@ func (suite *RoleExporterTestSuite) TestValidateRoleWrapper_MissingID() {
 		OUID: "ou1",
 	}
 
-	err := validateRoleWrapper(role, nil, nil, nil)
+	err := validateRoleWrapper(role, nil, nil, nil, nil)
 
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "role ID is required")
@@ -370,7 +452,7 @@ func (suite *RoleExporterTestSuite) TestValidateRoleWrapper_MissingName() {
 		OUID: "ou1",
 	}
 
-	err := validateRoleWrapper(role, nil, nil, nil)
+	err := validateRoleWrapper(role, nil, nil, nil, nil)
 
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "role name is required")
@@ -383,7 +465,7 @@ func (suite *RoleExporterTestSuite) TestValidateRoleWrapper_MissingOUID() {
 		Name: "Admin",
 	}
 
-	err := validateRoleWrapper(role, nil, nil, nil)
+	err := validateRoleWrapper(role, nil, nil, nil, nil)
 
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "ouId or ouHandle is required for role 'Admin'")
@@ -400,7 +482,7 @@ func (suite *RoleExporterTestSuite) TestValidateRoleWrapper_InvalidAssignmentTyp
 		},
 	}
 
-	err := validateRoleWrapper(role, nil, nil, nil)
+	err := validateRoleWrapper(role, nil, nil, nil, nil)
 
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "invalid assignment type")
@@ -417,7 +499,7 @@ func (suite *RoleExporterTestSuite) TestValidateRoleWrapper_MissingAssignmentID(
 		},
 	}
 
-	err := validateRoleWrapper(role, nil, nil, nil)
+	err := validateRoleWrapper(role, nil, nil, nil, nil)
 
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "assignment ID is required")
@@ -434,10 +516,48 @@ func (suite *RoleExporterTestSuite) TestValidateRoleWrapper_MissingResourceServe
 		},
 	}
 
-	err := validateRoleWrapper(role, nil, nil, nil)
+	err := validateRoleWrapper(role, nil, nil, nil, nil)
 
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "resource server ID is required")
+}
+
+// A declared role may hold permissions only of resource servers its organization unit owns or is shared.
+func (suite *RoleExporterTestSuite) TestValidateRoleWrapper_ResourceServerAvailability() {
+	role := func() *RoleWithPermissionsAndAssignments {
+		return &RoleWithPermissionsAndAssignments{
+			ID: "role1", Name: "Admin", OUID: "ou-child",
+			Permissions: []ResourcePermissions{{ResourceServerID: "rs-parent", Permissions: []string{"read"}}},
+		}
+	}
+	answers := func(svcErr *tidcommon.ServiceError) *resourcemock.ResourceServiceInterfaceMock {
+		resources := resourcemock.NewResourceServiceInterfaceMock(suite.T())
+		resources.EXPECT().ValidatePermissionsInOU(mock.Anything, "rs-parent", "ou-child", []string{"read"}).
+			Return([]string{}, svcErr)
+		return resources
+	}
+
+	suite.Run("a resource server the unit may use", func() {
+		suite.NoError(validateRoleWrapper(role(), nil, nil, nil, answers(nil)))
+	})
+	suite.Run("a resource server the unit may not use fails the file", func() {
+		err := validateRoleWrapper(role(), nil, nil, nil, answers(&resourcepkg.ErrorResourceServerNotSharedToOU))
+
+		suite.ErrorContains(err, "role 'Admin' holds permissions of resource server 'rs-parent', which "+
+			"organization unit 'ou-child' neither owns nor has shared with it")
+	})
+	suite.Run("a failed check fails the file", func() {
+		err := validateRoleWrapper(role(), nil, nil, nil, answers(&tidcommon.InternalServerError))
+
+		suite.ErrorContains(err, "failed to check the resource server 'rs-parent' of role 'Admin'")
+	})
+	suite.Run("a role naming no permission is not checked", func() {
+		noPermissions := role()
+		noPermissions.Permissions[0].Permissions = nil
+
+		suite.NoError(validateRoleWrapper(noPermissions, nil, nil, nil,
+			resourcemock.NewResourceServiceInterfaceMock(suite.T())))
+	})
 }
 
 // Test toResourcePermissions
@@ -471,4 +591,241 @@ ouId: ou1
 	role, ok := result.(*RoleWithPermissionsAndAssignments)
 	assert.True(suite.T(), ok)
 	assert.Equal(suite.T(), "role1", role.ID)
+}
+
+// Sharing
+
+func (suite *RoleExporterTestSuite) TestMakeRoleSharingConfig() {
+	cfg := makeRoleSharingConfig(suite.mockService)
+
+	suite.Equal(RoleSharingType, cfg.ResourceType)
+	suite.Equal("roles", cfg.DirectoryName)
+	suite.NotNil(cfg.Parser)
+}
+
+func (suite *RoleExporterTestSuite) TestRoleSharingParser_DocumentWithoutPolicies() {
+	declared, err := makeRoleSharingParser(suite.mockService)([]byte(`
+id: role1
+name: Support Agent
+ouId: ou-owner
+permissions: []
+`))
+
+	suite.Require().NoError(err)
+	suite.Equal("role1", declared.ResourceID)
+	suite.Empty(declared.Policies)
+}
+
+func (suite *RoleExporterTestSuite) TestRoleSharingParser_ResolvesTheOwnerByHandle() {
+	suite.mockService.EXPECT().ResolveRoleOUHandle(context.Background(),
+		&RoleWithPermissionsAndAssignments{ID: "role1", Name: "Support Agent", OUHandle: "acme"}).
+		RunAndReturn(func(_ context.Context, role *RoleWithPermissionsAndAssignments) *tidcommon.ServiceError {
+			role.OUID = "ou-owner"
+			return nil
+		})
+
+	declared, err := makeRoleSharingParser(suite.mockService)([]byte(`
+id: role1
+name: Support Agent
+ouHandle: acme
+permissions: []
+sharingPolicies:
+  - id: role1-policy-owner
+    childUnits:
+      mode: all
+      excludedOuIds: [ ou-sandbox ]
+`))
+
+	suite.Require().NoError(err)
+	suite.Equal("role1", declared.ResourceID)
+	suite.Equal("Support Agent", declared.ResourceName)
+	suite.Equal("ou-owner", declared.OwningOUID)
+	suite.Require().Len(declared.Policies, 1)
+	policy := declared.Policies[0]
+	suite.Equal("role1-policy-owner", policy.ID)
+	suite.Require().NotNil(policy.ChildUnits)
+	suite.Equal(sharing.ChildUnitsAll, policy.ChildUnits.Mode)
+	suite.Equal([]string{"ou-sandbox"}, policy.ChildUnits.ExcludedOUIDs)
+}
+
+func (suite *RoleExporterTestSuite) TestRoleSharingParser_Errors() {
+	parser := makeRoleSharingParser(suite.mockService)
+
+	_, err := parser([]byte("id: [unterminated"))
+	suite.ErrorContains(err, "failed to parse role YAML")
+
+	suite.mockService.EXPECT().ResolveRoleOUHandle(context.Background(),
+		&RoleWithPermissionsAndAssignments{ID: "role1", Name: "Support Agent", OUHandle: "nowhere"}).
+		Return(&ErrorInvalidRequestFormat)
+	_, err = parser([]byte(`
+id: role1
+name: Support Agent
+ouHandle: nowhere
+permissions: []
+sharingPolicies:
+  - id: role1-policy-owner
+    childUnits: { mode: all }
+`))
+	suite.ErrorContains(err, `organization unit with handle "nowhere" not found`)
+}
+
+// PlaceDeclaredAssignmentsTestSuite covers how declared assignments are placed and checked once
+// declared sharing policies have loaded.
+type PlaceDeclaredAssignmentsTestSuite struct {
+	suite.Suite
+	entities *entitymock.EntityServiceInterfaceMock
+	groups   *groupmock.GroupServiceInterfaceMock
+	sharing  *sharingmock.SharingServiceInterfaceMock
+}
+
+func TestPlaceDeclaredAssignmentsTestSuite(t *testing.T) {
+	suite.Run(t, new(PlaceDeclaredAssignmentsTestSuite))
+}
+
+func (suite *PlaceDeclaredAssignmentsTestSuite) SetupTest() {
+	suite.entities = entitymock.NewEntityServiceInterfaceMock(suite.T())
+	registerSharedCategories(suite.entities)
+	suite.groups = groupmock.NewGroupServiceInterfaceMock(suite.T())
+	suite.sharing = sharingmock.NewSharingServiceInterfaceMock(suite.T())
+}
+
+func (suite *PlaceDeclaredAssignmentsTestSuite) place(role *RoleWithPermissionsAndAssignments) error {
+	return placeRoleAssignments(context.Background(), role, suite.entities, suite.groups, suite.sharing)
+}
+
+// sharedWith stubs the role as shared with ouID by its declared owner policy, with its assignments
+// open or turned off there.
+func (suite *PlaceDeclaredAssignmentsTestSuite) sharedWith(ouID string, visible, open bool) {
+	suite.reachedBy(ouID, visible, open, []string{"role1-policy-owner"},
+		sharing.Policy{ID: "role1-policy-owner", Declared: true})
+}
+
+// reachedBy stubs the role as reaching ouID through the named policies, out of all the role's
+// policies.
+func (suite *PlaceDeclaredAssignmentsTestSuite) reachedBy(
+	ouID string, visible, open bool, policyIDs []string, policies ...sharing.Policy,
+) {
+	suite.sharing.EXPECT().ResolveOverlayRules(mock.Anything, RoleSharingType, "role1", ouID).
+		Return(sharing.ResolvedOverlay{
+			OUID: ouID, Visible: visible, PolicyIDs: policyIDs,
+			Rules: map[string]sharing.OverlayRule{roleAssignmentsFieldKey: {Editable: open}},
+		}, nil)
+	suite.sharing.EXPECT().ListPolicies(mock.Anything, RoleSharingType, "role1").Return(policies, nil).Maybe()
+}
+
+// An assignment naming no organization unit is made where its assignee lives. One whose assignee has
+// not loaded yet stays unplaced, and is read as made in the role's owner.
+func (suite *PlaceDeclaredAssignmentsTestSuite) TestAssignmentsTakeTheAssigneesOU() {
+	role := &RoleWithPermissionsAndAssignments{ID: "role1", OUID: "ou-owner", Assignments: []RoleAssignment{
+		{ID: "user1", Type: assigneeTypeEntity},
+		{ID: "grp1", Type: AssigneeTypeGroup},
+		{ID: "app-not-loaded", Type: assigneeTypeEntity},
+	}}
+	suite.entities.On("GetEntitiesByIDs", mock.Anything, []string{"user1", "app-not-loaded"}).Return(
+		[]providers.Entity{{ID: "user1", Category: providers.EntityCategoryUser, OUID: "ou-child"}}, nil)
+	suite.groups.On("GetGroupsByIDs", mock.Anything, []string{"grp1"}).
+		Return(map[string]*group.Group{"grp1": {ID: "grp1", OUID: "ou-owner"}}, nil)
+	suite.sharedWith("ou-child", true, true)
+
+	suite.Require().NoError(suite.place(role))
+
+	suite.Equal([]RoleAssignment{
+		{ID: "user1", Type: assigneeTypeEntity, OUID: "ou-child"},
+		{ID: "grp1", Type: AssigneeTypeGroup, OUID: "ou-owner"},
+		{ID: "app-not-loaded", Type: assigneeTypeEntity},
+	}, role.Assignments)
+	suite.Equal("ou-owner", declaredAssignments(*role, "", "")[2].OUID)
+}
+
+// An assignment in an organization unit the role is not shared with, or where its policies turn
+// assignments off, fails the load.
+func (suite *PlaceDeclaredAssignmentsTestSuite) TestAssignmentOutsideTheRolesReachIsRefused() {
+	for name, open := range map[string]bool{"not shared": false, "assignments off": true} {
+		suite.Run(name, func() {
+			suite.SetupTest()
+			role := &RoleWithPermissionsAndAssignments{ID: "role1", OUID: "ou-owner", Assignments: []RoleAssignment{
+				{ID: "app-not-loaded", Type: assigneeTypeEntity, OUID: "ou-other"},
+			}}
+			suite.entities.On("GetEntitiesByIDs", mock.Anything, []string{"app-not-loaded"}).
+				Return([]providers.Entity{}, nil)
+			// "not shared" stubs an organization unit the role does not reach; "assignments off" one it
+			// reaches with its assignments turned off.
+			suite.sharedWith("ou-other", open, false)
+
+			err := suite.place(role)
+
+			suite.Require().Error(err)
+			suite.Contains(err.Error(), "ou-other")
+		})
+	}
+}
+
+// A stored policy can be withdrawn at runtime, and losing the role does not remove a declared
+// assignment, so a declared assignment is made only where declared policies alone reach.
+func (suite *PlaceDeclaredAssignmentsTestSuite) TestAssignmentNeedsADeclaredReach() {
+	owner := sharing.Policy{ID: "owner", Declared: true}
+	storedReshare := sharing.Policy{ID: "stored-reshare", ParentPolicyID: "owner"}
+	declaredReshare := sharing.Policy{ID: "declared-reshare", ParentPolicyID: "owner", Declared: true}
+	beneathStored := sharing.Policy{ID: "beneath-stored", ParentPolicyID: "stored-reshare", Declared: true}
+	for _, tc := range []struct {
+		name      string
+		reachedBy []string
+		accepted  bool
+	}{
+		{"a declared policy", []string{"owner"}, true},
+		{"a declared reshare beneath a declared policy", []string{"declared-reshare"}, true},
+		{"a stored and a declared policy", []string{"stored-reshare", "owner"}, true},
+		{"only a stored reshare", []string{"stored-reshare"}, false},
+		{"a declared reshare beneath a stored one", []string{"beneath-stored"}, false},
+		{"a policy the role does not list", []string{"unknown"}, false},
+	} {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			role := &RoleWithPermissionsAndAssignments{ID: "role1", OUID: "ou-owner", Assignments: []RoleAssignment{
+				{ID: "app-not-loaded", Type: assigneeTypeEntity, OUID: "ou-team"},
+			}}
+			suite.entities.On("GetEntitiesByIDs", mock.Anything, []string{"app-not-loaded"}).
+				Return([]providers.Entity{}, nil)
+			suite.reachedBy("ou-team", true, true, tc.reachedBy, owner, storedReshare, declaredReshare, beneathStored)
+
+			err := suite.place(role)
+
+			if tc.accepted {
+				suite.NoError(err)
+				return
+			}
+			suite.Require().Error(err)
+			suite.Contains(err.Error(), "only through a sharing policy stored through the API")
+		})
+	}
+}
+
+// An assignee that has loaded must be owned by or shared with the organization unit it is assigned in.
+func (suite *PlaceDeclaredAssignmentsTestSuite) TestAssigneeOutsideTheOUIsRefused() {
+	role := &RoleWithPermissionsAndAssignments{ID: "role1", OUID: "ou-owner", Assignments: []RoleAssignment{
+		{ID: "user1", Type: assigneeTypeEntity, OUID: "ou-owner"},
+	}}
+	user := providers.Entity{ID: "user1", Category: providers.EntityCategoryUser, OUID: "ou-child"}
+	suite.entities.On("GetEntitiesByIDs", mock.Anything, []string{"user1"}).Return([]providers.Entity{user}, nil)
+	suite.sharing.EXPECT().IsVisible(mock.Anything, sharing.ResourceType("user"), "user1", "ou-owner").
+		Return(false, nil)
+
+	err := suite.place(role)
+
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), "not owned by or shared with")
+}
+
+// A user shared with the organization unit may be assigned there.
+func (suite *PlaceDeclaredAssignmentsTestSuite) TestSharedAssigneeIsAccepted() {
+	role := &RoleWithPermissionsAndAssignments{ID: "role1", OUID: "ou-owner", Assignments: []RoleAssignment{
+		{ID: "user1", Type: assigneeTypeEntity, OUID: "ou-child"},
+	}}
+	user := providers.Entity{ID: "user1", Category: providers.EntityCategoryUser, OUID: "ou-owner"}
+	suite.entities.On("GetEntitiesByIDs", mock.Anything, []string{"user1"}).Return([]providers.Entity{user}, nil)
+	suite.sharedWith("ou-child", true, true)
+	suite.sharing.EXPECT().IsVisible(mock.Anything, sharing.ResourceType("user"), "user1", "ou-child").
+		Return(true, nil)
+
+	suite.NoError(suite.place(role))
 }

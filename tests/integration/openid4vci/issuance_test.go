@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package openid4vci exercises the OpenID4VCI credential issuer end to end against the live test server.
 package openid4vci
@@ -56,7 +41,8 @@ var (
 	}
 
 	vciUserSchema = testutils.UserType{
-		Name: "openid4vci-test-person",
+		Handle:      "openid4vci-test-person",
+		DisplayName: "Openid4vci Test Person",
 		Schema: map[string]any{
 			"username":    map[string]any{"type": "string"},
 			"password":    map[string]any{"type": "string", "credential": true},
@@ -204,10 +190,12 @@ func (ts *OpenID4VCITestSuite) TearDownSuite() {
 // createApp registers the OAuth application used to obtain user access tokens.
 func (ts *OpenID4VCITestSuite) createApp() string {
 	app := map[string]any{
-		"name":                      vciAppName,
-		"description":               "OpenID4VCI integration test app",
-		"ouId":                      ts.ouID,
-		"type":                      "fullstack",
+		"name":        vciAppName,
+		"description": "OpenID4VCI integration test app",
+		"ouId":        ts.ouID,
+		"type":        "mobile",
+		// Credential issuance is restricted to wallet applications.
+		"template":                  "wallet",
 		"authFlowId":                ts.authFlowID,
 		"isRegistrationFlowEnabled": false,
 		"allowedUserTypes":          []string{"openid4vci-test-person"},

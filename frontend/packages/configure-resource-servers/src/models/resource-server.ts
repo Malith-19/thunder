@@ -1,24 +1,39 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import type {PermissionDelimiter} from './permissions';
 
 export type ResourceServerType = 'API' | 'MCP' | 'CUSTOM';
+export const AuthorizationEngines = {
+  RBAC: 'rbac',
+  AUTHZEN_PDP: 'authzen_pdp',
+} as const;
+export type AuthorizationEngine = (typeof AuthorizationEngines)[keyof typeof AuthorizationEngines];
+
+export interface AuthorizationEngineConfig {
+  type: AuthorizationEngine;
+  properties?: {
+    pdpConnectionId?: string;
+  };
+}
+
+export interface AuthZENPDPConnectionSummary {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface AuthZENPDPConnectionListResponse {
+  totalResults: number;
+  connections: AuthZENPDPConnectionSummary[];
+}
+
+const DEFAULT_ELIGIBLE_TYPES: readonly ResourceServerType[] = ['API', 'CUSTOM'];
+
+// MCP servers are always addressed by their own identifier, so they never act as the fallback.
+export function isDefaultEligibleType(type: ResourceServerType | undefined): boolean {
+  return type !== undefined && DEFAULT_ELIGIBLE_TYPES.includes(type);
+}
 
 export interface ResourceServer {
   id: string;
@@ -26,9 +41,19 @@ export interface ResourceServer {
   description?: string | null;
   identifier: string;
   ouId: string;
+  projectId?: string;
   delimiter: string;
+  /** Whether a granted permission on this server authorizes the permissions beneath it. */
+  hierarchicalPermissions?: boolean;
   isReadOnly?: boolean;
+  /**
+   * Whether the organization unit the resource server is read in owns it: true for one it owns, false for one shared
+   * with it. Set on a read by ID, in a list narrowed to an organization unit, and in the list of a caller confined to
+   * one.
+   */
+  isOwnedByOU?: boolean;
   type: ResourceServerType;
+  authorizationEngine?: AuthorizationEngineConfig;
 }
 
 export interface ResourceServerListResponse {
@@ -80,7 +105,11 @@ export interface CreateResourceServerRequest {
   description?: string;
   identifier: string;
   delimiter?: PermissionDelimiter;
-  ouId: string;
+  hierarchicalPermissions?: boolean;
+  /** Required unless `projectId` is given. */
+  ouId?: string;
+  /** Places the resource server in the project, in the system organization unit unless `ouId` names one of the project's. */
+  projectId?: string;
   type?: ResourceServerType;
 }
 
@@ -89,6 +118,7 @@ export interface UpdateResourceServerRequest {
   description?: string | null;
   identifier: string;
   ouId: string;
+  authorizationEngine?: AuthorizationEngineConfig;
 }
 
 export interface CreateResourceRequest {

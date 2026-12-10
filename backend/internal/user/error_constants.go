@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package user
 
@@ -76,19 +61,6 @@ var (
 		ErrorDescription: tidcommon.I18nMessage{
 			Key:          "error.userservice.organization_unit_not_found_description",
 			DefaultValue: "The specified organization unit does not exist",
-		},
-	}
-	// ErrorInvalidGroupID is the error returned when group ID is invalid.
-	ErrorInvalidGroupID = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "USR-1007",
-		Error: tidcommon.I18nMessage{
-			Key:          "error.userservice.invalid_group_id",
-			DefaultValue: "Invalid group ID",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.userservice.invalid_group_id_description",
-			DefaultValue: "One or more group IDs in the request do not exist",
 		},
 	}
 	// ErrorHandlePathRequired is the error returned when handle path is missing.
@@ -156,19 +128,6 @@ var (
 			DefaultValue: "A user with the same unique attribute value already exists",
 		},
 	}
-	// ErrorEmailConflict is the error returned when email already exists.
-	ErrorEmailConflict = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "USR-1015",
-		Error: tidcommon.I18nMessage{
-			Key:          "error.userservice.email_conflict",
-			DefaultValue: "Email conflict",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.userservice.email_conflict_description",
-			DefaultValue: "A user with the same email already exists",
-		},
-	}
 	// ErrorMissingRequiredFields is the error returned when required fields are missing.
 	ErrorMissingRequiredFields = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
@@ -232,6 +191,20 @@ var (
 		ErrorDescription: tidcommon.I18nMessage{
 			Key:          "error.userservice.invalid_filter_parameter_description",
 			DefaultValue: "The filter format is invalid",
+		},
+	}
+	// ErrorInvalidIncludeAll is the error returned when a user listing carries an includeAll value that is not
+	// a boolean.
+	ErrorInvalidIncludeAll = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1050",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_include_all_parameter",
+			DefaultValue: "Invalid includeAll parameter",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_include_all_parameter_description",
+			DefaultValue: "The includeAll parameter must be true or false",
 		},
 	}
 	// ErrorEntityTypeNotFound is the error returned when the specified user type is not found.
@@ -341,6 +314,295 @@ var (
 			DefaultValue: "The credential updates through this endpoint are not allowed",
 		},
 	}
+
+	// Sharing policy errors. Each carries the sharing framework's own description through, so a
+	// refusal keeps the half that says what is wrong.
+
+	// ErrorInvalidSharingPolicy is returned when a sharing policy is not one the issuing
+	// organization unit may write.
+	ErrorInvalidSharingPolicy = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1029",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_sharing_policy",
+			DefaultValue: "Invalid sharing policy",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_sharing_policy_description",
+			DefaultValue: "The sharing policy is not one the issuing organization unit may write",
+		},
+	}
+	// ErrorSharingPolicyNotFound is returned when the user holds no policy under the requested id.
+	// A policy belonging to another resource answers the same way.
+	ErrorSharingPolicyNotFound = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1030",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.sharing_policy_not_found",
+			DefaultValue: "Sharing policy not found",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.sharing_policy_not_found_description",
+			DefaultValue: "The user has no sharing policy with the specified id",
+		},
+	}
+	// ErrorSharingPolicyExists is returned when the organization unit already holds a policy for
+	// this user.
+	ErrorSharingPolicyExists = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1031",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.sharing_policy_exists",
+			DefaultValue: "Sharing policy already exists",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.userservice.sharing_policy_exists_description",
+			DefaultValue: "This organization unit already has a sharing policy for the user; " +
+				"edit it instead",
+		},
+	}
+	// ErrorSharingPolicyVersionMismatch is returned when an edit names a version the policy has
+	// moved past.
+	ErrorSharingPolicyVersionMismatch = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1032",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.sharing_policy_version_mismatch",
+			DefaultValue: "Sharing policy version mismatch",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.userservice.sharing_policy_version_mismatch_description",
+			DefaultValue: "The sharing policy changed since it was read; read it again and " +
+				"retry the edit",
+		},
+	}
+	// ErrorSharingPolicyDeclared is returned when an edit or a delete is aimed at a policy a
+	// resource file declares.
+	ErrorSharingPolicyDeclared = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1033",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.sharing_policy_declared",
+			DefaultValue: "Sharing policy is declared",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.userservice.sharing_policy_declared_description",
+			DefaultValue: "The sharing policy is declared in a resource file and cannot be " +
+				"changed through the API",
+		},
+	}
+	// ErrorUserNotSharedToOU is returned when an organization unit cannot see the user, so there
+	// are no terms to resolve for it.
+	ErrorUserNotSharedToOU = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1034",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.user_not_shared_to_ou",
+			DefaultValue: "User is not shared to the organization unit",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.userservice.user_not_shared_to_ou_description",
+			DefaultValue: "No sharing policy reaches the specified organization unit, so the user " +
+				"is not available there",
+		},
+	}
+	// ErrorMissingOUIDParameter is returned when an overlay-rules request does not say which
+	// organization unit to resolve for.
+	ErrorMissingOUIDParameter = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1035",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.missing_ou_id_parameter",
+			DefaultValue: "Missing required parameter",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.missing_ou_id_parameter_description",
+			DefaultValue: "The 'ouId' query parameter is required",
+		},
+	}
+	// ErrorInvalidScope is returned when the accessible organization unit listing names a scope it
+	// does not offer.
+	ErrorInvalidScope = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1036",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_scope_parameter",
+			DefaultValue: "Invalid scope parameter",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_scope_parameter_description",
+			DefaultValue: "The scope parameter, when given, must be siblings",
+		},
+	}
+	// ErrorDeploymentWideSharingNotAllowed is returned when a create through the API states a section
+	// whose reach is not bounded by where the issuing organization unit sits in the tree.
+	ErrorDeploymentWideSharingNotAllowed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1037",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.deployment_wide_sharing_not_allowed",
+			DefaultValue: "Deployment-wide sharing is not allowed",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.userservice.deployment_wide_sharing_not_allowed_description",
+			DefaultValue: "A policy reaching all organization units or the roots of all other trees " +
+				"can only be created from a declarative resource file or an import",
+		},
+	}
+	// ErrorSharedUserCannotMove is returned when a user that sharing policies govern is moved to
+	// another organization unit.
+	ErrorSharedUserCannotMove = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1038",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.shared_user_cannot_move",
+			DefaultValue: "User with sharing policies cannot be moved",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.userservice.shared_user_cannot_move_description",
+			DefaultValue: "The user is shared into other organization units. Delete its sharing policies " +
+				"before moving it to another organization unit or project",
+		},
+	}
+	// ErrorRolesNotOnNamedUnit is returned when roles are mandated off a named child unit of reach unit.
+	ErrorRolesNotOnNamedUnit = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1039",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.roles_not_on_named_unit",
+			DefaultValue: "Roles can be mandated only on named child units",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.userservice.roles_not_on_named_unit_description",
+			DefaultValue: "Set the roles rule on a unit listed under childUnits in selected mode with reach unit, " +
+				"not on a subtree or on a section that reaches every unit",
+		},
+	}
+	// ErrorRolesRuleNotFixed is returned when a sharing policy's roles rule does not pin a list of roles.
+	ErrorRolesRuleNotFixed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1040",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.roles_rule_not_fixed",
+			DefaultValue: "Invalid roles rule",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.roles_rule_not_fixed_description",
+			DefaultValue: "A roles rule must list at least one role in value, without excludedValues",
+		},
+	}
+	// ErrorInvalidCredentialValue is the error returned when a new credential value does not meet the
+	// user type schema, such as a password that does not match its regex.
+	ErrorInvalidCredentialValue = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1041",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_credential_value",
+			DefaultValue: "Invalid credential value",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_credential_value_description",
+			DefaultValue: "The credential value does not meet the requirements of the user type",
+		},
+	}
+	// ErrorInvalidProject is the error returned when a user names a project that does not exist.
+	ErrorInvalidProject = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1042",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_project",
+			DefaultValue: "Invalid project",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_project_description",
+			DefaultValue: "No project exists with the given project ID",
+		},
+	}
+	// ErrorOUNotInProject is the error returned when a user names an organization unit outside the
+	// project it names.
+	ErrorOUNotInProject = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1043",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.ou_not_in_project",
+			DefaultValue: "Organization unit not in project",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.userservice.ou_not_in_project_description",
+			DefaultValue: "A user in a project must be in the system organization unit " +
+				"or in an organization unit of the project",
+		},
+	}
+	// ErrorSharedUserReadOnly is the error returned when an organization unit a user is shared into tries to
+	// change or delete the user.
+	ErrorSharedUserReadOnly = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1045",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.shared_user_read_only",
+			DefaultValue: "Shared user is read only",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.shared_user_read_only_description",
+			DefaultValue: "Only the organization unit that owns the user can change or delete it",
+		},
+	}
+	// ErrorDelegatedTokenNotAllowed is the error returned when a delegated token, one issued to a client acting
+	// for the user, is used to change the user's own credentials.
+	ErrorDelegatedTokenNotAllowed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1046",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.delegated_token_not_allowed",
+			DefaultValue: "Delegated token not allowed",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.delegated_token_not_allowed_description",
+			DefaultValue: "Credentials cannot be changed with a delegated token",
+		},
+	}
+	// ErrorCurrentCredentialRequired is the error returned when a change to a credential the user holds does not
+	// give its current value.
+	ErrorCurrentCredentialRequired = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1047",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.current_credential_required",
+			DefaultValue: "Current credential required",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.current_credential_required_description",
+			DefaultValue: "Give the credential's current value to change it",
+		},
+	}
+	// ErrorInvalidCurrentCredential is the error returned when the current value given for a credential the user
+	// holds does not match it.
+	ErrorInvalidCurrentCredential = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1048",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_current_credential",
+			DefaultValue: "Invalid current credential",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.invalid_current_credential_description",
+			DefaultValue: "The current value does not match the credential",
+		},
+	}
+	// ErrorMissingCredentialChange is the error returned when a change to the user's own credential has no name or
+	// no new value.
+	ErrorMissingCredentialChange = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1049",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.missing_credential_change",
+			DefaultValue: "Missing credential change",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.missing_credential_change_description",
+			DefaultValue: "A credential change needs the name and newValue fields",
+		},
+	}
 )
 
 // Error variables
@@ -350,4 +612,28 @@ var (
 
 	// ErrBadAttributesInRequest is returned when the attributes in the request are invalid.
 	ErrBadAttributesInRequest = errors.New("failed to marshal attributes")
+
+	// errNilEventBus is returned when the service is initialized without the event bus it audits on.
+	errNilEventBus = errors.New("the user service needs an event bus")
+	// ErrorManagedUser is the error returned when attempting to change a user a control plane deployed,
+	// its credentials and attributes included. Only a deploy from the control plane changes or removes it.
+	ErrorManagedUser = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USR-1044",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.userservice.managed_user",
+			DefaultValue: "Cannot modify a user deployed by the control plane",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.userservice.managed_user_description",
+			DefaultValue: "The user was deployed by the control plane and can only be changed there",
+		},
+	}
 )
+
+// errSharingPolicyNotFoundNoop is returned by deleteSharingPolicy when the user holds no policy under the
+// requested id. DeleteSharingPolicy turns it into a success, so it never reaches a caller.
+var errSharingPolicyNotFoundNoop = &tidcommon.ServiceError{
+	Type: tidcommon.ClientErrorType,
+	Code: ErrorSharingPolicyNotFound.Code,
+}

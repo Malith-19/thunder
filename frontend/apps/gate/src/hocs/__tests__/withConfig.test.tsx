@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /* eslint-disable react/require-default-props */
 import {render} from '@testing-library/react';
@@ -32,6 +17,7 @@ vi.mock('@thunderid/react', () => ({
   ThunderIDProvider: ({
     children,
     baseUrl,
+    applicationId,
     discovery,
     preferences,
     sendCookiesInRequests,
@@ -39,12 +25,13 @@ vi.mock('@thunderid/react', () => ({
   }: {
     children: React.ReactNode;
     baseUrl?: string;
+    applicationId?: string;
     discovery?: Record<string, unknown>;
     preferences?: Record<string, unknown>;
     sendCookiesInRequests?: boolean;
     signInOptions?: Record<string, string>;
   }) => {
-    capturedProviderProps = {baseUrl, discovery, preferences, sendCookiesInRequests, signInOptions};
+    capturedProviderProps = {baseUrl, applicationId, discovery, preferences, sendCookiesInRequests, signInOptions};
     return <div data-testid="thunderid-provider">{children}</div>;
   },
 }));
@@ -65,6 +52,7 @@ describe('AppWithConfig', () => {
     capturedProviderProps = {};
     Object.keys(mockConfig).forEach((key) => delete mockConfig[key]);
     import.meta.env.VITE_THUNDER_BASE_URL = 'https://env-fallback-url.example.com';
+    window.history.replaceState({}, '', '/');
   });
 
   it('renders without crashing', () => {
@@ -83,6 +71,20 @@ describe('AppWithConfig', () => {
     mockGetServerUrl.mockReturnValue('https://custom-server.com');
     render(<AppWithConfig />);
     expect(capturedProviderProps.baseUrl).toBe('https://custom-server.com');
+  });
+
+  it('passes the verification URI application ID to the SDK for branding', () => {
+    window.history.replaceState({}, '', '/device?applicationId=application-1');
+    render(<AppWithConfig />);
+    expect(capturedProviderProps.applicationId).toBe('application-1');
+  });
+
+  it('retains branding when the verification URI parameters are removed', () => {
+    window.history.replaceState({}, '', '/device?applicationId=application-1&user_code=BCDF-GHJK');
+    const {rerender} = render(<AppWithConfig />);
+    window.history.replaceState({}, '', '/device');
+    rerender(<AppWithConfig />);
+    expect(capturedProviderProps.applicationId).toBe('application-1');
   });
 
   it('falls back to VITE_THUNDER_BASE_URL when getServerUrl returns undefined', () => {

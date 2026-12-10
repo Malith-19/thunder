@@ -1,30 +1,27 @@
-/**
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
-import {PageLoadingAnimation, UnsavedChangesBar} from '@thunderid/components';
-import {getBreakingSchemaChanges} from '@thunderid/configure-user-types';
-import {useToast} from '@thunderid/contexts';
+import {DocumentTitle, PageLoadingAnimation, QueryErrorNotice, UnsavedChangesBar} from '@thunderid/components';
+import {convertPropertiesToSchema, getBreakingSchemaChanges} from '@thunderid/configure-user-types';
+import {useCapabilitiesContext} from '@thunderid/contexts';
+import {useResolveDisplayName} from '@thunderid/hooks';
 import {useLogger} from '@thunderid/logger/react';
 import {
+  getContactTypesMissingRegex,
+  getErrorMessage,
+  isEqualIgnoringEmpty,
+  isHiddenOnCreate,
+  orderAttributes,
+  resolveAttributeRegex,
+} from '@thunderid/utils';
+import {
+  Box,
   Stack,
   Typography,
   Button,
   Alert,
+  Tabs,
+  Tab,
   PageContent,
   PageTitle,
   Dialog,
@@ -33,27 +30,47 @@ import {
   DialogActions,
 } from '@wso2/oxygen-ui';
 import {ArrowLeft} from '@wso2/oxygen-ui-icons-react';
-import type {JSX} from 'react';
+import type {ReactNode, SyntheticEvent, JSX} from 'react';
 import {useState, useMemo, useCallback} from 'react';
 import {useTranslation} from 'react-i18next';
 import {Link, useNavigate, useParams} from 'react-router';
 import useGetAgentType from '../api/useGetAgentType';
+import useGetAllAgentTypes from '../api/useGetAllAgentTypes';
 import useUpdateAgentType from '../api/useUpdateAgentType';
+import EditAdvancedSettings from '../components/edit-agent-type/advanced-settings/EditAdvancedSettings';
+import AgentTypeDeleteDialog from '../components/edit-agent-type/AgentTypeDeleteDialog';
 import EditSchemaSettings from '../components/edit-agent-type/schema-settings/EditSchemaSettings';
 import useAgentTypeRoutes from '../hooks/useAgentTypeRoutes';
-import type {
-  AgentTypeDefinition,
-  PropertyDefinition,
-  PropertyType,
-  SchemaPropertyInput,
-} from '../models/property-definition';
+import type {AgentTypeDefinition, SchemaPropertyInput} from '../models/property-definition';
+import isDisplayAttributeAvailable from '../utils/isDisplayAttributeAvailable';
+
+interface TabPanelProps {
+  children?: ReactNode;
+  index: number;
+  value: number;
+}
+
+function TabPanel({children = null, value, index, ...other}: TabPanelProps): JSX.Element {
+  return (
+    <div
+      role="tabpanel"
+      hidden={value !== index}
+      id={`agenttype-tabpanel-${index}`}
+      aria-labelledby={`agenttype-tab-${index}`}
+      {...other}
+    >
+      {value === index && <Box sx={{py: 3}}>{children}</Box>}
+    </div>
+  );
+}
 
 /**
- * Convert API schema to editable property inputs.
+ * Convert API schema to editable property inputs, in the order the add agent form uses.
  */
 function convertSchemaToProperties(schema: AgentTypeDefinition): SchemaPropertyInput[] {
-  return Object.entries(schema).map(([key, value], index) => ({
-    id: `${index}`,
+  // Rows are keyed by name, so an expanded row stays with its attribute after a reorder is saved.
+  return orderAttributes(schema).map(([key, value]) => ({
+    id: `attr-${key}`,
     name: key,
     displayName: 'displayName' in value ? (value.displayName ?? '') : '',
     type:
@@ -64,74 +81,53 @@ function convertSchemaToProperties(schema: AgentTypeDefinition): SchemaPropertyI
     unique: 'unique' in value ? (value.unique ?? false) : false,
     credential: 'credential' in value ? (value.credential ?? false) : false,
     enum: 'enum' in value ? (value.enum ?? []) : [],
-    regex: 'regex' in value ? (value.regex ?? '') : '',
+    regex: resolveAttributeRegex(value.type, 'regex' in value ? value.regex : undefined),
+    hiddenOnCreate: isHiddenOnCreate(value),
     ...('items' in value ? {items: value.items} : {}),
     ...('properties' in value ? {properties: value.properties} : {}),
   }));
-}
-
-/**
- * Convert editable property inputs back to API schema format.
- */
-function convertPropertiesToSchema(properties: SchemaPropertyInput[]): AgentTypeDefinition {
-  const schema: AgentTypeDefinition = {};
-
-  properties
-    .filter((prop) => prop.name.trim())
-    .forEach((prop) => {
-      const actualType: PropertyType = prop.type === 'enum' ? 'string' : prop.type;
-
-      const propDef: Partial<PropertyDefinition> = {
-        type: actualType,
-        required: prop.required,
-        ...(prop.displayName.trim() ? {displayName: prop.displayName.trim()} : {}),
-      };
-
-      if (prop.unique) {
-        (propDef as {unique?: boolean}).unique = true;
-      }
-
-      if ((prop.type === 'string' || prop.type === 'number' || prop.type === 'enum') && prop.credential) {
-        (propDef as {credential?: boolean}).credential = true;
-      }
-
-      if (prop.type === 'string' || prop.type === 'enum') {
-        if (prop.enum.length > 0) {
-          (propDef as {enum?: string[]}).enum = prop.enum;
-        }
-        if (prop.regex.trim()) {
-          (propDef as {regex?: string}).regex = prop.regex;
-        }
-      }
-
-      if (prop.type === 'array') {
-        (propDef as {items?: {type: string}}).items = prop.items ?? {type: 'string'};
-      } else if (prop.type === 'object') {
-        (propDef as {properties?: Record<string, PropertyDefinition>}).properties = prop.properties ?? {};
-      }
-
-      schema[prop.name.trim()] = propDef as PropertyDefinition;
-    });
-
-  return schema;
 }
 
 export default function ViewAgentTypePage(): JSX.Element {
   const navigate = useNavigate();
   const routes = useAgentTypeRoutes();
   const {t} = useTranslation();
+  const {can} = useCapabilitiesContext();
+  const {resolveDisplayName} = useResolveDisplayName({handlers: {t}});
   const logger = useLogger('ViewAgentTypePage');
-  const {showToast} = useToast();
   const {id} = useParams<{id: string}>();
-  // Agent types are restricted to a single `default` schema; there is no agent-types listing
-  // page anymore, so the back button returns to the agent listing.
-  const listUrl = routes.agents.list();
+  const listUrl = routes.list();
 
-  const {data: agentType, isLoading, error: fetchError} = useGetAgentType(id);
+  const {data: agentType, isLoading, error: fetchError, refetch} = useGetAgentType(id);
   const updateAgentTypeMutation = useUpdateAgentType();
+
+  // The detail response has no read-only flag, so it is read from the agent type list. Editing and
+  // deletion stay off until the list shows the type is editable, and a list that fails offers a retry.
+  const {data: agentTypes, error: agentTypesError, refetch: refetchAgentTypes} = useGetAllAgentTypes();
+  const listedType = agentTypes?.find((candidate) => candidate.id === id);
+  const isReadOnly = listedType?.isReadOnly === true;
+  const isEditable = listedType !== undefined && !isReadOnly;
+
+  // Resolves an error through the `agentTypes` catalog. `t` defaults to the `common` namespace, so
+  // this forwards explicit `ns:` prefixes unchanged and prefixes bare keys with `agentTypes:`, per
+  // getErrorMessage's namespace-resolution contract.
+  const tForErrors = useCallback(
+    (key: string, options?: Record<string, unknown>): string =>
+      t(key.includes(':') ? key : `agentTypes:${key}`, options),
+    [t],
+  );
+
+  // Tab state
+  const [activeTab, setActiveTab] = useState(0);
 
   // Edited schema properties (null = no changes, non-null = user edited)
   const [editedProperties, setEditedProperties] = useState<SchemaPropertyInput[] | null>(null);
+
+  // Validation error from the last save attempt. Takes precedence over the mutation's own error.
+  const [validationError, setValidationError] = useState<string | null>(null);
+
+  // Delete dialog
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
 
   // Schema-change warning confirmation
   const [showSchemaWarning, setShowSchemaWarning] = useState(false);
@@ -143,43 +139,62 @@ export default function ViewAgentTypePage(): JSX.Element {
   // Effective properties (edited or from server)
   const effectiveProperties = editedProperties ?? baseProperties;
 
-  // Effective name (locked to the server-side value)
-  const effectiveName = agentType?.name ?? '';
+  // Handle used as the i18n key prefix (immutable on the server)
+  const agentTypeHandle = agentType?.handle ?? '';
 
-  // Change detection
-  const hasChanges = useMemo(() => editedProperties !== null, [editedProperties]);
+  // Whether there are unsaved changes (deep compare edited vs base)
+  const hasChanges = useMemo(
+    () => editedProperties !== null && !isEqualIgnoringEmpty(editedProperties, baseProperties),
+    [editedProperties, baseProperties],
+  );
 
   const handleBack = async (): Promise<void> => {
     await navigate(listUrl);
   };
 
-  const handlePropertiesChange = useCallback((newProperties: SchemaPropertyInput[]): void => {
-    setEditedProperties(newProperties);
-  }, []);
+  const handleTabChange = (_event: SyntheticEvent, newValue: number): void => {
+    setActiveTab(newValue);
+  };
+
+  const handlePropertiesChange = useCallback(
+    (newProperties: SchemaPropertyInput[]): void => {
+      // A previous save error is stale once the schema changes again.
+      if (updateAgentTypeMutation.isError) {
+        updateAgentTypeMutation.reset();
+      }
+      setValidationError(null);
+      setEditedProperties(newProperties);
+    },
+    [updateAgentTypeMutation],
+  );
 
   const handleReset = useCallback((): void => {
     setEditedProperties(null);
-    updateAgentTypeMutation.reset();
+    setValidationError(null);
+    if (updateAgentTypeMutation.isError) {
+      updateAgentTypeMutation.reset();
+    }
   }, [updateAgentTypeMutation]);
 
   const performSave = useCallback(async (): Promise<void> => {
     if (!id || !agentType) return;
 
-    const name = agentType.name.trim();
+    const {displayName} = agentType;
     const ouId = agentType.ouId.trim();
     const schema = convertPropertiesToSchema(effectiveProperties);
 
     try {
-      // The display attribute is preserved verbatim if the server returned one, but the agent UI
-      // never consumes it (agents always render their `name` field), so we don't expose it as an
-      // editable control.
-      const preservedSystemAttributes = agentType.systemAttributes?.display
-        ? {systemAttributes: {display: agentType.systemAttributes.display}}
-        : {};
+      // Agents are listed by the property the display attribute names. This page has no control for
+      // it, so the server's value is kept while the edited schema still has that property, and is
+      // dropped otherwise: the API rejects a display attribute that names a missing or ineligible
+      // property, which would leave a renamed or removed property impossible to save.
+      const display = agentType.systemAttributes?.display;
+      const preservedSystemAttributes =
+        display && isDisplayAttributeAvailable(display, effectiveProperties) ? {systemAttributes: {display}} : {};
       await updateAgentTypeMutation.mutateAsync({
         agentTypeId: id,
         data: {
-          name,
+          displayName,
           ouId,
           ...preservedSystemAttributes,
           schema,
@@ -188,21 +203,51 @@ export default function ViewAgentTypePage(): JSX.Element {
       setEditedProperties(null);
     } catch (err: unknown) {
       logger.error('Failed to update agent type', {error: err});
-      const message = err instanceof Error ? err.message : t('agentTypes:edit.saveError', 'Failed to save agent type');
-      showToast(message, 'error');
     }
-  }, [id, agentType, effectiveProperties, updateAgentTypeMutation, logger, showToast, t]);
+  }, [id, agentType, effectiveProperties, updateAgentTypeMutation, logger]);
 
   const handleSave = useCallback(async (): Promise<void> => {
     if (!id || !agentType) return;
+
+    setValidationError(null);
 
     // Check for duplicate property names
     const trimmedNames = effectiveProperties.filter((p) => p.name.trim()).map((p) => p.name.trim());
     const duplicates = trimmedNames.filter((n, i) => trimmedNames.indexOf(n) !== i);
     if (duplicates.length > 0) {
-      showToast(
-        t('agentTypes:validationErrors.duplicateProperties', {duplicates: [...new Set(duplicates)].join(', ')}),
-        'error',
+      setValidationError(
+        t('agentTypes:validationErrors.duplicateProperties', {
+          duplicates: [...new Set(duplicates)].join(', '),
+          defaultValue: 'Duplicate property names found: {{duplicates}}',
+        }),
+      );
+      return;
+    }
+
+    const emptyEnums = effectiveProperties.filter((p) => p.name.trim() && p.type === 'enum' && p.enum.length === 0);
+    if (emptyEnums.length > 0) {
+      setValidationError(
+        t('agentTypes:validationErrors.enumValuesRequired', {
+          properties: emptyEnums.map((p) => p.name.trim()).join(', '),
+          defaultValue: 'Add at least one allowed value to: {{properties}}',
+        }),
+      );
+      return;
+    }
+
+    const missingRegexTypes = getContactTypesMissingRegex(effectiveProperties);
+    if (missingRegexTypes.length > 0) {
+      setValidationError(
+        missingRegexTypes
+          .map((type) =>
+            type === 'email'
+              ? t('agentTypes:validationErrors.emailRegexRequired', 'Enter a regular expression for email attributes.')
+              : t(
+                  'agentTypes:validationErrors.mobileRegexRequired',
+                  'Enter a regular expression for mobile attributes.',
+                ),
+          )
+          .join(' '),
       );
       return;
     }
@@ -220,33 +265,57 @@ export default function ViewAgentTypePage(): JSX.Element {
     }
 
     await performSave();
-  }, [id, agentType, effectiveProperties, baseProperties, showToast, t, performSave]);
+  }, [id, agentType, effectiveProperties, baseProperties, t, performSave]);
 
   const handleConfirmSchemaChange = useCallback((): void => {
     setShowSchemaWarning(false);
     void performSave();
   }, [performSave]);
 
+  const handleDeleteSuccess = (): void => {
+    (async (): Promise<void> => {
+      await navigate(listUrl);
+    })().catch((error: unknown) => {
+      logger.error('Failed to navigate after deleting agent type', {error});
+    });
+  };
+
+  const resourceTypeTitle = t('navigation:pages.agentTypes', 'Agent types');
+
   // Loading state
   if (isLoading) {
-    return <PageLoadingAnimation />;
+    return (
+      <>
+        <DocumentTitle title={resourceTypeTitle} />
+        <PageLoadingAnimation />
+      </>
+    );
   }
 
   // Error state
   if (fetchError) {
     return (
       <PageContent>
-        <Alert severity="error" sx={{mb: 2}}>
-          {fetchError.message ?? t('agentTypes:edit.loadError', 'Failed to load agent type information')}
-        </Alert>
-        <Button
-          onClick={() => {
-            handleBack().catch(() => null);
-          }}
-          startIcon={<ArrowLeft size={16} />}
-        >
-          {t('agentTypes:edit.back', 'Back to Agents')}
-        </Button>
+        <DocumentTitle title={resourceTypeTitle} />
+        <QueryErrorNotice
+          error={fetchError}
+          t={tForErrors}
+          variant="block"
+          title={t('agentTypes:edit.loadErrorTitle', 'Failed to load agent type')}
+          fallbackKey="agentTypes:edit.loadError"
+          fallbackDefaultValue="Failed to load agent type information"
+          onRetry={() => void refetch()}
+          action={
+            <Button
+              onClick={() => {
+                handleBack().catch(() => null);
+              }}
+              startIcon={<ArrowLeft size={16} />}
+            >
+              {t('agentTypes:edit.back', 'Back to agent types')}
+            </Button>
+          }
+        />
       </PageContent>
     );
   }
@@ -255,6 +324,7 @@ export default function ViewAgentTypePage(): JSX.Element {
   if (!agentType) {
     return (
       <PageContent>
+        <DocumentTitle title={resourceTypeTitle} />
         <Alert severity="warning" sx={{mb: 2}}>
           {t('agentTypes:edit.notFound', 'Agent type not found')}
         </Alert>
@@ -264,33 +334,93 @@ export default function ViewAgentTypePage(): JSX.Element {
           }}
           startIcon={<ArrowLeft size={16} />}
         >
-          {t('agentTypes:edit.back', 'Back to Agents')}
+          {t('agentTypes:edit.back', 'Back to agent types')}
         </Button>
       </PageContent>
     );
   }
 
+  // A display name can be a translation template, so it is resolved here as in the agent types list.
+  const agentTypeName = resolveDisplayName(agentType.displayName) || agentType.handle;
+
   return (
     <PageContent>
+      <DocumentTitle title={agentTypeName} />
+      {isReadOnly && (
+        <Alert severity="info" sx={{mb: 2}}>
+          {t('common:messages.readOnlyResource', 'This resource is read-only and cannot be modified.')}
+        </Alert>
+      )}
+      {agentTypesError && !listedType && (
+        <Box sx={{mb: 2}}>
+          <QueryErrorNotice
+            variant="inline"
+            error={agentTypesError}
+            t={tForErrors}
+            fallbackKey="agentTypes:edit.editableCheckError"
+            fallbackDefaultValue="Could not check whether this agent type can be edited, so editing and deleting are off."
+            onRetry={() => void refetchAgentTypes()}
+          />
+        </Box>
+      )}
       {/* Header */}
       <PageTitle>
         <PageTitle.BackButton component={<Link to={listUrl} />}>
-          {t('agentTypes:edit.back', 'Back to Agents')}
+          {t('agentTypes:edit.back', 'Back to agent types')}
         </PageTitle.BackButton>
         <PageTitle.Header>
           <Stack direction="row" alignItems="center" spacing={1} mb={1}>
-            <Typography variant="h3">{t('agentTypes:edit.title', 'Agent Schema')}</Typography>
+            <Typography variant="h3">{agentTypeName}</Typography>
           </Stack>
         </PageTitle.Header>
       </PageTitle>
 
-      <Stack spacing={3} mt={3}>
+      {/* Tabs */}
+      <Tabs
+        value={activeTab}
+        onChange={handleTabChange}
+        aria-label={t('agentTypes:edit.tabs.ariaLabel', 'Agent type settings tabs')}
+      >
+        <Tab
+          label={t('agentTypes:edit.tabs.schema', 'Schema')}
+          id="agenttype-tab-0"
+          aria-controls="agenttype-tabpanel-0"
+          sx={{textTransform: 'none'}}
+        />
+        {isEditable && can('agenttype', 'delete') && (
+          <Tab
+            label={t('agentTypes:edit.tabs.advanced', 'Advanced')}
+            id="agenttype-tab-1"
+            aria-controls="agenttype-tabpanel-1"
+            sx={{textTransform: 'none'}}
+          />
+        )}
+      </Tabs>
+
+      {/* Tab Panels */}
+      <TabPanel value={activeTab} index={0}>
         <EditSchemaSettings
           properties={effectiveProperties}
           onPropertiesChange={handlePropertiesChange}
-          agentTypeName={effectiveName}
+          agentTypeHandle={agentTypeHandle}
+          disabled={!isEditable || !can('agenttype', 'update')}
+          isEditMode
         />
-      </Stack>
+      </TabPanel>
+
+      {isEditable && can('agenttype', 'delete') && (
+        <TabPanel value={activeTab} index={1}>
+          <EditAdvancedSettings onDeleteClick={() => setDeleteDialogOpen(true)} />
+        </TabPanel>
+      )}
+
+      {/* Delete Dialog */}
+      <AgentTypeDeleteDialog
+        open={deleteDialogOpen}
+        agentTypeId={id ?? null}
+        onClose={() => setDeleteDialogOpen(false)}
+        onSuccess={handleDeleteSuccess}
+      />
 
       {/* Schema-change warning */}
       <Dialog open={showSchemaWarning} onClose={() => setShowSchemaWarning(false)}>
@@ -332,6 +462,18 @@ export default function ViewAgentTypePage(): JSX.Element {
           saveLabel={t('common:actions.save', 'Save')}
           savingLabel={t('common:status.saving', 'Saving...')}
           isSaving={updateAgentTypeMutation.isPending}
+          saveDisabled={!isEditable || !can('agenttype', 'update')}
+          error={
+            validationError ??
+            (updateAgentTypeMutation.error
+              ? getErrorMessage(
+                  updateAgentTypeMutation.error,
+                  tForErrors,
+                  'update.error',
+                  'Failed to update agent type. Please try again.',
+                )
+              : undefined)
+          }
           onReset={handleReset}
           onSave={() => {
             handleSave().catch(() => null);

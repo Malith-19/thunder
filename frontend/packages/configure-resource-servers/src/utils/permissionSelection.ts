@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import type {ResourcePermissions} from '../models/resource-server';
 
@@ -28,18 +13,75 @@ export function isPermissionSelected(
   return list.some((entry) => entry.resourceServerId === resourceServerId && entry.permissions.includes(permission));
 }
 
-export function togglePermission(
+/** Lists delimiter-separated permission ancestors. */
+export function ancestorPermissions(permission: string, delimiter: string): string[] {
+  if (!delimiter) return [];
+  const segments = permission.split(delimiter);
+  return segments.slice(0, -1).map((_, index) => segments.slice(0, index + 1).join(delimiter));
+}
+
+/** Reports whether a permission or one of its ancestors is selected. */
+export function isPermissionCovered(
   list: ResourcePermissions[],
   resourceServerId: string,
   permission: string,
+  delimiter: string,
+): boolean {
+  if (isPermissionSelected(list, resourceServerId, permission)) return true;
+  return ancestorPermissions(permission, delimiter).some((ancestor) =>
+    isPermissionSelected(list, resourceServerId, ancestor),
+  );
+}
+
+/**
+ * Toggles a subtree, removing redundant descendants when selected.
+ * Clearing also removes covering ancestors and explicitly listed descendants.
+ */
+export function toggleSubtreePermission(
+  list: ResourcePermissions[],
+  resourceServerId: string,
+  permission: string,
+  delimiter: string,
 ): ResourcePermissions[] {
   const existing = list.find((entry) => entry.resourceServerId === resourceServerId);
   if (!existing) {
     return [...list, {resourceServerId, permissions: [permission]}];
   }
 
+  const prefix = `${permission}${delimiter}`;
+  let updatedPermissions: string[];
+  if (isPermissionCovered(list, resourceServerId, permission, delimiter)) {
+    const removed = new Set([permission, ...ancestorPermissions(permission, delimiter)]);
+    updatedPermissions = existing.permissions.filter((p) => !removed.has(p) && !p.startsWith(prefix));
+  } else {
+    updatedPermissions = [...existing.permissions.filter((p) => !p.startsWith(prefix)), permission];
+  }
+
+  if (updatedPermissions.length === 0) {
+    return list.filter((entry) => entry.resourceServerId !== resourceServerId);
+  }
+
+  return list.map((entry) =>
+    entry.resourceServerId === resourceServerId ? {...entry, permissions: updatedPermissions} : entry,
+  );
+}
+
+export function togglePermission(
+  list: ResourcePermissions[],
+  resourceServerId: string,
+  permission: string,
+  delimiter: string,
+): ResourcePermissions[] {
+  const existing = list.find((entry) => entry.resourceServerId === resourceServerId);
+  if (!existing) {
+    return [...list, {resourceServerId, permissions: [permission]}];
+  }
+
+  // An ancestor confers every permission beneath it, so dropping only the permission itself would
+  // leave the role still holding it through the ancestor.
+  const removed = new Set([permission, ...ancestorPermissions(permission, delimiter)]);
   const updatedPermissions = existing.permissions.includes(permission)
-    ? existing.permissions.filter((p) => p !== permission)
+    ? existing.permissions.filter((p) => !removed.has(p))
     : [...existing.permissions, permission];
 
   if (updatedPermissions.length === 0) {

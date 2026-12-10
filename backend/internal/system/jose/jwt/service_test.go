@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package jwt
 
@@ -52,8 +37,9 @@ import (
 	httpservice "github.com/thunder-id/thunderid/internal/system/http"
 	joseconfig "github.com/thunder-id/thunderid/internal/system/jose/config"
 	"github.com/thunder-id/thunderid/internal/system/jose/jws"
-	kmprovider "github.com/thunder-id/thunderid/internal/system/kmprovider/common"
+	"github.com/thunder-id/thunderid/internal/system/kmprovider/defaultkm"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 	"github.com/thunder-id/thunderid/tests/mocks/crypto/cryptomock"
 )
 
@@ -67,6 +53,12 @@ const (
 	expectedAudience = "expected-audience"
 	expectedIssuer   = "expected-issuer"
 )
+
+var testSupportedSigningAlgs = []string{
+	string(jws.RS256), string(jws.RS512), string(jws.PS256),
+	string(jws.ES256), string(jws.ES384), string(jws.ES512),
+	string(jws.EdDSA), string(jws.MLDSA44), string(jws.MLDSA65), string(jws.MLDSA87),
+}
 
 type JWTServiceTestSuite struct {
 	suite.Suite
@@ -123,7 +115,7 @@ func (suite *JWTServiceTestSuite) AfterTest(_, _ string) {
 
 func (suite *JWTServiceTestSuite) SetupTest() {
 	// The JWT service reads no global config; the runtime is initialized only so
-	// httpservice.NewHTTPClientWithTimeout can read the TLS min-version config.
+	// the HTTP clients can read the TLS min-version config.
 	config.ResetServerRuntime()
 	if err := config.InitializeServerRuntime("", &config.Config{}); err != nil {
 		suite.T().Fatalf("Failed to initialize server runtime: %v", err)
@@ -131,33 +123,51 @@ func (suite *JWTServiceTestSuite) SetupTest() {
 
 	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
 	cryptoMock.EXPECT().
-		Sign(mock.Anything, kmprovider.KeyRef{KeyID: "test-kid"}, string(jws.RS256), mock.Anything).
+		Sign(mock.Anything, providers.KeyRef{KeyID: "test-kid"}, string(jws.RS256), mock.Anything).
 		RunAndReturn(func(
-			_ context.Context, _ kmprovider.KeyRef, _ string, content []byte,
+			_ context.Context, _ providers.KeyRef, _ string, content []byte,
 		) ([]byte, error) {
 			return cryptolib.Generate(content, cryptolib.RSASHA256, suite.testPrivateKey)
 		}).Maybe()
 	cryptoMock.EXPECT().
-		GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{}).
-		Return([]kmprovider.PublicKeyInfo{
-			{
-				KeyID:      "test-kid",
-				Algorithm:  cryptolib.AlgorithmRS256,
-				PublicKey:  &suite.testPrivateKey.PublicKey,
-				Thumbprint: "test-kid",
-			},
-		}, nil).Maybe()
+		GetPublicKeys(mock.Anything, mock.Anything).
+		RunAndReturn(func(
+			_ context.Context, filter providers.PublicKeyFilter,
+		) ([]providers.PublicKeyInfo, error) {
+			// The suite configures a single RS256 key, mirroring a deployment with one signing key.
+			if filter.Algorithm != "" && filter.Algorithm != string(cryptolib.AlgorithmRS256) {
+				return nil, nil
+			}
+			return []providers.PublicKeyInfo{
+				{
+					KeyID:      "test-kid",
+					Algorithm:  string(cryptolib.AlgorithmRS256),
+					PublicKey:  &suite.testPrivateKey.PublicKey,
+					Thumbprint: "test-kid",
+				},
+			}, nil
+		}).Maybe()
 	cryptoMock.EXPECT().
 		Verify(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(
-			_ context.Context, kid string, alg string, content []byte, sig []byte,
+			_ context.Context, keyRef providers.KeyRef, alg string, content []byte, sig []byte,
 		) error {
-			if kid != "test-kid" {
-				return fmt.Errorf("%w: kid=%s", kmprovider.ErrKeyNotFound, kid)
-			}
 			signAlg, err := cryptolib.SignAlgorithmFor(cryptolib.Algorithm(alg))
 			if err != nil {
-				return fmt.Errorf("%w: %q", kmprovider.ErrUnsupportedAlgorithm, alg)
+				return fmt.Errorf("%w: %q", providers.ErrUnsupportedAlgorithm, alg)
+			}
+			if keyRef.PublicKey != nil {
+				return cryptolib.Verify(content, sig, signAlg, keyRef.PublicKey)
+			}
+			if keyRef.PublicKeyJWK != nil {
+				pubKey, err := defaultkm.JWKToPublicKey(keyRef.PublicKeyJWK)
+				if err != nil {
+					return fmt.Errorf("invalid JWK public key: %w", err)
+				}
+				return cryptolib.Verify(content, sig, signAlg, pubKey)
+			}
+			if keyRef.KeyID != "test-kid" {
+				return fmt.Errorf("%w: kid=%s", providers.ErrKeyNotFound, keyRef.KeyID)
 			}
 			return cryptolib.Verify(content, sig, signAlg, &suite.testPrivateKey.PublicKey)
 		}).Maybe()
@@ -170,29 +180,33 @@ func (suite *JWTServiceTestSuite) SetupTest() {
 			PreferredKeyID: "test-kid",
 			Leeway:         30, // 30 seconds leeway for clock skew
 		},
-		keyRef:     kmprovider.KeyRef{KeyID: "test-kid"},
-		jwsAlg:     jws.RS256,
+		keyRef:     providers.KeyRef{KeyID: "test-kid"},
+		jwsAlg:     string(jws.RS256),
 		kid:        "test-kid",
 		logger:     log.GetLogger().With(log.String(log.LoggerKeyComponentName, "JWTService")),
-		httpClient: httpservice.NewHTTPClientWithTimeout(10 * time.Second),
+		httpClient: httpservice.Initialize(true).NewHTTPClient(10 * time.Second),
+		// The client and trusted clients are guarded here, so a test proves which client a call uses.
+		clientHTTPClient:  httpservice.Initialize(false).NewHTTPClient(10 * time.Second),
+		trustedHTTPClient: httpservice.Initialize(false).NewHTTPClient(10 * time.Second),
 	}
 }
 
 func (suite *JWTServiceTestSuite) TestNewJWTService() {
 	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
 	cryptoMock.EXPECT().
-		GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{KeyID: "test-kid"}).
-		Return([]kmprovider.PublicKeyInfo{
+		GetPublicKeys(mock.Anything, providers.PublicKeyFilter{KeyID: "test-kid"}).
+		Return([]providers.PublicKeyInfo{
 			{
 				KeyID:      "test-kid",
-				Algorithm:  cryptolib.AlgorithmRS256,
+				Algorithm:  string(cryptolib.AlgorithmRS256),
 				PublicKey:  &suite.testPrivateKey.PublicKey,
 				Thumbprint: "test-kid",
 			},
 		}, nil)
+	cryptoMock.EXPECT().GetSupportedSigningAlgorithms().Return(testSupportedSigningAlgs)
 
 	cfg := joseconfig.Config{PreferredKeyID: "test-kid"}
-	service, err := Initialize(cryptoMock, cfg)
+	service, err := Initialize(cryptoMock, cfg, httpservice.Initialize(true), httpservice.Initialize(false))
 	assert.NoError(suite.T(), err)
 	assert.NotNil(suite.T(), service)
 	assert.Implements(suite.T(), (*JWTServiceInterface)(nil), service)
@@ -240,27 +254,28 @@ func (suite *JWTServiceTestSuite) TestInitScenarios() {
 			switch tc.name {
 			case "GetPublicKeysError":
 				cryptoMock.EXPECT().
-					GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{KeyID: "test-kid"}).
+					GetPublicKeys(mock.Anything, providers.PublicKeyFilter{KeyID: "test-kid"}).
 					Return(nil, errors.New("provider unavailable"))
 			case "NoPublicKeyFound":
 				cryptoMock.EXPECT().
-					GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{KeyID: "test-kid"}).
-					Return([]kmprovider.PublicKeyInfo{}, nil)
+					GetPublicKeys(mock.Anything, providers.PublicKeyFilter{KeyID: "test-kid"}).
+					Return([]providers.PublicKeyInfo{}, nil)
 			default:
 				cryptoMock.EXPECT().
-					GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{KeyID: "test-kid"}).
-					Return([]kmprovider.PublicKeyInfo{
+					GetPublicKeys(mock.Anything, providers.PublicKeyFilter{KeyID: "test-kid"}).
+					Return([]providers.PublicKeyInfo{
 						{
 							KeyID:      "test-kid",
-							Algorithm:  cryptolib.AlgorithmRS256,
+							Algorithm:  string(cryptolib.AlgorithmRS256),
 							PublicKey:  &privateKey.PublicKey,
 							Thumbprint: "test-kid",
 						},
 					}, nil)
+				cryptoMock.EXPECT().GetSupportedSigningAlgorithms().Return(testSupportedSigningAlgs)
 			}
 
 			cfg := joseconfig.Config{PreferredKeyID: "test-kid"}
-			service, err := Initialize(cryptoMock, cfg)
+			service, err := Initialize(cryptoMock, cfg, httpservice.Initialize(true), httpservice.Initialize(false))
 
 			if tc.expectSuccess {
 				assert.NoError(t, err)
@@ -496,7 +511,7 @@ func (suite *JWTServiceTestSuite) TestGenerateJWTScenarios() {
 					Return(nil, errors.New("signing failed"))
 				return &jwtService{
 					cryptoProvider: cryptoMock,
-					keyRef:         kmprovider.KeyRef{KeyID: "test-kid"},
+					keyRef:         providers.KeyRef{KeyID: "test-kid"},
 					logger:         log.GetLogger().With(log.String(log.LoggerKeyComponentName, "JWTService")),
 				}
 			},
@@ -590,7 +605,8 @@ func (suite *JWTServiceTestSuite) TestGenerateJWTScenarios() {
 				err = json.Unmarshal(payloadBytes, &payload)
 				assert.NoError(t, err)
 
-				assert.Equal(t, "", payload["sub"])
+				_, hasSub := payload["sub"]
+				assert.False(t, hasSub, "sub claim should be omitted when the subject is empty")
 			},
 		},
 		{
@@ -982,7 +998,7 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTWithPublicKey() {
 			err := suite.jwtService.VerifyJWTWithPublicKey(
 				context.Background(),
 				token,
-				pubKey,
+				providers.KeyRef{PublicKey: pubKey},
 				expectedAud,
 				expectedIss)
 
@@ -1369,7 +1385,7 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTClaimsEdgeCases() {
 			err := suite.jwtService.VerifyJWTWithPublicKey(
 				context.Background(),
 				token,
-				publicKey,
+				providers.KeyRef{PublicKey: publicKey},
 				tc.expectedAud,
 				tc.expectedIss)
 
@@ -1412,7 +1428,7 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignature() {
 		{
 			name: "TamperedToken",
 			setupFunc: func() string {
-				parts := []string{}
+				parts := make([]string, 0, 3)
 				for _, part := range []string{"header", "payload", "signature"} {
 					jsonData, _ := json.Marshal(map[string]string{"tampered": part})
 					parts = append(parts, base64.RawURLEncoding.EncodeToString(jsonData))
@@ -1450,10 +1466,10 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignature() {
 				cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
 				cryptoMock.EXPECT().
 					Verify(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-					Return(fmt.Errorf("%w: kid=unknown", kmprovider.ErrKeyNotFound))
+					Return(fmt.Errorf("%w: kid=unknown", providers.ErrKeyNotFound))
 				return &jwtService{
 					cryptoProvider: cryptoMock,
-					jwsAlg:         jws.RS256,
+					jwsAlg:         string(jws.RS256),
 					kid:            "test-kid",
 					logger:         log.GetLogger().With(log.String(log.LoggerKeyComponentName, "JWTService")),
 				}
@@ -1500,7 +1516,7 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithPublicKey() {
 
 	wrongKey, _ := rsa.GenerateKey(rand.Reader, 2048)
 
-	parts := []string{}
+	parts := make([]string, 0, 3)
 	for _, part := range []string{"header", "payload", "signature"} {
 		jsonData, _ := json.Marshal(map[string]string{"tampered": part})
 		parts = append(parts, base64.RawURLEncoding.EncodeToString(jsonData))
@@ -1521,7 +1537,8 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithPublicKey() {
 
 	for _, tc := range testCases {
 		suite.T().Run(tc.name, func(t *testing.T) {
-			err := suite.jwtService.VerifyJWTSignatureWithPublicKey(tc.token, tc.publicKey)
+			err := suite.jwtService.VerifyJWTSignatureWithPublicKey(context.Background(), tc.token,
+				providers.KeyRef{PublicKey: tc.publicKey})
 			if tc.expectError {
 				assert.NotNil(t, err)
 			} else {
@@ -1531,6 +1548,103 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithPublicKey() {
 	}
 }
 
+func (suite *JWTServiceTestSuite) TestGenerateJWTAtStampsTheGivenTime() {
+	token, iat, svcErr := suite.jwtService.GenerateJWTAt(context.Background(), "test-subject", testIssuer,
+		time.Unix(1_700_000_000, 600_000_000), 300, map[string]interface{}{"aud": testAudience}, TokenTypeJWT, "")
+	require.Nil(suite.T(), svcErr)
+
+	payloadJSON, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+	require.NoError(suite.T(), err)
+	var payload map[string]interface{}
+	require.NoError(suite.T(), json.Unmarshal(payloadJSON, &payload))
+	assert.Equal(suite.T(), int64(1_700_000_000), iat)
+	assert.Equal(suite.T(), float64(1_700_000_000), payload["iat"])
+	assert.Equal(suite.T(), float64(1_700_000_000), payload["nbf"])
+	assert.Equal(suite.T(), float64(1_700_000_300), payload["exp"])
+}
+
+// TestGenerateJWTKeyLookupFailure covers the signing path when the configured keys cannot be read,
+// which is a server fault rather than an unusable client algorithm.
+func (suite *JWTServiceTestSuite) TestGenerateJWTKeyLookupFailure() {
+	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
+	cryptoMock.EXPECT().
+		GetPublicKeys(mock.Anything, providers.PublicKeyFilter{Algorithm: string(jws.ES256)}).
+		Return(nil, errors.New("keystore unavailable")).Once()
+
+	jwtSvc := &jwtService{
+		cryptoProvider: cryptoMock,
+		cfg:            joseconfig.Config{Issuer: testIssuer, ValidityPeriod: 3600},
+		keyRef:         providers.KeyRef{KeyID: "test-kid"},
+		jwsAlg:         string(jws.RS256),
+		kid:            "test-kid",
+		logger:         log.GetLogger(),
+	}
+
+	_, _, svcErr := jwtSvc.GenerateJWT(context.Background(), "test-subject", testIssuer, 3600,
+		map[string]interface{}{"aud": testAudience}, TokenTypeJWT, string(jws.ES256))
+
+	require.NotNil(suite.T(), svcErr)
+	assert.Equal(suite.T(), tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+// TestGenerateJWTSelectsKeyForAlg verifies that a requested algorithm is signed with the
+// configured key for that algorithm, and that the "kid" header identifies that key rather than
+// the preferred key. A mismatched kid would produce a token no client could verify.
+func (suite *JWTServiceTestSuite) TestGenerateJWTSelectsKeyForAlg() {
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(suite.T(), err)
+
+	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
+	cryptoMock.EXPECT().
+		GetPublicKeys(mock.Anything, providers.PublicKeyFilter{Algorithm: string(jws.ES256)}).
+		Return([]providers.PublicKeyInfo{
+			{
+				KeyID:      "ecdsa-key",
+				Algorithm:  string(jws.ES256),
+				PublicKey:  &ecKey.PublicKey,
+				Thumbprint: "ecdsa-thumbprint",
+			},
+		}, nil).Once()
+	cryptoMock.EXPECT().
+		Sign(mock.Anything, providers.KeyRef{KeyID: "ecdsa-key"}, string(jws.ES256), mock.Anything).
+		RunAndReturn(func(
+			_ context.Context, _ providers.KeyRef, _ string, content []byte,
+		) ([]byte, error) {
+			return cryptolib.Generate(content, cryptolib.ECDSASHA256, ecKey)
+		}).Once()
+
+	jwtSvc := &jwtService{
+		cryptoProvider: cryptoMock,
+		cfg:            joseconfig.Config{Issuer: testIssuer, ValidityPeriod: 3600},
+		keyRef:         providers.KeyRef{KeyID: "test-kid"},
+		jwsAlg:         string(jws.RS256),
+		kid:            "test-kid",
+		logger:         log.GetLogger(),
+	}
+
+	token, _, svcErr := jwtSvc.GenerateJWT(context.Background(), "test-subject", testIssuer, 3600,
+		map[string]interface{}{"aud": testAudience}, TokenTypeJWT, string(jws.ES256))
+	require.Nil(suite.T(), svcErr)
+
+	parts := strings.Split(token, ".")
+	require.Len(suite.T(), parts, 3)
+	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	require.NoError(suite.T(), err)
+
+	var header map[string]string
+	require.NoError(suite.T(), json.Unmarshal(headerJSON, &header))
+	assert.Equal(suite.T(), string(jws.ES256), header["alg"])
+	assert.Equal(suite.T(), "ecdsa-thumbprint", header["kid"], "kid must identify the signing key")
+
+	// The signature must verify against the EC key that produced it.
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	require.NoError(suite.T(), err)
+	assert.NoError(suite.T(), cryptolib.Verify(
+		[]byte(parts[0]+"."+parts[1]), sig, cryptolib.ECDSASHA256, &ecKey.PublicKey))
+}
+
+// TestGenerateJWTUnsupportedAlgOverride covers algorithms with no configured signing key. The
+// suite has only an RS256 key, so both values are unusable and must be rejected.
 func (suite *JWTServiceTestSuite) TestGenerateJWTUnsupportedAlgOverride() {
 	for _, alg := range []string{"ES256", "invalid"} {
 		suite.T().Run(alg, func(t *testing.T) {
@@ -1550,10 +1664,10 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureUnsupportedAlgFromProvid
 	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
 	cryptoMock.EXPECT().
 		Verify(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(fmt.Errorf("%w: %q", kmprovider.ErrUnsupportedAlgorithm, "none"))
+		Return(fmt.Errorf("%w: %q", providers.ErrUnsupportedAlgorithm, "none"))
 	jwtSvc := &jwtService{
 		cryptoProvider: cryptoMock,
-		jwsAlg:         jws.RS256,
+		jwsAlg:         string(jws.RS256),
 		kid:            "test-kid",
 		logger:         log.GetLogger().With(log.String(log.LoggerKeyComponentName, "JWTService")),
 	}
@@ -1570,9 +1684,34 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithPublicKeyUnsupported
 		"kid": "test-kid",
 	})
 
-	err := suite.jwtService.VerifyJWTSignatureWithPublicKey(token, &suite.testPrivateKey.PublicKey)
+	err := suite.jwtService.VerifyJWTSignatureWithPublicKey(context.Background(), token,
+		providers.KeyRef{PublicKey: &suite.testPrivateKey.PublicKey})
 	require.NotNil(suite.T(), err)
 	assert.Equal(suite.T(), ErrorUnsupportedJWSAlgorithm.Code, err.Code)
+}
+
+func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithPublicKeyKeyNotFound() {
+	token := suite.createJWTWithCustomHeader(map[string]interface{}{
+		"alg": "RS256",
+		"typ": "JWT",
+		"kid": "test-kid",
+	})
+
+	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
+	cryptoMock.EXPECT().
+		Verify(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(fmt.Errorf("%w: kid=%s", providers.ErrKeyNotFound, "test-kid"))
+	jwtSvc := &jwtService{
+		cryptoProvider: cryptoMock,
+		jwsAlg:         string(jws.RS256),
+		kid:            "test-kid",
+		logger:         log.GetLogger().With(log.String(log.LoggerKeyComponentName, "JWTService")),
+	}
+
+	err := jwtSvc.VerifyJWTSignatureWithPublicKey(context.Background(), token,
+		providers.KeyRef{PublicKey: &suite.testPrivateKey.PublicKey})
+	require.NotNil(suite.T(), err)
+	assert.Equal(suite.T(), ErrorNoMatchingJWKFound.Code, err.Code)
 }
 
 func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithJWKS() {
@@ -1585,6 +1724,69 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithJWKS() {
 
 	err = suite.jwtService.VerifyJWTSignatureWithJWKS(context.Background(), token, testServer.URL)
 	assert.Nil(suite.T(), err)
+}
+
+// A JWKS an administrator configures and a client's JWKS URI are fetched through the outbound guard,
+// and one the deployment sets, such as the trusted issuer's, without it.
+func (suite *JWTServiceTestSuite) TestVerifyJWTWithJWKS_GuardsOnlyConfiguredJWKS() {
+	token, _, err := suite.jwtService.GenerateJWT(context.Background(),
+		"test-subject", testIssuer, 3600, map[string]interface{}{"aud": testAudience}, TokenTypeJWT, "")
+	suite.Require().Nil(err)
+	testServer := suite.mockJWKSServer()
+	defer testServer.Close()
+
+	guarded := &jwtService{
+		cryptoProvider:    suite.jwtService.cryptoProvider,
+		cfg:               suite.jwtService.cfg,
+		keyRef:            suite.jwtService.keyRef,
+		jwsAlg:            suite.jwtService.jwsAlg,
+		kid:               suite.jwtService.kid,
+		logger:            suite.jwtService.logger,
+		httpClient:        httpservice.Initialize(false).NewHTTPClient(10 * time.Second),
+		clientHTTPClient:  httpservice.Initialize(false).NewHTTPClient(10 * time.Second),
+		trustedHTTPClient: httpservice.Initialize(false).NewUnguardedHTTPClient(10 * time.Second),
+	}
+
+	// httptest binds to 127.0.0.1, which the guard refuses.
+	assert.NotNil(suite.T(), guarded.VerifyJWTWithJWKS(context.Background(), token, testServer.URL,
+		testAudience, testIssuer))
+	assert.NotNil(suite.T(), guarded.VerifyJWTWithClientJWKS(context.Background(), token, testServer.URL,
+		testAudience, testIssuer))
+	assert.NotNil(suite.T(), guarded.VerifyJWTSignatureWithJWKS(context.Background(), token, testServer.URL))
+	assert.Nil(suite.T(), guarded.VerifyJWTWithTrustedJWKS(context.Background(), token, testServer.URL,
+		testAudience, testIssuer))
+}
+
+// A client's JWKS URI is always fetched through the guard, even where the deployment allows
+// administrator-configured destinations on private addresses.
+func (suite *JWTServiceTestSuite) TestVerifyJWTWithClientJWKS_RefusesPrivateAddresses() {
+	token, _, err := suite.jwtService.GenerateJWT(context.Background(),
+		"test-subject", testIssuer, 3600, map[string]interface{}{"aud": testAudience}, TokenTypeJWT, "")
+	suite.Require().Nil(err)
+	testServer := suite.mockJWKSServer()
+	defer testServer.Close()
+
+	// The administrator-configured client allows private addresses in this suite, the client one never.
+	assert.Nil(suite.T(), suite.jwtService.VerifyJWTWithJWKS(context.Background(), token, testServer.URL,
+		testAudience, testIssuer))
+	assert.NotNil(suite.T(), suite.jwtService.VerifyJWTWithClientJWKS(context.Background(), token,
+		testServer.URL, testAudience, testIssuer))
+}
+
+// The JWKS cache is keyed by the client as well as the URL, so a JWKS one client fetched is not served
+// to a call that must fetch it through another, guarded client.
+func (suite *JWTServiceTestSuite) TestJWKSCacheIsKeyedByClient() {
+	suite.jwtService.cfg.JWKSCacheTTL = 300 * time.Second
+	token, _, err := suite.jwtService.GenerateJWT(context.Background(),
+		"test-subject", testIssuer, 3600, map[string]interface{}{"aud": testAudience}, TokenTypeJWT, "")
+	suite.Require().Nil(err)
+	testServer := suite.mockJWKSServer()
+	defer testServer.Close()
+
+	suite.Require().Nil(suite.jwtService.VerifyJWTSignatureWithJWKS(context.Background(), token, testServer.URL))
+
+	assert.NotNil(suite.T(), suite.jwtService.VerifyJWTWithClientJWKS(context.Background(), token,
+		testServer.URL, testAudience, testIssuer))
 }
 
 func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithJWKSUsesCache() {
@@ -1805,7 +2007,10 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithJWKSHTTPErrors() {
 				assert.Nil(suite.T(), err)
 				return token
 			},
-			expectedError: ErrorFailedToParseJWKS,
+			// JWK parsing is now performed by the crypto provider at signature-verification
+			// time rather than eagerly when the JWKS is fetched, so a malformed JWK surfaces
+			// as a signature verification failure.
+			expectedError: ErrorInvalidTokenSignature,
 		},
 		{
 			name: "InvalidTokenSignature",
@@ -2046,37 +2251,41 @@ func (suite *JWTServiceTestSuite) TestInitWithECDSAKeys() {
 			alg := cryptolib.Algorithm(string(tc.expectedAlg))
 			cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(t)
 			cryptoMock.EXPECT().
-				GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{KeyID: "test-kid"}).
-				Return([]kmprovider.PublicKeyInfo{{
+				GetPublicKeys(mock.Anything, providers.PublicKeyFilter{KeyID: "test-kid"}).
+				Return([]providers.PublicKeyInfo{{
 					KeyID:      "test-kid",
-					Algorithm:  alg,
+					Algorithm:  string(alg),
 					PublicKey:  &ecKey.PublicKey,
 					Thumbprint: "test-kid",
 				}}, nil)
+			cryptoMock.EXPECT().GetSupportedSigningAlgorithms().Return(testSupportedSigningAlgs)
 			cryptoMock.EXPECT().
-				Sign(mock.Anything, kmprovider.KeyRef{KeyID: "test-kid"}, string(tc.expectedAlg), mock.Anything).
+				Sign(mock.Anything, providers.KeyRef{KeyID: "test-kid"}, string(tc.expectedAlg), mock.Anything).
 				RunAndReturn(func(
-					_ context.Context, _ kmprovider.KeyRef, _ string, content []byte,
+					_ context.Context, _ providers.KeyRef, _ string, content []byte,
 				) ([]byte, error) {
 					return cryptolib.Generate(content, tc.expectedSignAlg, ecKey)
 				}).Maybe()
 			cryptoMock.EXPECT().
-				Verify(mock.Anything, "test-kid", string(tc.expectedAlg), mock.Anything, mock.Anything).
+				Verify(
+					mock.Anything, providers.KeyRef{KeyID: "test-kid"}, string(tc.expectedAlg),
+					mock.Anything, mock.Anything,
+				).
 				RunAndReturn(func(
-					_ context.Context, _ string, _ string, content []byte, sig []byte,
+					_ context.Context, _ providers.KeyRef, _ string, content []byte, sig []byte,
 				) error {
 					return cryptolib.Verify(content, sig, tc.expectedSignAlg, &ecKey.PublicKey)
 				}).Maybe()
 
 			cfg := joseconfig.Config{PreferredKeyID: "test-kid"}
-			service, err := Initialize(cryptoMock, cfg)
+			service, err := Initialize(cryptoMock, cfg, httpservice.Initialize(true), httpservice.Initialize(false))
 
 			assert.NoError(t, err)
 			assert.NotNil(t, service)
 
 			jwtSvc, ok := service.(*jwtService)
 			assert.True(t, ok)
-			assert.Equal(t, tc.expectedAlg, jwtSvc.jwsAlg)
+			assert.Equal(t, string(tc.expectedAlg), jwtSvc.jwsAlg)
 
 			token, _, svcErr := service.GenerateJWT(context.Background(),
 				"test-subject", "test-iss", 3600, map[string]interface{}{"aud": "test-aud"}, TokenTypeJWT, "")
@@ -2099,36 +2308,37 @@ func (suite *JWTServiceTestSuite) TestInitWithEd25519Key() {
 
 	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
 	cryptoMock.EXPECT().
-		GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{KeyID: "test-kid"}).
-		Return([]kmprovider.PublicKeyInfo{{
+		GetPublicKeys(mock.Anything, providers.PublicKeyFilter{KeyID: "test-kid"}).
+		Return([]providers.PublicKeyInfo{{
 			KeyID:      "test-kid",
-			Algorithm:  cryptolib.AlgorithmEdDSA,
+			Algorithm:  string(cryptolib.AlgorithmEdDSA),
 			PublicKey:  priv.Public(),
 			Thumbprint: "test-kid",
 		}}, nil)
+	cryptoMock.EXPECT().GetSupportedSigningAlgorithms().Return(testSupportedSigningAlgs)
 	cryptoMock.EXPECT().
-		Sign(mock.Anything, kmprovider.KeyRef{KeyID: "test-kid"}, string(jws.EdDSA), mock.Anything).
+		Sign(mock.Anything, providers.KeyRef{KeyID: "test-kid"}, string(jws.EdDSA), mock.Anything).
 		RunAndReturn(func(
-			_ context.Context, _ kmprovider.KeyRef, _ string, content []byte,
+			_ context.Context, _ providers.KeyRef, _ string, content []byte,
 		) ([]byte, error) {
 			return cryptolib.Generate(content, cryptolib.ED25519, priv)
 		}).Maybe()
 	cryptoMock.EXPECT().
-		Verify(mock.Anything, "test-kid", string(jws.EdDSA), mock.Anything, mock.Anything).
+		Verify(mock.Anything, providers.KeyRef{KeyID: "test-kid"}, string(jws.EdDSA), mock.Anything, mock.Anything).
 		RunAndReturn(func(
-			_ context.Context, _ string, _ string, content []byte, sig []byte,
+			_ context.Context, _ providers.KeyRef, _ string, content []byte, sig []byte,
 		) error {
 			return cryptolib.Verify(content, sig, cryptolib.ED25519, priv.Public())
 		}).Maybe()
 
 	cfg := joseconfig.Config{PreferredKeyID: "test-kid"}
-	service, err := Initialize(cryptoMock, cfg)
+	service, err := Initialize(cryptoMock, cfg, httpservice.Initialize(true), httpservice.Initialize(false))
 	assert.NoError(suite.T(), err)
 	assert.NotNil(suite.T(), service)
 
 	jwtSvc, ok := service.(*jwtService)
 	assert.True(suite.T(), ok)
-	assert.Equal(suite.T(), jws.EdDSA, jwtSvc.jwsAlg)
+	assert.Equal(suite.T(), string(jws.EdDSA), jwtSvc.jwsAlg)
 
 	token, _, svcErr := service.GenerateJWT(context.Background(),
 		"test-subject", "test-iss", 3600, map[string]interface{}{"aud": "test-aud"}, TokenTypeJWT, "")
@@ -2149,22 +2359,23 @@ func (suite *JWTServiceTestSuite) TestInitWithECPrivateKeyFormat() {
 
 	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
 	cryptoMock.EXPECT().
-		GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{KeyID: "test-kid"}).
-		Return([]kmprovider.PublicKeyInfo{{
+		GetPublicKeys(mock.Anything, providers.PublicKeyFilter{KeyID: "test-kid"}).
+		Return([]providers.PublicKeyInfo{{
 			KeyID:      "test-kid",
-			Algorithm:  cryptolib.AlgorithmES256,
+			Algorithm:  string(cryptolib.AlgorithmES256),
 			PublicKey:  &ecKey.PublicKey,
 			Thumbprint: "test-kid",
 		}}, nil)
+	cryptoMock.EXPECT().GetSupportedSigningAlgorithms().Return(testSupportedSigningAlgs)
 
 	cfg := joseconfig.Config{PreferredKeyID: "test-kid"}
-	service, err := Initialize(cryptoMock, cfg)
+	service, err := Initialize(cryptoMock, cfg, httpservice.Initialize(true), httpservice.Initialize(false))
 
 	assert.NoError(suite.T(), err)
 
 	jwtSvc, ok := service.(*jwtService)
 	assert.True(suite.T(), ok)
-	assert.Equal(suite.T(), jws.ES256, jwtSvc.jwsAlg)
+	assert.Equal(suite.T(), string(jws.ES256), jwtSvc.jwsAlg)
 }
 
 func (suite *JWTServiceTestSuite) TestInitWithUnsupportedECCurve() {
@@ -2173,155 +2384,20 @@ func (suite *JWTServiceTestSuite) TestInitWithUnsupportedECCurve() {
 
 	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
 	cryptoMock.EXPECT().
-		GetPublicKeys(mock.Anything, kmprovider.PublicKeyFilter{KeyID: "test-kid"}).
-		Return([]kmprovider.PublicKeyInfo{{
+		GetPublicKeys(mock.Anything, providers.PublicKeyFilter{KeyID: "test-kid"}).
+		Return([]providers.PublicKeyInfo{{
 			KeyID:      "test-kid",
-			Algorithm:  cryptolib.Algorithm("EC-P224"),
+			Algorithm:  string(cryptolib.Algorithm("EC-P224")),
 			PublicKey:  &ecKey.PublicKey,
 			Thumbprint: "test-kid",
 		}}, nil)
+	cryptoMock.EXPECT().GetSupportedSigningAlgorithms().Return(testSupportedSigningAlgs)
 
 	cfg := joseconfig.Config{PreferredKeyID: "test-kid"}
-	_, err = Initialize(cryptoMock, cfg)
+	_, err = Initialize(cryptoMock, cfg, httpservice.Initialize(true), httpservice.Initialize(false))
 
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "unsupported algorithm")
-}
-
-func (suite *JWTServiceTestSuite) TestJWKToPublicKeyErrorCases() {
-	testCases := []struct {
-		name          string
-		jwk           map[string]interface{}
-		errorContains string
-	}{
-		{
-			name:          "MissingKty",
-			jwk:           map[string]interface{}{},
-			errorContains: "JWK missing kty",
-		},
-		{
-			name:          "InvalidKty",
-			jwk:           map[string]interface{}{"kty": 123},
-			errorContains: "JWK missing kty",
-		},
-		{
-			name:          "UnsupportedKty",
-			jwk:           map[string]interface{}{"kty": "oct"},
-			errorContains: "unsupported JWK kty",
-		},
-		{
-			name:          "RSA_MissingModulus",
-			jwk:           map[string]interface{}{"kty": "RSA", "e": "AQAB"},
-			errorContains: "JWK missing RSA modulus or exponent",
-		},
-		{
-			name:          "RSA_MissingExponent",
-			jwk:           map[string]interface{}{"kty": "RSA", "n": "test"},
-			errorContains: "JWK missing RSA modulus or exponent",
-		},
-		{
-			name:          "RSA_InvalidModulus",
-			jwk:           map[string]interface{}{"kty": "RSA", "n": "invalid!base64", "e": "AQAB"},
-			errorContains: "failed to decode RSA modulus",
-		},
-		{
-			name:          "RSA_InvalidExponent",
-			jwk:           map[string]interface{}{"kty": "RSA", "n": "AQAB", "e": "invalid!base64"},
-			errorContains: "failed to decode RSA exponent",
-		},
-		{
-			name:          "EC_MissingCurve",
-			jwk:           map[string]interface{}{"kty": "EC", "x": "test", "y": "test"},
-			errorContains: "JWK missing EC parameters",
-		},
-		{
-			name:          "EC_MissingX",
-			jwk:           map[string]interface{}{"kty": "EC", "crv": "P-256", "y": "test"},
-			errorContains: "JWK missing EC parameters",
-		},
-		{
-			name:          "EC_MissingY",
-			jwk:           map[string]interface{}{"kty": "EC", "crv": "P-256", "x": "test"},
-			errorContains: "JWK missing EC parameters",
-		},
-		{
-			name:          "EC_UnsupportedCurve",
-			jwk:           map[string]interface{}{"kty": "EC", "crv": "P-224", "x": "test", "y": "test"},
-			errorContains: "unsupported EC curve",
-		},
-		{
-			name:          "EC_InvalidX",
-			jwk:           map[string]interface{}{"kty": "EC", "crv": "P-256", "x": "invalid!base64", "y": "AQAB"},
-			errorContains: "failed to decode EC x",
-		},
-		{
-			name:          "EC_InvalidY",
-			jwk:           map[string]interface{}{"kty": "EC", "crv": "P-256", "x": "AQAB", "y": "invalid!base64"},
-			errorContains: "failed to decode EC y",
-		},
-		{
-			name: "EC_InvalidXLength",
-			jwk: map[string]interface{}{
-				"kty": "EC", "crv": "P-256",
-				"x": base64.RawURLEncoding.EncodeToString([]byte{1}),        // 1 byte
-				"y": base64.RawURLEncoding.EncodeToString(make([]byte, 32)), // 32 bytes
-			},
-			errorContains: "invalid EC coordinate length",
-		},
-		{
-			name: "EC_InvalidYLength",
-			jwk: map[string]interface{}{
-				"kty": "EC", "crv": "P-256",
-				"x": base64.RawURLEncoding.EncodeToString(make([]byte, 32)), // 32 bytes
-				"y": base64.RawURLEncoding.EncodeToString([]byte{1}),        // 1 byte
-			},
-			errorContains: "invalid EC coordinate length",
-		},
-		{
-			name: "EC_PointNotOnCurve",
-			jwk: map[string]interface{}{
-				"kty": "EC", "crv": "P-256",
-				"x": base64.RawURLEncoding.EncodeToString(make([]byte, 32)), // 32 zero bytes
-				"y": base64.RawURLEncoding.EncodeToString(make([]byte, 32)), // 32 zero bytes
-			},
-			errorContains: "point not on curve",
-		},
-		{
-			name:          "OKP_MissingCurve",
-			jwk:           map[string]interface{}{"kty": "OKP", "x": "test"},
-			errorContains: "JWK missing OKP parameters",
-		},
-		{
-			name:          "OKP_MissingX",
-			jwk:           map[string]interface{}{"kty": "OKP", "crv": "Ed25519"},
-			errorContains: "JWK missing OKP parameters",
-		},
-		{
-			name:          "OKP_UnsupportedCurve",
-			jwk:           map[string]interface{}{"kty": "OKP", "crv": "Ed448", "x": "test"},
-			errorContains: "unsupported OKP curve",
-		},
-		{
-			name:          "OKP_InvalidX",
-			jwk:           map[string]interface{}{"kty": "OKP", "crv": "Ed25519", "x": "invalid!base64"},
-			errorContains: "failed to decode Ed25519 x",
-		},
-		{
-			name: "OKP_InvalidKeyLength",
-			jwk: map[string]interface{}{
-				"kty": "OKP", "crv": "Ed25519", "x": base64.RawURLEncoding.EncodeToString([]byte("short")),
-			},
-			errorContains: "invalid Ed25519 public key length",
-		},
-	}
-
-	for _, tc := range testCases {
-		suite.T().Run(tc.name, func(t *testing.T) {
-			_, err := jws.JWKToPublicKey(tc.jwk)
-			assert.NotNil(t, err)
-			assert.Contains(t, err.Error(), tc.errorContains)
-		})
-	}
 }
 
 func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithPublicKeyAlgorithmDetection() {
@@ -2361,17 +2437,23 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithPublicKeyAlgorithmDe
 		suite.T().Run(tc.name, func(t *testing.T) {
 			priv, pub, signAlg, jwsAlg := tc.setupKey()
 			cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(t)
-			keyRef := kmprovider.KeyRef{KeyID: "test-sign-key"}
+			keyRef := providers.KeyRef{KeyID: "test-sign-key"}
 			cryptoMock.EXPECT().Sign(mock.Anything, keyRef, string(jwsAlg), mock.Anything).
 				RunAndReturn(func(
-					_ context.Context, _ kmprovider.KeyRef, _ string, content []byte,
+					_ context.Context, _ providers.KeyRef, _ string, content []byte,
 				) ([]byte, error) {
 					return cryptolib.Generate(content, signAlg, priv)
+				}).Maybe()
+			cryptoMock.EXPECT().Verify(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				RunAndReturn(func(
+					_ context.Context, verifyKeyRef providers.KeyRef, _ string, content []byte, sig []byte,
+				) error {
+					return cryptolib.Verify(content, sig, signAlg, verifyKeyRef.PublicKey)
 				}).Maybe()
 			jwtService := &jwtService{
 				cryptoProvider: cryptoMock,
 				keyRef:         keyRef,
-				jwsAlg:         jwsAlg,
+				jwsAlg:         string(jwsAlg),
 			}
 
 			// Generate token
@@ -2380,7 +2462,8 @@ func (suite *JWTServiceTestSuite) TestVerifyJWTSignatureWithPublicKeyAlgorithmDe
 			assert.Nil(t, err)
 
 			// Verify with public key (should detect algorithm from header)
-			err = jwtService.VerifyJWTSignatureWithPublicKey(token, pub)
+			err = jwtService.VerifyJWTSignatureWithPublicKey(context.Background(), token,
+				providers.KeyRef{PublicKey: pub})
 			if tc.expectError {
 				assert.NotNil(t, err)
 			} else {

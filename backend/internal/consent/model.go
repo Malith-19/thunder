@@ -1,22 +1,13 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package consent
+
+import (
+	"encoding/json"
+
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
+)
 
 // PurposeElement represents an element reference within a consent purpose.
 type PurposeElement struct {
@@ -43,7 +34,16 @@ type Consent struct {
 	// ValidityTime is the Unix timestamp until which the consent is valid
 	ValidityTime   int64
 	Purposes       []ConsentPurposeItem
+	Properties     ConsentProperties
 	Authorizations []ConsentAuthorization
+}
+
+// ConsentProperties holds facts about how a consent was decided. It is stored as JSON in the PROPERTIES column,
+// which is NULL when none is set.
+type ConsentProperties struct {
+	// OneTime is set when the user chose not to remember the decision. The consent is kept for audit and
+	// expires at once.
+	OneTime bool `json:"oneTime,omitempty"`
 }
 
 // ConsentStatus defines the possible statuses for a consent record.
@@ -74,9 +74,12 @@ type ConsentPurposeItem struct {
 
 // ConsentElementApproval represents a user's approval decision for a specific element.
 type ConsentElementApproval struct {
-	Name           string    `json:"name"`
-	Namespace      Namespace `json:"namespace"`
-	IsUserApproved bool      `json:"isUserApproved"`
+	Name           string          `json:"name"`
+	Namespace      Namespace       `json:"namespace"`
+	IsUserApproved bool            `json:"isUserApproved"`
+	TypeID         string          `json:"typeId,omitempty"`
+	TypeVersion    int             `json:"typeVersion,omitempty"`
+	Granted        json.RawMessage `json:"granted,omitempty"`
 }
 
 // Namespace represents the consent namespace that classifies a consent element.
@@ -89,12 +92,15 @@ const (
 	// NamespacePermission represents the permission consent namespace.
 	// Used for managing consent over resource action permissions (e.g. booking:reservations:read).
 	NamespacePermission Namespace = "permission"
+	// NamespaceAuthorizationDetail represents the authorization detail consent namespace.
+	// Used for managing consent over RFC 9396 authorization details (e.g. one payment).
+	NamespaceAuthorizationDetail Namespace = "authorization_detail"
 )
 
 // IsValid reports whether the namespace is one of the known consent namespaces.
 func (n Namespace) IsValid() bool {
 	switch n {
-	case NamespaceAttribute, NamespacePermission:
+	case NamespaceAttribute, NamespacePermission, NamespaceAuthorizationDetail:
 		return true
 	default:
 		return false
@@ -172,6 +178,7 @@ type ConsentRequest struct {
 	// ValidityTime is the Unix timestamp until which the consent is valid
 	ValidityTime   int64
 	Purposes       []ConsentPurposeItem
+	Properties     ConsentProperties
 	Authorizations []ConsentAuthorizationRequest
 }
 
@@ -181,3 +188,15 @@ type ConsentAuthorizationRequest struct {
 	Type   ConsentAuthorizationType
 	Status ConsentAuthorizationStatus
 }
+
+// auditedChange is an audit event with the action it records, held together so a change cannot be
+// published under an event that names another.
+type auditedChange struct {
+	event  string
+	action audit.Action
+}
+
+var (
+	consentCreate = auditedChange{audit.EventConsentCreate, audit.ActionCreate}
+	consentUpdate = auditedChange{audit.EventConsentUpdate, audit.ActionUpdate}
+)

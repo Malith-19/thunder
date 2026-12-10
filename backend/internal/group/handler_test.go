@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package group
 
@@ -22,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -291,7 +277,7 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest() {
 			requestPath: "/groups?limit=3&offset=2",
 			setup: func(svc *GroupServiceInterfaceMock) {
 				svc.
-					On("GetGroupList", mock.Anything, 3, 2, false).
+					On("GetOrganizationGroupList", mock.Anything, 3, 2, map[string]interface{}(nil), false, false).
 					Return(&GroupListResponse{
 						TotalResults: 5,
 						StartIndex:   3,
@@ -321,7 +307,7 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest() {
 			requestPath: "/groups?limit=3&offset=0&include=display",
 			setup: func(svc *GroupServiceInterfaceMock) {
 				svc.
-					On("GetGroupList", mock.Anything, 3, 0, true).
+					On("GetOrganizationGroupList", mock.Anything, 3, 0, map[string]interface{}(nil), true, false).
 					Return(&GroupListResponse{
 						TotalResults: 1,
 						Count:        1,
@@ -352,7 +338,8 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest() {
 				suite.Require().Equal(ErrorInvalidLimit.Error, body.Message)
 			},
 			assertSvc: func(svc *GroupServiceInterfaceMock) {
-				svc.AssertNotCalled(suite.T(), "GetGroupList", mock.Anything, mock.Anything, mock.Anything)
+				svc.AssertNotCalled(suite.T(), "GetOrganizationGroupList", mock.Anything, mock.Anything, mock.Anything,
+					mock.Anything, mock.Anything, mock.Anything)
 			},
 		},
 		{
@@ -361,7 +348,8 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest() {
 			useFlaky:    true,
 			setup: func(svc *GroupServiceInterfaceMock) {
 				svc.
-					On("GetGroupList", mock.Anything, serverconst.DefaultPageSize, 0, false).
+					On("GetOrganizationGroupList", mock.Anything, serverconst.DefaultPageSize, 0,
+						map[string]interface{}(nil), false, false).
 					Return(&GroupListResponse{}, nil).
 					Once()
 			},
@@ -379,7 +367,8 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest() {
 				suite.Require().Equal(testEncodingErrorBody, recorder.Body.String())
 			},
 			assertSvc: func(svc *GroupServiceInterfaceMock) {
-				svc.AssertNotCalled(suite.T(), "GetGroupList", mock.Anything, mock.Anything, mock.Anything)
+				svc.AssertNotCalled(suite.T(), "GetOrganizationGroupList", mock.Anything, mock.Anything, mock.Anything,
+					mock.Anything, mock.Anything, mock.Anything)
 			},
 		},
 		{
@@ -387,7 +376,8 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest() {
 			requestPath: "/groups",
 			setup: func(svc *GroupServiceInterfaceMock) {
 				svc.
-					On("GetGroupList", mock.Anything, serverconst.DefaultPageSize, 0, false).
+					On("GetOrganizationGroupList", mock.Anything, serverconst.DefaultPageSize, 0,
+						map[string]interface{}(nil), false, false).
 					Return((*GroupListResponse)(nil), &tidcommon.InternalServerError).
 					Once()
 			},
@@ -396,6 +386,20 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest() {
 				var body apierror.ErrorResponse
 				suite.Require().NoError(json.Unmarshal(recorder.Body.Bytes(), &body))
 				suite.Require().Equal(tidcommon.InternalServerError.Code, body.Code)
+			},
+		},
+		{
+			name:        "organization unit filter",
+			requestPath: "/groups?filter=" + url.QueryEscape(`ouId eq "`+testOUID+`"`),
+			setup: func(svc *GroupServiceInterfaceMock) {
+				svc.
+					On("GetOrganizationGroupList", mock.Anything, serverconst.DefaultPageSize, 0,
+						map[string]interface{}{"ouId": testOUID}, false, false).
+					Return(&GroupListResponse{Groups: []GroupBasic{}}, nil).
+					Once()
+			},
+			assertBody: func(recorder *httptest.ResponseRecorder) {
+				suite.Require().Equal(http.StatusOK, recorder.Code)
 			},
 		},
 	}
@@ -434,6 +438,29 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest() {
 			}
 
 			serviceMock.AssertExpectations(suite.T())
+		})
+	}
+}
+
+func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest_InvalidFilter() {
+	for name, expression := range map[string]string{
+		"an empty filter":                   "",
+		"no value":                          "ouId eq",
+		"an unquoted ID":                    "ouId eq ou-001",
+		"another operator":                  `ouId sw "ou-001"`,
+		"a second expression joined by and": `ouId eq "ou-001" and name eq "Admins"`,
+	} {
+		suite.Run(name, func() {
+			handler := newGroupHandler(NewGroupServiceInterfaceMock(suite.T()))
+			req := httptest.NewRequest(http.MethodGet, "/groups?filter="+url.QueryEscape(expression), nil)
+			recorder := httptest.NewRecorder()
+
+			handler.HandleGroupListRequest(recorder, req)
+
+			suite.Require().Equal(http.StatusBadRequest, recorder.Code)
+			var body apierror.ErrorResponse
+			suite.Require().NoError(json.Unmarshal(recorder.Body.Bytes(), &body))
+			suite.Require().Equal(ErrorInvalidFilter.Code, body.Code)
 		})
 	}
 }
@@ -606,14 +633,14 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupPostRequest() {
 			setup: func(serviceMock *GroupServiceInterfaceMock) {
 				serviceMock.
 					On("CreateGroup", mock.Anything, mock.MatchedBy(func(request CreateGroupRequest) bool {
-						return request.Name == "Team &lt;script&gt;" &&
+						return request.Name == "Team <script>" &&
 							request.Description == "desc" &&
 							request.OUID == testOUID &&
 							len(request.Members) == 1 &&
 							request.Members[0].ID == "member-1" &&
 							request.Members[0].Type == MemberTypeUser
 					})).
-					Return(&Group{ID: "grp-001", Name: "Team &lt;script&gt;",
+					Return(&Group{ID: "grp-001", Name: "Team <script>",
 						OUID: testOUID}, nil).
 					Once()
 			},
@@ -624,7 +651,7 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupPostRequest() {
 				var body Group
 				require.NoError(suite.T(), json.Unmarshal(rr.Body.Bytes(), &body))
 				require.Equal(suite.T(), "grp-001", body.ID)
-				require.Equal(suite.T(), "Team &lt;script&gt;", body.Name)
+				require.Equal(suite.T(), "Team <script>", body.Name)
 			},
 		},
 		{
@@ -995,7 +1022,7 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupPutRequest() {
 			setup: func(serviceMock *GroupServiceInterfaceMock) {
 				serviceMock.
 					On("UpdateGroup", mock.Anything, "grp-001", mock.MatchedBy(func(request UpdateGroupRequest) bool {
-						return request.Name == "team &lt;script&gt;" &&
+						return request.Name == "team <script>" &&
 							request.Description == "desc" &&
 							request.OUID == testOUID
 					})).
@@ -1170,25 +1197,6 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupDeleteRequest() 
 			},
 			assertService: func(serviceMock *GroupServiceInterfaceMock) {
 				serviceMock.AssertNotCalled(suite.T(), "DeleteGroup", mock.Anything, mock.Anything)
-			},
-		},
-		{
-			name:           "conflict",
-			method:         http.MethodDelete,
-			url:            "/groups/grp-001",
-			pathParamKey:   "id",
-			pathParamValue: "grp-001",
-			setup: func(serviceMock *GroupServiceInterfaceMock) {
-				serviceMock.
-					On("DeleteGroup", mock.Anything, "grp-001").
-					Return(&ErrorCannotDeleteGroup).
-					Once()
-			},
-			assert: func(rr *httptest.ResponseRecorder) {
-				require.Equal(suite.T(), http.StatusBadRequest, rr.Code)
-				var body apierror.ErrorResponse
-				require.NoError(suite.T(), json.Unmarshal(rr.Body.Bytes(), &body))
-				require.Equal(suite.T(), ErrorCannotDeleteGroup.Code, body.Code)
 			},
 		},
 		{
@@ -1710,12 +1718,34 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleErrorClientError() {
 	require.Equal(t, ErrorGroupNameConflict.Code, body.Code)
 }
 
-func (suite *GroupHandlerTestSuite) TestGroupHandler_ValidationError_NameTooShort() {
+func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleErrorMemberOUErrors() {
+	cases := []struct {
+		svcErr     *tidcommon.ServiceError
+		wantStatus int
+	}{
+		{&ErrorMemberOUMismatch, http.StatusBadRequest},
+		{&ErrorGroupOUChangeNotAllowed, http.StatusBadRequest},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.svcErr.Code, func() {
+			rr := httptest.NewRecorder()
+
+			newGroupHandler(nil).handleError(context.Background(), rr, tc.svcErr)
+
+			suite.Equal(tc.wantStatus, rr.Code)
+			var body apierror.ErrorResponse
+			suite.Require().NoError(json.Unmarshal(rr.Body.Bytes(), &body))
+			suite.Equal(tc.svcErr.Code, body.Code)
+		})
+	}
+}
+
+func (suite *GroupHandlerTestSuite) TestGroupHandler_ValidationError_NameTooLong() {
 	serviceMock := NewGroupServiceInterfaceMock(suite.T())
 	handler := newGroupHandler(serviceMock)
 
-	// Fails validation because the name string has a length of 2 (violates min=3)
-	body := `{"name":"ab", "ouId":"ou-001"}`
+	// Fails validation because the name string has a length of 101 (violates max=100)
+	body := fmt.Sprintf(`{"name":%q, "ouId":"ou-001"}`, strings.Repeat("a", 101))
 	req := httptest.NewRequest(http.MethodPost, "/groups", strings.NewReader(body))
 	w := httptest.NewRecorder()
 
@@ -1725,4 +1755,88 @@ func (suite *GroupHandlerTestSuite) TestGroupHandler_ValidationError_NameTooShor
 
 	// Confirms validation intercepted the flow and short-circuited the mock service call
 	serviceMock.AssertNotCalled(suite.T(), "CreateGroup", mock.Anything, mock.Anything)
+}
+
+func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest_IncludeAll() {
+	for query, want := range map[string]bool{
+		"includeAll=true": true, "includeAll=false": false, "includeAll=TRUE": true, "includeAll=1": true,
+	} {
+		suite.Run(query, func() {
+			serviceMock := NewGroupServiceInterfaceMock(suite.T())
+			serviceMock.On("GetOrganizationGroupList", mock.Anything, 10, 0, map[string]interface{}(nil), false, want).
+				Return(&GroupListResponse{Groups: []GroupBasic{}}, (*tidcommon.ServiceError)(nil)).Once()
+			handler := newGroupHandler(serviceMock)
+			req := httptest.NewRequest(http.MethodGet, "/groups?limit=10&"+query, nil)
+			recorder := httptest.NewRecorder()
+
+			handler.HandleGroupListRequest(recorder, req)
+
+			suite.Require().Equal(http.StatusOK, recorder.Code)
+		})
+	}
+}
+
+func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest_InvalidIncludeAll() {
+	serviceMock := NewGroupServiceInterfaceMock(suite.T())
+	handler := newGroupHandler(serviceMock)
+	req := httptest.NewRequest(http.MethodGet, "/groups?limit=10&includeAll=yes", nil)
+	recorder := httptest.NewRecorder()
+
+	handler.HandleGroupListRequest(recorder, req)
+
+	suite.Require().Equal(http.StatusBadRequest, recorder.Code)
+	suite.Require().Contains(recorder.Body.String(), ErrorInvalidIncludeAll.Code)
+}
+
+func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupListRequest_ByProject() {
+	serviceMock := NewGroupServiceInterfaceMock(suite.T())
+	serviceMock.On("GetGroupListByProject", mock.Anything, "project-1", 10, 0, mock.Anything, false).
+		Return(&GroupListResponse{TotalResults: 1, Groups: []GroupBasic{{ID: "grp-001", ProjectID: "project-1"}}},
+			(*tidcommon.ServiceError)(nil)).Once()
+	handler := newGroupHandler(serviceMock)
+	req := httptest.NewRequest(http.MethodGet, "/groups?limit=10&projectId=project-1", nil)
+	recorder := httptest.NewRecorder()
+
+	handler.HandleGroupListRequest(recorder, req)
+
+	suite.Require().Equal(http.StatusOK, recorder.Code)
+	var body GroupListResponse
+	suite.Require().NoError(json.Unmarshal(recorder.Body.Bytes(), &body))
+	suite.Require().Equal("project-1", body.Groups[0].ProjectID)
+}
+
+func (suite *GroupHandlerTestSuite) TestGroupHandler_ProjectErrorsAreBadRequests() {
+	for _, svcErr := range []tidcommon.ServiceError{ErrorInvalidProject, ErrorOUNotInProject} {
+		serviceMock := NewGroupServiceInterfaceMock(suite.T())
+		serviceMock.On("CreateGroup", mock.Anything, mock.MatchedBy(func(r CreateGroupRequest) bool {
+			return r.ProjectID == "project-1" && r.OUID == ""
+		})).Return(nil, &svcErr).Once()
+		handler := newGroupHandler(serviceMock)
+		req := httptest.NewRequest(http.MethodPost, "/groups",
+			strings.NewReader(`{"name":"Shoppers","projectId":"project-1"}`))
+		recorder := httptest.NewRecorder()
+
+		handler.HandleGroupPostRequest(recorder, req)
+
+		suite.Require().Equal(http.StatusBadRequest, recorder.Code)
+		var body apierror.ErrorResponse
+		suite.Require().NoError(json.Unmarshal(recorder.Body.Bytes(), &body))
+		suite.Require().Equal(svcErr.Code, body.Code)
+	}
+}
+
+func (suite *GroupHandlerTestSuite) TestGroupHandler_HandleGroupPutRequest_PassesTheProject() {
+	serviceMock := NewGroupServiceInterfaceMock(suite.T())
+	serviceMock.On("UpdateGroup", mock.Anything, "grp-001", mock.MatchedBy(func(r UpdateGroupRequest) bool {
+		return r.ProjectID == "project-1"
+	})).Return(&Group{ID: "grp-001", ProjectID: "project-1"}, (*tidcommon.ServiceError)(nil)).Once()
+	handler := newGroupHandler(serviceMock)
+	req := httptest.NewRequest(http.MethodPut, "/groups/grp-001",
+		strings.NewReader(`{"name":"Shoppers","ouId":"ou-1","projectId":"project-1"}`))
+	req.SetPathValue("id", "grp-001")
+	recorder := httptest.NewRecorder()
+
+	handler.HandleGroupPutRequest(recorder, req)
+
+	suite.Require().Equal(http.StatusOK, recorder.Code)
 }

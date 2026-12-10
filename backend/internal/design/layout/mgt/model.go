@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package layoutmgt
 
@@ -26,6 +11,7 @@ type Layout struct {
 	Handle      string          `json:"handle" yaml:"handle"`
 	DisplayName string          `json:"displayName" yaml:"displayName"`
 	Description string          `json:"description,omitempty" yaml:"description,omitempty"`
+	ProjectID   string          `json:"projectId,omitempty" yaml:"projectId,omitempty"`
 	Layout      json.RawMessage `json:"layout" yaml:"layout"`
 	CreatedAt   string          `json:"createdAt" yaml:"createdAt,omitempty"`
 	UpdatedAt   string          `json:"updatedAt" yaml:"updatedAt,omitempty"`
@@ -38,6 +24,7 @@ type LayoutListItem struct {
 	Handle      string `json:"handle"`
 	DisplayName string `json:"displayName"`
 	Description string `json:"description,omitempty"`
+	ProjectID   string `json:"projectId,omitempty"`
 	CreatedAt   string `json:"createdAt"`
 	UpdatedAt   string `json:"updatedAt"`
 	IsReadOnly  bool   `json:"isReadOnly"`
@@ -48,6 +35,7 @@ type CreateLayoutRequest struct {
 	Handle      string          `json:"handle"`
 	DisplayName string          `json:"displayName"`
 	Description string          `json:"description,omitempty"`
+	ProjectID   string          `json:"projectId,omitempty"`
 	Layout      json.RawMessage `json:"layout"`
 }
 
@@ -57,6 +45,7 @@ type CreateLayoutRequestWithID struct {
 	Handle      string          `json:"handle"`
 	DisplayName string          `json:"displayName"`
 	Description string          `json:"description,omitempty"`
+	ProjectID   string          `json:"projectId,omitempty"`
 	Layout      json.RawMessage `json:"layout"`
 }
 
@@ -65,6 +54,7 @@ type UpdateLayoutRequest struct {
 	Handle      string          `json:"handle"`
 	DisplayName string          `json:"displayName"`
 	Description string          `json:"description,omitempty"`
+	ProjectID   string          `json:"projectId,omitempty"`
 	Layout      json.RawMessage `json:"layout"`
 }
 
@@ -74,6 +64,7 @@ type layoutRequestWithID struct {
 	Handle      string      `yaml:"handle"`
 	DisplayName string      `yaml:"displayName"`
 	Description string      `yaml:"description,omitempty"`
+	ProjectID   string      `yaml:"projectId,omitempty"`
 	Layout      interface{} `yaml:"layout"`
 }
 

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package granthandlers
 
@@ -24,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 
+	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 	"github.com/thunder-id/thunderid/tests/mocks/actorprovidermock"
@@ -34,7 +20,7 @@ import (
 	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/cibamock"
 	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/revocationmock"
 	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/tokenservicemock"
-	"github.com/thunder-id/thunderid/tests/mocks/oumock"
+	"github.com/thunder-id/thunderid/tests/mocks/ouprovidermock"
 	"github.com/thunder-id/thunderid/tests/mocks/resourcemock"
 	"github.com/thunder-id/thunderid/tests/testhelpers"
 )
@@ -47,7 +33,7 @@ type GrantHandlerProviderTestSuite struct {
 	mockTokenBuilder     *tokenservicemock.TokenBuilderInterfaceMock
 	mockTokenValidator   *tokenservicemock.TokenValidatorInterfaceMock
 	mockAttrCacheService *attributecachemock.AttributeCacheServiceInterfaceMock
-	mockOUService        *oumock.OrganizationUnitServiceInterfaceMock
+	mockOUService        *ouprovidermock.OrganizationUnitProviderMock
 	mockRBACAuthzService *rbacauthzmock.AuthorizationProviderMock
 	mockEntityProvider   *actorprovidermock.ActorProviderMock
 	mockResourceService  *resourcemock.ResourceServiceInterfaceMock
@@ -64,12 +50,17 @@ func (suite *GrantHandlerProviderTestSuite) SetupTest() {
 	suite.mockTokenBuilder = tokenservicemock.NewTokenBuilderInterfaceMock(suite.T())
 	suite.mockTokenValidator = tokenservicemock.NewTokenValidatorInterfaceMock(suite.T())
 	suite.mockAttrCacheService = attributecachemock.NewAttributeCacheServiceInterfaceMock(suite.T())
-	suite.mockOUService = oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	suite.mockOUService = ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 	suite.mockRBACAuthzService = rbacauthzmock.NewAuthorizationProviderMock(suite.T())
 	suite.mockEntityProvider = actorprovidermock.NewActorProviderMock(suite.T())
 	suite.mockResourceService = resourcemock.NewResourceServiceInterfaceMock(suite.T())
 	suite.mockCIBAService = cibamock.NewCIBAServiceInterfaceMock(suite.T())
-	suite.provider = newGrantHandlerProvider(
+	suite.provider = suite.newProvider(testhelpers.OAuthConfig())
+}
+
+// newProvider builds a grant handler provider over the suite's mocks with the given OAuth configuration.
+func (suite *GrantHandlerProviderTestSuite) newProvider(cfg oauthconfig.Config) GrantHandlerProviderInterface {
+	return newGrantHandlerProvider(
 		suite.mockJWTService,
 		suite.authzService,
 		suite.mockTokenBuilder,
@@ -80,9 +71,14 @@ func (suite *GrantHandlerProviderTestSuite) SetupTest() {
 		suite.mockEntityProvider,
 		suite.mockResourceService,
 		suite.mockCIBAService,
+		nil,
 		revocationmock.NewRefreshTokenRevokerInterfaceMock(suite.T()),
 		revocationmock.NewCriteriaRevokerInterfaceMock(suite.T()),
-		testhelpers.OAuthConfig(),
+		revocationmock.NewEnforcementServiceInterfaceMock(suite.T()),
+		nil,
+		nil,
+		nil,
+		cfg,
 	)
 }
 
@@ -98,8 +94,13 @@ func (suite *GrantHandlerProviderTestSuite) TestNewGrantHandlerProvider() {
 		suite.mockEntityProvider,
 		suite.mockResourceService,
 		suite.mockCIBAService,
+		nil,
 		revocationmock.NewRefreshTokenRevokerInterfaceMock(suite.T()),
 		revocationmock.NewCriteriaRevokerInterfaceMock(suite.T()),
+		revocationmock.NewEnforcementServiceInterfaceMock(suite.T()),
+		nil,
+		nil,
+		nil,
 		testhelpers.OAuthConfig(),
 	)
 	assert.NotNil(suite.T(), provider)
@@ -147,12 +148,69 @@ func (suite *GrantHandlerProviderTestSuite) TestGetGrantHandler_CIBA() {
 	assert.Implements(suite.T(), (*GrantHandlerInterface)(nil), handler)
 }
 
+func (suite *GrantHandlerProviderTestSuite) TestGetGrantHandler_DeviceCode() {
+	handler, err := suite.provider.GetGrantHandler(providers.GrantTypeDeviceCode)
+
+	assert.NoError(suite.T(), err)
+	assert.NotNil(suite.T(), handler)
+	assert.Implements(suite.T(), (*GrantHandlerInterface)(nil), handler)
+}
+
 func (suite *GrantHandlerProviderTestSuite) TestGetGrantHandler_JWTBearer() {
 	handler, err := suite.provider.GetGrantHandler(providers.GrantTypeJWTBearer)
 
 	assert.NoError(suite.T(), err)
 	assert.NotNil(suite.T(), handler)
 	assert.Implements(suite.T(), (*GrantHandlerInterface)(nil), handler)
+}
+
+func (suite *GrantHandlerProviderTestSuite) TestGetGrantHandler_JWTBearerServedOnlyWithIDJAGAcceptance() {
+	cases := []struct {
+		name          string
+		allowedGrants []string
+		acceptance    *bool
+		served        bool
+	}{
+		{name: "acceptance unset", served: true},
+		{name: "acceptance on", acceptance: new(true), served: true},
+		{name: "acceptance off", acceptance: new(false), served: false},
+		{
+			name:          "grant not allowed",
+			allowedGrants: []string{string(providers.GrantTypeTokenExchange)},
+			acceptance:    new(true),
+			served:        false,
+		},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			cfg := testhelpers.OAuthConfig()
+			cfg.OAuth.AllowedGrantTypes = tc.allowedGrants
+			cfg.OAuth.IDJAG.Acceptance.Enabled = tc.acceptance
+			provider := suite.newProvider(cfg)
+
+			handler, err := provider.GetGrantHandler(providers.GrantTypeJWTBearer)
+
+			if tc.served {
+				suite.NoError(err)
+				suite.NotNil(handler)
+			} else {
+				suite.Equal(constants.UnSupportedGrantTypeError, err)
+				suite.Nil(handler)
+			}
+		})
+	}
+}
+
+// ID-JAG issuance is decided inside the token exchange grant, so switching it off keeps that grant served.
+func (suite *GrantHandlerProviderTestSuite) TestGetGrantHandler_TokenExchangeServedWithIDJAGIssuanceOff() {
+	cfg := testhelpers.OAuthConfig()
+	cfg.OAuth.IDJAG.Issuance.Enabled = new(false)
+
+	handler, err := suite.newProvider(cfg).GetGrantHandler(providers.GrantTypeTokenExchange)
+
+	suite.NoError(err)
+	suite.NotNil(handler)
 }
 
 func (suite *GrantHandlerProviderTestSuite) TestGetGrantHandler_UnsupportedGrantType() {
@@ -182,6 +240,7 @@ func (suite *GrantHandlerProviderTestSuite) TestGetGrantHandler_AllSupportedType
 		providers.GrantTypeRefreshToken,
 		providers.GrantTypeTokenExchange,
 		providers.GrantTypeCIBA,
+		providers.GrantTypeDeviceCode,
 		providers.GrantTypeJWTBearer,
 	}
 

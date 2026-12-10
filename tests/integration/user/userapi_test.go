@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package user
 
@@ -24,15 +9,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"testing"
 
-	"github.com/thunder-id/thunderid/tests/integration/testutils"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
-const (
-	testServerURL = "https://localhost:8095"
-)
+var testServerURL = testutils.TestServerURL
 
 const (
 	groupMemberTypeUser = "user"
@@ -44,10 +29,10 @@ type groupMember struct {
 }
 
 type groupCreateRequest struct {
-	Name               string        `json:"name"`
-	Description        string        `json:"description,omitempty"`
-	OUID               string        `json:"ouId"`
-	Members            []groupMember `json:"members,omitempty"`
+	Name        string        `json:"name"`
+	Description string        `json:"description,omitempty"`
+	OUID        string        `json:"ouId"`
+	Members     []groupMember `json:"members,omitempty"`
 }
 
 type groupCreateResponse struct {
@@ -57,7 +42,8 @@ type groupCreateResponse struct {
 
 var (
 	entityType = testutils.UserType{
-		Name: "test-user-person",
+		Handle:      "test-user-person",
+		DisplayName: "Test User Person",
 		Schema: map[string]interface{}{
 			"age": map[string]interface{}{"type": "number"},
 			"roles": map[string]interface{}{
@@ -98,14 +84,14 @@ var (
 )
 
 var (
-	createdUserID            string
-	testOUID                 string
-	createdGroupID           string
-	entityTypeID             string
-	credentialEntityTypeID   string
-	credentialUserID         string
-	credentialUsername        string
-	credentialPassword       string
+	createdUserID          string
+	testOUID               string
+	createdGroupID         string
+	entityTypeID           string
+	credentialEntityTypeID string
+	credentialUserID       string
+	credentialUsername     string
+	credentialPassword     string
 )
 
 type UserAPITestSuite struct {
@@ -149,12 +135,13 @@ func (ts *UserAPITestSuite) SetupSuite() {
 	credentialPassword = "InitialP@ssw0rd!"
 
 	credentialType := testutils.UserType{
-		Name: "admin-cred-update-type",
-		OUID: testOUID,
+		Handle:      "admin-cred-update-type",
+		DisplayName: "Admin Cred Update Type",
+		OUID:        testOUID,
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{"type": "string", "required": true, "unique": true},
 			"email":    map[string]interface{}{"type": "string", "required": true, "unique": true},
-			"password": map[string]interface{}{"type": "string", "credential": true},
+			"password": map[string]interface{}{"type": "string", "credential": true, "regex": "^.{8,}$"},
 		},
 	}
 	credTypeID, err := testutils.CreateUserType(credentialType)
@@ -229,17 +216,17 @@ func (ts *UserAPITestSuite) TearDownSuite() {
 		}
 	}
 
+	if entityTypeID != "" {
+		if err := testutils.DeleteUserType(entityTypeID); err != nil {
+			ts.T().Logf("Failed to delete user type during teardown: %v", err)
+		}
+	}
+
 	// Delete the test organization unit
 	if testOUID != "" {
 		err := deleteOrganizationUnit(testOUID)
 		if err != nil {
 			ts.T().Logf("Failed to delete organization unit during teardown: %v", err)
-		}
-	}
-
-	if entityTypeID != "" {
-		if err := testutils.DeleteUserType(entityTypeID); err != nil {
-			ts.T().Logf("Failed to delete user type during teardown: %v", err)
 		}
 	}
 }
@@ -298,10 +285,10 @@ func (ts *UserAPITestSuite) TestUserListing() {
 
 	var foundCreatedUser bool
 	expectedUser := testutils.User{
-		ID:               createdUserID,
-		OUID:             testOUID,
-		Type:             testUser.Type,
-		Attributes:       testUser.Attributes,
+		ID:         createdUserID,
+		OUID:       testOUID,
+		Type:       testUser.Type,
+		Attributes: testUser.Attributes,
 	}
 	for _, user := range users {
 		if Equals(user, expectedUser) {
@@ -400,10 +387,10 @@ func (ts *UserAPITestSuite) TestUserGetByID() {
 		ts.T().Fatal("user ID is not available for retrieval")
 	}
 	expectedUser := testutils.User{
-		ID:               createdUserID,
-		OUID:             testOUID,
-		Type:             testUser.Type,
-		Attributes:       testUser.Attributes,
+		ID:         createdUserID,
+		OUID:       testOUID,
+		Type:       testUser.Type,
+		Attributes: testUser.Attributes,
 	}
 	retrieveAndValidateUserDetails(ts, expectedUser)
 }
@@ -445,11 +432,40 @@ func (ts *UserAPITestSuite) TestUserUpdate() {
 
 	// Validate the update by retrieving the user
 	retrieveAndValidateUserDetails(ts, testutils.User{
-		ID:               createdUserID,
-		OUID:             userToUpdate.OUID,
-		Type:             userToUpdate.Type,
-		Attributes:       userToUpdate.Attributes,
+		ID:         createdUserID,
+		OUID:       userToUpdate.OUID,
+		Type:       userToUpdate.Type,
+		Attributes: userToUpdate.Attributes,
 	})
+}
+
+func (ts *UserAPITestSuite) TestUserUpdateReportsTheDerivedStatus() {
+	ts.Require().NotEmpty(createdUserID, "User ID is not available for update")
+	userToUpdate := userUpdate
+	userToUpdate.OUID = testOUID
+	encoded, err := json.Marshal(userToUpdate)
+	ts.Require().NoError(err)
+	var body map[string]interface{}
+	ts.Require().NoError(json.Unmarshal(encoded, &body))
+	body["status"] = map[string]interface{}{"value": "SUSPENDED"}
+	payload, err := json.Marshal(body)
+	ts.Require().NoError(err)
+
+	req, err := http.NewRequest(http.MethodPut, testServerURL+"/users/"+createdUserID, bytes.NewReader(payload))
+	ts.Require().NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := testutils.GetHTTPClient().Do(req)
+	ts.Require().NoError(err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	ts.Require().NoError(err)
+	ts.Require().Equal(http.StatusOK, resp.StatusCode, string(raw))
+
+	var updated struct {
+		Status json.RawMessage `json:"status"`
+	}
+	ts.Require().NoError(json.Unmarshal(raw, &updated))
+	ts.JSONEq(`{"value":"ACTIVE"}`, string(updated.Status), "the update must report the derived status")
 }
 
 // Test user groups listing
@@ -587,6 +603,36 @@ func (ts *UserAPITestSuite) TestCredentialUpdateByAdmin() {
 	ts.False(authenticated)
 
 	credentialPassword = newPassword
+}
+
+func (ts *UserAPITestSuite) TestCredentialUpdateByAdmin_PasswordFailsSchemaRegex() {
+	payload, err := json.Marshal(map[string]interface{}{
+		"credentials": map[string]interface{}{
+			"password": "1",
+		},
+	})
+	ts.Require().NoError(err)
+
+	req, err := http.NewRequest(http.MethodPost,
+		fmt.Sprintf("%s/users/%s/update-credentials", testServerURL, credentialUserID),
+		bytes.NewReader(payload))
+	ts.Require().NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := testutils.GetHTTPClient().Do(req)
+	ts.Require().NoError(err)
+	defer resp.Body.Close()
+
+	ts.Require().Equal(http.StatusBadRequest, resp.StatusCode)
+	var errorResp testutils.ErrorResponse
+	ts.Require().NoError(json.NewDecoder(resp.Body).Decode(&errorResp))
+	ts.Equal("USR-1041", errorResp.Code)
+
+	// The current password still works, since the rejected one was not stored.
+	authenticated, err := testutils.AuthenticateWithCredential(
+		"username", credentialUsername, "password", credentialPassword)
+	ts.Require().NoError(err)
+	ts.True(authenticated)
 }
 
 func (ts *UserAPITestSuite) TestCredentialUpdateByAdmin_EmptyCredentials() {
@@ -795,6 +841,10 @@ func deleteUser(userId string) error {
 }
 
 func createOrganizationUnit(ouRequest OUCreateRequest) (string, error) {
+	if ouRequest.Parent == nil {
+		return testutils.ImportRootOrganizationUnit(ouRequest)
+	}
+
 	ouJSON, err := json.Marshal(ouRequest)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal OU request: %w", err)
@@ -908,4 +958,150 @@ func deleteGroup(groupID string) error {
 	}
 
 	return nil
+}
+
+// verificationContactUser is a user whose type declares email as a contact, with its token client.
+type verificationContactUser struct {
+	id, typeHandle, username, email, password string
+	client                                    *http.Client
+}
+
+// newVerificationContactUser creates, with supplied verification, a user whose type declares email as a
+// contact, and removes both when the test ends. Supplied verification could only take effect on such an
+// attribute.
+func (ts *UserAPITestSuite) newVerificationContactUser(name string) verificationContactUser {
+	ts.T().Helper()
+
+	user := verificationContactUser{typeHandle: "verification-contact-" + name,
+		username: "verification." + name, email: "verification." + name + "@example.com",
+		password: "Verification-P@ssw0rd1"}
+	typeID, err := testutils.CreateUserType(testutils.UserType{
+		Handle: user.typeHandle, DisplayName: "Verification Contact " + name, OUID: testOUID,
+		Schema: map[string]interface{}{
+			"username": map[string]interface{}{"type": "string", "required": true, "unique": true},
+			"password": map[string]interface{}{"type": "string", "credential": true},
+			"email":    map[string]interface{}{"type": "email"},
+		},
+	})
+	ts.Require().NoError(err)
+	ts.T().Cleanup(func() { ts.NoError(testutils.DeleteUserType(typeID)) })
+
+	status, body := sendUserRequest(ts.T(), testutils.GetHTTPClient(), http.MethodPost, "/users",
+		map[string]interface{}{
+			"ouId": testOUID, "type": user.typeHandle,
+			"attributes": map[string]interface{}{"username": user.username, "password": user.password,
+				"email": user.email},
+			"verifiedAttributes":    suppliedVerification(),
+			"attributeVerification": suppliedVerification(),
+			"systemAttributes":      map[string]interface{}{"attributeVerification": suppliedVerification()},
+		})
+	ts.Require().Equal(http.StatusCreated, status, "%s", body)
+	var created testutils.User
+	ts.Require().NoError(json.Unmarshal(body, &created))
+	user.id = created.ID
+	ts.T().Cleanup(func() { ts.NoError(deleteUser(user.id)) })
+	ts.Empty(verifiedAttributesIn(ts.T(), body), "the create response must report nothing verified")
+
+	// The user lives outside the default OU, and a sign-in is bounded to its application's OU, so it signs in
+	// through an application in its own OU rather than the Console.
+	var signIn testutils.OUSignInApps
+	ts.T().Cleanup(func() { ts.NoError(signIn.DeleteAll()) })
+	user.client, err = signIn.HTTPClientForUser(testOUID, user.username, user.password)
+	ts.Require().NoError(err)
+	return user
+}
+
+// requireNothingVerified checks that every read of the user, by ID, in a filtered list and the user's
+// own, reports verifiedAttributes as an empty object.
+func (ts *UserAPITestSuite) requireNothingVerified(user verificationContactUser) {
+	ts.T().Helper()
+
+	_, byID := sendUserRequest(ts.T(), testutils.GetHTTPClient(), http.MethodGet, "/users/"+user.id, nil)
+	ts.Empty(verifiedAttributesIn(ts.T(), byID), "GET /users/{id} must report nothing verified")
+
+	filter := url.QueryEscape(fmt.Sprintf(`username eq "%s"`, user.username))
+	status, list := sendUserRequest(ts.T(), testutils.GetHTTPClient(), http.MethodGet, "/users?filter="+filter,
+		nil)
+	ts.Require().Equal(http.StatusOK, status, "%s", list)
+	var listed struct {
+		Users []json.RawMessage `json:"users"`
+	}
+	ts.Require().NoError(json.Unmarshal(list, &listed))
+	ts.Require().Len(listed.Users, 1, "the filter must find exactly the user: %s", list)
+	ts.Empty(verifiedAttributesIn(ts.T(), listed.Users[0]), "GET /users must report nothing verified")
+
+	_, own := sendUserRequest(ts.T(), user.client, http.MethodGet, "/users/me", nil)
+	ts.Empty(verifiedAttributesIn(ts.T(), own), "GET /users/me must report nothing verified")
+}
+
+// TestUserCreateCannotSetVerification checks that verification supplied with a create is ignored.
+func (ts *UserAPITestSuite) TestUserCreateCannotSetVerification() {
+	ts.requireNothingVerified(ts.newVerificationContactUser("create"))
+}
+
+// TestUserUpdateCannotSetVerification checks that verification supplied with an administrator's or the
+// user's own update is ignored.
+func (ts *UserAPITestSuite) TestUserUpdateCannotSetVerification() {
+	user := ts.newVerificationContactUser("update")
+	attributes := map[string]interface{}{"username": user.username, "email": user.email}
+
+	status, body := sendUserRequest(ts.T(), testutils.GetHTTPClient(), http.MethodPut, "/users/"+user.id,
+		map[string]interface{}{
+			"ouId": testOUID, "type": user.typeHandle, "attributes": attributes,
+			"verifiedAttributes": suppliedVerification(),
+			"systemAttributes":   map[string]interface{}{"attributeVerification": suppliedVerification()},
+		})
+	ts.Require().Equal(http.StatusOK, status, "%s", body)
+	ts.Empty(verifiedAttributesIn(ts.T(), body), "the administrator's update must report nothing verified")
+
+	status, body = sendUserRequest(ts.T(), user.client, http.MethodPut, "/users/me",
+		map[string]interface{}{"attributes": attributes, "verifiedAttributes": suppliedVerification()})
+	ts.Require().Equal(http.StatusOK, status, "%s", body)
+	ts.Empty(verifiedAttributesIn(ts.T(), body), "the self update must report nothing verified")
+
+	ts.requireNothingVerified(user)
+}
+
+// suppliedVerification is what a client might send to claim a verified email.
+func suppliedVerification() map[string]interface{} {
+	return map[string]interface{}{"email": map[string]interface{}{"verifiedAt": "2026-01-01T00:00:00Z"}}
+}
+
+// verifiedAttributesIn decodes the verifiedAttributes object of a user response, requiring it present
+// and an object, not null.
+func verifiedAttributesIn(t *testing.T, body []byte) map[string]testutils.VerifiedAttribute {
+	t.Helper()
+
+	var response struct {
+		VerifiedAttributes *map[string]testutils.VerifiedAttribute `json:"verifiedAttributes"`
+	}
+	require.NoError(t, json.Unmarshal(body, &response), "%s", body)
+	require.NotNil(t, response.VerifiedAttributes, "a user response must carry verifiedAttributes: %s", body)
+	require.NotNil(t, *response.VerifiedAttributes, "verifiedAttributes must be an object: %s", body)
+	return *response.VerifiedAttributes
+}
+
+// sendUserRequest sends a JSON request and returns the status and body.
+func sendUserRequest(t *testing.T, client *http.Client, method, path string,
+	payload interface{}) (int, []byte) {
+	t.Helper()
+
+	var reader io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		require.NoError(t, err)
+		reader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequest(method, testServerURL+path, reader)
+	require.NoError(t, err)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, body
 }

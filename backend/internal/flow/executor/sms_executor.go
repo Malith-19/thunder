@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -28,12 +13,14 @@ import (
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
 	"github.com/thunder-id/thunderid/internal/entityprovider"
+	entitytypemodel "github.com/thunder-id/thunderid/internal/entitytype/model"
 	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/internal/flow/core"
 	"github.com/thunder-id/thunderid/internal/notification"
 	notifcm "github.com/thunder-id/thunderid/internal/notification/common"
+	"github.com/thunder-id/thunderid/internal/notificationtemplate"
 	"github.com/thunder-id/thunderid/internal/system/log"
-	"github.com/thunder-id/thunderid/internal/system/template"
+	systemutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
 // phoneNumberRegex matches phone numbers in various formats including optional +, digits, spaces, dashes,
@@ -43,17 +30,19 @@ var phoneNumberRegex = regexp.MustCompile(`^\+?[0-9\s\-().]{7,20}$`)
 // smsExecutor sends an SMS message using the configured sender from node properties and a template-based body.
 type smsExecutor struct {
 	providers.Executor
-	logger          *log.Logger
-	notifSenderSvc  notification.NotificationSenderServiceInterface
-	templateService template.TemplateServiceInterface
-	entityProvider  entityprovider.EntityProviderInterface
+	logger           *log.Logger
+	notifSenderSvc   notification.NotificationSenderServiceInterface
+	templateRenderer notificationTemplateRenderer
+	entityProvider   entityprovider.EntityProviderInterface
+	authnProvider    providers.AuthnProviderManager
 }
 
 // newSMSExecutor creates a new instance of smsExecutor.
 func newSMSExecutor(flowFactory core.FlowFactoryInterface,
 	notifSenderSvc notification.NotificationSenderServiceInterface,
-	templateService template.TemplateServiceInterface,
-	entityProvider entityprovider.EntityProviderInterface) *smsExecutor {
+	templateRenderer notificationTemplateRenderer,
+	entityProvider entityprovider.EntityProviderInterface,
+	authnProvider providers.AuthnProviderManager) *smsExecutor {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "SMSExecutor"))
 	base := flowFactory.CreateExecutor(
 		ExecutorNameSMSExecutor,
@@ -70,15 +59,16 @@ func newSMSExecutor(flowFactory core.FlowFactoryInterface,
 		},
 	)
 	return &smsExecutor{
-		Executor:        base,
-		logger:          logger,
-		notifSenderSvc:  notifSenderSvc,
-		templateService: templateService,
-		entityProvider:  entityProvider,
+		Executor:         base,
+		logger:           logger,
+		notifSenderSvc:   notifSenderSvc,
+		templateRenderer: templateRenderer,
+		entityProvider:   entityProvider,
+		authnProvider:    authnProvider,
 	}
 }
 
-// Execute resolves the recipient from user inputs or runtime data and the sender ID from node properties,
+// Execute resolves the recipient and the sender ID from node properties,
 // then renders the SMS body from a template and sends it.
 func (e *smsExecutor) Execute(ctx *providers.NodeContext) (*providers.ExecutorResponse, error) {
 	logger := e.logger.With(log.String(log.LoggerKeyExecutionID, ctx.ExecutionID))
@@ -89,13 +79,24 @@ func (e *smsExecutor) Execute(ctx *providers.NodeContext) (*providers.ExecutorRe
 		RuntimeData:    make(map[string]string),
 	}
 
+	// A dispatch marked as skipped sends nothing and reports the SMS as sent.
+	if skip, ok := ctx.RuntimeData[common.RuntimeKeySkipDelivery]; ok && skip == dataValueTrue {
+		logger.Debug(ctx.Context, "Delivery marked as skipped, completing without sending SMS")
+		execResp.AdditionalData[common.DataSMSSent] = dataValueTrue
+		execResp.Status = providers.ExecComplete
+		return execResp, nil
+	}
+
 	if e.notifSenderSvc == nil {
 		return nil, errors.New("notification sender service is not configured")
 	}
 
 	phoneAttr := resolveInputIdentifierByType(ctx, providers.InputTypePhone, common.AttributeMobileNumber)
 
-	recipient := e.resolveRecipientMobile(ctx, phoneAttr)
+	recipient, err := e.resolveRecipientMobile(ctx, execResp, phoneAttr, logger)
+	if err != nil {
+		return nil, err
+	}
 	if recipient == "" {
 		logger.Debug(ctx.Context, "SMS recipient not found in user inputs or runtime data")
 		execResp.Status = providers.ExecFailure
@@ -132,9 +133,67 @@ func (e *smsExecutor) Execute(ctx *providers.NodeContext) (*providers.ExecutorRe
 		execResp.Error = &ErrSMSTemplateMissing
 		return execResp, nil
 	}
-	scenario := template.ScenarioType(tmplStr)
+	handle := tmplStr
 
-	templateData := template.TemplateData{"appName": ctx.Application.Name}
+	templateData := e.resolveTemplateData(ctx)
+
+	// SMS has no theme; Locale omitted (renderer falls back to system language).
+	rendered, svcErr := e.templateRenderer.Resolve(ctx.Context, notificationtemplate.ChannelTypeSMS, handle,
+		notificationtemplate.RenderInput{
+			Data: templateData,
+		})
+	if svcErr != nil {
+		return nil, fmt.Errorf("failed to render SMS template: %s", svcErr.Code)
+	}
+
+	delivered, err := withDeliveredRecipient(ctx, recipient)
+	if err != nil {
+		return nil, err
+	}
+
+	notifSvcErr := e.notifSenderSvc.SendMessage(ctx.Context, notifcm.ChannelTypeSMS, senderID,
+		notifcm.MessageData{Recipient: recipient, Body: rendered.Body})
+	if notifSvcErr != nil {
+		if (ctx.FlowType == providers.FlowTypeUserOnboarding || ctx.FlowType == providers.FlowTypeSelf ||
+			ctx.FlowType == providers.FlowTypeAdminInitiated) && notifSvcErr.Type == tidcommon.ClientErrorType {
+			execResp.Status = providers.ExecFailure
+			execResp.Error = &ErrSMSProviderNotConfigured
+			return execResp, nil
+		}
+		return nil, fmt.Errorf("SMS send failed: %s", notifSvcErr.ErrorDescription)
+	}
+
+	logger.Debug(ctx.Context, "SMS sent successfully", log.MaskedString("recipient", recipient))
+
+	execResp.SharedRuntimeData = delivered
+	execResp.AdditionalData[common.DataSMSSent] = dataValueTrue
+	execResp.Status = providers.ExecComplete
+	return execResp, nil
+}
+
+// resolveTemplateData extracts template data from RuntimeData, Context, and ForwardedData.
+func (e *smsExecutor) resolveTemplateData(ctx *providers.NodeContext) map[string]string {
+	templateData := map[string]string{}
+
+	// Claims are added first so runtime data overrides them. External claims must never take
+	// priority over runtime data, but an empty runtime value does not hide a claim.
+	if extIdentity := core.GetExternalIdentity(ctx.RuntimeData); extIdentity != nil {
+		for k, v := range extIdentity.Claims {
+			templateData[k] = systemutils.ConvertInterfaceValueToString(v)
+		}
+	}
+	for k, v := range ctx.RuntimeData {
+		if k == common.RuntimeKeyExternalIdentity {
+			continue
+		}
+		if _, claimed := templateData[k]; claimed && v == "" {
+			continue
+		}
+		templateData[k] = v
+	}
+
+	templateData["appName"] = ctx.Application.Name
+
 	if ctx.ForwardedData != nil {
 		if fwdTemplateData, ok := ctx.ForwardedData[common.ForwardedDataKeyTemplateData]; ok {
 			switch data := fwdTemplateData.(type) {
@@ -150,47 +209,27 @@ func (e *smsExecutor) Execute(ctx *providers.NodeContext) (*providers.ExecutorRe
 		}
 	}
 
-	rendered, svcErr := e.templateService.Render(ctx.Context, scenario, template.TemplateTypeSMS, templateData)
-	if svcErr != nil {
-		return nil, fmt.Errorf("failed to render SMS template: %s", svcErr.Code)
-	}
-
-	notifSvcErr := e.notifSenderSvc.Send(ctx.Context, notifcm.ChannelTypeSMS, senderID,
-		notifcm.NotificationData{Recipient: recipient, Body: rendered.Body})
-	if notifSvcErr != nil {
-		if ctx.FlowType == providers.FlowTypeUserOnboarding && notifSvcErr.Type == tidcommon.ClientErrorType {
-			execResp.Status = providers.ExecFailure
-			execResp.Error = &ErrSMSProviderNotConfigured
-			return execResp, nil
-		}
-		return nil, fmt.Errorf("SMS send failed: %s", notifSvcErr.ErrorDescription)
-	}
-
-	logger.Debug(ctx.Context, "SMS sent successfully", log.MaskedString("recipient", recipient))
-
-	execResp.AdditionalData[common.DataSMSSent] = dataValueTrue
-	execResp.Status = providers.ExecComplete
-	return execResp, nil
+	return templateData
 }
 
-// resolveRecipientMobile retrieves the recipient mobile number from user inputs, runtime data,
-// or the entity provider (via RuntimeData["userID"]), in that order.
-func (e *smsExecutor) resolveRecipientMobile(ctx *providers.NodeContext, phoneAttr string) string {
+// resolveRecipientMobile resolves the number the SMS is sent to.
+func (e *smsExecutor) resolveRecipientMobile(ctx *providers.NodeContext, execResp *providers.ExecutorResponse,
+	phoneAttr string, logger *log.Logger) (string, error) {
+	if mobile, known, err := resolveKnownRecipient(ctx, execResp, e.authnProvider, e.entityProvider,
+		entitytypemodel.TypeMobile, phoneAttr, logger); known || err != nil {
+		return mobile, err
+	}
 	if mobile, ok := ctx.UserInputs[phoneAttr]; ok && mobile != "" {
-		return mobile
+		return mobile, nil
 	}
 	if mobile, ok := ctx.RuntimeData[phoneAttr]; ok && mobile != "" {
-		return mobile
+		return mobile, nil
 	}
-	if userID, ok := ctx.RuntimeData[userAttributeUserID]; ok && userID != "" && e.entityProvider != nil {
-		user, err := e.entityProvider.GetEntity(userID)
-		if err == nil {
-			if mobile, attrErr := GetUserAttribute(user, phoneAttr); attrErr == nil {
-				return mobile
-			}
-		}
+	// External claims are only a fallback and must never take priority over runtime data.
+	if mobile, ok := core.GetExternalClaim(ctx.RuntimeData, phoneAttr); ok && mobile != "" {
+		return mobile, nil
 	}
-	return ""
+	return "", nil
 }
 
 // isValidPhoneNumber returns true if the given phone number matches an acceptable format.

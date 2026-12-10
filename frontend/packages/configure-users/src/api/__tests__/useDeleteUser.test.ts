@@ -1,21 +1,7 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import {AdministrationModes} from '@thunderid/contexts';
 import {waitFor, renderHook} from '@thunderid/test-utils';
 import {describe, it, expect, beforeEach, afterEach, vi} from 'vitest';
 import UserQueryKeys from '../../constants/user-query-keys';
@@ -23,6 +9,10 @@ import useDeleteUser from '../useDeleteUser';
 
 const mockHttpRequest = vi.fn();
 const mockGetServerUrl = vi.fn().mockReturnValue('https://api.test.com');
+const mockShowToast = vi.fn();
+
+// How the console says this operation runs. A console that declares nothing gets the flow mode.
+let administrationOperation: unknown = AdministrationModes.FLOW;
 
 // Mock the dependencies
 vi.mock('@thunderid/react', () => ({
@@ -40,17 +30,102 @@ vi.mock('@thunderid/contexts', async (importOriginal) => {
     useConfig: () => ({
       getServerUrl: mockGetServerUrl,
     }),
+    useToast: () => ({
+      showToast: mockShowToast,
+    }),
+    useAdministrationOperation: () => administrationOperation,
   };
 });
+
+/**
+ * The request shape the hook issues, as far as these tests inspect it.
+ */
+interface RecordedRequest {
+  url: string;
+  method: string;
+  data?: unknown;
+}
+
+/**
+ * Answers the mocked client by URL. A route value may be an `Error` to reject, or a function
+ * returning a promise when a test needs per-call behaviour.
+ */
+function routeHttp(routes: Record<string, unknown>): void {
+  mockHttpRequest.mockImplementation((config: unknown): Promise<{data?: unknown}> => {
+    const {url} = config as RecordedRequest;
+    const key = Object.keys(routes).find((candidate) => url.includes(candidate));
+
+    if (key === undefined) {
+      return Promise.reject(new Error(`unexpected request: ${url}`));
+    }
+
+    const value = routes[key];
+
+    if (value instanceof Error) {
+      return Promise.reject(value);
+    }
+    if (typeof value === 'function') {
+      return (value as () => Promise<{data?: unknown}>)();
+    }
+
+    return Promise.resolve({data: value});
+  });
+}
+
+/**
+ * Arranges a successful deletion, or one answered by the given value.
+ */
+function mockDeletion(response: unknown = {}): void {
+  routeHttp({'/users/': response});
+}
+
+/**
+ * The requests whose URL contains the given fragment.
+ */
+function requestsTo(fragment: string): RecordedRequest[] {
+  return mockHttpRequest.mock.calls
+    .map(([config]) => config as RecordedRequest)
+    .filter((config) => config.url.includes(fragment));
+}
 
 describe('useDeleteUser', () => {
   beforeEach(() => {
     mockHttpRequest.mockReset();
     mockGetServerUrl.mockReset().mockReturnValue('https://api.test.com');
+    mockShowToast.mockReset();
+    administrationOperation = AdministrationModes.FLOW;
   });
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('should show a success toast on successful deletion', async () => {
+    mockDeletion();
+
+    const {result} = renderHook(() => useDeleteUser());
+
+    result.current.mutate('user-1');
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+
+    expect(mockShowToast).toHaveBeenCalledWith(expect.any(String), 'success');
+  });
+
+  it('should not show a toast on error', async () => {
+    mockDeletion(new Error('Failed to delete user'));
+
+    const {result} = renderHook(() => useDeleteUser());
+
+    result.current.mutate('user-1');
+
+    await waitFor(() => {
+      expect(result.current.isError).toBe(true);
+    });
+
+    expect(mockShowToast).not.toHaveBeenCalled();
   });
 
   it('should initialize with idle state', () => {
@@ -67,7 +142,7 @@ describe('useDeleteUser', () => {
   });
 
   it('should successfully delete a user', async () => {
-    mockHttpRequest.mockResolvedValueOnce(undefined);
+    mockDeletion();
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -83,8 +158,8 @@ describe('useDeleteUser', () => {
     expect(result.current.isPending).toBe(false);
   });
 
-  it('should make correct API call with user ID', async () => {
-    mockHttpRequest.mockResolvedValueOnce(undefined);
+  it('should delete through the endpoint', async () => {
+    mockDeletion();
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -95,6 +170,7 @@ describe('useDeleteUser', () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
+    expect(mockHttpRequest).toHaveBeenCalledTimes(1);
     expect(mockHttpRequest).toHaveBeenCalledWith(
       expect.objectContaining({
         url: `https://api.test.com/users/${userId}`,
@@ -107,10 +183,12 @@ describe('useDeleteUser', () => {
   });
 
   it('should set pending state during deletion', async () => {
-    mockHttpRequest.mockReturnValue(
-      new Promise((resolve) => {
-        setTimeout(() => resolve(undefined), 100);
-      }),
+    let resolveDeletion: () => void;
+    mockDeletion(
+      () =>
+        new Promise((resolve) => {
+          resolveDeletion = () => resolve({data: {}});
+        }),
     );
 
     const userId = 'user-1';
@@ -122,19 +200,18 @@ describe('useDeleteUser', () => {
       expect(result.current.isPending).toBe(true);
     });
 
-    await waitFor(
-      () => {
-        expect(result.current.isSuccess).toBe(true);
-      },
-      {timeout: 200},
-    );
+    resolveDeletion!();
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
 
     expect(result.current.isPending).toBe(false);
   });
 
   it('should handle API error', async () => {
     const apiError = new Error('Failed to delete user');
-    mockHttpRequest.mockRejectedValueOnce(apiError);
+    mockDeletion(apiError);
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -152,7 +229,7 @@ describe('useDeleteUser', () => {
 
   it('should handle network error', async () => {
     const networkError = new Error('Network request failed');
-    mockHttpRequest.mockRejectedValueOnce(networkError);
+    mockDeletion(networkError);
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -168,7 +245,7 @@ describe('useDeleteUser', () => {
   });
 
   it('should remove user from cache on successful deletion', async () => {
-    mockHttpRequest.mockResolvedValueOnce(undefined);
+    mockDeletion();
 
     const userId = 'user-1';
     const {result, queryClient} = renderHook(() => useDeleteUser());
@@ -198,7 +275,7 @@ describe('useDeleteUser', () => {
   });
 
   it('should invalidate users list on successful deletion', async () => {
-    mockHttpRequest.mockResolvedValueOnce(undefined);
+    mockDeletion();
 
     const userId = 'user-1';
     const {result, queryClient} = renderHook(() => useDeleteUser());
@@ -234,7 +311,7 @@ describe('useDeleteUser', () => {
   });
 
   it('should handle invalidateQueries rejection gracefully', async () => {
-    mockHttpRequest.mockResolvedValueOnce(undefined);
+    mockDeletion();
 
     const userId = 'user-1';
     const {result, queryClient} = renderHook(() => useDeleteUser());
@@ -251,7 +328,7 @@ describe('useDeleteUser', () => {
   });
 
   it('should handle sequential deletions', async () => {
-    mockHttpRequest.mockResolvedValue(undefined);
+    mockDeletion();
 
     const user1Id = 'user-1';
     const user2Id = 'user-2';
@@ -272,23 +349,14 @@ describe('useDeleteUser', () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
-    expect(mockHttpRequest).toHaveBeenCalledTimes(2);
-    expect(mockHttpRequest).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        url: `https://api.test.com/users/${user1Id}`,
-      }),
-    );
-    expect(mockHttpRequest).toHaveBeenNthCalledWith(
-      2,
-      expect.objectContaining({
-        url: `https://api.test.com/users/${user2Id}`,
-      }),
-    );
+    const deletions = requestsTo('/users/');
+    expect(deletions).toHaveLength(2);
+    expect(deletions[0]?.url).toBe(`https://api.test.com/users/${user1Id}`);
+    expect(deletions[1]?.url).toBe(`https://api.test.com/users/${user2Id}`);
   });
 
   it('should use mutateAsync for promise-based deletion', async () => {
-    mockHttpRequest.mockResolvedValueOnce(undefined);
+    mockDeletion();
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -304,7 +372,7 @@ describe('useDeleteUser', () => {
 
   it('should reject mutateAsync on error', async () => {
     const apiError = new Error('Deletion failed');
-    mockHttpRequest.mockRejectedValueOnce(apiError);
+    mockDeletion(apiError);
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -320,7 +388,12 @@ describe('useDeleteUser', () => {
 
   it('should clear error state on successful retry', async () => {
     const apiError = new Error('Temporary error');
-    mockHttpRequest.mockRejectedValueOnce(apiError).mockResolvedValueOnce(undefined);
+    let attempt = 0;
+
+    mockDeletion(() => {
+      attempt += 1;
+      return attempt === 1 ? Promise.reject(apiError) : Promise.resolve({data: {}});
+    });
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -342,11 +415,11 @@ describe('useDeleteUser', () => {
     });
 
     expect(result.current.error).toBeNull();
-    expect(mockHttpRequest).toHaveBeenCalledTimes(2);
+    expect(requestsTo('/users/')).toHaveLength(2);
   });
 
   it('should not affect other cached users on deletion', async () => {
-    mockHttpRequest.mockResolvedValueOnce(undefined);
+    mockDeletion();
 
     const user1Id = 'user-1';
     const user2Id = 'user-2';
@@ -376,8 +449,7 @@ describe('useDeleteUser', () => {
     const customServerUrl = 'https://custom-server.com:9090';
 
     mockGetServerUrl.mockReturnValue(customServerUrl);
-
-    mockHttpRequest.mockResolvedValueOnce(undefined);
+    mockDeletion();
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -388,20 +460,12 @@ describe('useDeleteUser', () => {
       expect(result.current.isSuccess).toBe(true);
     });
 
-    expect(mockHttpRequest).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: `${customServerUrl}/users/${userId}`,
-        method: 'DELETE',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      }),
-    );
+    expect(requestsTo('/users/')[0]?.url).toBe(`${customServerUrl}/users/${userId}`);
   });
 
   it('should pass through server error messages', async () => {
     const serverError = new Error('User has active sessions and cannot be deleted');
-    mockHttpRequest.mockRejectedValueOnce(serverError);
+    mockDeletion(serverError);
 
     const userId = 'user-1';
     const {result} = renderHook(() => useDeleteUser());
@@ -414,5 +478,42 @@ describe('useDeleteUser', () => {
 
     expect(result.current.error).toEqual(serverError);
     expect(result.current.error?.message).toBe('User has active sessions and cannot be deleted');
+  });
+
+  // The server revokes what the user holds, so native and flow modes both use the endpoint.
+  it('deletes through the endpoint when the console says native', async () => {
+    administrationOperation = AdministrationModes.NATIVE;
+    mockDeletion();
+
+    const {result} = renderHook(() => useDeleteUser());
+
+    result.current.mutate('user-1');
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+
+    expect(requestsTo('/users/')).toHaveLength(1);
+  });
+
+  // A distributor can replace one operation without forking this package.
+  it('calls the function the console supplied', async () => {
+    const deleted: string[] = [];
+    administrationOperation = (userId: string): Promise<void> => {
+      deleted.push(userId);
+      return Promise.resolve();
+    };
+    routeHttp({});
+
+    const {result} = renderHook(() => useDeleteUser());
+
+    result.current.mutate('user-1');
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+
+    expect(deleted).toEqual(['user-1']);
+    expect(mockHttpRequest).not.toHaveBeenCalled();
   });
 });

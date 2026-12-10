@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package ou handles the organization unit management operations.
 package ou
@@ -23,14 +8,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
+	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
 	"github.com/thunder-id/thunderid/internal/system/security"
 	"github.com/thunder-id/thunderid/internal/system/sysauthz"
@@ -39,36 +31,69 @@ import (
 
 const loggerComponentNameService = "OrganizationUnitService"
 
+const (
+	// projectIDQueryParam is the list query parameter that names a project.
+	projectIDQueryParam = "projectId"
+	// placementQueryParam is the list query parameter that asks for the organization units a project's
+	// resources can be placed in.
+	placementQueryParam = "placement"
+	// withinQueryParam is the placement listing query parameter that keeps only an organization unit's subtree.
+	withinQueryParam = "within"
+	// maxProjectIDLength is the length of the PROJECT_ID column. A longer project ID names no project.
+	maxProjectIDLength = 36
+)
+
 // OrganizationUnitServiceInterface defines the interface for organization unit service operations.
 type OrganizationUnitServiceInterface interface {
 	GetOrganizationUnitList(
 		ctx context.Context, limit, offset int, f *tidcommon.FilterGroup,
-	) (*providers.OrganizationUnitListResponse, *tidcommon.ServiceError)
+	) (*OrganizationUnitListResponse, *tidcommon.ServiceError)
+	// GetOrganizationUnitListByProject lists the top organization units of a project: those whose parent is not
+	// in the project. The others are listed under their parent. A project that does not exist has none.
+	GetOrganizationUnitListByProject(
+		ctx context.Context, projectID string, limit, offset int, f *tidcommon.FilterGroup,
+	) (*OrganizationUnitListResponse, *tidcommon.ServiceError)
+	// GetOrganizationUnitPlacementList lists the organization units a resource of the project can be placed in: the
+	// system organization unit first, then the project's top organization units. A non-empty withinOUID keeps only
+	// the ones in that organization unit's subtree. A project that does not exist has none.
+	GetOrganizationUnitPlacementList(
+		ctx context.Context, projectID, withinOUID string, limit, offset int,
+	) (*OrganizationUnitListResponse, *tidcommon.ServiceError)
+	// ProjectHasOrganizationUnits reports whether an organization unit belongs to the project.
+	ProjectHasOrganizationUnits(ctx context.Context, projectID string) (bool, *tidcommon.ServiceError)
 	CreateOrganizationUnit(
-		ctx context.Context, request providers.OrganizationUnitRequestWithID,
-	) (providers.OrganizationUnit, *tidcommon.ServiceError)
-	GetOrganizationUnit(ctx context.Context, id string) (providers.OrganizationUnit, *tidcommon.ServiceError)
+		ctx context.Context, request OrganizationUnitRequestWithID,
+	) (OrganizationUnit, *tidcommon.ServiceError)
+	GetOrganizationUnit(ctx context.Context, id string) (OrganizationUnit, *tidcommon.ServiceError)
 	GetOrganizationUnitByPath(
 		ctx context.Context,
 		handlePath string,
-	) (providers.OrganizationUnit, *tidcommon.ServiceError)
+	) (OrganizationUnit, *tidcommon.ServiceError)
 	IsOrganizationUnitExists(ctx context.Context, id string) (bool, *tidcommon.ServiceError)
+	GetSystemOUID(ctx context.Context) (string, *tidcommon.ServiceError)
+	// GetOrganizationUnitProjectID returns the ID of the project an organization unit belongs to, or an empty
+	// string for one in no project.
+	GetOrganizationUnitProjectID(ctx context.Context, id string) (string, *tidcommon.ServiceError)
+	ResolveOwner(ctx context.Context, ouID, ouHandle string, errs OwnerErrors) (string, *tidcommon.ServiceError)
+	ResolveOwnerForUpdate(
+		ctx context.Context, requestedID, requestedHandle, currentID string, errs OwnerErrors,
+	) (string, *tidcommon.ServiceError)
 	IsOrganizationUnitDeclarative(ctx context.Context, id string) bool
 	IsParent(ctx context.Context, parentID, childID string) (bool, *tidcommon.ServiceError)
 	UpdateOrganizationUnit(
-		ctx context.Context, id string, request providers.OrganizationUnitRequestWithID,
-	) (providers.OrganizationUnit, *tidcommon.ServiceError)
+		ctx context.Context, id string, request OrganizationUnitRequestWithID,
+	) (OrganizationUnit, *tidcommon.ServiceError)
 	UpdateOrganizationUnitByPath(
-		ctx context.Context, handlePath string, request providers.OrganizationUnitRequestWithID,
-	) (providers.OrganizationUnit, *tidcommon.ServiceError)
+		ctx context.Context, handlePath string, request OrganizationUnitRequestWithID,
+	) (OrganizationUnit, *tidcommon.ServiceError)
 	DeleteOrganizationUnit(ctx context.Context, id string) *tidcommon.ServiceError
 	DeleteOrganizationUnitByPath(ctx context.Context, handlePath string) *tidcommon.ServiceError
 	GetOrganizationUnitChildren(
 		ctx context.Context, id string, limit, offset int, f *tidcommon.FilterGroup,
-	) (*providers.OrganizationUnitListResponse, *tidcommon.ServiceError)
+	) (*OrganizationUnitListResponse, *tidcommon.ServiceError)
 	GetOrganizationUnitChildrenByPath(
 		ctx context.Context, handlePath string, limit, offset int, f *tidcommon.FilterGroup,
-	) (*providers.OrganizationUnitListResponse, *tidcommon.ServiceError)
+	) (*OrganizationUnitListResponse, *tidcommon.ServiceError)
 	GetOrganizationUnitUsers(
 		ctx context.Context, id string, limit, offset int, includeDisplay bool,
 	) (*UserListResponse, *tidcommon.ServiceError)
@@ -92,13 +117,6 @@ type OrganizationUnitServiceInterface interface {
 	) (map[string]string, *tidcommon.ServiceError)
 }
 
-// ouFlowResolver validates that a flow ID exists and matches the expected flow type, for
-// validating an organization unit's default flow fields. Defined locally rather than importing
-// internal/flow/mgt directly to avoid an import cycle (flow/mgt -> flow/executor -> ou).
-type ouFlowResolver interface {
-	IsValidFlow(ctx context.Context, flowID string, flowType providers.FlowType) (bool, *tidcommon.ServiceError)
-}
-
 // ConfigurableOUService extends OrganizationUnitServiceInterface with methods for
 // two-phase initialization of resolvers. This is intentionally separate from the
 // main interface so consumers don't see bootstrap-only methods.
@@ -107,7 +125,7 @@ type ConfigurableOUService interface {
 	SetOUUserResolver(resolver OUUserResolver)
 	SetOUGroupResolver(resolver OUGroupResolver)
 	SetOURoleResolver(resolver OURoleResolver)
-	SetOUFlowResolver(resolver ouFlowResolver)
+	SetProjectChecker(checker projectChecker)
 	SetDependencyRegistry(r resourcedependency.Registry)
 	GetResourceDependencies(
 		ctx context.Context, resourceType, id string) ([]resourcedependency.ResourceDependency, error)
@@ -121,8 +139,23 @@ type organizationUnitService struct {
 	userResolver       OUUserResolver
 	groupResolver      OUGroupResolver
 	roleResolver       OURoleResolver
-	flowResolver       ouFlowResolver
 	dependencyRegistry resourcedependency.Registry
+	// hierarchy finds the descendants an organization unit carries along when it moves to another project.
+	hierarchy HierarchyEnumeratorInterface
+	// projectChecker is nil on a deployment that serves no projects, where a project ID is kept unchecked.
+	projectChecker projectChecker
+	// projectRequired is set on a deployment that serves projects, where every organization unit but the system
+	// one belongs to a project.
+	projectRequired bool
+	bus             eventbus.EventBusInterface
+	// managed says which organization units a control plane deployed, which stay read only here. Nil
+	// where nothing is deployed from one.
+	managed managedresource.StoreInterface
+}
+
+// projectChecker reports whether the project an organization unit names exists.
+type projectChecker interface {
+	ProjectExists(ctx context.Context, id string) (bool, *tidcommon.ServiceError)
 }
 
 func (ous *organizationUnitService) SetOUUserResolver(resolver OUUserResolver) {
@@ -143,8 +176,55 @@ func (ous *organizationUnitService) SetOURoleResolver(resolver OURoleResolver) {
 	ous.roleResolver = resolver
 }
 
-func (ous *organizationUnitService) SetOUFlowResolver(resolver ouFlowResolver) {
-	ous.flowResolver = resolver
+// SetProjectChecker injects the check of the project an organization unit names. Called by servicemanager once
+// the project service, which depends on this service, is initialized.
+func (ous *organizationUnitService) SetProjectChecker(checker projectChecker) {
+	ous.projectChecker = checker
+}
+
+// refuseChange refuses a change to an organization unit declared in a file, or deployed by a control
+// plane unless the change is the managed import's.
+func (ous *organizationUnitService) refuseChange(ctx context.Context, id string) *tidcommon.ServiceError {
+	if ous.ouStore.IsOrganizationUnitDeclarative(ctx, id) {
+		return &ErrorCannotModifyDeclarativeResource
+	}
+	managed, err := managedresource.IsReadOnly(ctx, ous.managed, id, managedresource.TypeOrganizationUnit)
+	if err != nil {
+		log.GetLogger().Error(ctx, "Failed to read whether a control plane deployed the organization unit",
+			log.String("id", id), log.Error(err))
+		return &tidcommon.InternalServerError
+	}
+	if managed {
+		return &ErrorManagedOrganizationUnit
+	}
+	return nil
+}
+
+// withManaged reports an organization unit declared in a resource file or deployed by a control plane
+// as read only. A failed read of that is logged and taken as not: every write to such a unit is refused
+// whatever the read says.
+func (ous *organizationUnitService) withManaged(
+	ctx context.Context, ou OrganizationUnit) (OrganizationUnit, *tidcommon.ServiceError) {
+	isDeclarative := ous.ouStore.IsOrganizationUnitDeclarative(ctx, ou.ID)
+	deployed, err := managedresource.IsDeployed(ctx, ous.managed, ou.ID, managedresource.TypeOrganizationUnit)
+	if err != nil {
+		log.GetLogger().Error(ctx, "Failed to read whether a control plane deployed the organization unit",
+			log.String("id", ou.ID), log.Error(err))
+	}
+	ou.IsReadOnly = isDeclarative || deployed
+	return ou, nil
+}
+
+// markManaged reports the listed organization units a control plane deployed as read only.
+func (ous *organizationUnitService) markManaged(ctx context.Context, units []OrganizationUnitBasic) {
+	if err := managedresource.MarkDeployed(ctx, ous.managed, units,
+		func(u *OrganizationUnitBasic) string { return u.ID },
+		func(u *OrganizationUnitBasic) { u.IsReadOnly = true },
+		managedresource.TypeOrganizationUnit); err != nil {
+		// Every write to such a unit is refused whatever the list says, so it is served without the flag.
+		log.GetLogger().Error(ctx, "Failed to read which organization units a control plane deployed",
+			log.Error(err))
+	}
 }
 
 // newOrganizationUnitService creates a new instance of OrganizationUnitService.
@@ -152,11 +232,16 @@ func newOrganizationUnitService(
 	authzService sysauthz.SystemAuthorizationServiceInterface,
 	ouStore organizationUnitStoreInterface,
 	transactioner providers.Transactioner,
+	projectRequired bool,
+	bus eventbus.EventBusInterface,
 ) ConfigurableOUService {
 	return &organizationUnitService{
-		authzService:  authzService,
-		ouStore:       ouStore,
-		transactioner: transactioner,
+		authzService:    authzService,
+		ouStore:         ouStore,
+		transactioner:   transactioner,
+		hierarchy:       newOUHierarchyEnumerator(ouStore),
+		projectRequired: projectRequired,
+		bus:             bus,
 	}
 }
 
@@ -165,7 +250,7 @@ func newOrganizationUnitService(
 func (ous *organizationUnitService) GetOrganizationUnitList(
 	ctx context.Context, limit, offset int, f *tidcommon.FilterGroup,
 ) (
-	*providers.OrganizationUnitListResponse, *tidcommon.ServiceError,
+	*OrganizationUnitListResponse, *tidcommon.ServiceError,
 ) {
 	if err := validatePaginationParams(limit, offset); err != nil {
 		return nil, err
@@ -186,22 +271,359 @@ func (ous *organizationUnitService) GetOrganizationUnitList(
 		return nil, &tidcommon.InternalServerError
 	}
 
-	// Unfiltered path: the caller can see all organization units.
+	var list *OrganizationUnitListResponse
 	if accessible.AllAllowed {
-		return ous.listAllOrganizationUnits(ctx, limit, offset, f)
+		// Unfiltered path: the caller can see all organization units.
+		list, svcErr = ous.listAllOrganizationUnits(ctx, limit, offset, f)
+	} else {
+		// Filtered path: the caller has a restricted set of accessible organization units.
+		list, svcErr = ous.listAccessibleOrganizationUnits(ctx, accessible.IDs, "", limit, offset, f)
+	}
+	if list != nil {
+		ous.markManaged(ctx, list.OrganizationUnits)
+	}
+	return list, svcErr
+}
+
+// GetOrganizationUnitListByProject lists the top organization units of a project: its root organization units,
+// and any unit whose parent is not in the project. An empty project ID names no project, so it lists none
+// rather than every organization unit.
+func (ous *organizationUnitService) GetOrganizationUnitListByProject(
+	ctx context.Context, projectID string, limit, offset int, f *tidcommon.FilterGroup,
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
+	if err := validatePaginationParams(limit, offset); err != nil {
+		return nil, err
 	}
 
-	// Filtered path: the caller has a restricted set of accessible organization units.
-	return ous.listAccessibleOrganizationUnits(ctx, accessible.IDs, limit, offset, f)
+	if f != nil {
+		for _, clause := range f.Clauses {
+			if _, ok := ouFilterableColumns[clause.Expr.Attribute]; !ok {
+				return nil, &ErrorInvalidFilter
+			}
+		}
+	}
+
+	extraQuery := "&" + projectIDQueryParam + "=" + url.QueryEscape(projectID)
+	if projectID == "" {
+		return &OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
+			StartIndex:        offset + 1,
+			Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, 0, extraQuery),
+		}, nil
+	}
+
+	accessible, svcErr := ous.authzService.GetAccessibleResources(
+		ctx, security.ActionListOUs, security.ResourceTypeOU)
+	if svcErr != nil {
+		return nil, &tidcommon.InternalServerError
+	}
+	if !accessible.AllAllowed {
+		return ous.listAccessibleOrganizationUnits(ctx, accessible.IDs, projectID, limit, offset, f)
+	}
+
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
+	totalCount, err := ous.ouStore.GetOrganizationUnitListCountByProject(ctx, projectID, f)
+	if errors.Is(err, ErrResultLimitExceededInCompositeMode) {
+		return nil, &ErrorResultLimitExceeded
+	}
+	if err != nil {
+		logger.Error(ctx, "Failed to get organization unit count in project", log.String("projectID", projectID),
+			log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+
+	ouList, err := ous.ouStore.GetOrganizationUnitListByProject(ctx, projectID, limit, offset, f)
+	if err != nil {
+		if errors.Is(err, ErrResultLimitExceededInCompositeMode) {
+			return nil, &ErrorResultLimitExceeded
+		}
+		logger.Error(ctx, "Failed to list organization units in project", log.String("projectID", projectID),
+			log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+
+	return &OrganizationUnitListResponse{
+		TotalResults:      totalCount,
+		OrganizationUnits: ouList,
+		StartIndex:        offset + 1,
+		Count:             len(ouList),
+		Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, totalCount, extraQuery),
+	}, nil
+}
+
+// GetOrganizationUnitPlacementList lists the organization units a resource of the project can be placed in: the
+// system organization unit, then the project's top organization units, with their children listed under them. The
+// system organization unit is listed first and counts towards the total, but not with its children, which belong
+// to other projects too. A caller who cannot list the system organization unit gets the project's organization
+// units alone, and a project that does not exist has none.
+//
+// A non-empty withinOUID keeps only the placements in that organization unit's subtree, such as the ones a user
+// type allows. For the system organization unit, that is the system one and the project's units placed under it.
+// For one of the project's units, it is that unit alone, whose children are all in the subtree too. For any other
+// organization unit, there are none.
+func (ous *organizationUnitService) GetOrganizationUnitPlacementList(
+	ctx context.Context, projectID, withinOUID string, limit, offset int,
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
+	if err := validatePaginationParams(limit, offset); err != nil {
+		return nil, err
+	}
+	extraQuery := "&" + projectIDQueryParam + "=" + url.QueryEscape(projectID) + "&" + placementQueryParam + "=true"
+	if withinOUID != "" {
+		extraQuery += "&" + withinQueryParam + "=" + url.QueryEscape(withinOUID)
+	}
+	if projectID == "" {
+		return pageOrganizationUnits(nil, limit, offset, extraQuery), nil
+	}
+	if ous.projectChecker != nil {
+		exists, svcErr := ous.projectChecker.ProjectExists(ctx, projectID)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+		if !exists {
+			return pageOrganizationUnits(nil, limit, offset, extraQuery), nil
+		}
+	}
+
+	if withinOUID == "" || withinOUID == configuredSystemOUID() {
+		systemOU, svcErr := ous.placementSystemOU(ctx)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+		return ous.listPlacements(systemOU, limit, offset, extraQuery,
+			func(limit, offset int) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
+				if withinOUID == "" {
+					return ous.GetOrganizationUnitListByProject(ctx, projectID, limit, offset, nil)
+				}
+				return ous.listProjectChildren(ctx, projectID, withinOUID, limit, offset)
+			})
+	}
+
+	unit, svcErr := ous.placementProjectUnit(ctx, projectID, withinOUID)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	var units []OrganizationUnitBasic
+	if unit != nil {
+		units = []OrganizationUnitBasic{*unit}
+	}
+	return pageOrganizationUnits(units, limit, offset, extraQuery), nil
+}
+
+// listPlacements pages the system organization unit, when given, followed by the project's organization units that
+// projectPage lists.
+func (ous *organizationUnitService) listPlacements(
+	systemOU *OrganizationUnitBasic, limit, offset int, extraQuery string,
+	projectPage func(limit, offset int) (*OrganizationUnitListResponse, *tidcommon.ServiceError),
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
+	lead := 0
+	if systemOU != nil {
+		lead = 1
+	}
+
+	// The project's units follow the system one, so they shift by one place.
+	projectLimit, projectOffset := limit, offset
+	if lead == 1 {
+		if offset == 0 {
+			projectLimit = limit - 1
+		} else {
+			projectOffset = offset - 1
+		}
+	}
+	// A page with room for the system unit alone still reads one unit of the project, for the total.
+	page, svcErr := projectPage(max(projectLimit, 1), projectOffset)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+
+	units := make([]OrganizationUnitBasic, 0, limit)
+	if systemOU != nil && offset == 0 {
+		units = append(units, *systemOU)
+	}
+	if projectLimit > 0 {
+		units = append(units, page.OrganizationUnits...)
+	}
+	total := page.TotalResults + lead
+
+	return &OrganizationUnitListResponse{
+		TotalResults:      total,
+		OrganizationUnits: units,
+		StartIndex:        offset + 1,
+		Count:             len(units),
+		Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, total, extraQuery),
+	}, nil
+}
+
+// listProjectChildren lists a page of the child organization units of a parent that belong to the project. A caller
+// who can list only some organization units gets the ones among them.
+func (ous *organizationUnitService) listProjectChildren(
+	ctx context.Context, projectID, parentID string, limit, offset int,
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
+	accessible, svcErr := ous.authzService.GetAccessibleResources(
+		ctx, security.ActionListOUs, security.ResourceTypeOU)
+	if svcErr != nil {
+		return nil, &tidcommon.InternalServerError
+	}
+	if !accessible.AllAllowed {
+		units, err := ous.ouStore.GetOrganizationUnitsByIDs(ctx, accessible.IDs)
+		if err != nil {
+			logger.Error(ctx, "Failed to get organization units by IDs", log.Error(err))
+			return nil, &tidcommon.InternalServerError
+		}
+		children := make([]OrganizationUnitBasic, 0, len(units))
+		for _, unit := range units {
+			if unit.ProjectID == projectID && unit.Parent != nil && *unit.Parent == parentID {
+				children = append(children, unit)
+			}
+		}
+		return pageOrganizationUnits(children, limit, offset, ""), nil
+	}
+
+	total, err := ous.ouStore.GetOrganizationUnitChildrenCountInProject(ctx, parentID, projectID)
+	if err != nil {
+		if errors.Is(err, ErrResultLimitExceededInCompositeMode) {
+			return nil, &ErrorResultLimitExceeded
+		}
+		logger.Error(ctx, "Failed to count the child organization units in a project",
+			log.String("projectID", projectID), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+	children, err := ous.ouStore.GetOrganizationUnitChildrenListInProject(ctx, parentID, projectID, limit, offset)
+	if err != nil {
+		if errors.Is(err, ErrResultLimitExceededInCompositeMode) {
+			return nil, &ErrorResultLimitExceeded
+		}
+		logger.Error(ctx, "Failed to list the child organization units in a project",
+			log.String("projectID", projectID), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+	return &OrganizationUnitListResponse{TotalResults: total, OrganizationUnits: children, Count: len(children)}, nil
+}
+
+// placementProjectUnit returns an organization unit as a placement listing lists it when it belongs to the project
+// and the caller can list it, or nil otherwise.
+func (ous *organizationUnitService) placementProjectUnit(
+	ctx context.Context, projectID, ouID string,
+) (*OrganizationUnitBasic, *tidcommon.ServiceError) {
+	unit, err := ous.ouStore.GetOrganizationUnit(ctx, ouID)
+	if err != nil {
+		if errors.Is(err, ErrOrganizationUnitNotFound) {
+			return nil, nil
+		}
+		log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService)).Error(ctx,
+			"Failed to get organization unit", log.String("ouID", ouID), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+	if unit.ProjectID != projectID {
+		return nil, nil
+	}
+	accessible, svcErr := ous.authzService.GetAccessibleResources(
+		ctx, security.ActionListOUs, security.ResourceTypeOU)
+	if svcErr != nil {
+		return nil, &tidcommon.InternalServerError
+	}
+	if !accessible.AllAllowed && !slices.Contains(accessible.IDs, ouID) {
+		return nil, nil
+	}
+	basic := basicOf(unit)
+	basic.IsReadOnly = ous.ouStore.IsOrganizationUnitDeclarative(ctx, unit.ID)
+	return &basic, nil
+}
+
+// basicOf returns the list form of an organization unit.
+func basicOf(unit OrganizationUnit) OrganizationUnitBasic {
+	return OrganizationUnitBasic{
+		ID:          unit.ID,
+		Handle:      unit.Handle,
+		Name:        unit.Name,
+		Description: unit.Description,
+		ProjectID:   unit.ProjectID,
+		Parent:      unit.Parent,
+		LogoURL:     unit.LogoURL,
+		CreatedAt:   unit.CreatedAt,
+		UpdatedAt:   unit.UpdatedAt,
+	}
+}
+
+// pageOrganizationUnits returns one page of a list of organization units held in memory.
+func pageOrganizationUnits(
+	units []OrganizationUnitBasic, limit, offset int, extraQuery string,
+) *OrganizationUnitListResponse {
+	total := len(units)
+	start := min(offset, total)
+	end := min(start+limit, total)
+	page := append([]OrganizationUnitBasic{}, units[start:end]...)
+	return &OrganizationUnitListResponse{
+		TotalResults:      total,
+		OrganizationUnits: page,
+		StartIndex:        offset + 1,
+		Count:             len(page),
+		Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, total, extraQuery),
+	}
+}
+
+// placementSystemOU returns the system organization unit as a placement listing lists it, or nil when the deployment
+// names none or the caller cannot list it.
+func (ous *organizationUnitService) placementSystemOU(
+	ctx context.Context,
+) (*OrganizationUnitBasic, *tidcommon.ServiceError) {
+	systemOUID := configuredSystemOUID()
+	if systemOUID == "" {
+		return nil, nil
+	}
+	accessible, svcErr := ous.authzService.GetAccessibleResources(
+		ctx, security.ActionListOUs, security.ResourceTypeOU)
+	if svcErr != nil {
+		return nil, &tidcommon.InternalServerError
+	}
+	if !accessible.AllAllowed && !slices.Contains(accessible.IDs, systemOUID) {
+		return nil, nil
+	}
+
+	unit, err := ous.ouStore.GetOrganizationUnit(ctx, systemOUID)
+	if err != nil {
+		if errors.Is(err, ErrOrganizationUnitNotFound) {
+			return nil, nil
+		}
+		log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService)).Error(ctx,
+			"Failed to get the system organization unit", log.String("ouID", systemOUID), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+	basic := basicOf(unit)
+	basic.IsReadOnly = ous.ouStore.IsOrganizationUnitDeclarative(ctx, unit.ID)
+	basic.IsSystem = true
+	return &basic, nil
+}
+
+// ProjectHasOrganizationUnits reports whether an organization unit belongs to the project. Every organization
+// unit of a project is under one of its top organization units, so counting those is enough.
+func (ous *organizationUnitService) ProjectHasOrganizationUnits(
+	ctx context.Context, projectID string,
+) (bool, *tidcommon.ServiceError) {
+	count, err := ous.ouStore.GetOrganizationUnitListCountByProject(ctx, projectID, nil)
+	// A project with more organization units than a composite read returns still has organization units.
+	if errors.Is(err, ErrResultLimitExceededInCompositeMode) {
+		return true, nil
+	}
+	if err != nil {
+		log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService)).Error(ctx,
+			"Failed to count the organization units of a project", log.String("projectID", projectID),
+			log.Error(err))
+		return false, &tidcommon.InternalServerError
+	}
+	return count > 0, nil
 }
 
 // listAllOrganizationUnits retrieves organization units without authorization filtering.
 func (ous *organizationUnitService) listAllOrganizationUnits(
 	ctx context.Context, limit, offset int, f *tidcommon.FilterGroup,
-) (*providers.OrganizationUnitListResponse, *tidcommon.ServiceError) {
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	totalCount, err := ous.ouStore.GetOrganizationUnitListCount(ctx, f)
 	if err != nil {
+		if errors.Is(err, ErrResultLimitExceededInCompositeMode) {
+			return nil, &ErrorResultLimitExceeded
+		}
 		logger.Error(ctx, "Failed to get organization unit count", log.Error(err))
 		return nil, &tidcommon.InternalServerError
 	}
@@ -216,7 +638,7 @@ func (ous *organizationUnitService) listAllOrganizationUnits(
 		return nil, &tidcommon.InternalServerError
 	}
 
-	return &providers.OrganizationUnitListResponse{
+	return &OrganizationUnitListResponse{
 		TotalResults:      totalCount,
 		OrganizationUnits: ouList,
 		StartIndex:        offset + 1,
@@ -225,25 +647,30 @@ func (ous *organizationUnitService) listAllOrganizationUnits(
 	}, nil
 }
 
-// listAccessibleOrganizationUnits retrieves only the organization units the caller is authorized to access.
-// When g is nil it paginates the ID slice first and fetches only the needed page (efficient path).
-// When g is non-nil it fetches all authorized OUs, applies the filter in memory, then paginates.
+// listAccessibleOrganizationUnits retrieves only the organization units the caller is authorized to access,
+// and only the ones in a project when a project is given.
+// When g is nil and no project is given it paginates the ID slice first and fetches only the needed page
+// (efficient path). Otherwise it fetches all authorized OUs, applies the filter in memory, then paginates.
 func (ous *organizationUnitService) listAccessibleOrganizationUnits(
-	ctx context.Context, ids []string, limit, offset int, g *tidcommon.FilterGroup,
-) (*providers.OrganizationUnitListResponse, *tidcommon.ServiceError) {
+	ctx context.Context, ids []string, projectID string, limit, offset int, g *tidcommon.FilterGroup,
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
+	extraQuery := ""
+	if projectID != "" {
+		extraQuery = "&" + projectIDQueryParam + "=" + url.QueryEscape(projectID)
+	}
 
 	if len(ids) == 0 {
-		return &providers.OrganizationUnitListResponse{
+		return &OrganizationUnitListResponse{
 			TotalResults:      0,
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+			OrganizationUnits: []OrganizationUnitBasic{},
 			StartIndex:        1,
 			Count:             0,
-			Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, 0, ""),
+			Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, 0, extraQuery),
 		}, nil
 	}
 
-	if g != nil {
+	if g != nil || projectID != "" {
 		// Fetch all authorized OUs then apply the filter in memory so TotalResults
 		// reflects the filtered count, not the raw authorized-ID count.
 		allOUs, err := ous.ouStore.GetOrganizationUnitsByIDs(ctx, ids)
@@ -252,9 +679,9 @@ func (ous *organizationUnitService) listAccessibleOrganizationUnits(
 			return nil, &tidcommon.InternalServerError
 		}
 
-		filtered := make([]providers.OrganizationUnitBasic, 0, len(allOUs))
+		filtered := make([]OrganizationUnitBasic, 0, len(allOUs))
 		for _, ou := range allOUs {
-			if matchesOUBasicFilter(ou, g) {
+			if (projectID == "" || ou.ProjectID == projectID) && matchesOUBasicFilter(ou, g) {
 				filtered = append(filtered, ou)
 			}
 		}
@@ -270,12 +697,12 @@ func (ous *organizationUnitService) listAccessibleOrganizationUnits(
 		}
 		page := filtered[start:end]
 
-		return &providers.OrganizationUnitListResponse{
+		return &OrganizationUnitListResponse{
 			TotalResults:      total,
 			OrganizationUnits: page,
 			StartIndex:        offset + 1,
 			Count:             len(page),
-			Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, total, ""),
+			Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, total, extraQuery),
 		}, nil
 	}
 
@@ -292,12 +719,12 @@ func (ous *organizationUnitService) listAccessibleOrganizationUnits(
 	pageIDs := ids[start:end]
 
 	if len(pageIDs) == 0 {
-		return &providers.OrganizationUnitListResponse{
+		return &OrganizationUnitListResponse{
 			TotalResults:      total,
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+			OrganizationUnits: []OrganizationUnitBasic{},
 			StartIndex:        offset + 1,
 			Count:             0,
-			Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, total, ""),
+			Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, total, extraQuery),
 		}, nil
 	}
 
@@ -307,28 +734,41 @@ func (ous *organizationUnitService) listAccessibleOrganizationUnits(
 		return nil, &tidcommon.InternalServerError
 	}
 
-	return &providers.OrganizationUnitListResponse{
+	return &OrganizationUnitListResponse{
 		TotalResults:      total,
 		OrganizationUnits: pageOUs,
 		StartIndex:        offset + 1,
 		Count:             len(pageOUs),
-		Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, total, ""),
+		Links:             utils.BuildPaginationLinks("/organization-units", limit, offset, total, extraQuery),
 	}, nil
 }
 
 // CreateOrganizationUnit creates a new organization unit.
 func (ous *organizationUnitService) CreateOrganizationUnit(
-	ctx context.Context, request providers.OrganizationUnitRequestWithID,
-) (providers.OrganizationUnit, *tidcommon.ServiceError) {
+	ctx context.Context, request OrganizationUnitRequestWithID,
+) (OrganizationUnit, *tidcommon.ServiceError) {
+	created, svcErr := ous.createOrganizationUnit(ctx, request)
+	var ouID string
+	if svcErr == nil {
+		ouID = created.ID
+	}
+	ous.publishOUEvent(ctx, audit.EventOUCreate, audit.ActionCreate, ouID, svcErr)
+	return created, svcErr
+}
+
+// createOrganizationUnit creates a new organization unit without publishing its audit event.
+func (ous *organizationUnitService) createOrganizationUnit(
+	ctx context.Context, request OrganizationUnitRequestWithID,
+) (OrganizationUnit, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	logger.Debug(ctx, "Creating organization unit", log.String("name", request.Name))
 
 	// Fail if store is in declarative mode
 	if isDeclarativeModeEnabled() {
-		return providers.OrganizationUnit{}, &ErrorCannotModifyDeclarativeResource
+		return OrganizationUnit{}, &ErrorCannotModifyDeclarativeResource
 	}
 
-	var createdOU providers.OrganizationUnit
+	var createdOU OrganizationUnit
 	var capturedSvcErr *tidcommon.ServiceError
 
 	err := ous.transactioner.Transact(ctx, func(txCtx context.Context) error {
@@ -362,9 +802,9 @@ func (ous *organizationUnitService) CreateOrganizationUnit(
 			}
 		}
 
-		if svcErr := ous.validateDefaultFlows(txCtx, request); svcErr != nil {
+		if svcErr := ous.validateNewOUProject(txCtx, request); svcErr != nil {
 			capturedSvcErr = svcErr
-			return errors.New("validation error")
+			return errors.New("project error")
 		}
 
 		conflict, err := ous.ouStore.CheckOrganizationUnitNameConflict(txCtx, request.Name, request.Parent)
@@ -394,12 +834,13 @@ func (ous *organizationUnitService) CreateOrganizationUnit(
 		}
 
 		now := time.Now().UTC()
-		createdOU = providers.OrganizationUnit{
+		createdOU = OrganizationUnit{
 			ID:                        ouID,
 			Handle:                    request.Handle,
 			Name:                      request.Name,
 			Description:               request.Description,
 			Parent:                    request.Parent,
+			ProjectID:                 request.ProjectID,
 			ThemeID:                   request.ThemeID,
 			LayoutID:                  request.LayoutID,
 			AuthFlowID:                request.AuthFlowID,
@@ -422,12 +863,12 @@ func (ous *organizationUnitService) CreateOrganizationUnit(
 	})
 
 	if capturedSvcErr != nil {
-		return providers.OrganizationUnit{}, capturedSvcErr
+		return OrganizationUnit{}, capturedSvcErr
 	}
 	if err != nil {
 		logger.Error(ctx, "Failed to create organization unit",
 			log.Error(err), log.String("name", request.Name))
-		return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+		return OrganizationUnit{}, &tidcommon.InternalServerError
 	}
 
 	logger.Debug(ctx, "Successfully created organization unit", log.String("ouID", createdOU.ID))
@@ -438,52 +879,52 @@ func (ous *organizationUnitService) CreateOrganizationUnit(
 // GetOrganizationUnit retrieves an organization unit by ID.
 func (ous *organizationUnitService) GetOrganizationUnit(
 	ctx context.Context, id string,
-) (providers.OrganizationUnit, *tidcommon.ServiceError) {
+) (OrganizationUnit, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	logger.Debug(ctx, "Getting organization unit", log.String("ouID", id))
 
 	if svcErr := ous.checkOUAccess(ctx, security.ActionReadOU, id); svcErr != nil {
-		return providers.OrganizationUnit{}, svcErr
+		return OrganizationUnit{}, svcErr
 	}
 
 	ou, err := ous.ouStore.GetOrganizationUnit(ctx, id)
 	if err != nil {
 		if errors.Is(err, ErrOrganizationUnitNotFound) {
-			return providers.OrganizationUnit{}, &ErrorOrganizationUnitNotFound
+			return OrganizationUnit{}, &ErrorOrganizationUnitNotFound
 		}
 		logger.Error(ctx, "Failed to get organization unit", log.Error(err))
-		return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+		return OrganizationUnit{}, &tidcommon.InternalServerError
 	}
 
-	return ou, nil
+	return ous.withManaged(ctx, ou)
 }
 
 // GetOrganizationUnitByPath retrieves an organization unit by hierarchical handle path.
 func (ous *organizationUnitService) GetOrganizationUnitByPath(
 	ctx context.Context, handlePath string,
-) (providers.OrganizationUnit, *tidcommon.ServiceError) {
+) (OrganizationUnit, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	logger.Debug(ctx, "Getting organization unit by path", log.String("path", handlePath))
 
 	handles, serviceError := validateAndProcessHandlePath(handlePath)
 	if serviceError != nil {
-		return providers.OrganizationUnit{}, serviceError
+		return OrganizationUnit{}, serviceError
 	}
 
 	ou, err := ous.ouStore.GetOrganizationUnitByPath(ctx, handles)
 	if err != nil {
 		if errors.Is(err, ErrOrganizationUnitNotFound) {
-			return providers.OrganizationUnit{}, &ErrorOrganizationUnitNotFound
+			return OrganizationUnit{}, ous.pathNotFound(ctx)
 		}
 		logger.Error(ctx, "Failed to get organization unit by path", log.Error(err))
-		return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+		return OrganizationUnit{}, &tidcommon.InternalServerError
 	}
 
 	if svcErr := ous.checkOUAccess(ctx, security.ActionReadOU, ou.ID); svcErr != nil {
-		return providers.OrganizationUnit{}, svcErr
+		return OrganizationUnit{}, svcErr
 	}
 
-	return ou, nil
+	return ous.withManaged(ctx, ou)
 }
 
 // IsOrganizationUnitExists checks if an organization unit exists by ID.
@@ -500,6 +941,47 @@ func (ous *organizationUnitService) IsOrganizationUnitExists(
 	}
 
 	return exists, nil
+}
+
+// GetSystemOUID returns the ID of the system organization unit that server.system_ou_id names: the one
+// resources in a project are placed in, and that resources naming no organization unit go to. It is the
+// deployment's configuration, so one that is not configured or does not exist is a server error.
+func (ous *organizationUnitService) GetSystemOUID(ctx context.Context) (string, *tidcommon.ServiceError) {
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
+	ouID := configuredSystemOUID()
+	if ouID == "" {
+		logger.Error(ctx, "No system organization unit is configured in server.system_ou_id")
+		return "", &tidcommon.InternalServerError
+	}
+	exists, err := ous.ouStore.IsOrganizationUnitExists(ctx, ouID)
+	if err != nil {
+		logger.Error(ctx, "Failed to check the system organization unit", log.Error(err))
+		return "", &tidcommon.InternalServerError
+	}
+	if !exists {
+		logger.Error(ctx, "The system organization unit in server.system_ou_id does not exist",
+			log.String("ouID", ouID))
+		return "", &tidcommon.InternalServerError
+	}
+	return ouID, nil
+}
+
+// GetOrganizationUnitProjectID returns the ID of the project an organization unit belongs to, or an empty string
+// for one in no project. It does not check the caller's access: callers use it to decide where a resource they
+// place may go, and check access to that resource themselves.
+func (ous *organizationUnitService) GetOrganizationUnitProjectID(
+	ctx context.Context, id string,
+) (string, *tidcommon.ServiceError) {
+	ou, err := ous.ouStore.GetOrganizationUnit(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrOrganizationUnitNotFound) {
+			return "", &ErrorOrganizationUnitNotFound
+		}
+		logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
+		logger.Error(ctx, "Failed to get organization unit", log.String("ouID", id), log.Error(err))
+		return "", &tidcommon.InternalServerError
+	}
+	return ou.ProjectID, nil
 }
 
 func (ous *organizationUnitService) IsOrganizationUnitDeclarative(ctx context.Context, id string) bool {
@@ -542,16 +1024,25 @@ func (ous *organizationUnitService) IsParent(
 
 // UpdateOrganizationUnit updates an organization unit.
 func (ous *organizationUnitService) UpdateOrganizationUnit(
-	ctx context.Context, id string, request providers.OrganizationUnitRequestWithID,
-) (providers.OrganizationUnit, *tidcommon.ServiceError) {
+	ctx context.Context, id string, request OrganizationUnitRequestWithID,
+) (OrganizationUnit, *tidcommon.ServiceError) {
+	updated, svcErr := ous.updateOrganizationUnit(ctx, id, request)
+	ous.publishOUEvent(ctx, audit.EventOUUpdate, audit.ActionUpdate, id, svcErr)
+	return updated, svcErr
+}
+
+// updateOrganizationUnit updates an organization unit without publishing its audit event.
+func (ous *organizationUnitService) updateOrganizationUnit(
+	ctx context.Context, id string, request OrganizationUnitRequestWithID,
+) (OrganizationUnit, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	logger.Debug(ctx, "Updating organization unit", log.String("ouID", id))
 
 	if svcErr := ous.checkOUAccess(ctx, security.ActionUpdateOU, id); svcErr != nil {
-		return providers.OrganizationUnit{}, svcErr
+		return OrganizationUnit{}, svcErr
 	}
 
-	var updatedOU providers.OrganizationUnit
+	var updatedOU OrganizationUnit
 	var capturedSvcErr *tidcommon.ServiceError
 
 	err := ous.transactioner.Transact(ctx, func(txCtx context.Context) error {
@@ -574,11 +1065,11 @@ func (ous *organizationUnitService) UpdateOrganizationUnit(
 	})
 
 	if capturedSvcErr != nil {
-		return providers.OrganizationUnit{}, capturedSvcErr
+		return OrganizationUnit{}, capturedSvcErr
 	}
 	if err != nil {
 		logger.Error(ctx, "Failed to update organization unit", log.Error(err), log.String("ouID", id))
-		return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+		return OrganizationUnit{}, &tidcommon.InternalServerError
 	}
 
 	logger.Debug(ctx, "Successfully updated organization unit", log.String("ouID", id))
@@ -587,37 +1078,49 @@ func (ous *organizationUnitService) UpdateOrganizationUnit(
 
 // UpdateOrganizationUnitByPath updates an organization unit by hierarchical handle path.
 func (ous *organizationUnitService) UpdateOrganizationUnitByPath(
-	ctx context.Context, handlePath string, request providers.OrganizationUnitRequestWithID,
-) (providers.OrganizationUnit, *tidcommon.ServiceError) {
+	ctx context.Context, handlePath string, request OrganizationUnitRequestWithID,
+) (OrganizationUnit, *tidcommon.ServiceError) {
+	updated, ouID, svcErr := ous.updateOrganizationUnitByPath(ctx, handlePath, request)
+	ous.publishOUEvent(ctx, audit.EventOUUpdate, audit.ActionUpdate, ouID, svcErr)
+	return updated, svcErr
+}
+
+// updateOrganizationUnitByPath updates an organization unit by hierarchical handle path without
+// publishing its audit event. It returns the ID the path resolved to, empty when it resolved to none.
+func (ous *organizationUnitService) updateOrganizationUnitByPath(
+	ctx context.Context, handlePath string, request OrganizationUnitRequestWithID,
+) (OrganizationUnit, string, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	logger.Debug(ctx, "Updating organization unit by path", log.String("path", handlePath))
 
 	handles, serviceError := validateAndProcessHandlePath(handlePath)
 	if serviceError != nil {
-		return providers.OrganizationUnit{}, serviceError
+		return OrganizationUnit{}, "", serviceError
 	}
 
-	var updatedOU providers.OrganizationUnit
+	var ouID string
+	var updatedOU OrganizationUnit
 	var capturedSvcErr *tidcommon.ServiceError
 
 	err := ous.transactioner.Transact(ctx, func(txCtx context.Context) error {
 		existingOU, err := ous.ouStore.GetOrganizationUnitByPath(txCtx, handles)
 		if err != nil {
 			if errors.Is(err, ErrOrganizationUnitNotFound) {
-				capturedSvcErr = &ErrorOrganizationUnitNotFound
+				capturedSvcErr = ous.pathNotFound(txCtx)
 				return err
 			}
 			return err
 		}
+		ouID = existingOU.ID
 
 		if svcErr := ous.checkOUAccess(txCtx, security.ActionUpdateOU, existingOU.ID); svcErr != nil {
 			capturedSvcErr = svcErr
 			return errors.New("authz error")
 		}
 
-		// Check if OU is declarative (for composite mode)
-		if ous.ouStore.IsOrganizationUnitDeclarative(txCtx, existingOU.ID) {
-			capturedSvcErr = &ErrorCannotModifyDeclarativeResource
+		// Check if OU is declarative (for composite mode) or deployed by a control plane
+		if svcErr := ous.refuseChange(txCtx, existingOU.ID); svcErr != nil {
+			capturedSvcErr = svcErr
 			return errors.New("declarative resource")
 		}
 
@@ -631,58 +1134,70 @@ func (ous *organizationUnitService) UpdateOrganizationUnitByPath(
 	})
 
 	if capturedSvcErr != nil {
-		return providers.OrganizationUnit{}, capturedSvcErr
+		return OrganizationUnit{}, ouID, capturedSvcErr
 	}
 	if err != nil {
 		logger.Error(ctx, "Failed to update organization unit by path",
 			log.Error(err), log.String("path", handlePath))
-		return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+		return OrganizationUnit{}, ouID, &tidcommon.InternalServerError
 	}
 
 	logger.Debug(ctx, "Successfully updated organization unit by path", log.String("ouID", updatedOU.ID))
-	return updatedOU, nil
+	return updatedOU, ouID, nil
 }
 
 func (ous *organizationUnitService) updateOUInternal(
 	ctx context.Context,
 	id string,
-	request providers.OrganizationUnitRequestWithID,
-	existingOU providers.OrganizationUnit,
+	request OrganizationUnitRequestWithID,
+	existingOU OrganizationUnit,
 	logger *log.Logger,
-) (providers.OrganizationUnit, *tidcommon.ServiceError) {
-	// Check if OU is immutable (for composite mode)
-	if ous.ouStore.IsOrganizationUnitDeclarative(ctx, id) {
-		return providers.OrganizationUnit{}, &ErrorCannotModifyDeclarativeResource
+) (OrganizationUnit, *tidcommon.ServiceError) {
+	// Check if OU is immutable (for composite mode) or deployed by a control plane
+	if svcErr := ous.refuseChange(ctx, id); svcErr != nil {
+		return OrganizationUnit{}, svcErr
 	}
 
 	if err := ous.validateOUName(request.Name); err != nil {
-		return providers.OrganizationUnit{}, err
+		return OrganizationUnit{}, err
 	}
 
 	if err := ous.validateOUHandle(request.Handle); err != nil {
-		return providers.OrganizationUnit{}, err
+		return OrganizationUnit{}, err
 	}
 
-	if err := ous.validateDefaultFlows(ctx, request); err != nil {
-		return providers.OrganizationUnit{}, err
+	// Moving an organization unit places it under its new parent, or makes it a root organization unit, so the
+	// caller must be allowed to create one there.
+	parentChanged := !stringPtrEqual(existingOU.Parent, request.Parent)
+	if parentChanged {
+		newParentID := ""
+		if request.Parent != nil {
+			newParentID = *request.Parent
+		}
+		if svcErr := ous.checkOUAccess(ctx, security.ActionCreateOU, newParentID); svcErr != nil {
+			return OrganizationUnit{}, svcErr
+		}
 	}
 
 	if request.Parent != nil {
 		exists, err := ous.ouStore.IsOrganizationUnitExists(ctx, *request.Parent)
 		if err != nil {
 			logger.Error(ctx, "Failed to check parent organization unit existence", log.Error(err))
-			return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+			return OrganizationUnit{}, &tidcommon.InternalServerError
 		}
 		if !exists {
-			return providers.OrganizationUnit{}, &ErrorParentOrganizationUnitNotFound
+			return OrganizationUnit{}, &ErrorParentOrganizationUnitNotFound
 		}
 	}
 
 	if err := ous.checkCircularDependency(ctx, id, request.Parent); err != nil {
-		return providers.OrganizationUnit{}, err
+		return OrganizationUnit{}, err
 	}
 
-	parentChanged := !stringPtrEqual(existingOU.Parent, request.Parent)
+	projectID, svcErr := ous.resolveUpdatedOUProject(ctx, existingOU, request, parentChanged)
+	if svcErr != nil {
+		return OrganizationUnit{}, svcErr
+	}
 
 	var nameConflict bool
 	var err error
@@ -690,12 +1205,12 @@ func (ous *organizationUnitService) updateOUInternal(
 		nameConflict, err = ous.ouStore.CheckOrganizationUnitNameConflict(ctx, request.Name, request.Parent)
 		if err != nil {
 			logger.Error(ctx, "Failed to check organization unit name conflict", log.Error(err))
-			return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+			return OrganizationUnit{}, &tidcommon.InternalServerError
 		}
 	}
 
 	if nameConflict {
-		return providers.OrganizationUnit{}, &ErrorOrganizationUnitNameConflict
+		return OrganizationUnit{}, &ErrorOrganizationUnitNameConflict
 	}
 
 	var handleConflict bool
@@ -703,20 +1218,21 @@ func (ous *organizationUnitService) updateOUInternal(
 		handleConflict, err = ous.ouStore.CheckOrganizationUnitHandleConflict(ctx, request.Handle, request.Parent)
 		if err != nil {
 			logger.Error(ctx, "Failed to check organization unit handle conflict", log.Error(err))
-			return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+			return OrganizationUnit{}, &tidcommon.InternalServerError
 		}
 	}
 
 	if handleConflict {
-		return providers.OrganizationUnit{}, &ErrorOrganizationUnitHandleConflict
+		return OrganizationUnit{}, &ErrorOrganizationUnitHandleConflict
 	}
 
-	updatedOU := providers.OrganizationUnit{
+	updatedOU := OrganizationUnit{
 		ID:                        existingOU.ID,
 		Handle:                    request.Handle,
 		Name:                      request.Name,
 		Description:               request.Description,
 		Parent:                    request.Parent,
+		ProjectID:                 projectID,
 		ThemeID:                   request.ThemeID,
 		LayoutID:                  request.LayoutID,
 		AuthFlowID:                request.AuthFlowID,
@@ -734,19 +1250,36 @@ func (ous *organizationUnitService) updateOUInternal(
 		UpdatedAt:                 time.Now().UTC(),
 	}
 
+	// A unit that moves to another project carries its descendants along. They move first and the unit is
+	// written last, so a failure leaves no new value in the cache of a transaction that rolls back.
+	if projectID != existingOU.ProjectID {
+		if svcErr := ous.moveDescendantsToProject(
+			ctx, id, existingOU.ProjectID, projectID, updatedOU.UpdatedAt, logger); svcErr != nil {
+			return OrganizationUnit{}, svcErr
+		}
+	}
+
 	err = ous.ouStore.UpdateOrganizationUnit(ctx, updatedOU)
 	if err != nil {
 		if errors.Is(err, ErrOrganizationUnitNotFound) {
-			return providers.OrganizationUnit{}, &ErrorOrganizationUnitNotFound
+			return OrganizationUnit{}, &ErrorOrganizationUnitNotFound
 		}
 		logger.Error(ctx, "Failed to update organization unit", log.Error(err))
-		return providers.OrganizationUnit{}, &tidcommon.InternalServerError
+		return OrganizationUnit{}, &tidcommon.InternalServerError
 	}
 	return updatedOU, nil
 }
 
 // DeleteOrganizationUnit deletes an organization unit.
 func (ous *organizationUnitService) DeleteOrganizationUnit(
+	ctx context.Context, id string) *tidcommon.ServiceError {
+	svcErr := ous.deleteOrganizationUnit(ctx, id)
+	ous.publishOUEvent(ctx, audit.EventOUDelete, audit.ActionDelete, id, svcErr)
+	return svcErr
+}
+
+// deleteOrganizationUnit deletes an organization unit without publishing its audit event.
+func (ous *organizationUnitService) deleteOrganizationUnit(
 	ctx context.Context, id string) *tidcommon.ServiceError {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	logger.Debug(ctx, "Deleting organization unit", log.String("ouID", id))
@@ -792,12 +1325,22 @@ func (ous *organizationUnitService) DeleteOrganizationUnit(
 func (ous *organizationUnitService) DeleteOrganizationUnitByPath(
 	ctx context.Context, handlePath string,
 ) *tidcommon.ServiceError {
+	ouID, svcErr := ous.deleteOrganizationUnitByPath(ctx, handlePath)
+	ous.publishOUEvent(ctx, audit.EventOUDelete, audit.ActionDelete, ouID, svcErr)
+	return svcErr
+}
+
+// deleteOrganizationUnitByPath deletes an organization unit by hierarchical handle path without
+// publishing its audit event. It returns the ID the path resolved to, empty when it resolved to none.
+func (ous *organizationUnitService) deleteOrganizationUnitByPath(
+	ctx context.Context, handlePath string,
+) (string, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	logger.Debug(ctx, "Deleting organization unit by path", log.String("path", handlePath))
 
 	handles, serviceError := validateAndProcessHandlePath(handlePath)
 	if serviceError != nil {
-		return serviceError
+		return "", serviceError
 	}
 
 	var ouID string
@@ -807,7 +1350,7 @@ func (ous *organizationUnitService) DeleteOrganizationUnitByPath(
 		existingOU, err := ous.ouStore.GetOrganizationUnitByPath(txCtx, handles)
 		if err != nil {
 			if errors.Is(err, ErrOrganizationUnitNotFound) {
-				capturedSvcErr = &ErrorOrganizationUnitNotFound
+				capturedSvcErr = ous.pathNotFound(txCtx)
 				return err
 			}
 			return err
@@ -819,9 +1362,9 @@ func (ous *organizationUnitService) DeleteOrganizationUnitByPath(
 			return errors.New("authz error")
 		}
 
-		// Check if OU is declarative (for composite mode)
-		if ous.ouStore.IsOrganizationUnitDeclarative(txCtx, ouID) {
-			capturedSvcErr = &ErrorCannotModifyDeclarativeResource
+		// Check if OU is declarative (for composite mode) or deployed by a control plane
+		if svcErr := ous.refuseChange(txCtx, ouID); svcErr != nil {
+			capturedSvcErr = svcErr
 			return errors.New("declarative resource")
 		}
 
@@ -834,25 +1377,42 @@ func (ous *organizationUnitService) DeleteOrganizationUnitByPath(
 	})
 
 	if capturedSvcErr != nil {
-		return capturedSvcErr
+		return ouID, capturedSvcErr
 	}
 	if err != nil {
 		logger.Error(ctx, "Failed to delete organization unit by path",
 			log.Error(err), log.String("path", handlePath))
-		return &tidcommon.InternalServerError
+		return ouID, &tidcommon.InternalServerError
 	}
 
 	logger.Debug(ctx, "Successfully deleted organization unit by path", log.String("ouID", ouID))
-	return nil
+	return ouID, nil
+}
+
+// publishOUEvent publishes the audit event of an attempt on the organization unit with ouID, after the
+// change committed or was refused. Anything removed along with a deleted unit writes no event of its own.
+func (ous *organizationUnitService) publishOUEvent(ctx context.Context, name string, action audit.Action,
+	ouID string, svcErr *tidcommon.ServiceError) {
+	// A failed attempt keeps the ID the caller asked for, even one that matches no organization unit, as
+	// forensic evidence of what was probed; the payload caps it and the sink escapes it. An attempt by
+	// handle path names the unit the path resolved to, and none when it resolved to none. An update or a
+	// delete by ID is authorized before the unit is looked up, so a caller refused there may be denied on
+	// an ID that matches no organization unit, which is then the subject: a known limitation.
+	target := audit.Ref{Type: audit.TargetTypeOU, ID: ouID}
+	eventbus.TryPublish(ctx, ous.bus,
+		eventbus.NewEvent(ctx, name).With(audit.ChangePayload(ctx, target, action, svcErr)))
 }
 
 // deleteOUInternal deletes an organization unit by ID after checking if it has child resources.
 func (ous *organizationUnitService) deleteOUInternal(
 	ctx context.Context, id string, logger *log.Logger,
 ) *tidcommon.ServiceError {
-	// Check if OU is immutable (for composite mode)
-	if ous.ouStore.IsOrganizationUnitDeclarative(ctx, id) {
-		return &ErrorCannotModifyDeclarativeResource
+	if id == configuredSystemOUID() {
+		return &ErrorCannotDeleteSystemOU
+	}
+	// Check if OU is immutable (for composite mode) or deployed by a control plane
+	if svcErr := ous.refuseChange(ctx, id); svcErr != nil {
+		return svcErr
 	}
 
 	// Refuse deletion when child organization units, users or groups still depend on this
@@ -930,6 +1490,17 @@ func (ous *organizationUnitService) GetResourceDependencies(
 	return deps, nil
 }
 
+// pathNotFound answers a handle path that names no organization unit. A caller confined to the organization unit its
+// token names is refused as it is for a path it may not reach, so a path tells it nothing about the units outside its
+// reach. A caller that reaches every unit is told the unit is not found.
+func (ous *organizationUnitService) pathNotFound(ctx context.Context) *tidcommon.ServiceError {
+	if !security.IsRuntimeContext(ctx) && !security.HasSystemPermission(security.GetPermissions(ctx)) &&
+		ous.authzService.GetBoundary(ctx).Type == sysauthz.BoundaryTypeOU {
+		return &tidcommon.ErrorUnauthorized
+	}
+	return &ErrorOrganizationUnitNotFound
+}
+
 // checkOUAccess validates that the caller is authorized to perform the given action on an organization unit.
 // Pass an empty ouID when there is no specific resource context (e.g. creating a root-level OU).
 func (ous *organizationUnitService) checkOUAccess(
@@ -959,10 +1530,9 @@ func (ous *organizationUnitService) GetOrganizationUnitUsers(
 
 	items, totalCount, svcErr := ous.getResourceListWithExistenceCheck(
 		ctx, id, limit, offset, "users",
-		func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
+		func(ctx context.Context, id string, limit, offset int) (interface{}, int, error) {
 			return ous.userResolver.GetUserListByOUID(ctx, id, limit, offset, includeDisplay)
 		},
-		ous.userResolver.GetUserCountByOUID,
 		false, // No composite error mapping for users
 	)
 	if svcErr != nil {
@@ -993,10 +1563,12 @@ func (ous *organizationUnitService) GetOrganizationUnitGroups(
 
 	items, totalCount, svcErr := ous.getResourceListWithExistenceCheck(
 		ctx, id, limit, offset, "groups",
-		func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
-			return ous.groupResolver.GetGroupListByOUID(ctx, id, limit, offset)
-		},
-		ous.groupResolver.GetGroupCountByOUID,
+		listThenCount(
+			func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
+				return ous.groupResolver.GetGroupListByOUID(ctx, id, limit, offset)
+			},
+			ous.groupResolver.GetGroupCountByOUID,
+		),
 		false, // No composite error mapping for groups
 	)
 	if svcErr != nil {
@@ -1010,16 +1582,18 @@ func (ous *organizationUnitService) GetOrganizationUnitGroups(
 func (ous *organizationUnitService) GetOrganizationUnitRoles(
 	ctx context.Context, id string, limit, offset int,
 ) (*RoleListResponse, *tidcommon.ServiceError) {
+	if svcErr := ous.checkOUAccess(ctx, security.ActionReadRole, id); svcErr != nil {
+		return nil, svcErr
+	}
 	if ous.roleResolver == nil {
 		return nil, &tidcommon.InternalServerError
 	}
 
 	items, totalCount, svcErr := ous.getResourceListWithExistenceCheck(
 		ctx, id, limit, offset, "roles",
-		func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
+		func(ctx context.Context, id string, limit, offset int) (interface{}, int, error) {
 			return ous.roleResolver.GetRoleListByOUID(ctx, id, limit, offset)
 		},
-		ous.roleResolver.GetRoleCountByOUID,
 		false, // No composite error mapping for roles
 	)
 	if svcErr != nil {
@@ -1032,7 +1606,7 @@ func (ous *organizationUnitService) GetOrganizationUnitRoles(
 // GetOrganizationUnitChildren retrieves a list of child organization units for a given organization unit ID.
 func (ous *organizationUnitService) GetOrganizationUnitChildren(
 	ctx context.Context, id string, limit, offset int, f *tidcommon.FilterGroup,
-) (*providers.OrganizationUnitListResponse, *tidcommon.ServiceError) {
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
 	if svcErr := ous.checkOUAccess(ctx, security.ActionListChildOUs, id); svcErr != nil {
 		return nil, svcErr
 	}
@@ -1047,25 +1621,35 @@ func (ous *organizationUnitService) GetOrganizationUnitChildren(
 
 	items, totalCount, svcErr := ous.getResourceListWithExistenceCheck(
 		ctx, id, limit, offset, "child organization units",
-		func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
-			return ous.ouStore.GetOrganizationUnitChildrenList(ctx, id, limit, offset, f)
-		},
-		func(ctx context.Context, id string) (int, error) {
-			return ous.ouStore.GetOrganizationUnitChildrenCount(ctx, id, f)
-		},
+		listThenCount(
+			func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
+				return ous.ouStore.GetOrganizationUnitChildrenList(ctx, id, limit, offset, f)
+			},
+			func(ctx context.Context, id string) (int, error) {
+				return ous.ouStore.GetOrganizationUnitChildrenCount(ctx, id, f)
+			},
+		),
 		true,
 	)
 	if svcErr != nil {
 		return nil, svcErr
 	}
 	base := fmt.Sprintf("/organization-units/%s/ous", id)
-	return buildOrganizationUnitListResponse(base, items, totalCount, limit, offset)
+	list, svcErr := buildOrganizationUnitListResponse(base, items, totalCount, limit, offset)
+	if list != nil {
+		ous.markManaged(ctx, list.OrganizationUnits)
+		// The stores list a unit's children without the parent they were listed under.
+		for i := range list.OrganizationUnits {
+			list.OrganizationUnits[i].Parent = &id
+		}
+	}
+	return list, svcErr
 }
 
 // GetOrganizationUnitChildrenByPath retrieves a list of child organization units by hierarchical handle path.
 func (ous *organizationUnitService) GetOrganizationUnitChildrenByPath(
 	ctx context.Context, handlePath string, limit, offset int, f *tidcommon.FilterGroup,
-) (*providers.OrganizationUnitListResponse, *tidcommon.ServiceError) {
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
 	logger.Debug(ctx, "Getting organization unit children by path", log.String("path", handlePath))
 
@@ -1077,7 +1661,7 @@ func (ous *organizationUnitService) GetOrganizationUnitChildrenByPath(
 	ou, err := ous.ouStore.GetOrganizationUnitByPath(ctx, handles)
 	if err != nil {
 		if errors.Is(err, ErrOrganizationUnitNotFound) {
-			return nil, &ErrorOrganizationUnitNotFound
+			return nil, ous.pathNotFound(ctx)
 		}
 		logger.Error(ctx, "Failed to get organization unit by path", log.Error(err))
 		return nil, &tidcommon.InternalServerError
@@ -1105,7 +1689,7 @@ func (ous *organizationUnitService) GetOrganizationUnitUsersByPath(
 	ou, err := ous.ouStore.GetOrganizationUnitByPath(ctx, handles)
 	if err != nil {
 		if errors.Is(err, ErrOrganizationUnitNotFound) {
-			return nil, &ErrorOrganizationUnitNotFound
+			return nil, ous.pathNotFound(ctx)
 		}
 		logger.Error(ctx, "Failed to get organization unit by path", log.Error(err))
 		return nil, &tidcommon.InternalServerError
@@ -1117,10 +1701,9 @@ func (ous *organizationUnitService) GetOrganizationUnitUsersByPath(
 
 	items, totalCount, svcErr := ous.getResourceListWithExistenceCheck(
 		ctx, ou.ID, limit, offset, "users",
-		func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
+		func(ctx context.Context, id string, limit, offset int) (interface{}, int, error) {
 			return ous.userResolver.GetUserListByOUID(ctx, id, limit, offset, includeDisplay)
 		},
-		ous.userResolver.GetUserCountByOUID,
 		false,
 	)
 	if svcErr != nil {
@@ -1156,7 +1739,7 @@ func (ous *organizationUnitService) GetOrganizationUnitGroupsByPath(
 	ou, err := ous.ouStore.GetOrganizationUnitByPath(ctx, handles)
 	if err != nil {
 		if errors.Is(err, ErrOrganizationUnitNotFound) {
-			return nil, &ErrorOrganizationUnitNotFound
+			return nil, ous.pathNotFound(ctx)
 		}
 		logger.Error(ctx, "Failed to get organization unit by path", log.Error(err))
 		return nil, &tidcommon.InternalServerError
@@ -1168,10 +1751,12 @@ func (ous *organizationUnitService) GetOrganizationUnitGroupsByPath(
 
 	items, totalCount, svcErr := ous.getResourceListWithExistenceCheck(
 		ctx, ou.ID, limit, offset, "groups",
-		func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
-			return ous.groupResolver.GetGroupListByOUID(ctx, id, limit, offset)
-		},
-		ous.groupResolver.GetGroupCountByOUID,
+		listThenCount(
+			func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
+				return ous.groupResolver.GetGroupListByOUID(ctx, id, limit, offset)
+			},
+			ous.groupResolver.GetGroupCountByOUID,
+		),
 		false,
 	)
 	if svcErr != nil {
@@ -1201,18 +1786,21 @@ func (ous *organizationUnitService) GetOrganizationUnitRolesByPath(
 	ou, err := ous.ouStore.GetOrganizationUnitByPath(ctx, handles)
 	if err != nil {
 		if errors.Is(err, ErrOrganizationUnitNotFound) {
-			return nil, &ErrorOrganizationUnitNotFound
+			return nil, ous.pathNotFound(ctx)
 		}
 		logger.Error(ctx, "Failed to get organization unit by path", log.Error(err))
 		return nil, &tidcommon.InternalServerError
 	}
 
+	if svcErr := ous.checkOUAccess(ctx, security.ActionReadRole, ou.ID); svcErr != nil {
+		return nil, svcErr
+	}
+
 	items, totalCount, svcErr := ous.getResourceListWithExistenceCheck(
 		ctx, ou.ID, limit, offset, "roles",
-		func(ctx context.Context, id string, limit, offset int) (interface{}, error) {
+		func(ctx context.Context, id string, limit, offset int) (interface{}, int, error) {
 			return ous.roleResolver.GetRoleListByOUID(ctx, id, limit, offset)
 		},
-		ous.roleResolver.GetRoleCountByOUID,
 		false,
 	)
 	if svcErr != nil {
@@ -1277,51 +1865,67 @@ func (ous *organizationUnitService) validateOUHandle(handle string) *tidcommon.S
 	return nil
 }
 
-// validateDefaultFlows validates that each configured default flow ID, if set, references an
-// existing flow of the matching flow type.
-func (ous *organizationUnitService) validateDefaultFlows(
-	ctx context.Context, request providers.OrganizationUnitRequestWithID,
-) *tidcommon.ServiceError {
-	if svcErr := ous.validateDefaultFlowID(
-		ctx, request.AuthFlowID, providers.FlowTypeAuthentication, &ErrorInvalidAuthFlowID); svcErr != nil {
-		return svcErr
+// ResolveOwner returns the id of the organization unit that owns a resource. An id is used as given, and a handle is
+// resolved to the id of the unit it names; when both are given the id wins. The unit has to exist. Only a lookup that
+// finds no such unit is reported as errs.NotFound, so a failed or refused lookup is not taken for one.
+//
+// A handle is resolved with the runtime context: it comes from an import or a declarative file, which name the owner
+// by handle on behalf of the deployment and not of whoever runs the import.
+func (ous *organizationUnitService) ResolveOwner(
+	ctx context.Context, ouID, ouHandle string, errs OwnerErrors,
+) (string, *tidcommon.ServiceError) {
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
+	if ouID != "" && ouHandle != "" {
+		logger.Warn(ctx, "Both ouId and ouHandle provided for a resource; ouHandle ignored")
 	}
-	if svcErr := ous.validateDefaultFlowID(
-		ctx, request.RegistrationFlowID, providers.FlowTypeRegistration,
-		&ErrorInvalidRegistrationFlowID); svcErr != nil {
-		return svcErr
+
+	if ouID == "" {
+		if ouHandle == "" {
+			return "", &errs.Required
+		}
+		unit, svcErr := ous.GetOrganizationUnitByPath(security.WithRuntimeContext(ctx), ouHandle)
+		if svcErr != nil {
+			if svcErr.Code == ErrorOrganizationUnitNotFound.Code {
+				return "", &errs.NotFound
+			}
+			logger.Error(ctx, "Failed to look up the owner organization unit by handle",
+				log.String("errorCode", svcErr.Code))
+			return "", &tidcommon.InternalServerError
+		}
+		return unit.ID, nil
 	}
-	if svcErr := ous.validateDefaultFlowID(
-		ctx, request.RecoveryFlowID, providers.FlowTypeRecovery, &ErrorInvalidRecoveryFlowID); svcErr != nil {
-		return svcErr
+
+	exists, svcErr := ous.IsOrganizationUnitExists(ctx, ouID)
+	if svcErr != nil {
+		logger.Error(ctx, "Failed to look up the owner organization unit", log.String("errorCode", svcErr.Code))
+		return "", &tidcommon.InternalServerError
 	}
-	if svcErr := ous.validateDefaultFlowID(
-		ctx, request.SignOutFlowID, providers.FlowTypeSignOut, &ErrorInvalidSignOutFlowID); svcErr != nil {
-		return svcErr
+	if !exists {
+		return "", &errs.NotFound
 	}
-	if svcErr := ous.validateDefaultFlowID(
-		ctx, request.UserOnboardingFlowID, providers.FlowTypeUserOnboarding,
-		&ErrorInvalidUserOnboardingFlowID); svcErr != nil {
-		return svcErr
-	}
-	return nil
+	return ouID, nil
 }
 
-// validateDefaultFlowID validates that a single default flow ID, if set, exists and matches flowType.
-func (ous *organizationUnitService) validateDefaultFlowID(
-	ctx context.Context, flowID string, flowType providers.FlowType, mismatchErr *tidcommon.ServiceError,
-) *tidcommon.ServiceError {
-	if flowID == "" || ous.flowResolver == nil {
-		return nil
+// ResolveOwnerForUpdate returns the owner an updated resource has. An owner cannot change once the resource is
+// created, so a request that leaves the owner out keeps the current one, and one that names an owner has to name the
+// one the resource has, by id or by handle.
+func (ous *organizationUnitService) ResolveOwnerForUpdate(
+	ctx context.Context, requestedID, requestedHandle, currentID string, errs OwnerErrors,
+) (string, *tidcommon.ServiceError) {
+	if requestedID == "" && requestedHandle == "" {
+		return currentID, nil
 	}
-	valid, svcErr := ous.flowResolver.IsValidFlow(ctx, flowID, flowType)
-	if svcErr != nil {
-		return svcErr
+	resolved := requestedID
+	if resolved == "" {
+		var svcErr *tidcommon.ServiceError
+		if resolved, svcErr = ous.ResolveOwner(ctx, "", requestedHandle, errs); svcErr != nil {
+			return "", svcErr
+		}
 	}
-	if !valid {
-		return mismatchErr
+	if resolved != currentID {
+		return "", &errs.Changed
 	}
-	return nil
+	return currentID, nil
 }
 
 func validateAndProcessHandlePath(handlePath string) ([]string, *tidcommon.ServiceError) {
@@ -1355,13 +1959,12 @@ func validatePaginationParams(limit, offset int) *tidcommon.ServiceError {
 	return nil
 }
 
-// getResourceListWithExistenceCheck is a generic function to get resources for an
-// organization unit with existence check.
+// getResourceListWithExistenceCheck is a generic function to get one page of resources for an
+// organization unit with existence check. getPageFunc returns the page and the total across every page.
 // If mapCompositeError is true, it will map ErrResultLimitExceededInCompositeMode to ErrorResultLimitExceeded.
 func (ous *organizationUnitService) getResourceListWithExistenceCheck(
 	ctx context.Context, id string, limit, offset int, resourceType string,
-	getListFunc func(context.Context, string, int, int) (interface{}, error),
-	getCountFunc func(context.Context, string) (int, error),
+	getPageFunc func(context.Context, string, int, int) (interface{}, int, error),
 	mapCompositeError bool,
 ) (interface{}, int, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
@@ -1382,7 +1985,7 @@ func (ous *organizationUnitService) getResourceListWithExistenceCheck(
 		return nil, 0, &ErrorOrganizationUnitNotFound
 	}
 
-	items, err := getListFunc(ctx, id, limit, offset)
+	items, totalCount, err := getPageFunc(ctx, id, limit, offset)
 	if err != nil {
 		// Map composite limit error if requested
 		if mapCompositeError && errors.Is(err, ErrResultLimitExceededInCompositeMode) {
@@ -1393,14 +1996,26 @@ func (ous *organizationUnitService) getResourceListWithExistenceCheck(
 		return nil, 0, &tidcommon.InternalServerError
 	}
 
-	totalCount, err := getCountFunc(ctx, id)
-	if err != nil {
-		logger.Error(ctx, "Failed to get resource count",
-			log.String("resource_type", resourceType), log.Error(err))
-		return nil, 0, &tidcommon.InternalServerError
-	}
-
 	return items, totalCount, nil
+}
+
+// listThenCount adapts a list function and a count function to the page function
+// getResourceListWithExistenceCheck takes.
+func listThenCount(
+	getListFunc func(context.Context, string, int, int) (interface{}, error),
+	getCountFunc func(context.Context, string) (int, error),
+) func(context.Context, string, int, int) (interface{}, int, error) {
+	return func(ctx context.Context, id string, limit, offset int) (interface{}, int, error) {
+		items, err := getListFunc(ctx, id, limit, offset)
+		if err != nil {
+			return nil, 0, err
+		}
+		totalCount, err := getCountFunc(ctx, id)
+		if err != nil {
+			return nil, 0, err
+		}
+		return items, totalCount, nil
+	}
 }
 
 func buildUserListResponse(
@@ -1450,12 +2065,12 @@ func buildRoleListResponse(
 
 func buildOrganizationUnitListResponse(
 	base string, items interface{}, totalCount, limit, offset int,
-) (*providers.OrganizationUnitListResponse, *tidcommon.ServiceError) {
-	children, ok := items.([]providers.OrganizationUnitBasic)
+) (*OrganizationUnitListResponse, *tidcommon.ServiceError) {
+	children, ok := items.([]OrganizationUnitBasic)
 	if !ok {
 		return nil, &tidcommon.InternalServerError
 	}
-	return &providers.OrganizationUnitListResponse{
+	return &OrganizationUnitListResponse{
 		TotalResults:      totalCount,
 		OrganizationUnits: children,
 		StartIndex:        offset + 1,
@@ -1498,4 +2113,167 @@ func stringPtrEqual(a, b *string) bool {
 		return false
 	}
 	return *a == *b
+}
+
+// validateNewOUProject checks the project of a new organization unit. The system organization unit belongs to
+// no project. Any other unit belongs to a project on a deployment that requires one, and a unit in a project
+// has its parent, when it has one, in the same project or is placed directly under the system organization
+// unit, which every project shares.
+func (ous *organizationUnitService) validateNewOUProject(
+	ctx context.Context, request OrganizationUnitRequestWithID,
+) *tidcommon.ServiceError {
+	if request.ID != "" && request.ID == configuredSystemOUID() {
+		if request.ProjectID != "" {
+			return &ErrorSystemOUInProject
+		}
+		return nil
+	}
+	if request.ProjectID == "" && ous.projectRequired {
+		return &ErrorProjectRequired
+	}
+	return ous.validateOUProject(ctx, request.ProjectID, request.Parent)
+}
+
+// resolveUpdatedOUProject returns the project of an updated organization unit. An update that names no project
+// keeps the unit's project. A unit that changes project or parent is checked again.
+func (ous *organizationUnitService) resolveUpdatedOUProject(
+	ctx context.Context, existingOU OrganizationUnit, request OrganizationUnitRequestWithID, parentChanged bool,
+) (string, *tidcommon.ServiceError) {
+	if existingOU.ID == configuredSystemOUID() {
+		if request.ProjectID != "" {
+			return "", &ErrorSystemOUInProject
+		}
+		return "", nil
+	}
+
+	projectID := request.ProjectID
+	if projectID == "" {
+		projectID = existingOU.ProjectID
+	}
+	projectChanged := projectID != existingOU.ProjectID
+	if !projectChanged && !parentChanged {
+		return projectID, nil
+	}
+	if svcErr := ous.validateOUProject(ctx, projectID, request.Parent); svcErr != nil {
+		return "", svcErr
+	}
+	return projectID, nil
+}
+
+// moveDescendantsToProject moves every organization unit beneath ouID to the project its ancestor moves to, so
+// that a tree never spans projects. Every descendant is checked before any is written, and the store drops the
+// moved units from its caches.
+//
+// A unit that leaves a project must hold no resources, nor may any unit beneath it: a resource of the old project
+// would otherwise sit in another project's unit. A unit that had no project, such as one from before projects,
+// may take its resources along.
+func (ous *organizationUnitService) moveDescendantsToProject(
+	ctx context.Context, ouID, fromProjectID, toProjectID string, updatedAt time.Time, logger *log.Logger,
+) *tidcommon.ServiceError {
+	descendants, svcErr := ous.hierarchy.DescendantOUIDs(ctx, ouID)
+	if svcErr != nil {
+		return svcErr
+	}
+	for _, id := range descendants {
+		if svcErr := ous.refuseChange(ctx, id); svcErr != nil {
+			return svcErr
+		}
+	}
+	if fromProjectID != "" {
+		subtree := append([]string{ouID}, descendants...)
+		if svcErr := ous.ensureNoResourcesInSubtree(ctx, subtree, logger); svcErr != nil {
+			return svcErr
+		}
+	}
+	if len(descendants) == 0 {
+		return nil
+	}
+	if err := ous.ouStore.UpdateOrganizationUnitsProject(ctx, descendants, toProjectID, updatedAt); err != nil {
+		logger.Error(ctx, "Failed to move descendant organization units to another project",
+			log.String("ouID", ouID), log.Error(err))
+		return &tidcommon.InternalServerError
+	}
+	return nil
+}
+
+// ensureNoResourcesInSubtree refuses a move to another project while any of the given organization units holds a
+// resource other than its child organization units, which move along. Like deletion, it fails closed: when the
+// dependencies cannot be determined, the move is refused.
+func (ous *organizationUnitService) ensureNoResourcesInSubtree(
+	ctx context.Context, ouIDs []string, logger *log.Logger,
+) *tidcommon.ServiceError {
+	if ous.dependencyRegistry == nil {
+		logger.Error(ctx, "Dependency registry not set; refusing to move organization unit to another project")
+		return &tidcommon.InternalServerError
+	}
+	for _, id := range ouIDs {
+		deps, err := ous.dependencyRegistry.GetDependencies(ctx, resourcedependency.ResourceTypeOU, id)
+		if err != nil {
+			logger.Error(ctx, "Failed to evaluate organization unit dependencies", log.Error(err))
+			return &tidcommon.InternalServerError
+		}
+		if deps == nil || deps.TotalResults == nil {
+			logger.Error(ctx, "Organization unit dependency data unavailable; refusing to move it")
+			return &tidcommon.InternalServerError
+		}
+		for _, dep := range resourcedependency.BlockingUsages(deps) {
+			if dep.ResourceType != resourcedependency.ResourceTypeOU {
+				return &ErrorProjectMoveWithResources
+			}
+		}
+	}
+	return nil
+}
+
+// validateOUProject checks that the project an organization unit names exists and holds the unit's parent. The
+// system organization unit belongs to no project and every project shares it, so it may be the parent of a unit
+// in any project.
+//
+// A deployment that serves no projects, such as a Data Plane, cannot check the project. It keeps the project ID
+// as given so that imported configuration retains it.
+func (ous *organizationUnitService) validateOUProject(
+	ctx context.Context, projectID string, parent *string,
+) *tidcommon.ServiceError {
+	// The column holds 36 characters, so a longer ID is refused on every deployment, checked or not.
+	if utf8.RuneCountInString(projectID) > maxProjectIDLength {
+		return &ErrorInvalidProject
+	}
+	if ous.projectChecker == nil {
+		return nil
+	}
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentNameService))
+	if projectID != "" {
+		exists, svcErr := ous.projectChecker.ProjectExists(ctx, projectID)
+		if svcErr != nil {
+			logger.Error(ctx, "Failed to check the project of an organization unit", log.String("code", svcErr.Code))
+			return &tidcommon.InternalServerError
+		}
+		if !exists {
+			return &ErrorInvalidProject
+		}
+	}
+	if parent == nil {
+		return nil
+	}
+	parentOU, err := ous.ouStore.GetOrganizationUnit(ctx, *parent)
+	if err != nil {
+		if errors.Is(err, ErrOrganizationUnitNotFound) {
+			return &ErrorParentOrganizationUnitNotFound
+		}
+		logger.Error(ctx, "Failed to get parent organization unit", log.Error(err))
+		return &tidcommon.InternalServerError
+	}
+	if parentOU.ProjectID != projectID && parentOU.ID != configuredSystemOUID() {
+		return &ErrorParentInAnotherProject
+	}
+	return nil
+}
+
+// configuredSystemOUID returns the ID of the system organization unit the deployment configuration names,
+// or an empty string when none is configured.
+func configuredSystemOUID() string {
+	if !config.IsServerRuntimeInitialized() {
+		return ""
+	}
+	return config.GetServerRuntime().Config.Server.SystemOUID
 }

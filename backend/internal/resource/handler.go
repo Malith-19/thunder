@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
@@ -28,8 +13,10 @@ import (
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
+	"github.com/thunder-id/thunderid/internal/sharing"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/error/apierror"
+	"github.com/thunder-id/thunderid/internal/system/filter"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
@@ -56,7 +43,30 @@ func (h *resourceHandler) HandleResourceServerListRequest(w http.ResponseWriter,
 		return
 	}
 
-	result, svcErr := h.resourceService.GetResourceServerList(ctx, limit, offset)
+	ouID, svcErr := parseOUFilter(r.URL.Query())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+
+	// With a project, the list is of the project's resource servers, narrowed to the ones an organization
+	// unit owns when the filter names one. With only an organization unit filter, the list is of the resource
+	// servers it owns. Without either, it is the organization-view listing.
+	var result *ResourceServerList
+	if query := r.URL.Query(); query.Has(projectIDQueryParam) {
+		result, svcErr = h.resourceService.GetResourceServerListByProject(
+			ctx, sysutils.SanitizeString(query.Get(projectIDQueryParam)), ouID, limit, offset)
+	} else if ouID != "" {
+		result, svcErr = h.resourceService.GetResourceServerListByOUID(ctx, ouID, limit, offset)
+	} else {
+		includeAll, parseErr := sysutils.ParseIncludeAllQueryParam(query)
+		if parseErr != nil {
+			handleError(ctx, w, &ErrorInvalidIncludeAll)
+			return
+		}
+		result, svcErr = h.resourceService.GetOrganizationResourceServerList(
+			ctx, limit, offset, includeAll)
+	}
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -82,12 +92,14 @@ func (h *resourceHandler) HandleResourceServerPostRequest(w http.ResponseWriter,
 
 	sanitized := sanitizeCreateResourceServerRequest(req)
 	serviceReq := providers.ResourceServer{
-		Name:        sanitized.Name,
-		Description: sanitized.Description,
-		Identifier:  sanitized.Identifier,
-		Type:        sanitized.Type,
-		OUID:        sanitized.OUID,
-		Delimiter:   sanitized.Delimiter,
+		Name:                    sanitized.Name,
+		Description:             sanitized.Description,
+		Identifier:              sanitized.Identifier,
+		Type:                    sanitized.Type,
+		OUID:                    sanitized.OUID,
+		ProjectID:               sanitized.ProjectID,
+		Delimiter:               sanitized.Delimiter,
+		HierarchicalPermissions: sanitized.HierarchicalPermissions,
 	}
 
 	result, svcErr := h.resourceService.CreateResourceServer(ctx, serviceReq)
@@ -131,10 +143,12 @@ func (h *resourceHandler) HandleResourceServerPutRequest(w http.ResponseWriter, 
 
 	sanitized := sanitizeUpdateResourceServerRequest(req)
 	serviceReq := providers.ResourceServer{
-		Name:        sanitized.Name,
-		Description: sanitized.Description,
-		Identifier:  sanitized.Identifier,
-		OUID:        sanitized.OUID,
+		Name:                sanitized.Name,
+		Description:         sanitized.Description,
+		Identifier:          sanitized.Identifier,
+		OUID:                sanitized.OUID,
+		ProjectID:           sanitized.ProjectID,
+		AuthorizationEngine: sanitized.AuthorizationEngine,
 	}
 
 	result, svcErr := h.resourceService.UpdateResourceServer(ctx, id, serviceReq)
@@ -568,6 +582,20 @@ func parsePaginationParams(query url.Values) (int, int, *tidcommon.ServiceError)
 	return limit, offset, nil
 }
 
+// parseOUFilter reads the organization unit a listing is narrowed to from an `ouId eq` filter, the only
+// filter expression a resource server listing supports. It returns "" without a filter.
+func parseOUFilter(query url.Values) (string, *tidcommon.ServiceError) {
+	filters, err := filter.ParseEqualityFilterParam(query)
+	if err != nil {
+		return "", &ErrorInvalidFilter
+	}
+	ouID, rest, err := filter.SplitOUIDFilter(filters)
+	if err != nil || len(rest) > 0 {
+		return "", &ErrorInvalidFilter
+	}
+	return sysutils.SanitizeString(ouID), nil
+}
+
 // parseActionKindParam parses the optional 'kind' query parameter for action-list endpoints.
 // An omitted parameter yields an empty kind (no filter); any value other than the supported action
 // kinds (tool|resource) is rejected with ErrorInvalidRequestFormat.
@@ -582,15 +610,123 @@ func parseActionKindParam(query url.Values) (providers.ActionKind, *tidcommon.Se
 	return kind, nil
 }
 
+// Sharing Policy Handlers
+
+// HandleSharingPolicyPostRequest records a sharing policy on a resource server.
+func (h *resourceHandler) HandleSharingPolicyPostRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	wire, ok := sharing.DecodePolicyBody[sharing.PolicyCreateBody](ctx, w, r, ErrorInvalidRequestFormat)
+	if !ok {
+		return
+	}
+	req := wire.ToPolicyRequest()
+	// A reach not bounded by where the issuer sits is a deployment decision, so this API leaves it to a
+	// resource file or an import. An edit may still restate such a section to move its exclusions, and the
+	// framework refuses any edit that would introduce one.
+	if req.IsDeploymentWide() {
+		handleError(ctx, w, &ErrorDeploymentWideSharingNotAllowed)
+		return
+	}
+
+	policy, svcErr := h.resourceService.CreateSharingPolicy(ctx, r.PathValue("id"), req)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusCreated, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyListRequest returns one page of a resource server's sharing policies.
+func (h *resourceHandler) HandleSharingPolicyListRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	limit, offset, svcErr := parsePaginationParams(r.URL.Query())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+
+	resourceServerID := r.PathValue("id")
+	list, svcErr := h.resourceService.ListSharingPolicies(ctx, resourceServerID, limit, offset)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyListResponse(
+		list, "/resource-servers/"+resourceServerID+"/sharing-policies", limit, offset))
+}
+
+// HandleSharingPolicyGetRequest returns one of a resource server's sharing policies.
+func (h *resourceHandler) HandleSharingPolicyGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	policy, svcErr := h.resourceService.GetSharingPolicy(ctx, r.PathValue("id"), r.PathValue("policyId"))
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyPutRequest replaces a sharing policy's contents.
+func (h *resourceHandler) HandleSharingPolicyPutRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	wire, ok := sharing.DecodePolicyBody[sharing.PolicyUpdateBody](ctx, w, r, ErrorInvalidRequestFormat)
+	if !ok {
+		return
+	}
+
+	policy, svcErr := h.resourceService.UpdateSharingPolicy(
+		ctx, r.PathValue("id"), r.PathValue("policyId"), wire.ToPolicyRequest())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyDeleteRequest removes a sharing policy.
+func (h *resourceHandler) HandleSharingPolicyDeleteRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	if svcErr := h.resourceService.DeleteSharingPolicy(
+		ctx, r.PathValue("id"), r.PathValue("policyId")); svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleOverlayRuleGetRequest answers whether the organization unit named in ouId owns the resource server or
+// is shared it, and which policies reached it.
+func (h *resourceHandler) HandleOverlayRuleGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	overlay, svcErr := h.resourceService.ResolveSharingOverlay(
+		ctx, r.PathValue("id"), r.URL.Query().Get("ouId"))
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToResolvedOverlayResponse(overlay))
+}
+
 // handleError writes an error response based on the provided service error.
 func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.ServiceError) {
 	statusCode := http.StatusInternalServerError
 	if svcErr.Type == tidcommon.ClientErrorType {
 		switch svcErr.Code {
-		case ErrorResourceServerNotFound.Code, ErrorResourceNotFound.Code, ErrorActionNotFound.Code:
+		case ErrorResourceServerNotFound.Code, ErrorResourceNotFound.Code, ErrorActionNotFound.Code,
+			ErrorSharingPolicyNotFound.Code, ErrorResourceServerNotSharedToOU.Code:
 			statusCode = http.StatusNotFound
-		case ErrorNameConflict.Code, ErrorHandleConflict.Code, ErrorIdentifierConflict.Code:
+		case ErrorNameConflict.Code, ErrorHandleConflict.Code, ErrorIdentifierConflict.Code,
+			ErrorSharingPolicyExists.Code, ErrorSharingPolicyVersionMismatch.Code:
 			statusCode = http.StatusConflict
+		case tidcommon.ErrorUnauthorized.Code:
+			statusCode = http.StatusForbidden
 		default:
 			statusCode = http.StatusBadRequest
 		}
@@ -610,23 +746,34 @@ func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.S
 // sanitizeCreateResourceServerRequest sanitizes input for creating a resource server.
 func sanitizeCreateResourceServerRequest(req *CreateResourceServerRequest) CreateResourceServerRequest {
 	return CreateResourceServerRequest{
-		Name:        sysutils.SanitizeString(req.Name),
-		Description: sysutils.SanitizeString(req.Description),
-		Identifier:  sysutils.SanitizeString(req.Identifier),
-		Type:        req.Type,
-		OUID:        sysutils.SanitizeString(req.OUID),
-		Delimiter:   sysutils.SanitizeString(req.Delimiter),
+		Name:                    sysutils.SanitizeString(req.Name),
+		Description:             sysutils.SanitizeString(req.Description),
+		Identifier:              sysutils.SanitizeString(req.Identifier),
+		Type:                    req.Type,
+		OUID:                    sysutils.SanitizeString(req.OUID),
+		ProjectID:               sysutils.SanitizeString(req.ProjectID),
+		Delimiter:               sysutils.SanitizeString(req.Delimiter),
+		HierarchicalPermissions: req.HierarchicalPermissions,
 	}
 }
 
 // sanitizeUpdateResourceServerRequest sanitizes input for updating a resource server.
 func sanitizeUpdateResourceServerRequest(req *UpdateResourceServerRequest) UpdateResourceServerRequest {
 	return UpdateResourceServerRequest{
-		Name:        sysutils.SanitizeString(req.Name),
-		Description: sysutils.SanitizeString(req.Description),
-		Identifier:  sysutils.SanitizeString(req.Identifier),
-		OUID:        sysutils.SanitizeString(req.OUID),
+		Name:                sysutils.SanitizeString(req.Name),
+		Description:         sysutils.SanitizeString(req.Description),
+		Identifier:          sysutils.SanitizeString(req.Identifier),
+		OUID:                sysutils.SanitizeString(req.OUID),
+		ProjectID:           sysutils.SanitizeString(req.ProjectID),
+		AuthorizationEngine: sanitizeAuthorizationEngine(req.AuthorizationEngine),
 	}
+}
+
+// sanitizeAuthorizationEngine sanitizes user-controlled authorization engine identifiers.
+func sanitizeAuthorizationEngine(engine providers.AuthorizationEngineConfig) providers.AuthorizationEngineConfig {
+	engine.Type = sysutils.SanitizeString(engine.Type)
+	engine.Properties.PDPConnectionID = sysutils.SanitizeString(engine.Properties.PDPConnectionID)
+	return engine
 }
 
 // sanitizeCreateResourceRequest sanitizes input for creating a resource.
@@ -681,14 +828,18 @@ func toResourceServerResponse(rs *providers.ResourceServer) *ResourceServerRespo
 		resType = providers.ResourceServerTypeCustom
 	}
 	return &ResourceServerResponse{
-		ID:          rs.ID,
-		Name:        rs.Name,
-		Description: rs.Description,
-		Identifier:  rs.Identifier,
-		Type:        resType,
-		OUID:        rs.OUID,
-		Delimiter:   rs.Delimiter,
-		IsReadOnly:  rs.IsReadOnly,
+		ID:                      rs.ID,
+		Name:                    rs.Name,
+		Description:             rs.Description,
+		Identifier:              rs.Identifier,
+		Type:                    resType,
+		OUID:                    rs.OUID,
+		ProjectID:               rs.ProjectID,
+		Delimiter:               rs.Delimiter,
+		HierarchicalPermissions: rs.HierarchicalPermissions,
+		AuthorizationEngine:     rs.AuthorizationEngine,
+		IsReadOnly:              rs.IsReadOnly,
+		IsOwnedByOU:             rs.IsOwnedByOU,
 	}
 }
 

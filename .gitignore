@@ -41,7 +41,7 @@ Thumbs.db
 *.crt
 *.cert
 # Exception: test fixtures checked into testdata/ directories must be tracked.
-# See tests/integration/testutils/testdata/mock_google_oidc_key.pem for rationale.
+# See tests/integration/mockservices/testdata/mock_google_oidc_key.pem for rationale.
 !**/testdata/*.pem
 !**/testdata/*.key
 !**/testdata/*.crt
@@ -74,6 +74,10 @@ Thumbs.db
 .sass-cache
 /connect.lock
 /coverage
+# Per-workspace coverage output. The rule above is anchored to the repository root,
+# and not every workspace ships its own .gitignore.
+frontend/packages/*/coverage/
+frontend/apps/*/coverage/
 /libpeerconnection.log
 npm-debug.log
 yarn-error.log
@@ -110,6 +114,8 @@ tmp
 out
 out-tsc
 backend/bin
+tools/cli/bin
+tools/i18n-extractor/bin
 backend/server
 
 # E2E extracted distribution
@@ -125,6 +131,7 @@ backend/coverage_unit.html
 docs/static/api/combined.yaml
 docs/static/api/next/combined.yaml
 docs/static/api/next/postman/
+docs/static/api/*/postman/collections/modules/
 
 # Playwright
 .playwright-cli/

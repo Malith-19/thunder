@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package user
 
@@ -44,3 +29,33 @@ func (ct CredentialType) String() string {
 func (ct CredentialType) IsSystemManaged() bool {
 	return slices.Contains(systemManagedCredentialTypes, ct)
 }
+
+// sharingPoliciesSegment is the path segment the sharing policy routes hang off.
+const sharingPoliciesSegment = "sharing-policies"
+
+// queryParamOUID is the query parameter that names the organization unit a request is about.
+const queryParamOUID = "ouId"
+
+// queryParamProjectID is the query parameter that lists the users of one project.
+const queryParamProjectID = "projectId"
+
+// userDetail is a section get_user adds to a user only when asked.
+type userDetail string
+
+// The sections get_user adds when asked.
+const (
+	userDetailGroups      userDetail = "groups"
+	userDetailRoles       userDetail = "roles"
+	userDetailPermissions userDetail = "permissions"
+)
+
+// userDetails lists the sections get_user can add, in the order it reports them.
+var userDetails = []userDetail{userDetailGroups, userDetailRoles, userDetailPermissions}
+
+// User MCP tool defaults.
+const (
+	// defaultUserPageSize is the number of users a list returns when no limit is given.
+	defaultUserPageSize = 30
+	// defaultOUHandle is the handle of the organization unit a user is created in when none is named.
+	defaultOUHandle = "default"
+)

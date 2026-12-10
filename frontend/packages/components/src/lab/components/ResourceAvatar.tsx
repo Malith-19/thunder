@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import type {AvatarShape} from '@thunderid/react';
 import {
@@ -107,6 +92,15 @@ export interface ResourceAvatarProps extends Omit<AvatarProps, 'onSelect'> {
    * @defaultValue ['rounded']
    */
   supportedShapes?: AvatarShape[];
+
+  /**
+   * Renders the avatar with no background fill, so the icon sits directly on whatever it's
+   * placed over. Useful for brand marks (e.g. vendor logos) that already read fine on their
+   * own and shouldn't be boxed in a filled square/circle.
+   *
+   * @defaultValue false
+   */
+  transparent?: boolean;
 }
 
 /**
@@ -148,6 +142,7 @@ export default function ResourceAvatar({
   seedText = '',
   supportedShapes = undefined,
   variant = 'circular',
+  transparent = false,
   ...rest
 }: ResourceAvatarProps): JSX.Element {
   const theme = useTheme();
@@ -264,14 +259,14 @@ export default function ResourceAvatar({
         width: size,
         height: size,
         color: 'text.primary',
-        backgroundColor: theme.vars?.palette.grey[800],
+        backgroundColor: transparent ? 'transparent' : theme.vars?.palette.grey[800],
         fontSize: `${Math.round(size * 0.4)}px`,
         cursor: isInteractive ? 'pointer' : undefined,
         ...(onSelect ? {'&:hover': {opacity: 0.8}} : {}),
         '&:focus-visible': isInteractive ? {outline: '2px solid', outlineOffset: '2px'} : undefined,
         ...theme.applyStyles('light', {
-          backgroundColor: theme.palette.grey[700],
-          color: theme.palette.primary.contrastText,
+          backgroundColor: transparent ? 'transparent' : theme.palette.grey[700],
+          color: transparent ? 'text.primary' : theme.palette.primary.contrastText,
         }),
         ...sx,
       }}
@@ -307,7 +302,7 @@ export default function ResourceAvatar({
       <Dialog open={isDialogOpen} onClose={handleCancel} maxWidth="sm" fullWidth>
         <DialogTitle>
           <Stack direction="row" alignItems="center" justifyContent="space-between">
-            <Typography variant="h5">{t('resource_logo_dialog.title', 'Choose a Logo')}</Typography>
+            <Typography variant="h5">{t('resource_logo_dialog.title', 'Choose a logo')}</Typography>
             <IconButton
               aria-label={t('resource_logo_dialog.actions.close', 'Close')}
               onClick={handleCancel}

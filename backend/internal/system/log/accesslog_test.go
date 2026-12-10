@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package log
 
@@ -25,9 +10,12 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
+
+	sysContext "github.com/thunder-id/thunderid/internal/system/context"
 )
 
 const testRemoteAddr = "192.168.1.1:12345"
@@ -85,6 +73,38 @@ func (suite *AccessLogTestSuite) TestAccessLogHandler() {
 	assert.NotContains(suite.T(), output, "token=secret")
 	// Verify that escape characters are not present in the log output
 	assert.NotContains(suite.T(), output, `\"`)
+}
+
+func (suite *AccessLogTestSuite) TestAccessLogHandler_LogsClientIP() {
+	tests := []struct {
+		name     string
+		clientIP string
+		suffix   string
+	}{
+		{"client IP from the context", "203.0.113.10", " trace-1 203.0.113.10"},
+		{"no client IP on the context", "", " trace-1 -"},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			var buf bytes.Buffer
+			log := &Logger{internal: slog.New(slog.NewTextHandler(&buf, nil))}
+			handler := AccessLogHandler(log, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			req := httptest.NewRequest("GET", "/test", nil)
+			req.RemoteAddr = testRemoteAddr
+			ctx := sysContext.WithTraceID(req.Context(), "trace-1")
+			if tc.clientIP != "" {
+				ctx = sysContext.WithRequestMetadata(ctx, sysContext.RequestMetadata{ClientIP: tc.clientIP})
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), req.WithContext(ctx))
+
+			output := buf.String()
+			assert.Contains(suite.T(), output, "192.168.1.1 - - [", "the connecting address stays the first field")
+			assert.Contains(suite.T(), output, tc.suffix+`"`, "the client IP follows the correlation ID")
+		})
+	}
 }
 
 func (suite *AccessLogTestSuite) TestAccessLogHandlerSkipPrefixes() {
@@ -201,4 +221,25 @@ func (suite *AccessLogTestSuite) TestLoggingResponseWriter() {
 
 	// Verify the actual content was written to the underlying ResponseWriter
 	assert.Equal(suite.T(), "test content more", rec.Body.String())
+}
+
+// The access log's writer lets a route reach the connection, so a route that extends its write
+// deadline still can behind it. The handler only has to outlast the server's 100 ms, which a slow
+// machine makes it do all the more; the extension is an hour, so no pause can reach it.
+func (suite *AccessLogTestSuite) TestAccessLogHandler_LetsARouteExtendItsWriteDeadline() {
+	handler := AccessLogHandler(GetLogger(), nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		suite.Require().NoError(http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Hour)))
+		time.Sleep(300 * time.Millisecond)
+		_, _ = w.Write([]byte("done"))
+	}))
+	server := httptest.NewUnstartedServer(handler)
+	server.Config.WriteTimeout = 100 * time.Millisecond
+	server.Start()
+	defer server.Close()
+
+	resp, err := server.Client().Get(server.URL)
+
+	suite.Require().NoError(err)
+	suite.Equal(http.StatusOK, resp.StatusCode)
+	suite.Require().NoError(resp.Body.Close())
 }

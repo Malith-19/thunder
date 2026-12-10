@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package dpop holds end-to-end integration tests for DPoP support.
 //
@@ -51,22 +36,26 @@ const (
 
 	dpopRedirectURI = "https://localhost:3000"
 
-	// Endpoint URLs — these MUST equal the canonicalized form the server uses
-	// for DPoP htu comparison. The server canonicalizes, so as long as we send
-	// a syntactically equivalent URL we are fine.
-	tokenEndpoint    = testutils.TestServerURL + "/oauth2/token"
-	parEndpoint      = testutils.TestServerURL + "/oauth2/par"
-	userInfoEndpoint = testutils.TestServerURL + "/oauth2/userinfo"
-	authzEndpoint    = testutils.TestServerURL + "/oauth2/authorize"
-
 	// Test user
 	dpopTestUsername = "dpop_test_user"
 	dpopTestPassword = "DPoPTest123!"
 )
 
+var authzEndpoint = testutils.TestServerURL + "/oauth2/authorize"
+
+var userInfoEndpoint = testutils.TestServerURL + "/oauth2/userinfo"
+
+var parEndpoint = testutils.TestServerURL + "/oauth2/par"
+
+// Endpoint URLs — these MUST equal the canonicalized form the server uses
+// for DPoP htu comparison. The server canonicalizes, so as long as we send
+// a syntactically equivalent URL we are fine.
+var tokenEndpoint = testutils.TestServerURL + "/oauth2/token"
+
 var (
 	dpopTestUserSchema = testutils.UserType{
-		Name: "dpop-test-person",
+		Handle:      "dpop-test-person",
+		DisplayName: "Dpop Test Person",
 		Schema: map[string]any{
 			"username": map[string]any{"type": "string"},
 			"password": map[string]any{"type": "string", "credential": true},

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package notification
 
@@ -25,7 +10,9 @@ import (
 
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 
+	"github.com/thunder-id/thunderid/internal/ou"
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
+	"github.com/thunder-id/thunderid/tests/mocks/oumock"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -55,9 +42,17 @@ func (r *stubDependencyRegistry) CascadeDelete(context.Context, string, string) 
 	return 0, nil
 }
 
+func (r *stubDependencyRegistry) SuspensionDependents(context.Context, string, string) ([]string, error) {
+	return nil, nil
+}
+
 func (r *stubDependencyRegistry) ValidateReferenceUpdate(
 	context.Context, string, string) *tidcommon.ServiceError {
 	return nil
+}
+
+func (r *stubDependencyRegistry) HasDependenciesInOU(_ context.Context, _, _, _ string) (bool, error) {
+	return false, nil
 }
 
 // newNoBlockingDepsRegistry returns a registry reporting confirmed-empty dependencies, so that
@@ -79,6 +74,7 @@ const (
 type NotificationSenderMgtServiceTestSuite struct {
 	suite.Suite
 	mockStore *notificationStoreInterfaceMock
+	mockOU    *oumock.OrganizationUnitServiceInterfaceMock
 	service   *notificationSenderMgtService
 }
 
@@ -107,11 +103,24 @@ func (suite *NotificationSenderMgtServiceTestSuite) TearDownSuite() {
 
 func (suite *NotificationSenderMgtServiceTestSuite) SetupTest() {
 	suite.mockStore = newNotificationStoreInterfaceMock(suite.T())
+	suite.mockOU = oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	// Every sender names the organization unit it belongs to; unless a test is about the owner, "ou-1" exists.
+	suite.mockOU.On("ResolveOwner", mock.Anything, "ou-1", "", mock.Anything).Return("ou-1", nil).Maybe()
+	suite.mockOU.EXPECT().ResolveOwnerForUpdate(mock.Anything, "", "", mock.Anything, mock.Anything).
+		RunAndReturn(func(
+			_ context.Context, _, _, currentID string, _ ou.OwnerErrors,
+		) (string, *tidcommon.ServiceError) {
+			return currentID, nil
+		}).Maybe()
+	suite.mockOU.On("ResolveOwnerForUpdate", mock.Anything, "ou-1", "", "ou-1", mock.Anything).
+		Return("ou-1", nil).Maybe()
 	suite.service = &notificationSenderMgtService{
+		ouService:          suite.mockOU,
 		notificationStore:  suite.mockStore,
 		transactioner:      &fakeTransactioner{},
 		dependencyRegistry: newNoBlockingDepsRegistry(),
 		uuidGenerator:      sysutils.GenerateUUIDv7,
+		bus:                discardingBus{},
 	}
 }
 
@@ -150,11 +159,13 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestCreateSender_UUIDGenerat
 	sender := suite.getValidTwilioSender()
 
 	svc := &notificationSenderMgtService{
+		ouService:         suite.mockOU,
 		notificationStore: suite.mockStore,
 		transactioner:     &fakeTransactioner{},
 		uuidGenerator: func() (string, error) {
 			return "", errors.New("entropy source failed")
 		},
+		bus: discardingBus{},
 	}
 
 	result, err := svc.CreateSender(context.Background(), sender)
@@ -227,9 +238,11 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestCreateSender_WithFailure
 		suite.T().Run(tc.name, func(t *testing.T) {
 			mockStore := newNotificationStoreInterfaceMock(t)
 			svc := &notificationSenderMgtService{
+				ouService:         suite.mockOU,
 				notificationStore: mockStore,
 				transactioner:     &fakeTransactioner{},
 				uuidGenerator:     sysutils.GenerateUUIDv7,
+				bus:               discardingBus{},
 			}
 
 			sender := suite.getValidTwilioSender()
@@ -367,9 +380,11 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderByName() {
 		suite.T().Run(tc.name, func(t *testing.T) {
 			mockStore := newNotificationStoreInterfaceMock(t)
 			svc := &notificationSenderMgtService{
+				ouService:         suite.mockOU,
 				notificationStore: mockStore,
 				transactioner:     &fakeTransactioner{},
 				uuidGenerator:     sysutils.GenerateUUIDv7,
+				bus:               discardingBus{},
 			}
 
 			if tc.setup != nil {
@@ -389,8 +404,10 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderByName() {
 func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderByName_NotFound() {
 	mockStore := newNotificationStoreInterfaceMock(suite.T())
 	svc := &notificationSenderMgtService{
+		ouService:         suite.mockOU,
 		notificationStore: mockStore,
 		transactioner:     &fakeTransactioner{},
+		bus:               discardingBus{},
 	}
 	mockStore.EXPECT().getSenderByName(mock.Anything, "NonExistent").Return(nil, nil).Once()
 
@@ -427,9 +444,11 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderByName_WithFail
 		suite.T().Run(tc.name, func(t *testing.T) {
 			mockStore := newNotificationStoreInterfaceMock(t)
 			svc := &notificationSenderMgtService{
+				ouService:         suite.mockOU,
 				notificationStore: mockStore,
 				transactioner:     &fakeTransactioner{},
 				uuidGenerator:     sysutils.GenerateUUIDv7,
+				bus:               discardingBus{},
 			}
 
 			if tc.setup != nil {
@@ -490,9 +509,11 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestUpdateSender() {
 		suite.T().Run(tc.name, func(t *testing.T) {
 			mockStore := newNotificationStoreInterfaceMock(t)
 			svc := &notificationSenderMgtService{
+				ouService:         suite.mockOU,
 				notificationStore: mockStore,
 				transactioner:     &fakeTransactioner{},
 				uuidGenerator:     sysutils.GenerateUUIDv7,
+				bus:               discardingBus{},
 			}
 
 			sender := suite.getValidTwilioSender()
@@ -622,9 +643,11 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestUpdateSender_WithFailure
 		suite.T().Run(tc.name, func(t *testing.T) {
 			mockStore := newNotificationStoreInterfaceMock(t)
 			svc := &notificationSenderMgtService{
+				ouService:         suite.mockOU,
 				notificationStore: mockStore,
 				transactioner:     &fakeTransactioner{},
 				uuidGenerator:     sysutils.GenerateUUIDv7,
+				bus:               discardingBus{},
 			}
 
 			sender := suite.getValidTwilioSender()
@@ -654,6 +677,8 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestUpdateSender_WithFailure
 }
 
 func (suite *NotificationSenderMgtServiceTestSuite) TestDeleteSender() {
+	suite.mockStore.EXPECT().getSenderByID(mock.Anything, testSenderID).
+		Return(&common.NotificationSenderDTO{ID: testSenderID}, nil).Once()
 	suite.mockStore.EXPECT().deleteSender(mock.Anything, testSenderID).Return(nil).Once()
 	err := suite.service.DeleteSender(context.Background(), testSenderID)
 	suite.Nil(err)
@@ -711,7 +736,87 @@ func (suite *NotificationSenderMgtServiceTestSuite) TestDeleteSender_RefusedWhen
 	suite.mockStore.AssertNotCalled(suite.T(), "deleteSender", mock.Anything, mock.Anything)
 }
 
+func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderUsages() {
+	total := 1
+	suite.service.dependencyRegistry = &stubDependencyRegistry{resp: &resourcedependency.DependenciesResponse{
+		TotalResults: &total,
+		Count:        1,
+		Usages: []resourcedependency.ResourceDependency{
+			{ResourceType: resourcedependency.ResourceTypeFlow, ID: "flow-1",
+				DisplayName: "SMS OTP", BehaviorOnDelete: resourcedependency.BehaviorRestrict},
+		},
+	}}
+	suite.mockStore.EXPECT().getSenderByID(mock.Anything, testSenderID).
+		Return(&common.NotificationSenderDTO{ID: testSenderID}, nil).Once()
+
+	result, err := suite.service.GetSenderUsages(context.Background(), testSenderID)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Require().NotNil(result.TotalResults)
+	suite.Equal(1, *result.TotalResults)
+	suite.Require().Len(result.Usages, 1)
+	suite.Equal("flow-1", result.Usages[0].ID)
+}
+
+func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderUsages_EmptyID() {
+	result, err := suite.service.GetSenderUsages(context.Background(), "  ")
+	suite.Nil(result)
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorInvalidSenderID.Code, err.Code)
+}
+
+func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderUsages_NotFound() {
+	suite.mockStore.EXPECT().getSenderByID(mock.Anything, testSenderID).Return(nil, nil).Once()
+
+	result, err := suite.service.GetSenderUsages(context.Background(), testSenderID)
+
+	suite.Nil(result)
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorSenderNotFound.Code, err.Code)
+}
+
+func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderUsages_StoreError() {
+	suite.mockStore.EXPECT().getSenderByID(mock.Anything, testSenderID).
+		Return(nil, errors.New("database error")).Once()
+
+	result, err := suite.service.GetSenderUsages(context.Background(), testSenderID)
+
+	suite.Nil(result)
+	suite.Require().NotNil(err)
+	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
+}
+
+// TestGetSenderUsages_RegistryUnset returns unknown dependencies rather than failing when the
+// registry was never wired in, since the endpoint is informational.
+func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderUsages_RegistryUnset() {
+	suite.service.dependencyRegistry = nil
+	suite.mockStore.EXPECT().getSenderByID(mock.Anything, testSenderID).
+		Return(&common.NotificationSenderDTO{ID: testSenderID}, nil).Once()
+
+	result, err := suite.service.GetSenderUsages(context.Background(), testSenderID)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Nil(result.TotalResults)
+	suite.Empty(result.Usages)
+}
+
+func (suite *NotificationSenderMgtServiceTestSuite) TestGetSenderUsages_RegistryError() {
+	suite.service.dependencyRegistry = &stubDependencyRegistry{err: errors.New("registry error")}
+	suite.mockStore.EXPECT().getSenderByID(mock.Anything, testSenderID).
+		Return(&common.NotificationSenderDTO{ID: testSenderID}, nil).Once()
+
+	result, err := suite.service.GetSenderUsages(context.Background(), testSenderID)
+
+	suite.Nil(result)
+	suite.Require().NotNil(err)
+	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
+}
+
 func (suite *NotificationSenderMgtServiceTestSuite) TestDeleteSender_StoreError() {
+	suite.mockStore.EXPECT().getSenderByID(context.Background(), testSenderID).
+		Return(&common.NotificationSenderDTO{ID: testSenderID}, nil).Once()
 	suite.mockStore.EXPECT().deleteSender(context.Background(), testSenderID).
 		Return(errors.New("database error")).Once()
 	err := suite.service.DeleteSender(context.Background(), testSenderID)
@@ -782,9 +887,10 @@ func createTestProperty(name, value string, isSecret bool) cmodels.Property {
 func (suite *NotificationSenderMgtServiceTestSuite) getValidTwilioSender() common.NotificationSenderDTO {
 	return common.NotificationSenderDTO{
 		Name:        "Test Twilio Sender",
+		OUID:        "ou-1",
 		Description: "Test Description",
 		Type:        common.NotificationSenderTypeMessage,
-		Provider:    common.MessageProviderTypeTwilio,
+		Provider:    common.NotificationProviderTypeTwilio,
 		Properties: []cmodels.Property{
 			createTestProperty("account_sid", "AC00112233445566778899aabbccddeeff", true),
 			createTestProperty("auth_token", "test-auth-token", true),
@@ -797,9 +903,10 @@ func (suite *NotificationSenderMgtServiceTestSuite) getValidTwilioSender() commo
 func (suite *NotificationSenderMgtServiceTestSuite) getValidVonageSender() common.NotificationSenderDTO {
 	return common.NotificationSenderDTO{
 		Name:        "Test Vonage Sender",
+		OUID:        "ou-1",
 		Description: "Test Vonage Description",
 		Type:        common.NotificationSenderTypeMessage,
-		Provider:    common.MessageProviderTypeVonage,
+		Provider:    common.NotificationProviderTypeVonage,
 		Properties: []cmodels.Property{
 			createTestProperty("api_key", "test-api-key", true),
 			createTestProperty("api_secret", "test-api-secret", true),
@@ -819,4 +926,113 @@ func (f *fakeTransactioner) Transact(ctx context.Context, txFunc func(context.Co
 		return f.err
 	}
 	return txFunc(ctx)
+}
+
+func (suite *NotificationSenderMgtServiceTestSuite) TestCreateSender_OUHandling() {
+	cases := []struct {
+		name        string
+		ouID        string
+		ouHandle    string
+		armOU       func()
+		wantOU      string
+		wantErrCode string
+	}{
+		{
+			name:     "ResolvesHandle",
+			ouHandle: "acme",
+			armOU: func() {
+				suite.mockOU.On("ResolveOwner", mock.Anything, "", "acme", mock.Anything).
+					Return("ou-acme", nil).Once()
+			},
+			wantOU: "ou-acme",
+		},
+		{
+			name: "NoOU", wantErrCode: ErrorSenderOURequired.Code,
+			armOU: func() {
+				suite.mockOU.On("ResolveOwner", mock.Anything, "", "", mock.Anything).
+					Return("", &ErrorSenderOURequired).Once()
+			},
+		},
+		{
+			name: "UnknownOU",
+			ouID: "missing",
+			armOU: func() {
+				suite.mockOU.On("ResolveOwner", mock.Anything, "missing", "", mock.Anything).
+					Return("", &ErrorInvalidSenderOU).Once()
+			},
+			wantErrCode: ErrorInvalidSenderOU.Code,
+		},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			sender := suite.getValidTwilioSender()
+			sender.OUID = tc.ouID
+			sender.OUHandle = tc.ouHandle
+			if tc.armOU != nil {
+				tc.armOU()
+			}
+			if tc.wantErrCode == "" {
+				suite.mockStore.EXPECT().getSenderByName(mock.Anything, sender.Name).Return(nil, nil).Once()
+				suite.mockStore.EXPECT().createSender(mock.Anything,
+					mock.MatchedBy(func(s common.NotificationSenderDTO) bool { return s.OUID == tc.wantOU })).
+					Return(nil).Once()
+			}
+
+			result, err := suite.service.CreateSender(context.Background(), sender)
+
+			if tc.wantErrCode != "" {
+				suite.Nil(result)
+				suite.Require().NotNil(err)
+				suite.Equal(tc.wantErrCode, err.Code)
+				return
+			}
+			suite.Nil(err)
+			suite.Equal(tc.wantOU, result.OUID)
+		})
+	}
+}
+
+func (suite *NotificationSenderMgtServiceTestSuite) TestUpdateSender_OUHandling() {
+	cases := []struct {
+		name         string
+		requestOU    string
+		wantErrCode  string
+		wantStoredOU string
+	}{
+		{name: "KeepsOUWhenOmitted", requestOU: "", wantStoredOU: "ou-1"},
+		{name: "SameOU", requestOU: "ou-1", wantStoredOU: "ou-1"},
+		{name: "ChangeNotAllowed", requestOU: "ou-2", wantErrCode: ErrorSenderOUUpdateNotAllowed.Code},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			sender := suite.getValidTwilioSender()
+			sender.OUID = tc.requestOU
+			existing := suite.getValidTwilioSender()
+			existing.ID = testSenderID
+			suite.mockStore.EXPECT().getSenderByID(mock.Anything, testSenderID).Return(&existing, nil).Once()
+			if tc.wantErrCode != "" {
+				suite.mockOU.On("ResolveOwnerForUpdate", mock.Anything, "ou-2", "", "ou-1", mock.Anything).
+					Return("", &ErrorSenderOUUpdateNotAllowed).Once()
+			} else {
+				suite.mockStore.EXPECT().updateSender(mock.Anything, testSenderID,
+					mock.MatchedBy(func(s common.NotificationSenderDTO) bool { return s.OUID == tc.wantStoredOU })).
+					Return(nil).Once()
+			}
+
+			result, err := suite.service.UpdateSender(context.Background(), testSenderID, sender)
+
+			if tc.wantErrCode != "" {
+				suite.Nil(result)
+				suite.Require().NotNil(err)
+				suite.Equal(tc.wantErrCode, err.Code)
+				return
+			}
+			suite.Nil(err)
+			suite.Equal(tc.wantStoredOU, result.OUID)
+		})
+	}
 }

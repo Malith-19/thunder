@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
@@ -61,6 +46,24 @@ func newCacheBackedFlowStore(
 func (s *cacheBackedFlowStore) ListFlows(ctx context.Context, limit, offset int, flowType string) (
 	[]BasicFlowDefinition, int, error) {
 	return s.store.ListFlows(ctx, limit, offset, flowType)
+}
+
+// ListFlowsByOU lists one page of the flows an organization unit owns. Like ListFlows, it is not cached.
+func (s *cacheBackedFlowStore) ListFlowsByOU(ctx context.Context, ouID string, limit, offset int, flowType string) (
+	[]BasicFlowDefinition, int, error) {
+	return s.store.ListFlowsByOU(ctx, ouID, limit, offset, flowType)
+}
+
+// ListFlowsByProject lists one page of the flows of a project. Like ListFlows, it is not cached.
+func (s *cacheBackedFlowStore) ListFlowsByProject(ctx context.Context, projectID, ouID string, limit, offset int,
+	flowType string) ([]BasicFlowDefinition, int, error) {
+	return s.store.ListFlowsByProject(ctx, projectID, ouID, limit, offset, flowType)
+}
+
+// ListFlowsByIDs reads the flows with the given IDs. Like ListFlows, it is not cached.
+func (s *cacheBackedFlowStore) ListFlowsByIDs(ctx context.Context, ids []string, flowType string) (
+	[]BasicFlowDefinition, error) {
+	return s.store.ListFlowsByIDs(ctx, ids, flowType)
 }
 
 // ListActiveFlowsWithNodes retrieves active flows with their nodes. Like ListFlows, this scan is not

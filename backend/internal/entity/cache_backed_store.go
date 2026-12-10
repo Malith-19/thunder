@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entity
 
@@ -24,6 +9,7 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/transaction"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -132,6 +118,12 @@ func (s *cacheBackedEntityStore) UpdateSystemAttributes(ctx context.Context,
 	return s.store.UpdateSystemAttributes(ctx, entityID, attrs)
 }
 
+func (s *cacheBackedEntityStore) UpdateOwnership(ctx context.Context, entityID, ouID, projectID string) error {
+	s.invalidateEntityByID(ctx, entityID)
+
+	return s.store.UpdateOwnership(ctx, entityID, ouID, projectID)
+}
+
 func (s *cacheBackedEntityStore) UpdateCredentials(ctx context.Context,
 	entityID string, creds json.RawMessage) error {
 	s.invalidateEntityByID(ctx, entityID)
@@ -157,6 +149,26 @@ func (s *cacheBackedEntityStore) DeleteEntity(ctx context.Context, id string) er
 
 	s.invalidateEntityByID(ctx, id)
 	return nil
+}
+
+// LockEntity passes through to the wrapped store and does not cache the entity it returns. The
+// caller reads under the lock to modify the entity, so a cached copy, which a concurrent reader can
+// fill with a pre-commit value, would let that write drop another writer's change.
+func (s *cacheBackedEntityStore) LockEntity(ctx context.Context, id string) (providers.Entity, error) {
+	return s.store.LockEntity(ctx, id)
+}
+
+// LockEntityWithCredentials passes through to the wrapped store and does not cache what it returns, for
+// the reason LockEntity does not.
+func (s *cacheBackedEntityStore) LockEntityWithCredentials(ctx context.Context,
+	id string) (*entityWithCredentials, error) {
+	return s.store.LockEntityWithCredentials(ctx, id)
+}
+
+// ResolveLinkedAccounts passes through to the wrapped store without caching.
+func (s *cacheBackedEntityStore) ResolveLinkedAccounts(ctx context.Context,
+	idpID, sub string) ([]string, error) {
+	return s.store.ResolveLinkedAccounts(ctx, idpID, sub)
 }
 
 func (s *cacheBackedEntityStore) IdentifyEntity(ctx context.Context,
@@ -215,6 +227,58 @@ func (s *cacheBackedEntityStore) GetEntityListByOUIDs(ctx context.Context,
 	category string, ouIDs []string, limit, offset int,
 	filters map[string]interface{}) ([]providers.Entity, error) {
 	return s.store.GetEntityListByOUIDs(ctx, category, ouIDs, limit, offset, filters)
+}
+
+func (s *cacheBackedEntityStore) GetEntityListCountByProject(ctx context.Context,
+	category, projectID string, ouIDs []string) (int, error) {
+	return s.store.GetEntityListCountByProject(ctx, category, projectID, ouIDs)
+}
+
+func (s *cacheBackedEntityStore) GetEntityListByProject(ctx context.Context,
+	category, projectID string, ouIDs []string, limit, offset int) ([]providers.Entity, error) {
+	return s.store.GetEntityListByProject(ctx, category, projectID, ouIDs, limit, offset)
+}
+
+func (s *cacheBackedEntityStore) GetEntityListCountOutsideProjects(ctx context.Context,
+	category string, filters map[string]interface{}) (int, error) {
+	return s.store.GetEntityListCountOutsideProjects(ctx, category, filters)
+}
+
+func (s *cacheBackedEntityStore) GetEntityListOutsideProjects(ctx context.Context,
+	category string, limit, offset int,
+	filters map[string]interface{}) ([]providers.Entity, error) {
+	return s.store.GetEntityListOutsideProjects(ctx, category, limit, offset, filters)
+}
+
+func (s *cacheBackedEntityStore) ProjectHasEntities(ctx context.Context, projectID string) (bool, error) {
+	return s.store.ProjectHasEntities(ctx, projectID)
+}
+
+func (s *cacheBackedEntityStore) GetEntityListCountBySystemAttributes(ctx context.Context,
+	category string, sysQuery SystemAttributeQuery) (int, error) {
+	return s.store.GetEntityListCountBySystemAttributes(ctx, category, sysQuery)
+}
+
+func (s *cacheBackedEntityStore) GetEntityListBySystemAttributes(ctx context.Context,
+	category string, sysQuery SystemAttributeQuery, limit, offset int) ([]providers.Entity, error) {
+	return s.store.GetEntityListBySystemAttributes(ctx, category, sysQuery, limit, offset)
+}
+
+func (s *cacheBackedEntityStore) GetEntityListCountBySystemAttributesAndOUIDs(ctx context.Context,
+	category string, sysQuery SystemAttributeQuery, ouIDs []string) (int, error) {
+	return s.store.GetEntityListCountBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs)
+}
+
+func (s *cacheBackedEntityStore) GetEntityListBySystemAttributesAndOUIDs(ctx context.Context,
+	category string, sysQuery SystemAttributeQuery, ouIDs []string, limit, offset int) (
+	[]providers.Entity, error) {
+	return s.store.GetEntityListBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs, limit, offset)
+}
+
+// GetEntityListByType passes through to the underlying store; the list is not cached.
+func (s *cacheBackedEntityStore) GetEntityListByType(ctx context.Context,
+	category, entityType string, limit int) ([]providers.Entity, error) {
+	return s.store.GetEntityListByType(ctx, category, entityType, limit)
 }
 
 func (s *cacheBackedEntityStore) ValidateEntityIDs(ctx context.Context,
@@ -276,7 +340,7 @@ func (s *cacheBackedEntityStore) parseEntityAttributes(
 		var attrs map[string]interface{}
 		if err := json.Unmarshal(raw, &attrs); err != nil {
 			s.logger.Warn(ctx, "Failed to unmarshal entity attributes for cache key resolution",
-				log.String("entityID", entity.ID), log.Error(err))
+				log.MaskedString(log.LoggerKeyEntityID, entity.ID), log.Error(err))
 			continue
 		}
 		for k, v := range attrs {
@@ -315,7 +379,7 @@ func (s *cacheBackedEntityStore) invalidateIdentifierCache(ctx context.Context, 
 		fetched, err := s.store.GetEntity(ctx, entityID)
 		if err != nil {
 			s.logger.Error(ctx, "Failed to fetch entity for identifier cache invalidation",
-				log.String("entityID", entityID), log.Error(err))
+				log.MaskedString(log.LoggerKeyEntityID, entityID), log.Error(err))
 			return
 		}
 		entity = &fetched
@@ -340,7 +404,7 @@ func (s *cacheBackedEntityStore) cacheEntityByID(ctx context.Context, entity *pr
 	}
 	if err := s.entityByIDCache.Set(ctx, cache.CacheKey{Key: entity.ID}, entity); err != nil {
 		s.logger.Error(ctx, "Failed to cache entity by ID",
-			log.String("entityID", entity.ID), log.Error(err))
+			log.MaskedString(log.LoggerKeyEntityID, entity.ID), log.Error(err))
 	}
 }
 
@@ -352,7 +416,7 @@ func (s *cacheBackedEntityStore) cacheEntityWithCredentialsByID(ctx context.Cont
 	if err := s.entityWithCredentialsByIDCache.Set(ctx,
 		cache.CacheKey{Key: ewc.Entity.ID}, ewc); err != nil {
 		s.logger.Error(ctx, "Failed to cache entity with credentials by ID",
-			log.String("entityID", ewc.Entity.ID), log.Error(err))
+			log.MaskedString(log.LoggerKeyEntityID, ewc.Entity.ID), log.Error(err))
 	}
 }
 
@@ -360,12 +424,21 @@ func (s *cacheBackedEntityStore) invalidateEntityByID(ctx context.Context, entit
 	if entityID == "" {
 		return
 	}
+	s.deleteEntityByID(ctx, entityID)
+	// A read between the write and its commit can cache the row as it was, and a read inside the
+	// transaction can cache a row that is rolled back, so the entry is dropped again once the
+	// transaction ends.
+	transaction.OnTransactionEnd(ctx, func() { s.deleteEntityByID(context.WithoutCancel(ctx), entityID) })
+}
+
+// deleteEntityByID drops the cached copies of the entity.
+func (s *cacheBackedEntityStore) deleteEntityByID(ctx context.Context, entityID string) {
 	if err := s.entityByIDCache.Delete(ctx, cache.CacheKey{Key: entityID}); err != nil {
 		s.logger.Error(ctx, "Failed to invalidate entity cache by ID",
-			log.String("entityID", entityID), log.Error(err))
+			log.MaskedString(log.LoggerKeyEntityID, entityID), log.Error(err))
 	}
 	if err := s.entityWithCredentialsByIDCache.Delete(ctx, cache.CacheKey{Key: entityID}); err != nil {
 		s.logger.Error(ctx, "Failed to invalidate entity with credentials cache by ID",
-			log.String("entityID", entityID), log.Error(err))
+			log.MaskedString(log.LoggerKeyEntityID, entityID), log.Error(err))
 	}
 }

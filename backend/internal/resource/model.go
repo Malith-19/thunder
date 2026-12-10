@@ -1,37 +1,32 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
-import "github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
+import (
+	"github.com/thunder-id/thunderid/internal/system/utils"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
+)
 
 // HTTP Response Models
 
 // ResourceServerResponse represents a resource server.
 type ResourceServerResponse struct {
-	ID          string                       `json:"id"`
-	Name        string                       `json:"name"`
-	Description string                       `json:"description,omitempty"`
-	Identifier  string                       `json:"identifier"`
-	Type        providers.ResourceServerType `json:"type"`
-	OUID        string                       `json:"ouId"`
-	Delimiter   string                       `json:"delimiter"`
-	IsReadOnly  bool                         `json:"isReadOnly"`
+	ID                      string                              `json:"id"`
+	Name                    string                              `json:"name"`
+	Description             string                              `json:"description,omitempty"`
+	Identifier              string                              `json:"identifier"`
+	Type                    providers.ResourceServerType        `json:"type"`
+	OUID                    string                              `json:"ouId"`
+	ProjectID               string                              `json:"projectId,omitempty"`
+	Delimiter               string                              `json:"delimiter"`
+	HierarchicalPermissions bool                                `json:"hierarchicalPermissions"`
+	AuthorizationEngine     providers.AuthorizationEngineConfig `json:"authorizationEngine,omitempty"`
+	IsReadOnly              bool                                `json:"isReadOnly"`
+	// IsOwnedByOU says whether the organization unit the resource server is read in owns it rather than having it
+	// shared with it. A read by ID always sets it. A list sets it when narrowed to an organization unit, by filter or
+	// by a caller confined to one, and leaves it unset otherwise.
+	IsOwnedByOU *bool `json:"isOwnedByOU,omitempty"`
 }
 
 // ResourceResponse represents a resource.
@@ -93,16 +88,22 @@ type CreateResourceServerRequest struct {
 	Description string                       `json:"description,omitempty"`
 	Identifier  string                       `json:"identifier"            native:"required"`
 	Type        providers.ResourceServerType `json:"type,omitempty"`
-	OUID        string                       `json:"ouId"                  native:"required"`
+	OUID        string                       `json:"ouId,omitempty"`
+	ProjectID   string                       `json:"projectId,omitempty"`
 	Delimiter   string                       `json:"delimiter,omitempty"`
+	// HierarchicalPermissions declares that this server's permissions nest, so granting one
+	// authorizes those beneath it. Immutable after creation, like the delimiter.
+	HierarchicalPermissions bool `json:"hierarchicalPermissions,omitempty"`
 }
 
 // UpdateResourceServerRequest represents the request to update a resource server.
 type UpdateResourceServerRequest struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Identifier  string `json:"identifier,omitempty"`
-	OUID        string `json:"ouId"                  native:"required"`
+	Name                string                              `json:"name"`
+	Description         string                              `json:"description,omitempty"`
+	Identifier          string                              `json:"identifier,omitempty"`
+	OUID                string                              `json:"ouId,omitempty"`
+	ProjectID           string                              `json:"projectId,omitempty"`
+	AuthorizationEngine providers.AuthorizationEngineConfig `json:"authorizationEngine,omitempty"`
 }
 
 // CreateResourceRequest represents the request to create a resource.
@@ -133,19 +134,13 @@ type UpdateActionRequest struct {
 	Description string `json:"description,omitempty"`
 }
 
-// Link represents a pagination link in the service layer.
-type Link struct {
-	Href string
-	Rel  string
-}
-
 // ResourceServerList represents the result of listing resource servers.
 type ResourceServerList struct {
 	TotalResults    int
 	StartIndex      int
 	Count           int
 	ResourceServers []providers.ResourceServer
-	Links           []Link
+	Links           []utils.Link
 }
 
 // ResourceList represents the result of listing resources.
@@ -154,7 +149,7 @@ type ResourceList struct {
 	StartIndex   int
 	Count        int
 	Resources    []providers.Resource
-	Links        []Link
+	Links        []utils.Link
 }
 
 // ActionList represents the result of listing actions.
@@ -163,5 +158,5 @@ type ActionList struct {
 	StartIndex   int
 	Count        int
 	Actions      []providers.Action
-	Links        []Link
+	Links        []utils.Link
 }

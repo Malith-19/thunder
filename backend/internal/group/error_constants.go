@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package group
 
@@ -89,19 +74,6 @@ var (
 		ErrorDescription: tidcommon.I18nMessage{
 			Key:          "error.groupservice.invalid_ou_id_description",
 			DefaultValue: "Organization unit does not exists",
-		},
-	}
-	// ErrorCannotDeleteGroup is the error returned when group cannot be deleted.
-	ErrorCannotDeleteGroup = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "GRP-1006",
-		Error: tidcommon.I18nMessage{
-			Key:          "error.groupservice.cannot_delete_group",
-			DefaultValue: "Cannot delete group",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.groupservice.cannot_delete_group_description",
-			DefaultValue: "Cannot delete group with child groups",
 		},
 	}
 	// ErrorInvalidMemberID is the error returned when a user or app member ID is invalid.
@@ -183,6 +155,105 @@ var (
 			DefaultValue: "The member type must be 'user', 'group', or 'app'",
 		},
 	}
+	// ErrorGroupNestingTooDeep is the error returned when group members are nested beyond the supported depth.
+	ErrorGroupNestingTooDeep = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1017",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.group_nesting_too_deep",
+			DefaultValue: "Group nesting is too deep",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.groupservice.group_nesting_too_deep_description",
+			DefaultValue: "The group's members are nested more than {{param(max)}} levels deep, " +
+				"which cannot be expanded",
+		},
+	}
+	// ErrorInvalidFilter is the error returned when a group listing carries a filter it cannot apply.
+	ErrorInvalidFilter = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1018",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.invalid_filter_parameter",
+			DefaultValue: "Invalid filter parameter",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.groupservice.invalid_filter_parameter_description",
+			DefaultValue: "The filter must be a single ouId eq expression with a quoted organization unit ID",
+		},
+	}
+	// ErrorInvalidIncludeAll is the error returned when a group listing carries an includeAll value that is not
+	// a boolean.
+	ErrorInvalidIncludeAll = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1026",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.invalid_include_all_parameter",
+			DefaultValue: "Invalid includeAll parameter",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.groupservice.invalid_include_all_parameter_description",
+			DefaultValue: "The includeAll parameter must be true or false",
+		},
+	}
+	// ErrorMemberOUMismatch is the error returned when the group's organization unit neither owns a
+	// member nor has the member shared with it.
+	ErrorMemberOUMismatch = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1019",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.member_ou_mismatch",
+			DefaultValue: "Member not available in the group's organization unit",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.groupservice.member_ou_mismatch_description",
+			DefaultValue: "One or more members are neither owned by the group's organization unit " +
+				"nor shared with it",
+		},
+	}
+	// ErrorGroupOUChangeNotAllowed is the error returned when moving a group that has members,
+	// belongs to other groups, or is assigned roles.
+	ErrorGroupOUChangeNotAllowed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1020",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.group_ou_change_not_allowed",
+			DefaultValue: "Cannot change the group's organization unit",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.groupservice.group_ou_change_not_allowed_description",
+			DefaultValue: "The group has members, belongs to other groups, or is assigned roles. " +
+				"Remove its members, its memberships in other groups and its role assignments before moving it",
+		},
+	}
+	// ErrorInvalidProject is the error returned when a group names a project that does not exist.
+	ErrorInvalidProject = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1021",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.invalid_project",
+			DefaultValue: "Invalid project",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.groupservice.invalid_project_description",
+			DefaultValue: "No project exists with the given project ID",
+		},
+	}
+	// ErrorOUNotInProject is the error returned when a group names an organization unit outside the
+	// project it names.
+	ErrorOUNotInProject = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1022",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.ou_not_in_project",
+			DefaultValue: "Organization unit not in project",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.groupservice.ou_not_in_project_description",
+			DefaultValue: "A group in a project must be in the system organization unit " +
+				"or in an organization unit of the project",
+		},
+	}
 )
 
 // Declarative mode errors for group management operations.
@@ -230,4 +301,48 @@ var (
 
 	// errResultLimitExceededInCompositeMode is returned when composite store results exceed the configured limit.
 	errResultLimitExceededInCompositeMode = errors.New("result limit exceeded in composite mode")
+
+	// errNilEventBus is returned when the service is initialized without the event bus it audits on.
+	errNilEventBus = errors.New("the group service needs an event bus")
+	// ErrorManagedGroup is the error returned when attempting to change a group a control plane
+	// deployed. Only a deploy from the control plane changes or removes it.
+	ErrorManagedGroup = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1023",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.cannot_modify_managed_group",
+			DefaultValue: "Cannot modify a group deployed by the control plane",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.groupservice.cannot_modify_managed_group_description",
+			DefaultValue: "The group was deployed by the control plane and can only be changed there",
+		},
+	}
+	// ErrorManagedGroupMember is the error returned when attempting to remove a member a control plane
+	// deployed to a group. Members added on this deployment stay removable.
+	ErrorManagedGroupMember = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1024",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.cannot_remove_managed_member",
+			DefaultValue: "Cannot remove a member deployed by the control plane",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.groupservice.cannot_remove_managed_member_description",
+			DefaultValue: "The member was deployed to the group by the control plane and can only be removed there",
+		},
+	}
+	// ErrorPersonalAgentNotAssignable is the error returned when a personal agent is added to a group.
+	ErrorPersonalAgentNotAssignable = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "GRP-1025",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.groupservice.personal_agent_not_assignable",
+			DefaultValue: "Personal agent cannot be added to groups",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.groupservice.personal_agent_not_assignable_description",
+			DefaultValue: "A personal agent acts only on behalf of its owner, so it cannot be a member of a group",
+		},
+	}
 )

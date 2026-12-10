@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entitytype
 
@@ -112,7 +97,8 @@ func (h *entityTypeHandler) HandleEntityTypePostRequest(w http.ResponseWriter, r
 
 	createdEntityType, svcErr := h.entityTypeService.CreateEntityType(ctx, h.category,
 		CreateEntityTypeRequestWithID{
-			Name:                  sanitizedRequest.Name,
+			Handle:                sanitizedRequest.Handle,
+			DisplayName:           sanitizedRequest.DisplayName,
 			OUID:                  sanitizedRequest.OUID,
 			AllowSelfRegistration: sanitizedRequest.AllowSelfRegistration,
 			SystemAttributes:      sanitizedRequest.SystemAttributes,
@@ -127,7 +113,7 @@ func (h *entityTypeHandler) HandleEntityTypePostRequest(w http.ResponseWriter, r
 
 	logger.Debug(ctx, "Successfully created entity type",
 		log.String("category", string(h.category)),
-		log.String("entityTypeID", createdEntityType.ID), log.String("name", createdEntityType.Name))
+		log.String("entityTypeID", createdEntityType.ID), log.String("handle", createdEntityType.Handle))
 }
 
 // HandleEntityTypeGetRequest handles the entity type get request.
@@ -180,7 +166,7 @@ func (h *entityTypeHandler) HandleEntityTypePutRequest(w http.ResponseWriter, r 
 
 	logger.Debug(ctx, "Successfully updated entity type",
 		log.String("category", string(h.category)),
-		log.String("entityTypeID", schemaID), log.String("name", updatedEntityType.Name))
+		log.String("entityTypeID", schemaID), log.String("handle", updatedEntityType.Handle))
 }
 
 // HandleEntityTypeDeleteRequest handles the entity type delete request.
@@ -233,15 +219,16 @@ func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.S
 	var statusCode int
 	if svcErr.Type == tidcommon.ClientErrorType {
 		statusCode = http.StatusBadRequest
-		if svcErr.Code == ErrorEntityTypeNotFound.Code {
+		switch svcErr.Code {
+		case ErrorEntityTypeNotFound.Code:
 			statusCode = http.StatusNotFound
-		} else if svcErr.Code == ErrorEntityTypeNameConflict.Code {
+		case ErrorEntityTypeHandleConflict.Code,
+			ErrorAgentTypeAlreadyExistsInOU.Code,
+			ErrorAgentTypeInUse.Code:
 			statusCode = http.StatusConflict
-		} else if svcErr.Code == ErrorCannotModifyDeclarativeResource.Code {
+		case ErrorCannotModifyDeclarativeResource.Code, ErrorManagedEntityType.Code:
 			statusCode = http.StatusForbidden
-		} else if svcErr.Code == ErrorResultLimitExceededInCompositeMode.Code {
-			statusCode = http.StatusBadRequest
-		} else if svcErr.Code == tidcommon.ErrorUnauthorized.Code {
+		case tidcommon.ErrorUnauthorized.Code:
 			statusCode = http.StatusForbidden
 		}
 	} else {
@@ -302,11 +289,11 @@ func validateUpdateEntityTypeRequest(
 func (h *entityTypeHandler) sanitizeCreateEntityTypeRequest(
 	request CreateEntityTypeRequest,
 ) CreateEntityTypeRequest {
-	sanitizedName := sysutils.SanitizeString(request.Name)
 	sanitizedOUID := sysutils.SanitizeString(request.OUID)
 
 	return CreateEntityTypeRequest{
-		Name:                  sanitizedName,
+		Handle:                sysutils.SanitizeString(request.Handle),
+		DisplayName:           sysutils.SanitizeString(request.DisplayName),
 		OUID:                  sanitizedOUID,
 		AllowSelfRegistration: request.AllowSelfRegistration,
 		SystemAttributes:      sanitizeSystemAttributes(request.SystemAttributes),
@@ -320,18 +307,19 @@ func (h *entityTypeHandler) sanitizeUpdateEntityTypeRequest(ctx context.Context,
 ) UpdateEntityTypeRequest {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, entityTypeHandlerLoggerComponentName))
 
-	originalName := request.Name
-	sanitizedName := sysutils.SanitizeString(request.Name)
+	originalDisplayName := request.DisplayName
+	sanitizedDisplayName := sysutils.SanitizeString(request.DisplayName)
 	sanitizedOUID := sysutils.SanitizeString(request.OUID)
 
-	if originalName != sanitizedName {
-		logger.Debug(ctx, "Sanitized entity type name in update request",
-			log.MaskedString("original", originalName),
-			log.MaskedString("sanitized", sanitizedName))
+	if originalDisplayName != sanitizedDisplayName {
+		logger.Debug(ctx, "Sanitized entity type display name in update request",
+			log.MaskedString("original", originalDisplayName),
+			log.MaskedString("sanitized", sanitizedDisplayName))
 	}
 
 	return UpdateEntityTypeRequest{
-		Name:                  sanitizedName,
+		Handle:                sysutils.SanitizeString(request.Handle),
+		DisplayName:           sanitizedDisplayName,
 		OUID:                  sanitizedOUID,
 		AllowSelfRegistration: request.AllowSelfRegistration,
 		SystemAttributes:      sanitizeSystemAttributes(request.SystemAttributes),
@@ -345,6 +333,8 @@ func sanitizeSystemAttributes(sa *SystemAttributes) *SystemAttributes {
 		return nil
 	}
 	return &SystemAttributes{
-		Display: sysutils.SanitizeString(sa.Display),
+		Display:       sysutils.SanitizeString(sa.Display),
+		PrimaryEmail:  sysutils.SanitizeString(sa.PrimaryEmail),
+		PrimaryMobile: sysutils.SanitizeString(sa.PrimaryMobile),
 	}
 }

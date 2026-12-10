@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -22,29 +7,36 @@ import (
 	"errors"
 	"fmt"
 
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/internal/entityprovider"
+	entitytypemodel "github.com/thunder-id/thunderid/internal/entitytype/model"
 	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/internal/flow/core"
-	"github.com/thunder-id/thunderid/internal/system/email"
+	"github.com/thunder-id/thunderid/internal/notification"
+	notifcm "github.com/thunder-id/thunderid/internal/notification/common"
+	"github.com/thunder-id/thunderid/internal/notificationtemplate"
 	"github.com/thunder-id/thunderid/internal/system/log"
-	"github.com/thunder-id/thunderid/internal/system/template"
+	systemutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
 // emailExecutor sends emails based on the configured email template and runtime context data.
 type emailExecutor struct {
 	providers.Executor
-	logger          *log.Logger
-	emailClient     email.EmailClientInterface
-	templateService template.TemplateServiceInterface
-	entityProvider  entityprovider.EntityProviderInterface
+	logger           *log.Logger
+	notifSenderSvc   notification.NotificationSenderServiceInterface
+	templateRenderer notificationTemplateRenderer
+	entityProvider   entityprovider.EntityProviderInterface
+	authnProvider    providers.AuthnProviderManager
 }
 
 // newEmailExecutor creates a new instance of the email executor.
-func newEmailExecutor(flowFactory core.FlowFactoryInterface, emailClient email.EmailClientInterface,
-	templateService template.TemplateServiceInterface,
-	entityProvider entityprovider.EntityProviderInterface) *emailExecutor {
+func newEmailExecutor(flowFactory core.FlowFactoryInterface,
+	notifSenderSvc notification.NotificationSenderServiceInterface,
+	templateRenderer notificationTemplateRenderer,
+	entityProvider entityprovider.EntityProviderInterface,
+	authnProvider providers.AuthnProviderManager) *emailExecutor {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "EmailExecutor"))
 	base := flowFactory.CreateExecutor(
 		ExecutorNameEmailExecutor,
@@ -57,15 +49,22 @@ func newEmailExecutor(flowFactory core.FlowFactoryInterface, emailClient email.E
 			SupportedModes: []string{ExecutorModeSend},
 			SupportedProperties: []providers.ExecutorSupportedProperties{
 				{Property: propertyKeyEmailTemplate, IsRequired: true},
+				// A node must name the provider it sends through: providers are managed through
+				// /connections/email-smtp and there is no deployment-wide default to fall back
+				// to. It is not marked required, because the shipped flows declare their email
+				// steps before any provider exists. Sending without one fails at execution.
+				{Property: propertyKeyNotificationSenderID},
+				{Property: propertyKeyBestEffort},
 			},
 		},
 	)
 	return &emailExecutor{
-		Executor:        base,
-		logger:          logger,
-		emailClient:     emailClient,
-		templateService: templateService,
-		entityProvider:  entityProvider,
+		Executor:         base,
+		logger:           logger,
+		notifSenderSvc:   notifSenderSvc,
+		templateRenderer: templateRenderer,
+		entityProvider:   entityProvider,
+		authnProvider:    authnProvider,
 	}
 }
 
@@ -96,75 +95,152 @@ func (e *emailExecutor) executeSend(ctx *providers.NodeContext) (*providers.Exec
 		return execResp, nil
 	}
 
-	if e.emailClient == nil {
-		execResp.AdditionalData[common.DataEmailSent] = dataValueFalse
-		execResp.Status = providers.ExecFailure
-		execResp.Error = &ErrEmailServiceNotConfigured
-		logger.Debug(ctx.Context, "Email client not configured")
-		return execResp, nil
+	// A best-effort node completes without sending, with emailSent false, rather than fail the flow.
+	// The task node never sees a server failure it drops, so it is logged here; client errors are not.
+	bestEffort, _ := ctx.NodeProperties[propertyKeyBestEffort].(bool)
+	failOrSkip := func(err error) (*providers.ExecutorResponse, error) {
+		if !bestEffort {
+			return nil, err
+		}
+		logger.Warn(ctx.Context, "Failed to send best-effort email, continuing without it", log.Error(err))
+		return bestEffortResponse(execResp), nil
 	}
 
-	if e.templateService == nil {
-		return nil, errors.New("template service is not configured")
+	if e.notifSenderSvc == nil {
+		return failOrSkip(errors.New("notification sender service is not configured"))
 	}
 
-	recipient, err := e.resolveRecipientEmail(ctx, logger)
+	if e.templateRenderer == nil {
+		return failOrSkip(errors.New("template renderer is not configured"))
+	}
+
+	recipient, err := e.resolveRecipientEmail(ctx, execResp, logger)
 	if err != nil {
-		return nil, err
+		return failOrSkip(err)
 	}
 	if recipient == "" {
 		logger.Debug(ctx.Context, "Email recipient not found")
+		if bestEffort {
+			return bestEffortResponse(execResp), nil
+		}
 		execResp.Status = providers.ExecFailure
 		execResp.Error = &ErrEmailRecipientMissing
+		withUndeliveredInviteLink(ctx, execResp)
 		return execResp, nil
 	}
 
-	var scenario template.ScenarioType
+	var handle string
 	if tmplProp, ok := ctx.NodeProperties[propertyKeyEmailTemplate]; ok {
 		tmplStr, ok := tmplProp.(string)
 		if !ok {
-			return nil, fmt.Errorf("invalid type for %s: expected string, got %T with value %v",
-				propertyKeyEmailTemplate, tmplProp, tmplProp)
+			return failOrSkip(fmt.Errorf("invalid type for %s: expected string, got %T with value %v",
+				propertyKeyEmailTemplate, tmplProp, tmplProp))
 		}
 		if tmplStr == "" {
-			return nil, fmt.Errorf("email template property is empty in node configuration")
+			return failOrSkip(fmt.Errorf("email template property is empty in node configuration"))
 		}
-		scenario = template.ScenarioType(tmplStr)
-		logger.Debug(ctx.Context, "EmailExecutor: resolved email template", log.String("scenario", tmplStr))
+		handle = tmplStr
+		logger.Debug(ctx.Context, "EmailExecutor: resolved email template", log.String("handle", handle))
 	} else {
-		return nil, fmt.Errorf("missing required property: %s", propertyKeyEmailTemplate)
+		return failOrSkip(fmt.Errorf("missing required property: %s", propertyKeyEmailTemplate))
+	}
+
+	senderID, err := e.resolveSenderID(ctx)
+	if err != nil {
+		return failOrSkip(err)
 	}
 
 	templateData := e.resolveTemplateData(ctx)
 
-	rendered, svcErr := e.templateService.Render(ctx.Context, scenario, template.TemplateTypeEmail, templateData)
+	// Locale omitted (renderer falls back to system language); flow-injected locale is future work.
+	rendered, svcErr := e.templateRenderer.Resolve(ctx.Context, notificationtemplate.ChannelTypeEmail, handle,
+		notificationtemplate.RenderInput{
+			Data:    templateData,
+			ThemeID: ctx.Application.ThemeID,
+		})
 	if svcErr != nil {
-		return nil, fmt.Errorf("failed to render email template: %s", svcErr.Code)
+		return failOrSkip(fmt.Errorf("failed to render email template: %s", svcErr.Code))
 	}
 
-	emailData := email.EmailData{
+	delivered, err := withDeliveredRecipient(ctx, recipient)
+	if err != nil {
+		return failOrSkip(err)
+	}
+
+	notifSvcErr := e.notifSenderSvc.SendEmail(ctx.Context, senderID, notifcm.EmailData{
 		To:      []string{recipient},
 		Subject: rendered.Subject,
 		Body:    rendered.Body,
-		IsHTML:  rendered.IsHTML,
-	}
-
-	if err := e.emailClient.Send(ctx.Context, emailData); err != nil {
-		execResp.Status = providers.ExecFailure
-		execResp.Error = &ErrEmailSendFailed
-		return execResp, nil
+		IsHTML:  true,
+	})
+	if notifSvcErr != nil {
+		// A client error means the node names no usable email provider, a configuration problem
+		// the flow can surface to the caller; anything else is a server-side delivery failure.
+		if notifSvcErr.Type == tidcommon.ClientErrorType {
+			logger.Debug(ctx.Context, "Email provider not configured", log.String("senderID", senderID))
+			if bestEffort {
+				return bestEffortResponse(execResp), nil
+			}
+			execResp.AdditionalData[common.DataEmailSent] = dataValueFalse
+			execResp.Status = providers.ExecFailure
+			execResp.Error = &ErrEmailProviderNotConfigured
+			withUndeliveredInviteLink(ctx, execResp)
+			return execResp, nil
+		}
+		return failOrSkip(fmt.Errorf("email send failed: %s", notifSvcErr.Code))
 	}
 
 	logger.Debug(ctx.Context, "Email sent successfully", log.MaskedString("recipient", recipient))
 
+	execResp.SharedRuntimeData = delivered
 	execResp.AdditionalData[common.DataEmailSent] = dataValueTrue
 	execResp.Status = providers.ExecComplete
 	return execResp, nil
 }
 
-// resolveRecipientEmail retrieves the recipient email from user inputs, runtime data, or forwarded data.
-func (e *emailExecutor) resolveRecipientEmail(ctx *providers.NodeContext, logger *log.Logger) (string, error) {
+// withUndeliveredInviteLink hands an invite link the email could not carry to the screen that shows it instead.
+// Only user onboarding and invitation flows have that screen, for the administrator who sends the invite. Every
+// other flow delivers its link by email alone.
+func withUndeliveredInviteLink(ctx *providers.NodeContext, execResp *providers.ExecutorResponse) {
+	switch ctx.FlowType {
+	case providers.FlowTypeUserOnboarding, providers.FlowTypeInvitation:
+		if link := ctx.RuntimeData[common.RuntimeKeyInviteLink]; link != "" {
+			execResp.AdditionalData[common.DataInviteLink] = link
+		}
+	}
+}
+
+// bestEffortResponse completes a node that sent nothing, with emailSent set to false.
+func bestEffortResponse(execResp *providers.ExecutorResponse) *providers.ExecutorResponse {
+	execResp.AdditionalData[common.DataEmailSent] = dataValueFalse
+	execResp.Status = providers.ExecComplete
+	return execResp
+}
+
+// resolveSenderID reads the notification sender from the node properties. An absent property
+// yields an empty ID, which SendEmail rejects: a node must name the provider it sends through.
+func (e *emailExecutor) resolveSenderID(ctx *providers.NodeContext) (string, error) {
+	raw, ok := ctx.NodeProperties[propertyKeyNotificationSenderID]
+	if !ok {
+		return "", nil
+	}
+	senderID, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("invalid type for %s: expected string, got %T with value %v",
+			propertyKeyNotificationSenderID, raw, raw)
+	}
+	return senderID, nil
+}
+
+// resolveRecipientEmail resolves the address the email is sent to.
+func (e *emailExecutor) resolveRecipientEmail(ctx *providers.NodeContext, execResp *providers.ExecutorResponse,
+	logger *log.Logger) (string, error) {
 	emailAttr := resolveInputIdentifierByType(ctx, providers.InputTypeEmail, userAttributeEmail)
+
+	if recipientEmail, known, err := resolveKnownRecipient(ctx, execResp, e.authnProvider, e.entityProvider,
+		entitytypemodel.TypeEmail, emailAttr, logger); known || err != nil {
+		return recipientEmail, err
+	}
 
 	if recipientEmail, ok := ctx.ForwardedData[emailAttr].(string); ok && recipientEmail != "" {
 		return recipientEmail, nil
@@ -178,35 +254,33 @@ func (e *emailExecutor) resolveRecipientEmail(ctx *providers.NodeContext, logger
 		return recipientEmail, nil
 	}
 
-	if userID, ok := ctx.RuntimeData[userAttributeUserID]; ok && userID != "" {
-		if e.entityProvider == nil {
-			return "", errors.New("entity provider is not configured for email resolution")
-		}
-		user, providerErr := e.entityProvider.GetEntity(userID)
-		if providerErr != nil {
-			if providerErr.Code == entityprovider.ErrorCodeEntityNotFound {
-				return "", nil
-			}
-			return "", fmt.Errorf("failed to fetch user from entity provider: %w", providerErr)
-		}
-		if recipientEmail, err := GetUserAttribute(user, emailAttr); err == nil {
-			return recipientEmail, nil
-		}
-		logger.Debug(ctx.Context, "Email attribute not found on user entity",
-			log.String("attribute", emailAttr))
+	// External claims are only a fallback and must never take priority over runtime data or user inputs.
+	if recipientEmail, ok := core.GetExternalClaim(ctx.RuntimeData, emailAttr); ok && recipientEmail != "" {
+		return recipientEmail, nil
 	}
 
 	return "", nil
 }
 
 // resolveTemplateData extracts template data from RuntimeData, Context, and ForwardedData.
-func (e *emailExecutor) resolveTemplateData(ctx *providers.NodeContext) template.TemplateData {
-	templateData := template.TemplateData{}
+func (e *emailExecutor) resolveTemplateData(ctx *providers.NodeContext) map[string]string {
+	templateData := map[string]string{}
 
-	if ctx.RuntimeData != nil {
-		for k, v := range ctx.RuntimeData {
-			templateData[k] = fmt.Sprintf("%v", v)
+	// Claims are added first so runtime data overrides them. External claims must never take
+	// priority over runtime data, but an empty runtime value does not hide a claim.
+	if extIdentity := core.GetExternalIdentity(ctx.RuntimeData); extIdentity != nil {
+		for k, v := range extIdentity.Claims {
+			templateData[k] = systemutils.ConvertInterfaceValueToString(v)
 		}
+	}
+	for k, v := range ctx.RuntimeData {
+		if k == common.RuntimeKeyExternalIdentity {
+			continue
+		}
+		if _, claimed := templateData[k]; claimed && v == "" {
+			continue
+		}
+		templateData[k] = v
 	}
 
 	if ctx.Application.Name != "" {

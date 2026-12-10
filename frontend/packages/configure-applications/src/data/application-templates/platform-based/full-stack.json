@@ -1,0 +1,71 @@
+{
+  "id": "server",
+  "type": "fullstack",
+  "displayName": "Full-Stack",
+  "description": "Apps with both server and client code",
+  "quickstarts": [
+    {
+      "label": "Next.js",
+      "docsUrl": "{{applications.templates.nextjs.docs}}",
+      "promptUrl": "{{applications.templates.nextjs.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "Nuxt",
+      "docsUrl": "{{applications.templates.nuxt.docs}}",
+      "promptUrl": "{{applications.templates.nuxt.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "Express",
+      "docsUrl": "{{applications.templates.express.docs}}",
+      "promptUrl": "{{applications.templates.express.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "Node.js",
+      "docsUrl": "{{applications.templates.node.docs}}",
+      "promptUrl": "{{applications.templates.node.llmPrompt.redirectBased}}"
+    }
+  ],
+  "playgrounds": [
+    {
+      "label": "Next.js",
+      "environment": "stackblitz",
+      "url": "{{applications.templates.nextjs.playground}}"
+    },
+    {
+      "label": "Nuxt",
+      "environment": "stackblitz",
+      "url": "{{applications.templates.nuxt.playground}}"
+    },
+    {
+      "label": "Express",
+      "environment": "stackblitz",
+      "url": "{{applications.templates.express.playground}}"
+    },
+    {
+      "label": "Node.js",
+      "environment": "stackblitz",
+      "url": "{{applications.templates.node.playground}}"
+    }
+  ],
+  "creationFlow": {
+    "steps": ["ORGANIZATION_UNIT", "DETAILS", "SECURITY", "DESIGN", "CONFIGURE", "COMPLETE"],
+    "previewSteps": ["DETAILS", "SECURITY", "DESIGN"]
+  },
+  "defaults": {
+    "name": "Full-Stack Application",
+    "inboundAuthConfig": [
+      {
+        "type": "oauth2",
+        "config": {
+          "grantTypes": ["authorization_code", "refresh_token"],
+          "responseTypes": ["code"],
+          "redirectUris": [],
+          "pkceRequired": true,
+          "tokenEndpointAuthMethod": "client_secret_basic",
+          "publicClient": false
+        }
+      }
+    ],
+    "allowedUserTypes": []
+  }
+}

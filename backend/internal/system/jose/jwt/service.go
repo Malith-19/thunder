@@ -1,44 +1,27 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package jwt provides functionality for generating and managing JWT tokens.
 package jwt
 
 import (
 	"context"
-	"crypto"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
-	"github.com/thunder-id/thunderid/internal/system/cryptolib"
 	httpservice "github.com/thunder-id/thunderid/internal/system/http"
 	joseconfig "github.com/thunder-id/thunderid/internal/system/jose/config"
-	"github.com/thunder-id/thunderid/internal/system/jose/jws"
-	kmprovider "github.com/thunder-id/thunderid/internal/system/kmprovider/common"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/utils"
 )
@@ -47,14 +30,39 @@ import (
 type JWTServiceInterface interface {
 	GenerateJWT(ctx context.Context, sub, iss string, validityPeriod int64,
 		claims map[string]interface{}, typ, alg string) (string, int64, *tidcommon.ServiceError)
+	// GenerateJWTAt generates a JWT as GenerateJWT does, issued at iat rather than now.
+	GenerateJWTAt(ctx context.Context, sub, iss string, iat time.Time, validityPeriod int64,
+		claims map[string]interface{}, typ, alg string) (string, int64, *tidcommon.ServiceError)
 	VerifyJWT(ctx context.Context, jwtToken string, expectedAud, expectedIss string) *tidcommon.ServiceError
-	VerifyJWTWithPublicKey(ctx context.Context, jwtToken string, jwtPublicKey crypto.PublicKey, expectedAud,
+	VerifyJWTWithPublicKey(ctx context.Context, jwtToken string, keyRef providers.KeyRef, expectedAud,
 		expectedIss string) *tidcommon.ServiceError
+	// VerifyJWTWithJWKS verifies a JWT against the JWKS at jwksURL, which an administrator configures,
+	// such as an identity provider's JWKS endpoint. The JWKS is fetched through the outbound guard.
 	VerifyJWTWithJWKS(ctx context.Context,
 		jwtToken, jwksURL, expectedAud, expectedIss string) *tidcommon.ServiceError
+	// VerifyJWTWithClientJWKS verifies a JWT against the JWKS at jwksURL, a client's JWKS URI, which
+	// can come from dynamic client registration or a client ID metadata document. The JWKS is fetched
+	// through a client that always refuses private addresses.
+	VerifyJWTWithClientJWKS(ctx context.Context,
+		jwtToken, jwksURL, expectedAud, expectedIss string) *tidcommon.ServiceError
+	// VerifyJWTWithTrustedJWKS verifies a JWT against the JWKS at jwksURL, which the deployment
+	// configuration sets, such as the trusted issuer's. The JWKS is fetched without the outbound guard,
+	// since such an issuer commonly sits on an internal address.
+	VerifyJWTWithTrustedJWKS(ctx context.Context,
+		jwtToken, jwksURL, expectedAud, expectedIss string) *tidcommon.ServiceError
 	VerifyJWTSignature(ctx context.Context, jwtToken string) *tidcommon.ServiceError
-	VerifyJWTSignatureWithPublicKey(jwtToken string, jwtPublicKey crypto.PublicKey) *tidcommon.ServiceError
+	VerifyJWTSignatureWithPublicKey(ctx context.Context, jwtToken string,
+		keyRef providers.KeyRef) *tidcommon.ServiceError
+	// VerifyJWTSignatureWithJWKS verifies a JWT's signature against the JWKS at jwksURL, which an
+	// administrator or a client configures. The JWKS is fetched through the outbound guard.
 	VerifyJWTSignatureWithJWKS(ctx context.Context, jwtToken string, jwksURL string) *tidcommon.ServiceError
+}
+
+// jwksCacheKey identifies a cached JWKS by the client that fetched it as well as its URL, so a JWKS
+// one client fetched is never served to a call that must use another client.
+type jwksCacheKey struct {
+	client httpservice.HTTPClientInterface
+	url    string
 }
 
 // jwksCacheEntry holds a cached JWKS response with its expiry time.
@@ -65,26 +73,31 @@ type jwksCacheEntry struct {
 
 // jwtService implements the JWTServiceInterface for generating and managing JWT tokens.
 type jwtService struct {
-	cryptoProvider kmprovider.RuntimeCryptoProvider
+	cryptoProvider providers.RuntimeCryptoProvider
 	cfg            joseconfig.Config
-	keyRef         kmprovider.KeyRef
-	jwsAlg         jws.Algorithm
+	keyRef         providers.KeyRef
+	jwsAlg         string
 	kid            string
 	logger         *log.Logger
 	jwksCache      sync.Map
-	httpClient     httpservice.HTTPClientInterface
+	// httpClient fetches a JWKS an administrator configures, through the outbound guard.
+	httpClient httpservice.HTTPClientInterface
+	// clientHTTPClient fetches a client's JWKS, always refusing private addresses.
+	clientHTTPClient httpservice.HTTPClientInterface
+	// trustedHTTPClient fetches a JWKS the deployment configuration sets, without the guard.
+	trustedHTTPClient httpservice.HTTPClientInterface
 }
 
 // newJWTService creates a new JWT service instance.
 func newJWTService(
-	httpClient httpservice.HTTPClientInterface, cryptoProvider kmprovider.RuntimeCryptoProvider,
-	cfg joseconfig.Config,
+	httpClient, clientHTTPClient, trustedHTTPClient httpservice.HTTPClientInterface,
+	cryptoProvider providers.RuntimeCryptoProvider, cfg joseconfig.Config,
 ) (JWTServiceInterface, error) {
 	preferredKid := cfg.PreferredKeyID
-	keyRef := kmprovider.KeyRef{KeyID: preferredKid}
+	keyRef := providers.KeyRef{KeyID: preferredKid}
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "JWTService"))
 
-	keys, err := cryptoProvider.GetPublicKeys(context.Background(), kmprovider.PublicKeyFilter{KeyID: preferredKid})
+	keys, err := cryptoProvider.GetPublicKeys(context.Background(), providers.PublicKeyFilter{KeyID: preferredKid})
 	if err != nil {
 		return nil, errors.New("failed to retrieve public key for the key id: " + preferredKid)
 	}
@@ -93,41 +106,48 @@ func newJWTService(
 	}
 	key := keys[0]
 
-	if _, err := jws.MapAlgorithmToSignAlg(jws.Algorithm(key.Algorithm)); err != nil {
+	if !slices.Contains(cryptoProvider.GetSupportedSigningAlgorithms(), key.Algorithm) {
 		return nil, errors.New("unsupported algorithm for key id: " + preferredKid)
 	}
 
 	return &jwtService{
-		cryptoProvider: cryptoProvider,
-		cfg:            cfg,
-		keyRef:         keyRef,
-		jwsAlg:         jws.Algorithm(key.Algorithm),
-		kid:            key.Thumbprint,
-		logger:         logger,
-		httpClient:     httpClient,
+		cryptoProvider:    cryptoProvider,
+		cfg:               cfg,
+		keyRef:            keyRef,
+		jwsAlg:            key.Algorithm,
+		kid:               key.Thumbprint,
+		logger:            logger,
+		httpClient:        httpClient,
+		clientHTTPClient:  clientHTTPClient,
+		trustedHTTPClient: trustedHTTPClient,
 	}, nil
 }
 
-// GenerateJWT generates a JWT signed with the server's private key.
-// The typ parameter sets the JWT header "typ" field. If empty, defaults to "JWT".
-// The alg parameter overrides the signing algorithm (e.g. "RS256"). When empty, the server's
-// default algorithm is used. When set but incompatible with the server's private key,
-// ErrorUnsupportedJWSAlgorithm is returned.
-// claims["aud"] must be set by the caller as either a string or []string; omitting it
-// or providing another type is a programmer error and returns InternalServerError.
+// GenerateJWT generates a JWT signed with the server's private key, issued now. See GenerateJWTAt.
 func (js *jwtService) GenerateJWT(
 	ctx context.Context, sub, iss string, validityPeriod int64, claims map[string]interface{}, typ, alg string,
 ) (string, int64, *tidcommon.ServiceError) {
-	jwsAlg := js.jwsAlg
-	if alg != "" {
-		if alg != string(js.jwsAlg) {
-			return "", 0, &ErrorUnsupportedJWSAlgorithm
-		}
-		jwsAlg = jws.Algorithm(alg)
-	}
+	return js.GenerateJWTAt(ctx, sub, iss, time.Now(), validityPeriod, claims, typ, alg)
+}
+
+// GenerateJWTAt generates a JWT signed with the server's private key, issued at iat.
+// The typ parameter sets the JWT header "typ" field. If empty, defaults to "JWT".
+// The alg parameter selects the signing algorithm (e.g. "RS256"). When empty, the server's
+// preferred key and its algorithm are used. When set, the configured key matching that
+// algorithm signs the token and its thumbprint is used as the "kid". When no configured key
+// supports the algorithm, ErrorUnsupportedJWSAlgorithm is returned.
+// claims["aud"] must be set by the caller as either a string or []string; omitting it
+// or providing another type is a programmer error and returns InternalServerError.
+func (js *jwtService) GenerateJWTAt(ctx context.Context, sub, iss string, iat time.Time, validityPeriod int64,
+	claims map[string]interface{}, typ, alg string) (string, int64, *tidcommon.ServiceError) {
 	if js.cryptoProvider == nil {
 		js.logger.Error(ctx, "Crypto provider not initialized for JWT generation")
 		return "", 0, &tidcommon.InternalServerError
+	}
+
+	signKeyRef, signAlg, signKid, svcErr := js.resolveSigningKey(ctx, alg)
+	if svcErr != nil {
+		return "", 0, svcErr
 	}
 
 	// Validate that claims["aud"] is present and of an accepted type.
@@ -149,9 +169,9 @@ func (js *jwtService) GenerateJWT(
 		typ = TokenTypeJWT
 	}
 	header := map[string]string{
-		"alg": string(jwsAlg),
+		"alg": signAlg,
 		"typ": typ,
-		"kid": js.kid,
+		"kid": signKid,
 	}
 
 	headerJSON, err := json.Marshal(header)
@@ -169,7 +189,6 @@ func (js *jwtService) GenerateJWT(
 	if validityPeriod == 0 {
 		validityPeriod = js.cfg.ValidityPeriod
 	}
-	iat := time.Now()
 	expirationTime := iat.Add(time.Duration(validityPeriod) * time.Second).Unix()
 
 	jti, err := utils.GenerateUUIDv7()
@@ -179,12 +198,14 @@ func (js *jwtService) GenerateJWT(
 	}
 
 	defaultClaims := map[string]interface{}{
-		"sub": sub,
 		"iss": tokenIssuer,
 		"exp": expirationTime,
 		"iat": iat.Unix(),
 		"nbf": iat.Unix(),
 		"jti": jti,
+	}
+	if sub != "" {
+		defaultClaims["sub"] = sub
 	}
 
 	payload := make(map[string]interface{}, len(claims)+len(defaultClaims))
@@ -210,7 +231,7 @@ func (js *jwtService) GenerateJWT(
 
 	// Create the signing input and sign it with the crypto provider.
 	signingInput := headerBase64 + "." + payloadBase64
-	signature, err := js.cryptoProvider.Sign(ctx, js.keyRef, string(jwsAlg), []byte(signingInput))
+	signature, err := js.cryptoProvider.Sign(ctx, signKeyRef, signAlg, []byte(signingInput))
 	if err != nil {
 		js.logger.Error(ctx, "Failed to sign JWT: "+err.Error())
 		return "", 0, &tidcommon.InternalServerError
@@ -220,6 +241,30 @@ func (js *jwtService) GenerateJWT(
 	signatureBase64 := base64.RawURLEncoding.EncodeToString(signature)
 
 	return signingInput + "." + signatureBase64, iat.Unix(), nil
+}
+
+// resolveSigningKey returns the key reference, JWS algorithm and "kid" to sign with. An empty
+// alg selects the server's preferred key. Otherwise the configured key whose algorithm matches
+// alg is used, so the "kid" always identifies the key that produced the signature.
+func (js *jwtService) resolveSigningKey(ctx context.Context, alg string) (
+	providers.KeyRef, string, string, *tidcommon.ServiceError,
+) {
+	if alg == "" || alg == js.jwsAlg {
+		return js.keyRef, js.jwsAlg, js.kid, nil
+	}
+
+	keys, err := js.cryptoProvider.GetPublicKeys(ctx, providers.PublicKeyFilter{Algorithm: alg})
+	if err != nil {
+		js.logger.Error(ctx, "Failed to retrieve public keys for JWT signing",
+			log.String("alg", alg), log.Error(err))
+		return providers.KeyRef{}, "", "", &tidcommon.InternalServerError
+	}
+	if len(keys) == 0 {
+		return providers.KeyRef{}, "", "", &ErrorUnsupportedJWSAlgorithm
+	}
+
+	key := keys[0]
+	return providers.KeyRef{KeyID: key.KeyID}, key.Algorithm, key.Thumbprint, nil
 }
 
 // VerifyJWT verifies the JWT token using the server's public key.
@@ -241,29 +286,49 @@ func (js *jwtService) VerifyJWT(
 }
 
 // VerifyJWTWithPublicKey verifies the JWT token using the provided public key.
-func (js *jwtService) VerifyJWTWithPublicKey(ctx context.Context, jwtToken string, jwtPublicKey crypto.PublicKey,
+func (js *jwtService) VerifyJWTWithPublicKey(ctx context.Context, jwtToken string, keyRef providers.KeyRef,
 	expectedAud, expectedIss string) *tidcommon.ServiceError {
 	parts := strings.Split(jwtToken, ".")
 	if len(parts) != 3 {
 		return &ErrorInvalidJWTFormat
 	}
 
-	if err := js.VerifyJWTSignatureWithPublicKey(jwtToken, jwtPublicKey); err != nil {
+	if err := js.VerifyJWTSignatureWithPublicKey(ctx, jwtToken, keyRef); err != nil {
 		return err
 	}
 
 	return js.verifyJWTClaims(ctx, jwtToken, expectedAud, expectedIss)
 }
 
-// VerifyJWTWithJWKS verifies the JWT token using a JWK Set (JWKS) endpoint.
+// VerifyJWTWithJWKS verifies the JWT token using a JWK Set (JWKS) endpoint an administrator
+// configures.
 func (js *jwtService) VerifyJWTWithJWKS(ctx context.Context,
+	jwtToken, jwksURL, expectedAud, expectedIss string) *tidcommon.ServiceError {
+	return js.verifyJWTWithJWKS(ctx, js.httpClient, jwtToken, jwksURL, expectedAud, expectedIss)
+}
+
+// VerifyJWTWithClientJWKS verifies the JWT token using a client's JWK Set (JWKS) URI.
+func (js *jwtService) VerifyJWTWithClientJWKS(ctx context.Context,
+	jwtToken, jwksURL, expectedAud, expectedIss string) *tidcommon.ServiceError {
+	return js.verifyJWTWithJWKS(ctx, js.clientHTTPClient, jwtToken, jwksURL, expectedAud, expectedIss)
+}
+
+// VerifyJWTWithTrustedJWKS verifies the JWT token using a JWK Set (JWKS) endpoint the deployment
+// configuration sets.
+func (js *jwtService) VerifyJWTWithTrustedJWKS(ctx context.Context,
+	jwtToken, jwksURL, expectedAud, expectedIss string) *tidcommon.ServiceError {
+	return js.verifyJWTWithJWKS(ctx, js.trustedHTTPClient, jwtToken, jwksURL, expectedAud, expectedIss)
+}
+
+// verifyJWTWithJWKS verifies the JWT token using a JWK Set (JWKS) endpoint fetched with httpClient.
+func (js *jwtService) verifyJWTWithJWKS(ctx context.Context, httpClient httpservice.HTTPClientInterface,
 	jwtToken, jwksURL, expectedAud, expectedIss string) *tidcommon.ServiceError {
 	parts := strings.Split(jwtToken, ".")
 	if len(parts) != 3 {
 		return &ErrorInvalidJWTFormat
 	}
 
-	if err := js.VerifyJWTSignatureWithJWKS(ctx, jwtToken, jwksURL); err != nil {
+	if err := js.verifyJWTSignatureWithJWKS(ctx, httpClient, jwtToken, jwksURL); err != nil {
 		return &ErrorInvalidTokenSignature
 	}
 
@@ -299,11 +364,12 @@ func (js *jwtService) VerifyJWTSignature(ctx context.Context, jwtToken string) *
 	algStr, _ := header["alg"].(string)
 
 	// Verify the signature through the provider (resolves kid to key and validates alg internally).
-	if err = js.cryptoProvider.Verify(ctx, kid, algStr, []byte(signingInput), signature); err != nil {
-		if errors.Is(err, kmprovider.ErrKeyNotFound) {
+	if err = js.cryptoProvider.Verify(ctx, providers.KeyRef{KeyID: kid}, algStr,
+		[]byte(signingInput), signature); err != nil {
+		if errors.Is(err, providers.ErrKeyNotFound) {
 			return &ErrorNoMatchingJWKFound
 		}
-		if errors.Is(err, kmprovider.ErrUnsupportedAlgorithm) {
+		if errors.Is(err, providers.ErrUnsupportedAlgorithm) {
 			return &ErrorUnsupportedJWSAlgorithm
 		}
 		return &ErrorInvalidTokenSignature
@@ -312,8 +378,8 @@ func (js *jwtService) VerifyJWTSignature(ctx context.Context, jwtToken string) *
 }
 
 // VerifyJWTSignatureWithPublicKey verifies the signature of a JWT token using the provided public key.
-func (js *jwtService) VerifyJWTSignatureWithPublicKey(jwtToken string,
-	jwtPublicKey crypto.PublicKey) *tidcommon.ServiceError {
+func (js *jwtService) VerifyJWTSignatureWithPublicKey(ctx context.Context, jwtToken string,
+	keyRef providers.KeyRef) *tidcommon.ServiceError {
 	parts := strings.Split(jwtToken, ".")
 	if len(parts) != 3 {
 		return &ErrorInvalidJWTFormat
@@ -334,22 +400,33 @@ func (js *jwtService) VerifyJWTSignatureWithPublicKey(jwtToken string,
 		return &ErrorDecodingJWTHeader
 	}
 	algStr, _ := header["alg"].(string)
-	alg, err := jws.MapAlgorithmToSignAlg(jws.Algorithm(algStr))
-	if err != nil {
-		return &ErrorUnsupportedJWSAlgorithm
-	}
 
-	// Verify the signature
-	err = cryptolib.Verify([]byte(signingInput), signature, alg, jwtPublicKey)
-	if err != nil {
+	// Verify the signature through the provider (uses provided public key).
+	if err = js.cryptoProvider.Verify(ctx, keyRef,
+		algStr, []byte(signingInput), signature); err != nil {
+		if errors.Is(err, providers.ErrKeyNotFound) {
+			return &ErrorNoMatchingJWKFound
+		}
+		if errors.Is(err, providers.ErrUnsupportedAlgorithm) {
+			return &ErrorUnsupportedJWSAlgorithm
+		}
 		return &ErrorInvalidTokenSignature
 	}
+
 	return nil
 }
 
-// VerifyJWTSignatureWithJWKS verifies the signature of a JWT token using a JWK Set (JWKS) endpoint.
+// VerifyJWTSignatureWithJWKS verifies the signature of a JWT token using a JWK Set (JWKS) endpoint an
+// administrator or a client configures.
 func (js *jwtService) VerifyJWTSignatureWithJWKS(
 	ctx context.Context, jwtToken string, jwksURL string) *tidcommon.ServiceError {
+	return js.verifyJWTSignatureWithJWKS(ctx, js.httpClient, jwtToken, jwksURL)
+}
+
+// verifyJWTSignatureWithJWKS verifies the signature of a JWT token using a JWK Set (JWKS) endpoint
+// fetched with httpClient.
+func (js *jwtService) verifyJWTSignatureWithJWKS(ctx context.Context, httpClient httpservice.HTTPClientInterface,
+	jwtToken string, jwksURL string) *tidcommon.ServiceError {
 	// Get the key ID from the JWT header
 	header, err := DecodeJWTHeader(jwtToken)
 	if err != nil {
@@ -362,7 +439,7 @@ func (js *jwtService) VerifyJWTSignatureWithJWKS(
 	}
 
 	// Get JWKS keys (from cache or fetch)
-	keys, svcErr := js.getJWKSKeys(ctx, jwksURL)
+	keys, svcErr := js.getJWKSKeys(ctx, httpClient, jwksURL)
 	if svcErr != nil {
 		return svcErr
 	}
@@ -379,32 +456,27 @@ func (js *jwtService) VerifyJWTSignatureWithJWKS(
 		return &ErrorNoMatchingJWKFound
 	}
 
-	// Convert JWK to public key
-	pubKey, err := jws.JWKToPublicKey(jwk)
-	if err != nil {
-		js.logger.Debug(ctx, "Failed to convert JWK to public key: "+err.Error())
-		return &ErrorFailedToParseJWKS
-	}
-
 	// Verify JWT signature
-	if err := js.VerifyJWTSignatureWithPublicKey(jwtToken, pubKey); err != nil {
+	if err := js.VerifyJWTSignatureWithPublicKey(ctx, jwtToken, providers.KeyRef{PublicKeyJWK: jwk}); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-// getJWKSKeys returns JWKS keys for the given URL, using a TTL-based cache.
-func (js *jwtService) getJWKSKeys(
-	ctx context.Context, jwksURL string) ([]map[string]interface{}, *tidcommon.ServiceError) {
-	if cached, ok := js.jwksCache.Load(jwksURL); ok {
+// getJWKSKeys returns JWKS keys for the given URL, fetched with httpClient, using a TTL-based cache
+// keyed by both.
+func (js *jwtService) getJWKSKeys(ctx context.Context, httpClient httpservice.HTTPClientInterface,
+	jwksURL string) ([]map[string]interface{}, *tidcommon.ServiceError) {
+	cacheKey := jwksCacheKey{client: httpClient, url: jwksURL}
+	if cached, ok := js.jwksCache.Load(cacheKey); ok {
 		entry := cached.(*jwksCacheEntry)
 		if time.Now().Before(entry.expiresAt) {
 			return entry.keys, nil
 		}
 	}
 
-	resp, err := js.httpClient.Get(jwksURL)
+	resp, err := httpClient.Get(jwksURL)
 	if err != nil {
 		js.logger.Debug(ctx, "Failed to fetch JWKS from URL: "+err.Error())
 		return nil, &ErrorFailedToGetJWKS
@@ -434,7 +506,7 @@ func (js *jwtService) getJWKSKeys(
 		return nil, &ErrorFailedToParseJWKS
 	}
 
-	js.jwksCache.Store(jwksURL, &jwksCacheEntry{
+	js.jwksCache.Store(cacheKey, &jwksCacheEntry{
 		keys:      jwks.Keys,
 		expiresAt: time.Now().Add(js.cfg.JWKSCacheTTL),
 	})

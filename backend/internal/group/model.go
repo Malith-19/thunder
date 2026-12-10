@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package group
 
@@ -64,6 +49,7 @@ type GroupBasic struct {
 	Description string `json:"description,omitempty"`
 	OUID        string `json:"ouId"`
 	OUHandle    string `json:"ouHandle,omitempty"`
+	ProjectID   string `json:"projectId,omitempty"`
 	IsReadOnly  bool   `json:"isReadOnly"`
 }
 
@@ -73,6 +59,7 @@ type GroupBasicDAO struct {
 	Name        string
 	Description string
 	OUID        string
+	ProjectID   string
 	IsReadOnly  bool
 }
 
@@ -83,6 +70,7 @@ type Group struct {
 	Description string   `json:"description,omitempty"`
 	OUID        string   `json:"ouId"`
 	OUHandle    string   `json:"ouHandle,omitempty"`
+	ProjectID   string   `json:"projectId,omitempty"`
 	Members     []Member `json:"members,omitempty"`
 	IsReadOnly  bool     `json:"isReadOnly"`
 }
@@ -93,6 +81,7 @@ type GroupDAO struct {
 	Name        string
 	Description string
 	OUID        string
+	ProjectID   string
 	Members     []Member
 	IsReadOnly  bool
 }
@@ -105,17 +94,19 @@ type MembersRequest struct {
 // CreateGroupRequest represents the request body for creating a group.
 type CreateGroupRequest struct {
 	ID          string   `json:"-"`
-	Name        string   `json:"name" native:"required,min=3,max=64"`
+	Name        string   `json:"name" native:"required,min=1,max=100"`
 	Description string   `json:"description,omitempty"`
-	OUID        string   `json:"ouId" native:"required"`
+	OUID        string   `json:"ouId,omitempty"`
+	ProjectID   string   `json:"projectId,omitempty"`
 	Members     []Member `json:"members,omitempty" native:"dive"`
 }
 
 // UpdateGroupRequest represents the request body for updating a group.
 type UpdateGroupRequest struct {
-	Name        string `json:"name" native:"required,min=3,max=64"`
+	Name        string `json:"name" native:"required,min=1,max=100"`
 	Description string `json:"description,omitempty"`
 	OUID        string `json:"ouId" native:"required"`
+	ProjectID   string `json:"projectId,omitempty"`
 }
 
 // GroupListResponse represents the response for listing groups with pagination.
@@ -138,7 +129,13 @@ type MemberListResponse struct {
 
 // CreateGroupByPathRequest represents the request body for creating a group under a specific OU path.
 type CreateGroupByPathRequest struct {
-	Name        string   `json:"name" native:"required,min=3,max=64"`
+	Name        string   `json:"name" native:"required,min=1,max=100"`
 	Description string   `json:"description,omitempty"`
 	Members     []Member `json:"members,omitempty"`
+}
+
+// memberRevocation is a removed member's flow inputs and what its pre flow shared for its post flow.
+type memberRevocation struct {
+	inputs map[string]string
+	shared map[string]string
 }

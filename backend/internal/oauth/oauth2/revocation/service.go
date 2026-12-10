@@ -1,33 +1,22 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package revocation
 
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
+	sharedrevocation "github.com/thunder-id/thunderid/internal/revocation"
 	syscontext "github.com/thunder-id/thunderid/internal/system/context"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/jose/jwt"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/observability/event"
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -47,8 +36,12 @@ type RevocationServiceInterface interface {
 	// from the token and never guides a lookup — the case where RFC 7009 §2.1 explicitly permits ignoring it.
 	// It is retained in the signature as a forward-fit for a future opaque/reference-token model.
 	//
+	// appID is the authenticated client's application and actor the client as an audit actor: a revocation that
+	// revokes a token family takes that application's participant out of its session, with the client as actor.
+	//
 	// It returns an error only on server errors; all token-state outcomes are conveyed via RevokeOutcome.
-	RevokeToken(ctx context.Context, token, tokenTypeHint, authenticatedClientID string) (RevokeOutcome, error)
+	RevokeToken(ctx context.Context, token, tokenTypeHint, authenticatedClientID, appID string,
+		actor audit.Actor) (RevokeOutcome, error)
 }
 
 // RefreshTokenRevokerInterface is the narrow write seam the refresh grant uses to enforce single-use
@@ -61,17 +54,24 @@ type RefreshTokenRevokerInterface interface {
 	RevokeRefreshToken(ctx context.Context, jti string, expiryTime time.Time) error
 }
 
-// CriteriaRevokerInterface is the narrow write seam for criteria-based (many-token) revocation: it
+// CriteriaRevokerInterface is the narrow seam for criteria-based (many-token) revocation: it
 // records a revocation criterion so every token matching it is rejected. The only criterion today is
 // token_family, which revokes a whole authorization grant by its token family id (tfid); the seam is
 // shaped so future criteria (e.g. by subject or client) reuse the same writer and store. It is
 // consumed by the refresh grant (reuse), the RFC 7009 endpoint (explicit), the authorization service
 // (code replay), and session sign-out (logout).
 type CriteriaRevokerInterface interface {
+	// RevokeCriteriaBatch records a set of idempotent many-token revocations, refusing a set over the cap.
+	RevokeCriteriaBatch(ctx context.Context, revocations []CriteriaRevocation) *tidcommon.ServiceError
+
 	// RevokeTokenFamily records a terminal revocation of the token family identified by tokenFamilyID, so
 	// every access and refresh token carrying that tfid is rejected. An empty tokenFamilyID is a
 	// no-op. The write is idempotent.
 	RevokeTokenFamily(ctx context.Context, tokenFamilyID string, reason RevocationReason) error
+
+	// IsTokenFamilyRevoked reports whether the token family is revoked. It is false without a deny-list read
+	// when token revocation is disabled or tokenFamilyID is empty.
+	IsTokenFamilyRevoked(ctx context.Context, tokenFamilyID string) (bool, error)
 }
 
 // defaultTokenFamilyRevocationTTL bounds a family revocation entry when no refresh-token lifetime is
@@ -79,14 +79,28 @@ type CriteriaRevokerInterface interface {
 // the family, and expired tokens are rejected on their own exp regardless.
 const defaultTokenFamilyRevocationTTL = 30 * 24 * time.Hour
 
+// participantRemover takes an application's participant that held a revoked token family out of its session. The
+// session service satisfies it.
+type participantRemover interface {
+	RemoveParticipant(ctx context.Context, tokenFamilyID, appID string, actor audit.Actor) error
+}
+
 // revocationService implements RevocationServiceInterface.
 type revocationService struct {
 	jwtService          jwt.JWTServiceInterface
 	store               revocationStoreInterface
 	tokenFamilyLifetime time.Duration
-	revokeTokenFamily   bool
-	observabilitySvc    providers.ObservabilityProvider
-	logger              *log.Logger
+	// validationLeeway is how long past exp a token is still accepted, so every row outlives it by that much.
+	validationLeeway  time.Duration
+	revokeTokenFamily bool
+	denyListEnforced  bool
+	observabilitySvc  providers.ObservabilityProvider
+	// maxEntriesPerChange bounds one RevokeCriteriaBatch call.
+	maxEntriesPerChange int
+	// sessions removes the session participant of a family an explicit revocation revokes. It is nil until
+	// SetParticipantRemover binds it.
+	sessions participantRemover
+	logger   *log.Logger
 }
 
 // newRevocationService creates a new revocationService (internal use). It returns
@@ -95,13 +109,17 @@ type revocationService struct {
 // When revokeTokenFamily is true, an explicit revocation of a token carrying a token family id also revokes
 // the whole family (so a login's access tokens drop with its refresh token). tokenFamilyLifetime bounds
 // each token-family deny-list entry (revoked_at + tokenFamilyLifetime); a non-positive value falls back
-// to defaultTokenFamilyRevocationTTL.
+// to defaultTokenFamilyRevocationTTL. validationLeeway extends every deny-list row by the JWT leeway.
+// denyListEnforced reports whether OAuth enforces the deny list, which it does while token revocation is enabled.
 func newRevocationService(
 	jwtService jwt.JWTServiceInterface,
 	store revocationStoreInterface,
 	tokenFamilyLifetime time.Duration,
+	validationLeeway time.Duration,
 	revokeTokenFamily bool,
+	denyListEnforced bool,
 	observabilitySvc providers.ObservabilityProvider,
+	maxEntriesPerChange int,
 ) RevocationServiceInterface {
 	if tokenFamilyLifetime <= 0 {
 		tokenFamilyLifetime = defaultTokenFamilyRevocationTTL
@@ -110,8 +128,11 @@ func newRevocationService(
 		jwtService:          jwtService,
 		store:               store,
 		tokenFamilyLifetime: tokenFamilyLifetime,
+		validationLeeway:    max(validationLeeway, 0),
 		revokeTokenFamily:   revokeTokenFamily,
+		denyListEnforced:    denyListEnforced,
 		observabilitySvc:    observabilitySvc,
+		maxEntriesPerChange: maxEntriesPerChange,
 		logger:              log.GetLogger().With(log.String(log.LoggerKeyComponentName, "RevocationService")),
 	}
 }
@@ -123,7 +144,7 @@ func newRevocationService(
 // revocable). An invalid, unparseable, or unknown token is a successful no-op. A token issued to a
 // different client is rejected with invalid_grant.
 func (s *revocationService) RevokeToken(
-	ctx context.Context, token, _, authenticatedClientID string,
+	ctx context.Context, token, _, authenticatedClientID, appID string, actor audit.Actor,
 ) (RevokeOutcome, error) {
 	// Signature-only verification: a token we did not issue (or a tampered one) must not pollute the
 	// deny list. Expiry is deliberately ignored so expired tokens remain revocable.
@@ -164,7 +185,7 @@ func (s *revocationService) RevokeToken(
 		JTI:              jti,
 		RevocationReason: RevocationReasonExplicit,
 		RevokedAt:        time.Now().UTC(),
-		ExpiryTime:       extractExpiryTime(payload),
+		ExpiryTime:       extractExpiryTime(payload).Add(s.validationLeeway),
 	}
 	if err := s.store.InsertRevokedToken(ctx, revoked); err != nil {
 		return RevokeOutcomeRevoked, fmt.Errorf("failed to record token revocation: %w", err)
@@ -178,6 +199,7 @@ func (s *revocationService) RevokeToken(
 				RevocationReasonExplicitTokenFamily); err != nil {
 				return RevokeOutcomeRevoked, fmt.Errorf("failed to revoke token family: %w", err)
 			}
+			s.removeParticipant(ctx, tokenFamilyID, appID, actor)
 		}
 	}
 
@@ -196,7 +218,7 @@ func (s *revocationService) RevokeRefreshToken(ctx context.Context, jti string, 
 		JTI:              jti,
 		RevocationReason: RevocationReasonRefreshRotation,
 		RevokedAt:        time.Now().UTC(),
-		ExpiryTime:       expiryTime,
+		ExpiryTime:       expiryTime.Add(s.validationLeeway),
 	}
 	if err := s.store.InsertRevokedToken(ctx, revoked); err != nil {
 		return fmt.Errorf("failed to record refresh token revocation: %w", err)
@@ -213,23 +235,164 @@ func (s *revocationService) RevokeRefreshToken(ctx context.Context, jti string, 
 // idempotent.
 func (s *revocationService) RevokeTokenFamily(ctx context.Context, tokenFamilyID string,
 	reason RevocationReason) error {
-	if tokenFamilyID == "" {
+	revocation := CriteriaRevocation{
+		Criterion: Criterion{Type: CriterionTypeTokenFamily, Value: tokenFamilyID},
+		Mode:      RevocationModeAll,
+		Reason:    reason,
+	}
+	row, err := s.validatedCriterionRow(revocation, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if row == nil {
 		return nil
 	}
-
-	now := time.Now().UTC()
-	if err := s.store.insertCriterion(ctx, revocationCriterion{
-		Type:       criterionTypeTokenFamily,
-		Value:      tokenFamilyID,
-		Reason:     reason,
-		RevokedAt:  now,
-		ExpiryTime: now.Add(s.tokenFamilyLifetime),
-	}); err != nil {
-		return fmt.Errorf("failed to revoke token family: %w", err)
+	if err := s.store.insertCriterion(ctx, *row); err != nil {
+		s.publishCriteriaRevocationFailedEvent(ctx, revocation)
+		return fmt.Errorf("failed to revoke tokens by criteria: %w", err)
 	}
 
-	s.logger.Debug(ctx, "Revoked token family", log.String("reason", string(reason)))
+	s.logger.Debug(ctx, "Revoked tokens by criteria",
+		log.String("criterionType", string(CriterionTypeTokenFamily)),
+		log.String("reason", string(reason)))
 	return nil
+}
+
+// IsTokenFamilyRevoked implements CriteriaRevokerInterface.
+func (s *revocationService) IsTokenFamilyRevoked(ctx context.Context, tokenFamilyID string) (bool, error) {
+	if !s.denyListEnforced || tokenFamilyID == "" {
+		return false, nil
+	}
+	return s.store.areCriteriaRevoked(ctx,
+		[]Criterion{{Type: CriterionTypeTokenFamily, Value: tokenFamilyID}}, time.Now().UTC())
+}
+
+// RevokeCriteriaBatch validates every revocation before writing any of them; a repeated criterion counts once.
+func (s *revocationService) RevokeCriteriaBatch(ctx context.Context,
+	revocations []CriteriaRevocation) *tidcommon.ServiceError {
+	revocations = dedupeRevocations(revocations)
+	if len(revocations) == 0 {
+		return nil
+	}
+	if len(revocations) > s.maxEntriesPerChange {
+		return sharedrevocation.ErrorEntryLimitExceeded.WithParams(map[string]string{
+			"entries": strconv.Itoa(len(revocations)),
+			"max":     strconv.Itoa(s.maxEntriesPerChange),
+		})
+	}
+	now := time.Now().UTC()
+	rows := make([]revocationCriterion, 0, len(revocations))
+	for _, revocation := range revocations {
+		row, err := s.validatedCriterionRow(revocation, now)
+		if err != nil {
+			s.logger.Error(ctx, "Refused an invalid criteria revocation", log.Error(err))
+			return &tidcommon.InternalServerError
+		}
+		if row != nil {
+			rows = append(rows, *row)
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	if err := s.store.insertCriteria(ctx, rows); err != nil {
+		s.logger.Error(ctx, "Failed to revoke tokens by criteria", log.Error(err))
+		for _, revocation := range revocations {
+			s.publishCriteriaRevocationFailedEvent(ctx, revocation)
+		}
+		return &tidcommon.InternalServerError
+	}
+
+	s.logger.Debug(ctx, "Revoked tokens by criteria batch", log.Int("count", len(rows)))
+	return nil
+}
+
+// validatedCriterionRow validates a revocation and builds its deny-list row, or nil when it has no value.
+func (s *revocationService) validatedCriterionRow(revocation CriteriaRevocation, now time.Time) (
+	*revocationCriterion, error) {
+	if revocation.Criterion.Value == "" {
+		return nil, nil
+	}
+	if !isSupportedCriterionType(revocation.Criterion.Type) {
+		return nil, fmt.Errorf("unsupported revocation criterion type: %q", revocation.Criterion.Type)
+	}
+	if revocation.Mode != RevocationModeAll && revocation.Mode != RevocationModeBeforeAction {
+		return nil, fmt.Errorf("unsupported revocation mode: %q", revocation.Mode)
+	}
+	if revocation.Mode == RevocationModeBeforeAction && revocation.Cutoff.IsZero() {
+		return nil, fmt.Errorf("cutoff is required for %s", RevocationModeBeforeAction)
+	}
+	if (revocation.Mode == RevocationModeBeforeAction) != isBoundaryReason(revocation.Reason) {
+		return nil, fmt.Errorf("revocation mode %q does not match reason %q", revocation.Mode, revocation.Reason)
+	}
+
+	cutoff := revocation.Cutoff
+	if revocation.Mode == RevocationModeAll {
+		cutoff = time.Time{}
+	}
+	revokedAt := now
+	if revocation.Mode == RevocationModeBeforeAction {
+		revokedAt = cutoff.UTC()
+	}
+	return &revocationCriterion{
+		Type:       revocation.Criterion.Type,
+		Value:      revocation.Criterion.Value,
+		Reason:     revocation.Reason,
+		RevokedAt:  revokedAt,
+		ExpiryTime: s.criterionExpiry(now, revokedAt, revocation.TTL),
+	}, nil
+}
+
+// criterionExpiry is when a row may lapse: after the last token it covers, one issued at the cutoff,
+// has expired and its leeway has passed. A cutoff may lie ahead of the write.
+func (s *revocationService) criterionExpiry(now, revokedAt time.Time, requested time.Duration) time.Time {
+	base := now
+	if revokedAt.After(base) {
+		base = revokedAt
+	}
+	return base.Add(s.resolveCriterionLifetime(requested) + s.validationLeeway)
+}
+
+// resolveCriterionLifetime returns how long a criteria deny-list row must survive. The configured
+// lifetime is only a default, so a caller that knows its artifacts live longer can ask for more: the
+// longer of the two wins, and a caller can never cut a row short.
+func (s *revocationService) resolveCriterionLifetime(requested time.Duration) time.Duration {
+	if requested > s.tokenFamilyLifetime {
+		return requested
+	}
+	return s.tokenFamilyLifetime
+}
+
+// dedupeRevocations keeps the first revocation of each criterion, since one change revokes it under one plan.
+func dedupeRevocations(revocations []CriteriaRevocation) []CriteriaRevocation {
+	seen := make(map[Criterion]struct{}, len(revocations))
+	unique := make([]CriteriaRevocation, 0, len(revocations))
+	for _, revocation := range revocations {
+		if _, ok := seen[revocation.Criterion]; ok {
+			continue
+		}
+		seen[revocation.Criterion] = struct{}{}
+		unique = append(unique, revocation)
+	}
+	return unique
+}
+
+func isSupportedCriterionType(criterionType CriterionType) bool {
+	switch criterionType {
+	case CriterionTypeTokenFamily, CriterionTypeSubject, CriterionTypeApplicationID,
+		CriterionTypeApplicationKey, CriterionTypeOrganizationUnit, CriterionTypeRole,
+		CriterionTypeGroup, CriterionTypeConsent, CriterionTypeCredentialVersion,
+		CriterionTypeEntityScope, CriterionTypeEntityScopeSubtree, CriterionTypeScope,
+		CriterionTypeSubjectOU, CriterionTypeApplicationKeyOU, CriterionTypeEntityScopeOU,
+		CriterionTypeEntityScopeSubtreeOU:
+		return true
+	default:
+		return false
+	}
+}
+
+func isBoundaryReason(reason RevocationReason) bool {
+	return sharedrevocation.IsBoundaryReason(reason)
 }
 
 // extractExpiryTime returns the token's exp claim as a time, falling back to now when absent
@@ -239,6 +402,44 @@ func extractExpiryTime(payload map[string]interface{}) time.Time {
 		return time.Unix(int64(exp), 0).UTC()
 	}
 	return time.Now().UTC()
+}
+
+// publishCriteriaRevocationFailedEvent emits a TOKEN_REVOCATION_FAILED alert for a criteria revocation
+// that could not be stored.
+func (s *revocationService) publishCriteriaRevocationFailedEvent(ctx context.Context,
+	revocation CriteriaRevocation) {
+	if s.observabilitySvc == nil || !s.observabilitySvc.IsEnabled() {
+		return
+	}
+
+	evt := event.NewEvent(
+		syscontext.GetTraceID(ctx),
+		string(event.EventTypeTokenRevocationFailed),
+		event.ComponentAuthHandler,
+	).
+		WithStatus(providers.StatusFailure).
+		WithData(event.DataKey.CriterionType, string(revocation.Criterion.Type)).
+		WithData(event.DataKey.RevocationReason, string(revocation.Reason))
+	switch revocation.Criterion.Type {
+	case CriterionTypeSubject:
+		evt.WithData(event.DataKey.Subject, revocation.Criterion.Value)
+	case CriterionTypeApplicationKey:
+		evt.WithData(event.DataKey.ClientID, revocation.Criterion.Value)
+	}
+
+	s.observabilitySvc.PublishEvent(ctx, evt)
+}
+
+// removeParticipant takes the revoking client's application's participant that held the revoked token family out of
+// its session, so the session no longer lists the grant, and a direct session it was the last grant of ends. The
+// token is revoked either way, so a failure is logged and the revocation still succeeds.
+func (s *revocationService) removeParticipant(ctx context.Context, tokenFamilyID, appID string, actor audit.Actor) {
+	if s.sessions == nil || appID == "" {
+		return
+	}
+	if err := s.sessions.RemoveParticipant(ctx, tokenFamilyID, appID, actor); err != nil {
+		s.logger.Error(ctx, "Failed to remove the session participant of a revoked token family", log.Error(err))
+	}
 }
 
 // publishTokenRevokedEvent emits a TOKEN_REVOKED audit event.

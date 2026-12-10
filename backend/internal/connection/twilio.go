@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package connection //nolint:dupl // twilio mirrors vonage's shape, kept distinct per vendor
 
@@ -27,6 +12,7 @@ import (
 type twilioConnectionRequest struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	OUID        string `json:"ouId,omitempty"`
 	AccountSID  string `json:"accountSid"`
 	AuthToken   string `json:"authToken"`
 	SenderID    string `json:"senderId"`
@@ -37,10 +23,13 @@ type twilioConnectionResponse struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	OUID        string `json:"ouId"`
 	Type        string `json:"type"`
 	AccountSID  string `json:"accountSid,omitempty"`
 	AuthToken   string `json:"authToken,omitempty"`
 	SenderID    string `json:"senderId,omitempty"`
+
+	connectionOwnership
 }
 
 func twilioToSenderDTO(req twilioConnectionRequest) (*ncommon.NotificationSenderDTO, error) {
@@ -58,8 +47,9 @@ func twilioToSenderDTO(req twilioConnectionRequest) (*ncommon.NotificationSender
 	return &ncommon.NotificationSenderDTO{
 		Name:        req.Name,
 		Description: req.Description,
+		OUID:        req.OUID,
 		Type:        ncommon.NotificationSenderTypeMessage,
-		Provider:    ncommon.MessageProviderTypeTwilio,
+		Provider:    ncommon.NotificationProviderTypeTwilio,
 		Properties:  props,
 	}, nil
 }
@@ -73,7 +63,8 @@ func twilioFromSenderDTO(dto ncommon.NotificationSenderDTO) (twilioConnectionRes
 		ID:          dto.ID,
 		Name:        dto.Name,
 		Description: dto.Description,
-		Type:        string(ncommon.MessageProviderTypeTwilio),
+		OUID:        dto.OUID,
+		Type:        string(ncommon.NotificationProviderTypeTwilio),
 		AccountSID:  values[ncommon.TwilioPropKeyAccountSID],
 		AuthToken:   values[ncommon.TwilioPropKeyAuthToken],
 		SenderID:    values[ncommon.TwilioPropKeySenderID],

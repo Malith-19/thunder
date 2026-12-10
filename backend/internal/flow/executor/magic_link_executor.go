@@ -1,19 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License. You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -27,6 +13,7 @@ import (
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/internal/authn/magiclink"
+	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
 	authnprovidermgr "github.com/thunder-id/thunderid/internal/authnprovider/manager"
 	"github.com/thunder-id/thunderid/internal/entityprovider"
 	"github.com/thunder-id/thunderid/internal/flow/common"
@@ -43,6 +30,7 @@ type magicLinkExecutor struct {
 	entityProvider   entityprovider.EntityProviderInterface
 	magicLinkService magiclink.MagicLinkAuthnServiceInterface
 	authnProvider    providers.AuthnProviderManager
+	accessGuard      *accessGuard
 	logger           *log.Logger
 }
 
@@ -64,6 +52,7 @@ func newMagicLinkExecutor(
 	magicLinkService magiclink.MagicLinkAuthnServiceInterface,
 	authnProvider providers.AuthnProviderManager,
 	entityProvider entityprovider.EntityProviderInterface,
+	accessGuard *accessGuard,
 ) *magicLinkExecutor {
 	defaultInputs := []providers.Input{{
 		Ref:        "magic_link_token_input",
@@ -77,7 +66,7 @@ func newMagicLinkExecutor(
 		log.String(log.LoggerKeyExecutorName, ExecutorNameMagicLink))
 
 	identifyExec := newIdentifyingExecutor(ExecutorNameMagicLink, defaultInputs, prerequisites,
-		flowFactory, entityProvider)
+		flowFactory, entityProvider, nil, nil)
 	base := flowFactory.CreateExecutor(ExecutorNameMagicLink, providers.ExecutorTypeAuthentication,
 		defaultInputs, prerequisites, &providers.ExecutorMeta{
 			SupportedModes: []string{ExecutorModeGenerate, ExecutorModeVerify},
@@ -93,6 +82,7 @@ func newMagicLinkExecutor(
 		entityProvider:               entityProvider,
 		magicLinkService:             magicLinkService,
 		authnProvider:                authnProvider,
+		accessGuard:                  accessGuard,
 		logger:                       logger,
 	}
 }
@@ -149,7 +139,7 @@ func (m *magicLinkExecutor) InitiateMagicLink(ctx *providers.NodeContext,
 	logger *log.Logger) (*providers.ExecutorResponse, error) {
 	execResp := newMagicLinkExecutorResponse()
 	execResp.AuthUser = ctx.AuthUser
-	isRegistration := ctx.FlowType == providers.FlowTypeRegistration
+	isRegistration := isRegistrationFlow(ctx)
 	searchAttrs := m.buildUserSearchAttributes(ctx)
 
 	// 1. Resolve the destination attribute name
@@ -164,7 +154,7 @@ func (m *magicLinkExecutor) InitiateMagicLink(ctx *providers.NodeContext,
 		if destValue == "" {
 			return execResp, fmt.Errorf("%s is required for magic link registration", destAttr)
 		}
-		userID, identifyErr := m.IdentifyUser(ctx.Context, searchAttrs, execResp)
+		userID, identifyErr := m.IdentifyEntity(ctx.Context, searchAttrs, execResp, categoryUnscoped)
 		if identifyErr != nil {
 			return execResp, fmt.Errorf("failed to identify user: %w", identifyErr)
 		}
@@ -185,7 +175,7 @@ func (m *magicLinkExecutor) InitiateMagicLink(ctx *providers.NodeContext,
 				return execResp, errors.New("user ID is empty in the context")
 			}
 		} else {
-			identifiedUserID, providerErr := m.entityProvider.IdentifyEntity(searchAttrs)
+			identifiedUserID, providerErr := m.entityProvider.IdentifyEntity(ctx.Context, searchAttrs)
 			if providerErr != nil || identifiedUserID == nil || *identifiedUserID == "" {
 				logger.Debug(ctx.Context, "User not found, completing without delivery for anti-enumeration")
 				execResp.RuntimeData[common.RuntimeKeySkipDelivery] = dataValueTrue
@@ -194,6 +184,27 @@ func (m *magicLinkExecutor) InitiateMagicLink(ctx *providers.NodeContext,
 			}
 			userID = *identifiedUserID
 		}
+		// A refusal that names no hold answers as an unknown user does: delivery is skipped and the step
+		// succeeds.
+		withheld, stated, fault := m.accessGuard.heldAtDispatch(ctx.Context, userID,
+			providers.AuthenticationMethodMagicLink, ctx.FlowType, logger)
+		if fault != nil {
+			// Answered as a failed user lookup.
+			execResp.RuntimeData[common.RuntimeKeySkipDelivery] = dataValueTrue
+			execResp.Status = providers.ExecComplete
+			return execResp, nil
+		}
+		if withheld {
+			if stated != nil {
+				execResp.Status = providers.ExecFailure
+				execResp.Error = stated
+				return execResp, nil
+			}
+			execResp.RuntimeData[common.RuntimeKeySkipDelivery] = dataValueTrue
+			execResp.Status = providers.ExecComplete
+			return execResp, nil
+		}
+
 		execResp.RuntimeData[userAttributeUserID] = userID
 		subject = userID
 	}
@@ -221,14 +232,18 @@ func (m *magicLinkExecutor) InitiateMagicLink(ctx *providers.NodeContext,
 		return execResp, errors.New("failed to generate magic link")
 	}
 
-	if destValue != "" {
+	if isRegistration {
 		execResp.RuntimeData[destAttr] = destValue
+	}
+	// An earlier skipped attempt in this flow left the flag set; this link is delivered.
+	if ctx.RuntimeData[common.RuntimeKeySkipDelivery] == dataValueTrue {
+		execResp.RuntimeData[common.RuntimeKeySkipDelivery] = ""
 	}
 
 	execResp.ForwardedData[common.ForwardedDataKeyTemplateData] = map[string]interface{}{
-		"magicLink":     generatedURL,
-		"expiryMinutes": utils.SecondsToMinutes(expirySeconds),
-		"appName":       ctx.Application.Name,
+		"magicLink":  generatedURL,
+		"expiryTime": utils.FormatExpiryDuration(expirySeconds),
+		"appName":    ctx.Application.Name,
 	}
 
 	execResp.Status = providers.ExecComplete
@@ -321,7 +336,7 @@ func (m *magicLinkExecutor) executeVerify(ctx *providers.NodeContext) (*provider
 	token := ctx.UserInputs[userInputMagicLinkToken]
 
 	subjectAttribute := ""
-	if ctx.FlowType == providers.FlowTypeRegistration {
+	if isRegistrationFlow(ctx) {
 		subjectAttribute = ctx.RuntimeData[common.RuntimeKeyMagicLinkDestinationAttribute]
 		if subjectAttribute == "" {
 			return execResp, errors.New("magic link destination attribute missing from runtime data")
@@ -329,7 +344,7 @@ func (m *magicLinkExecutor) executeVerify(ctx *providers.NodeContext) (*provider
 	}
 
 	creds := map[string]interface{}{
-		"magiclink": map[string]interface{}{
+		authnprovidercm.CredentialTypeMagicLink: map[string]interface{}{
 			"token":            token,
 			"subjectAttribute": subjectAttribute,
 		},
@@ -339,6 +354,12 @@ func (m *magicLinkExecutor) executeVerify(ctx *providers.NodeContext) (*provider
 		ctx.Context, nil, creds, nil, nil, execResp.AuthUser)
 	execResp.AuthUser = newAuthUser
 	if svcErr != nil {
+		// A stated hold fails the step, as a failed verification does.
+		if stated := statedHold(svcErr); stated != nil {
+			execResp.Status = providers.ExecFailure
+			execResp.Error = stated
+			return execResp, nil
+		}
 		if svcErr.Code == authnprovidermgr.ErrorAuthenticationFailed.Code {
 			execResp.Status = providers.ExecFailure
 			execResp.Error = svcErr

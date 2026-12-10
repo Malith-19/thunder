@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /**
  * Console Page Object Model Fixture
@@ -28,16 +13,15 @@
 import { test as base } from "./console-auth.fixture";
 import { ConsoleSigninPage } from "../../pages/authentication";
 import { UsersPage } from "../../pages/user-management";
-import { ApplicationsPage } from "../../pages/applications";
-import { SettingsPage } from "../../pages/settings";
+import { AgentOnboardingPage, AgentDetailsPage } from "../../pages/agents";
 
 const baseUrl = process.env.BASE_URL || "";
 
 type POMFixtures = {
   signinPage: ConsoleSigninPage;
   usersPage: UsersPage;
-  applicationsPage: ApplicationsPage;
-  settingsPage: SettingsPage;
+  agentOnboardingPage: AgentOnboardingPage;
+  agentDetailsPage: AgentDetailsPage;
 };
 
 export const test = base.extend<POMFixtures>({
@@ -51,19 +35,18 @@ export const test = base.extend<POMFixtures>({
     await use(new UsersPage(authenticatedPage, baseUrl));
   },
 
-  // Applications page requires auth, uses authenticatedPage fixture
-  applicationsPage: async ({ authenticatedPage }, use) => {
-    await use(new ApplicationsPage(authenticatedPage, baseUrl));
+  // Agent onboarding page requires auth, uses authenticatedPage fixture
+  agentOnboardingPage: async ({ authenticatedPage }, use) => {
+    await use(new AgentOnboardingPage(authenticatedPage, baseUrl));
   },
 
-  // Settings page requires auth, uses authenticatedPage fixture
-  settingsPage: async ({ authenticatedPage }, use) => {
-    await use(new SettingsPage(authenticatedPage, baseUrl));
+  // Agent details page requires auth, uses authenticatedPage fixture
+  agentDetailsPage: async ({ authenticatedPage }, use) => {
+    await use(new AgentDetailsPage(authenticatedPage, baseUrl));
   },
 });
 
 export { expect } from "@playwright/test";
 export { ConsoleSigninPage } from "../../pages/authentication";
 export { UsersPage, type UserFormData } from "../../pages/user-management";
-export { ApplicationsPage, type ApplicationFormData } from "../../pages/applications";
-export { SettingsPage } from "../../pages/settings";
+export { AgentOnboardingPage, AgentDetailsPage } from "../../pages/agents";

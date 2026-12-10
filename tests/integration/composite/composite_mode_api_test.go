@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /*
 Composite Mode Integration Test Suite
@@ -28,10 +13,12 @@ Runtime resources can be freely modified.
 package composite
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +27,10 @@ import (
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
+// compositeAgentType is the declarative agent type of decl-ou-1 (agenttype-declarative-1.yaml), which the
+// declarative agents are of and the runtime agents this suite creates in decl-ou-1 use.
+const compositeAgentType = "declarative-agents"
+
 type CompositeModeSuite struct {
 	suite.Suite
 	createdResources map[string][]string
@@ -47,14 +38,6 @@ type CompositeModeSuite struct {
 
 func (suite *CompositeModeSuite) SetupSuite() {
 	suite.createdResources = make(map[string][]string)
-
-	// Ensure the singleton "default" agent type exists so composite agent tests can create runtime agents.
-	_, err := testutils.CreateAgentType(testutils.UserType{
-		Name:   "default",
-		OUID:   "decl-ou-1",
-		Schema: map[string]interface{}{"description": map[string]interface{}{"type": "string"}},
-	})
-	suite.Require().NoError(err, "Failed to ensure default agent type exists")
 }
 
 func (suite *CompositeModeSuite) TearDownSuite() {
@@ -81,10 +64,11 @@ func (suite *CompositeModeSuite) TearDownSuite() {
 				suite.deleteResource(fmt.Sprintf("%s/flows/%s", testutils.TestServerURL, id))
 			case "user_type":
 				suite.deleteResource(fmt.Sprintf("%s/user-types/%s", testutils.TestServerURL, id))
-			case "theme":
-				suite.deleteResource(fmt.Sprintf("%s/design/themes/%s", testutils.TestServerURL, id))
-			case "layout":
-				suite.deleteResource(fmt.Sprintf("%s/design/layouts/%s", testutils.TestServerURL, id))
+			case "theme", "layout":
+				// A data plane removes themes and layouts only through an import.
+				if err := testutils.DeleteImportedResource(module, id); err != nil {
+					suite.T().Logf("teardown: failed to delete %s %s: %v", module, id, err)
+				}
 			}
 		}
 	}
@@ -207,11 +191,32 @@ func (suite *CompositeModeSuite) TestUserDeclarativeVisibility() {
 	suite.assertMergedCollectionContainsIDs("/users", "users", "decl-user-1", "user")
 }
 
+// decl-user-1's own file shares it into decl-m2m-root, so that unit lists it as shared while decl-ou-1,
+// which owns it, lists it as its own.
+func (suite *CompositeModeSuite) TestDeclaredUserListedInTheUnitsItIsSharedInto() {
+	for _, tc := range []struct {
+		path  string
+		owned bool
+	}{
+		{"/users?limit=100&filter=" + url.QueryEscape(`ouId eq "decl-m2m-root"`), false},
+		{"/organization-units/decl-m2m-root/users?limit=100", false},
+		{"/users?limit=100&filter=" + url.QueryEscape(`ouId eq "decl-ou-1"`), true},
+	} {
+		suite.Run(tc.path, func() {
+			items := suite.getCollectionItems(tc.path, "users")
+
+			item := suite.findCollectionItemByID(items, "decl-user-1")
+			suite.Require().NotNil(item, "decl-user-1 should be listed; got IDs: %v", suite.extractCollectionIDs(items))
+			suite.Equal(tc.owned, item["isOwnedByOU"])
+		})
+	}
+}
+
 func (suite *CompositeModeSuite) TestAgentCreate() {
 	agent := map[string]interface{}{
-		"name": "Test Runtime Agent",
-		"type": "default",
-		"ouId": "decl-ou-1",
+		"type":       compositeAgentType,
+		"ouId":       "decl-ou-1",
+		"attributes": map[string]interface{}{"name": "Test Runtime Agent"},
 	}
 
 	payload, _ := json.Marshal(agent)
@@ -265,6 +270,48 @@ func (suite *CompositeModeSuite) TestAgentDeclarativeVisibilityConfidential() {
 	resp.Body.Close()
 }
 
+// A declarative agent signs in with the password its document declares, and still with its client
+// secret beside it. A read never returns the password.
+func (suite *CompositeModeSuite) TestAgentDeclarativeCredentialsSignIn() {
+	client := testutils.GetHTTPClient()
+	authenticate := func(password string) int {
+		payload, err := json.Marshal(map[string]interface{}{
+			"identifiers": map[string]interface{}{"name": "Declarative Credential Test Agent"},
+			"credentials": map[string]interface{}{"password": password},
+		})
+		suite.Require().NoError(err)
+		resp, err := client.Post(testutils.TestServerURL+"/auth/credentials/authenticate", "application/json",
+			bytes.NewReader(payload))
+		suite.Require().NoError(err)
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	suite.Equal(http.StatusOK, authenticate("Decl-Agent-Pass1!"),
+		"the declarative agent cannot sign in with its declared password")
+	suite.NotEqual(http.StatusOK, authenticate("Not-The-Pass1!"))
+
+	tokenReq, err := http.NewRequest(http.MethodPost, testutils.TestServerURL+"/oauth2/token",
+		strings.NewReader("grant_type=client_credentials"))
+	suite.Require().NoError(err)
+	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokenReq.SetBasicAuth("decl-agent-cred-client-1", "decl-agent-cred-secret-1")
+	tokenResp, err := testutils.GetNoRedirectHTTPClient().Do(tokenReq)
+	suite.Require().NoError(err)
+	tokenBody, err := io.ReadAll(tokenResp.Body)
+	_ = tokenResp.Body.Close()
+	suite.Require().NoError(err)
+	suite.Equal(http.StatusOK, tokenResp.StatusCode, "the declarative agent's client secret was lost: %s", tokenBody)
+
+	resp, err := client.Get(fmt.Sprintf("%s/agents/decl-agent-credentials-1", testutils.TestServerURL))
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	suite.Require().NoError(err)
+	suite.Equal(http.StatusOK, resp.StatusCode, string(body))
+	suite.NotContains(string(body), "Decl-Agent-Pass1!", "a read must not return the password")
+}
+
 func (suite *CompositeModeSuite) TestRoleDeclarativeVisibility() {
 	client := testutils.GetHTTPClient()
 	resp, err := client.Get(fmt.Sprintf("%s/roles/decl-role-1", testutils.TestServerURL))
@@ -282,7 +329,17 @@ func (suite *CompositeModeSuite) TestOrganizationUnitDeclarativeVisibility() {
 	suite.Equal(http.StatusOK, resp.StatusCode, "declarative organization unit should be visible")
 	resp.Body.Close()
 
-	suite.assertMergedCollectionContainsIDs("/organization-units", "organizationUnits", "decl-ou-1", "organization_unit")
+	rootIDs := suite.extractCollectionIDs(suite.getCollectionItems("/organization-units", "organizationUnits"))
+	suite.Contains(rootIDs, "decl-ou-1", "root organization units should include decl-ou-1; got IDs: %v", rootIDs)
+
+	// The runtime unit is created under decl-ou-1, so the merged listing is that unit's children.
+	runtimeIDs := suite.createdResources["organization_unit"]
+	suite.Require().NotEmpty(runtimeIDs, "runtime organization unit should be created before verifying the listing")
+	childIDs := suite.extractCollectionIDs(
+		suite.getCollectionItems("/organization-units/decl-ou-1/ous", "organizationUnits"))
+	for _, id := range runtimeIDs {
+		suite.Contains(childIDs, id, "children of decl-ou-1 should include runtime unit %s; got IDs: %v", id, childIDs)
+	}
 }
 
 func (suite *CompositeModeSuite) TestIdentityProviderDeclarativeVisibility() {
@@ -296,6 +353,269 @@ func (suite *CompositeModeSuite) TestIdentityProviderDeclarativeVisibility() {
 
 	suite.assertMergedCollectionContainsIDs(
 		"/connections?category=identity-provider", "connections", "decl-idp-1", "identity_provider")
+}
+
+// TestDeclarativeConnectionAuthorizationRuleTargetsInItsOU verifies a declarative connection whose rule targets a
+// role and a group its organization unit owns loads with that mapping. The loader refuses a target outside the unit,
+// which would stop the server from starting.
+func (suite *CompositeModeSuite) TestDeclarativeConnectionAuthorizationRuleTargetsInItsOU() {
+	client := testutils.GetHTTPClient()
+	resp, err := client.Get(fmt.Sprintf("%s/connections/google/decl-idp-1", testutils.TestServerURL))
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+
+	var connection struct {
+		AttributeConfiguration struct {
+			AuthorizationMapping struct {
+				Rules []testutils.AuthorizationRuleMapping `json:"rules"`
+			} `json:"authorizationMapping"`
+		} `json:"attributeConfiguration"`
+	}
+	suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&connection))
+	rules := connection.AttributeConfiguration.AuthorizationMapping.Rules
+	suite.Require().Len(rules, 1)
+	suite.Require().Len(rules[0].Values, 1)
+	suite.ElementsMatch([]testutils.AuthorizationTarget{
+		{Type: testutils.AuthorizationTargetRole, ID: "decl-role-1"},
+		{Type: testutils.AuthorizationTargetGroup, ID: "decl-group-1"},
+	}, rules[0].Values[0].Targets)
+}
+
+// declarativeOUID reads the id the server reports for the declarative organization unit decl-ou-1.
+func (suite *CompositeModeSuite) declarativeOUID() string {
+	client := testutils.GetHTTPClient()
+	resp, err := client.Get(fmt.Sprintf("%s/organization-units/decl-ou-1", testutils.TestServerURL))
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+
+	var ou map[string]interface{}
+	suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&ou))
+	id, ok := ou["id"].(string)
+	suite.Require().True(ok, "declarative organization unit should carry an id: %v", ou)
+	return id
+}
+
+// TestDeclarativeConnectionOwnerResolvedFromOUHandle verifies a declarative connection that names its owner by
+// ouHandle (decl-idp-1 and decl-authzen-pdp-1 both give ouHandle: decl-ou-1) is owned by that organization unit.
+func (suite *CompositeModeSuite) TestDeclarativeConnectionOwnerResolvedFromOUHandle() {
+	ouID := suite.declarativeOUID()
+	client := testutils.GetHTTPClient()
+
+	for _, vendorPath := range []string{"google/decl-idp-1", "authzen-pdp/decl-authzen-pdp-1"} {
+		suite.Run(vendorPath, func() {
+			resp, err := client.Get(fmt.Sprintf("%s/connections/%s", testutils.TestServerURL, vendorPath))
+			suite.Require().NoError(err)
+			defer resp.Body.Close()
+			suite.Require().Equal(http.StatusOK, resp.StatusCode)
+
+			var connection map[string]interface{}
+			suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&connection))
+			suite.Equal(ouID, connection["ouId"], "the owner should be the unit the ouHandle names")
+		})
+	}
+
+	items := suite.getCollectionItems("/connections?category=identity-provider", "connections")
+	listed := suite.findCollectionItemByID(items, "decl-idp-1")
+	suite.Require().NotNil(listed, "the merged listing should include the declarative connection")
+	suite.Equal(ouID, listed["ouId"], "the flat listing should report the same owner")
+}
+
+// AD4: a declarative connection's attributeConfiguration survives the file store and is returned by
+// both the vendor GET and the merged listing, and a database-backed connection created at runtime in the
+// same composite deployment returns its own. This is also the first test to execute
+// idpStore.GetIdentityProviderListCount, which the composite store calls from GetIdentityProviderList
+// and which no test had reached against a real database.
+func (suite *CompositeModeSuite) TestConnectionAttributeConfigurationInCompositeMode() {
+	client := testutils.GetHTTPClient()
+
+	resp, err := client.Get(fmt.Sprintf("%s/connections/google/decl-idp-1", testutils.TestServerURL))
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+
+	var declarative map[string]interface{}
+	suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&declarative))
+
+	config, ok := declarative["attributeConfiguration"].(map[string]interface{})
+	suite.Require().True(ok, "declarative connection should return its attributeConfiguration: %v", declarative)
+
+	// The response is camelCase even though the YAML source is snake_case, because the wire format is
+	// driven by the json tags while the file is parsed with the yaml ones. See G13.
+	resolution, ok := config["userTypeResolution"].(map[string]interface{})
+	suite.Require().True(ok, "expected userTypeResolution in %v", config)
+	suite.Equal("declarative-test-schema", resolution["default"])
+
+	linking, ok := config["accountLinking"].(map[string]interface{})
+	suite.Require().True(ok, "expected accountLinking in %v", config)
+	suite.Equal([]interface{}{"email"}, linking["attributes"])
+
+	mappings, ok := config["userTypeAttributeMappings"].([]interface{})
+	suite.Require().True(ok, "expected userTypeAttributeMappings in %v", config)
+	suite.Require().Len(mappings, 1)
+	entry, ok := mappings[0].(map[string]interface{})
+	suite.Require().True(ok)
+	suite.Equal("declarative-test-schema", entry["userType"])
+	suite.Len(entry["attributes"], 2)
+
+	// A runtime, database-backed connection in the same deployment carries its own configuration.
+	runtimeID := suite.createRuntimeConnectionWithAttributeConfiguration()
+	defer suite.deleteRuntimeConnection(runtimeID)
+
+	resp, err = client.Get(fmt.Sprintf("%s/connections/google/%s", testutils.TestServerURL, runtimeID))
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+
+	var runtime map[string]interface{}
+	suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&runtime))
+	runtimeConfig, ok := runtime["attributeConfiguration"].(map[string]interface{})
+	suite.Require().True(ok, "database-backed connection should return its attributeConfiguration")
+	runtimeLinking, ok := runtimeConfig["accountLinking"].(map[string]interface{})
+	suite.Require().True(ok)
+	suite.Equal([]interface{}{"email"}, runtimeLinking["attributes"])
+
+	// Both appear in the merged listing, which is the path that spans the two stores and therefore the
+	// one that exercises the composite count query. assertMergedCollectionContainsIDs is deliberately not
+	// used here: it asserts against suite-tracked runtime resources, and tracking this connection would
+	// leave a dangling ID for later tests once the deferred delete removes it.
+	items := suite.getCollectionItems("/connections?category=identity-provider", "connections")
+	collectionIDs := suite.extractCollectionIDs(items)
+	suite.Contains(collectionIDs, "decl-idp-1", "merged listing should include the declarative connection")
+	suite.Contains(collectionIDs, runtimeID, "merged listing should include the runtime connection")
+}
+
+// createRuntimeConnectionWithAttributeConfiguration creates a database-backed Google connection carrying
+// an explicit configuration and returns its ID.
+func (suite *CompositeModeSuite) createRuntimeConnectionWithAttributeConfiguration() string {
+	suite.T().Helper()
+	body := map[string]interface{}{
+		"name":         fmt.Sprintf("Composite Runtime IDP %d", time.Now().UnixNano()),
+		"ouId":         "decl-ou-1",
+		"clientId":     "composite-runtime-client",
+		"clientSecret": "composite-runtime-secret",
+		"redirectUri":  "https://localhost:8095/callback",
+		"scopes":       []string{"openid", "email", "profile"},
+		"attributeConfiguration": map[string]interface{}{
+			"userTypeResolution": map[string]interface{}{"default": "declarative-test-schema"},
+			"userTypeAttributeMappings": []interface{}{
+				map[string]interface{}{
+					"userType": "declarative-test-schema",
+					"attributes": []interface{}{
+						map[string]interface{}{"externalAttribute": "given_name", "localAttribute": "username"},
+					},
+				},
+			},
+			"accountLinking": map[string]interface{}{"attributes": []string{"email"}},
+		},
+	}
+	payload, err := json.Marshal(body)
+	suite.Require().NoError(err)
+
+	req, err := http.NewRequest("POST", testutils.TestServerURL+"/connections/google", bytes.NewReader(payload))
+	suite.Require().NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := testutils.GetHTTPClient().Do(req)
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(resp.Body)
+	suite.Require().NoError(err)
+	suite.Require().Equal(http.StatusCreated, resp.StatusCode, "create runtime connection: %s", string(respBody))
+
+	var created map[string]interface{}
+	suite.Require().NoError(json.Unmarshal(respBody, &created))
+	id, ok := created["id"].(string)
+	suite.Require().True(ok, "created connection should carry an id")
+	return id
+}
+
+func (suite *CompositeModeSuite) deleteRuntimeConnection(id string) {
+	suite.T().Helper()
+	req, err := http.NewRequest("DELETE",
+		fmt.Sprintf("%s/connections/google/%s", testutils.TestServerURL, id), nil)
+	suite.Require().NoError(err)
+	resp, err := testutils.GetHTTPClient().Do(req)
+	if err != nil {
+		suite.T().Logf("cleanup: failed to delete runtime connection %s: %v", id, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		suite.T().Logf("cleanup: failed to delete runtime connection %s: status %d", id, resp.StatusCode)
+	}
+}
+
+// AD5: an attributeConfiguration on a declarative connection does not make it mutable. The read-only
+// rejection is unchanged whether the update body carries a configuration or not.
+func (suite *CompositeModeSuite) TestDeclarativeConnectionWithAttributeConfigurationStaysReadOnly() {
+	payload := map[string]interface{}{
+		"name":         "Updated",
+		"clientId":     "test-client-id",
+		"clientSecret": "test-client-secret",
+		"redirectUri":  "https://localhost:8095/callback",
+		"attributeConfiguration": map[string]interface{}{
+			"userTypeResolution": map[string]interface{}{"default": "declarative-test-schema"},
+			"accountLinking":     map[string]interface{}{"attributes": []string{"email"}},
+		},
+	}
+	jsonPayload, err := json.Marshal(payload)
+	suite.Require().NoError(err)
+
+	req, err := http.NewRequest("PUT",
+		fmt.Sprintf("%s/connections/google/decl-idp-1", testutils.TestServerURL),
+		strings.NewReader(string(jsonPayload)))
+	suite.Require().NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := testutils.GetHTTPClient().Do(req)
+	suite.Require().NoError(err)
+	suite.Equal(http.StatusBadRequest, resp.StatusCode,
+		"a declarative connection stays read-only regardless of the configuration in the request")
+	suite.Equal("IDP-1010", suite.extractErrorCode(resp))
+}
+
+// AD6: secret masking must not disturb the configuration. The masked clientSecret and the intact
+// attributeConfiguration come from the same response, so a mapper that rebuilt the response while
+// masking would surface here.
+func (suite *CompositeModeSuite) TestSecretMaskingLeavesAttributeConfigurationIntact() {
+	client := testutils.GetHTTPClient()
+	resp, err := client.Get(fmt.Sprintf("%s/connections/google/decl-idp-1", testutils.TestServerURL))
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+
+	var body map[string]interface{}
+	suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&body))
+
+	suite.Equal("******", body["clientSecret"], "the declarative secret should be masked")
+	config, ok := body["attributeConfiguration"].(map[string]interface{})
+	suite.Require().True(ok, "masking must not drop the attributeConfiguration")
+
+	// Presence alone would still pass if masking emptied or rewrote the sections, so the values are
+	// compared against what the fixture declares.
+	resolution, ok := config["userTypeResolution"].(map[string]interface{})
+	suite.Require().True(ok, "expected userTypeResolution in %v", config)
+	suite.Equal("declarative-test-schema", resolution["default"])
+
+	linking, ok := config["accountLinking"].(map[string]interface{})
+	suite.Require().True(ok, "expected accountLinking in %v", config)
+	suite.Equal([]interface{}{"email"}, linking["attributes"])
+
+	mappings, ok := config["userTypeAttributeMappings"].([]interface{})
+	suite.Require().True(ok, "expected userTypeAttributeMappings in %v", config)
+	suite.Require().Len(mappings, 1)
+	entry, ok := mappings[0].(map[string]interface{})
+	suite.Require().True(ok)
+	suite.Equal("declarative-test-schema", entry["userType"])
+	attributes, ok := entry["attributes"].([]interface{})
+	suite.Require().True(ok)
+	suite.Require().Len(attributes, 2)
+	first, ok := attributes[0].(map[string]interface{})
+	suite.Require().True(ok)
+	suite.Equal("given_name", first["externalAttribute"])
+	suite.Equal("username", first["localAttribute"])
 }
 
 func (suite *CompositeModeSuite) TestResourceServerDeclarativeVisibility() {
@@ -325,6 +645,26 @@ func (suite *CompositeModeSuite) TestFlowDeclarativeVisibility() {
 	isReadOnly, ok := declFlow["isReadOnly"].(bool)
 	suite.Require().True(ok, "merged flow item should include isReadOnly")
 	suite.True(isReadOnly, "declarative flow should be marked as read-only in merged collection")
+}
+
+// TestDeclarativeFlowOwnerResolvedFromOUHandle verifies a declarative flow that names its owner by ouHandle
+// (decl-flow-1 gives ouHandle: decl-ou-1) is owned by that organization unit.
+func (suite *CompositeModeSuite) TestDeclarativeFlowOwnerResolvedFromOUHandle() {
+	client := testutils.GetHTTPClient()
+	read := func(path string) map[string]interface{} {
+		resp, err := client.Get(testutils.TestServerURL + path)
+		suite.Require().NoError(err)
+		defer resp.Body.Close()
+		suite.Require().Equal(http.StatusOK, resp.StatusCode)
+		var body map[string]interface{}
+		suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&body))
+		return body
+	}
+
+	ouID, ok := read("/organization-units/decl-ou-1")["id"].(string)
+	suite.Require().True(ok, "the declarative organization unit should carry an id")
+
+	suite.Equal(ouID, read("/flows/decl-flow-1")["ouId"], "the flow should be owned by the unit its handle names")
 }
 
 func (suite *CompositeModeSuite) TestEntityTypeDeclarativeVisibility() {
@@ -402,7 +742,7 @@ func (suite *CompositeModeSuite) TestApplicationCreate() {
 
 func (suite *CompositeModeSuite) TestUserCreate() {
 	user := map[string]interface{}{
-		"type": "Declarative Test Schema",
+		"type": "declarative-test-schema",
 		"ouId": "decl-ou-1",
 		"attributes": map[string]interface{}{
 			"username": fmt.Sprintf("runtime-user-%d", time.Now().Unix()),
@@ -491,9 +831,12 @@ func (suite *CompositeModeSuite) TestOrganizationUnitCreate() {
 	timestamp := time.Now().Unix()
 	ouHandle := fmt.Sprintf("runtime-ou-%d", timestamp)
 
+	// A root organization unit reaches the server only through import, so the runtime unit is created
+	// through the API under the declarative one.
 	ou := map[string]interface{}{
 		"handle": ouHandle,
 		"name":   "Test Runtime OU",
+		"parent": suite.declarativeOUID(),
 	}
 
 	payload, _ := json.Marshal(ou)
@@ -532,6 +875,7 @@ func (suite *CompositeModeSuite) TestOrganizationUnitCreate() {
 func (suite *CompositeModeSuite) TestIdentityProviderCreate() {
 	idp := map[string]interface{}{
 		"name":                  "Test Runtime IDP",
+		"ouId":                  "decl-ou-1",
 		"clientId":              "test-client-id",
 		"clientSecret":          "test-client-secret",
 		"redirectUri":           "https://localhost:3000/oidc/callback",
@@ -634,10 +978,13 @@ func (suite *CompositeModeSuite) TestFlowCreate() {
 	timestamp := time.Now().Unix()
 	flowID := fmt.Sprintf("runtime-flow-%d", timestamp)
 
+	defaultOUID, err := testutils.DefaultOUID()
+	suite.Require().NoError(err)
 	flow := map[string]interface{}{
 		"handle":   flowID,
 		"name":     "Test Runtime Flow",
 		"flowType": "AUTHENTICATION",
+		"ouId":     defaultOUID,
 		"nodes": []map[string]interface{}{
 			{"id": "start", "type": "START", "onSuccess": "prompt_credentials"},
 			{
@@ -714,8 +1061,9 @@ func (suite *CompositeModeSuite) TestEntityTypeCreate() {
 	ouResp.Body.Close()
 
 	schema := map[string]interface{}{
-		"name": schemaID,
-		"ouId": "decl-ou-1",
+		"handle":      schemaID,
+		"displayName": "Runtime Schema",
+		"ouId":        "decl-ou-1",
 		"schema": map[string]interface{}{
 			"email":    map[string]interface{}{"type": "string"},
 			"username": map[string]interface{}{"type": "string", "required": true},
@@ -772,32 +1120,13 @@ func (suite *CompositeModeSuite) TestThemeCreate() {
 		},
 	}
 
-	payload, _ := json.Marshal(theme)
-	client := testutils.GetHTTPClient()
-
-	req, err := http.NewRequest(
-		"POST",
-		fmt.Sprintf("%s/design/themes", testutils.TestServerURL),
-		strings.NewReader(string(payload)),
-	)
-	suite.Require().NoError(err)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	suite.Require().NoError(err)
-	suite.Equal(http.StatusCreated, resp.StatusCode, "theme should be created")
-
-	var themeResp map[string]interface{}
-	json.NewDecoder(resp.Body).Decode(&themeResp)
-	resp.Body.Close()
-
-	themeID, ok := themeResp["id"].(string)
-	suite.Require().True(ok, "response should contain theme ID")
+	// A data plane takes a theme only from an import with the management API key.
+	themeID, err := testutils.ImportResource("theme", theme, false)
+	suite.Require().NoError(err, "theme should be created")
 	suite.Require().NotEmpty(themeID, "theme ID should not be empty")
 
 	// Verify retrieval
-	getReq, _ := http.NewRequest("GET", fmt.Sprintf("%s/design/themes/%s", testutils.TestServerURL, themeID), nil)
-	resp, err = client.Do(getReq)
+	resp, err := testutils.GetHTTPClient().Get(fmt.Sprintf("%s/design/themes/%s", testutils.TestServerURL, themeID))
 	suite.Require().NoError(err)
 	suite.Equal(http.StatusOK, resp.StatusCode, "created theme should be retrievable")
 	resp.Body.Close()
@@ -814,32 +1143,13 @@ func (suite *CompositeModeSuite) TestLayoutCreate() {
 		},
 	}
 
-	payload, _ := json.Marshal(layout)
-	client := testutils.GetHTTPClient()
-
-	req, err := http.NewRequest(
-		"POST",
-		fmt.Sprintf("%s/design/layouts", testutils.TestServerURL),
-		strings.NewReader(string(payload)),
-	)
-	suite.Require().NoError(err)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	suite.Require().NoError(err)
-	suite.Equal(http.StatusCreated, resp.StatusCode, "layout should be created")
-
-	var layoutResp map[string]interface{}
-	json.NewDecoder(resp.Body).Decode(&layoutResp)
-	resp.Body.Close()
-
-	layoutID, ok := layoutResp["id"].(string)
-	suite.Require().True(ok, "response should contain layout ID")
+	// A data plane takes a layout only from an import with the management API key.
+	layoutID, err := testutils.ImportResource("layout", layout, false)
+	suite.Require().NoError(err, "layout should be created")
 	suite.Require().NotEmpty(layoutID, "layout ID should not be empty")
 
 	// Verify retrieval
-	getReq, _ := http.NewRequest("GET", fmt.Sprintf("%s/design/layouts/%s", testutils.TestServerURL, layoutID), nil)
-	resp, err = client.Do(getReq)
+	resp, err := testutils.GetHTTPClient().Get(fmt.Sprintf("%s/design/layouts/%s", testutils.TestServerURL, layoutID))
 	suite.Require().NoError(err)
 	suite.Equal(http.StatusOK, resp.StatusCode, "created layout should be retrievable")
 	resp.Body.Close()
@@ -910,9 +1220,9 @@ func (suite *CompositeModeSuite) TestUserDeclarativeDeleteReject() {
 func (suite *CompositeModeSuite) TestAgentDeclarativeUpdateReject() {
 	client := testutils.GetHTTPClient()
 	payload := map[string]interface{}{
-		"name": "Updated",
-		"type": "default",
-		"ouId": "decl-ou-1",
+		"type":       compositeAgentType,
+		"ouId":       "decl-ou-1",
+		"attributes": map[string]interface{}{"name": "Updated"},
 	}
 	jsonPayload, _ := json.Marshal(payload)
 
@@ -925,6 +1235,23 @@ func (suite *CompositeModeSuite) TestAgentDeclarativeUpdateReject() {
 
 	errCode := suite.extractErrorCode(resp)
 	suite.Equal("AGT-1027", errCode, "error code should be AGT-1027 for immutable agent")
+
+	// The rejection must leave nothing behind. The payload above renames the agent and omits
+	// the other attributes, and omitting attributes on a successful update clears them, so a partially
+	// applied write would show up either as the new name or as emptied attributes.
+	getResp, err := client.Get(fmt.Sprintf("%s/agents/decl-agent-1", testutils.TestServerURL))
+	suite.Require().NoError(err)
+	defer getResp.Body.Close()
+	suite.Require().Equal(http.StatusOK, getResp.StatusCode, "declarative agent should still be readable")
+
+	var stored map[string]interface{}
+	suite.Require().NoError(json.NewDecoder(getResp.Body).Decode(&stored))
+
+	attributes, ok := stored["attributes"].(map[string]interface{})
+	suite.Require().True(ok, "declarative agent should still carry its attributes: %v", stored)
+	suite.Equal("Declarative Test Agent", attributes["name"], "rejected update must not rename the agent")
+	suite.Equal("engineering", attributes["department"],
+		"rejected update must not clear attributes the payload omitted")
 }
 
 func (suite *CompositeModeSuite) TestAgentDeclarativeDeleteReject() {
@@ -1116,7 +1443,11 @@ func (suite *CompositeModeSuite) TestFlowDeclarativeDeleteReject() {
 
 func (suite *CompositeModeSuite) TestEntityTypeDeclarativeUpdateReject() {
 	client := testutils.GetHTTPClient()
-	payload := map[string]interface{}{"name": "Updated", "ouId": "decl-ou-1"}
+	payload := map[string]interface{}{
+		"handle":      "declarative-test-schema",
+		"displayName": "Updated",
+		"ouId":        "decl-ou-1",
+	}
 	jsonPayload, _ := json.Marshal(payload)
 
 	req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/user-types/decl-schema-1", testutils.TestServerURL), strings.NewReader(string(jsonPayload)))
@@ -1142,60 +1473,37 @@ func (suite *CompositeModeSuite) TestEntityTypeDeclarativeDeleteReject() {
 	suite.Equal("USRS-1008", errCode, "error code should be USRS-1008 for immutable user type")
 }
 
+// The declarative design rejects run through an import with the management API key, since a data plane
+// takes no theme or layout write from a token.
+
 func (suite *CompositeModeSuite) TestThemeDeclarativeUpdateReject() {
-	client := testutils.GetHTTPClient()
-	payload := map[string]interface{}{"displayName": "Updated"}
-	jsonPayload, _ := json.Marshal(payload)
-
-	req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/design/themes/decl-theme-1", testutils.TestServerURL), strings.NewReader(string(jsonPayload)))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
+	item, err := testutils.ImportResourceOutcome("theme",
+		map[string]interface{}{"id": "decl-theme-1", "displayName": "Updated"}, true)
 	suite.Require().NoError(err)
-	suite.Equal(http.StatusBadRequest, resp.StatusCode, "update of declarative theme should be rejected")
-
-	errCode := suite.extractErrorCode(resp)
-	suite.Equal("THM-1014", errCode, "error code should be THM-1014 for immutable theme")
+	suite.Equal("failed", item.Status, "update of declarative theme should be rejected")
+	suite.Equal("THM-1014", item.Code, "error code should be THM-1014 for immutable theme")
 }
 
 func (suite *CompositeModeSuite) TestThemeDeclarativeDeleteReject() {
-	client := testutils.GetHTTPClient()
-	req, _ := http.NewRequest("DELETE", fmt.Sprintf("%s/design/themes/decl-theme-1", testutils.TestServerURL), nil)
-
-	resp, err := client.Do(req)
+	item, err := testutils.DeleteImportedResourceOutcome("theme", "decl-theme-1")
 	suite.Require().NoError(err)
-	suite.Equal(http.StatusBadRequest, resp.StatusCode, "delete of declarative theme should be rejected")
-
-	errCode := suite.extractErrorCode(resp)
-	suite.Equal("THM-1014", errCode, "error code should be THM-1014 for immutable theme")
+	suite.Equal("failed", item.Status, "delete of declarative theme should be rejected")
+	suite.Equal("THM-1014", item.Code, "error code should be THM-1014 for immutable theme")
 }
 
 func (suite *CompositeModeSuite) TestLayoutDeclarativeUpdateReject() {
-	client := testutils.GetHTTPClient()
-	payload := map[string]interface{}{"displayName": "Updated"}
-	jsonPayload, _ := json.Marshal(payload)
-
-	req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/design/layouts/decl-layout-1", testutils.TestServerURL), strings.NewReader(string(jsonPayload)))
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
+	item, err := testutils.ImportResourceOutcome("layout",
+		map[string]interface{}{"id": "decl-layout-1", "displayName": "Updated"}, true)
 	suite.Require().NoError(err)
-	suite.Equal(http.StatusBadRequest, resp.StatusCode, "update of declarative layout should be rejected")
-
-	errCode := suite.extractErrorCode(resp)
-	suite.Equal("LAY-1015", errCode, "error code should be LAY-1015 for immutable layout")
+	suite.Equal("failed", item.Status, "update of declarative layout should be rejected")
+	suite.Equal("LAY-1015", item.Code, "error code should be LAY-1015 for immutable layout")
 }
 
 func (suite *CompositeModeSuite) TestLayoutDeclarativeDeleteReject() {
-	client := testutils.GetHTTPClient()
-	req, _ := http.NewRequest("DELETE", fmt.Sprintf("%s/design/layouts/decl-layout-1", testutils.TestServerURL), nil)
-
-	resp, err := client.Do(req)
+	item, err := testutils.DeleteImportedResourceOutcome("layout", "decl-layout-1")
 	suite.Require().NoError(err)
-	suite.Equal(http.StatusBadRequest, resp.StatusCode, "delete of declarative layout should be rejected")
-
-	errCode := suite.extractErrorCode(resp)
-	suite.Equal("LAY-1015", errCode, "error code should be LAY-1015 for immutable layout")
+	suite.Equal("failed", item.Status, "delete of declarative layout should be rejected")
+	suite.Equal("LAY-1015", item.Code, "error code should be LAY-1015 for immutable layout")
 }
 
 // Run the test suite

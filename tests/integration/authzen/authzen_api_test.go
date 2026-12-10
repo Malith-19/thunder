@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authzen
 
@@ -25,19 +10,24 @@ import (
 	"io"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/suite"
+	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
 const (
-	authzenServerURL = testutils.TestServerURL
-
-	authzenOUHandle                = "authzen-test-ou"
-	authzenUserTypeName            = "authzen-person"
-	authzenResourceIdentifier      = "authzen-booking-api"
-	authzenOtherResourceIdentifier = "authzen-invoice-api"
+	authzenOUHandle                 = "authzen-test-ou"
+	authzenUserTypeName             = "authzen-person"
+	authzenResourceIdentifier       = "authzen-booking-api"
+	authzenBookingApprovePermission = "booking:approve"
+	authzenBookingPermission        = "booking"
+	authzenFlatResourceIdentifier   = "authzen-flat-api"
+	authzenOtherResourceIdentifier  = "authzen-invoice-api"
 )
+
+var authzenServerURL = testutils.TestServerURL
 
 type AuthZENAPITestSuite struct {
 	suite.Suite
@@ -50,6 +40,14 @@ type AuthZENAPITestSuite struct {
 	otherServerID    string
 	resourceID       string
 	roleID           string
+
+	subtreeUserID string
+	subtreeRoleID string
+
+	flatServerID   string
+	flatResourceID string
+	flatRoleID     string
+	flatPermission string
 
 	readPermission    string
 	writePermission   string
@@ -71,8 +69,9 @@ func (ts *AuthZENAPITestSuite) SetupSuite() {
 	ts.ouID = ouID
 
 	userTypeID, err := testutils.CreateUserType(testutils.UserType{
-		Name: authzenUserTypeName,
-		OUID: ts.ouID,
+		Handle:      authzenUserTypeName,
+		DisplayName: "Authzen Person",
+		OUID:        ts.ouID,
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{"type": "string"},
 		},
@@ -97,10 +96,11 @@ func (ts *AuthZENAPITestSuite) SetupSuite() {
 	ts.deniedUserID = deniedUserID
 
 	resourceServer, err := createResourceServer(testutils.ResourceServer{
-		Name:        "AuthZEN Booking API",
-		Description: "Resource server for AuthZEN integration tests",
-		Identifier:  authzenResourceIdentifier,
-		OUID:        ts.ouID,
+		Name:                    "AuthZEN Booking API",
+		Description:             "Resource server for AuthZEN integration tests",
+		Identifier:              authzenResourceIdentifier,
+		OUID:                    ts.ouID,
+		HierarchicalPermissions: true,
 	})
 	ts.Require().NoError(err, "create AuthZEN resource server")
 	ts.resourceServerID = resourceServer.ID
@@ -170,17 +170,98 @@ func (ts *AuthZENAPITestSuite) SetupSuite() {
 	})
 	ts.Require().NoError(err, "create AuthZEN test role")
 	ts.roleID = roleID
+
+	// A second subject granted the booking resource itself rather than any action beneath it. The
+	// resource carries a permission of its own, and granting it grants what it contains.
+	subtreeUserID, err := testutils.CreateUser(testutils.User{
+		Type:       authzenUserTypeName,
+		OUID:       ts.ouID,
+		Attributes: json.RawMessage(`{"username": "authzen-subtree-user"}`),
+	})
+	ts.Require().NoError(err, "create AuthZEN subtree subject user")
+	ts.subtreeUserID = subtreeUserID
+
+	subtreeRoleID, err := testutils.CreateRole(testutils.Role{
+		Name:        "AuthZEN Booking Manager",
+		Description: "Role granting the booking resource rather than its actions",
+		OUID:        ts.ouID,
+		Permissions: []testutils.ResourcePermissions{
+			{
+				ResourceServerID: ts.resourceServerID,
+				Permissions:      []string{resource.Permission},
+			},
+		},
+		Assignments: []testutils.Assignment{
+			{ID: ts.subtreeUserID, Type: "user"},
+		},
+	})
+	ts.Require().NoError(err, "create AuthZEN subtree role")
+	ts.subtreeRoleID = subtreeRoleID
+
+	// A resource server that has not declared its permissions hierarchical. The same shape of grant
+	// must authorize nothing but itself there, since what a scope string means belongs to the
+	// resource server rather than to the way the string happens to be built.
+	flatServer, err := createResourceServer(testutils.ResourceServer{
+		Name:        "AuthZEN Flat API",
+		Description: "Resource server that does not declare hierarchical permissions",
+		Identifier:  authzenFlatResourceIdentifier,
+		OUID:        ts.ouID,
+	})
+	ts.Require().NoError(err, "create flat resource server")
+	ts.flatServerID = flatServer.ID
+
+	flatResource, err := createResource(ts.flatServerID, createResourceRequest{
+		Name:        "Booking",
+		Handle:      "booking",
+		Description: "Booking resource on a non-hierarchical server",
+	})
+	ts.Require().NoError(err, "create flat resource")
+	ts.flatResourceID = flatResource.ID
+
+	flatApprove, err := createAction(
+		ts.flatServerID,
+		ts.flatResourceID,
+		testutils.Action{Name: "Approve booking", Handle: "approve", Description: "Approve booking"},
+	)
+	ts.Require().NoError(err, "create flat approve action")
+	ts.flatPermission = flatApprove.Permission
+
+	flatRoleID, err := testutils.CreateRole(testutils.Role{
+		Name:        "AuthZEN Flat Booking Manager",
+		Description: "Grants the booking resource on a non-hierarchical server",
+		OUID:        ts.ouID,
+		Permissions: []testutils.ResourcePermissions{
+			{ResourceServerID: ts.flatServerID, Permissions: []string{flatResource.Permission}},
+		},
+		Assignments: []testutils.Assignment{
+			{ID: ts.subtreeUserID, Type: "user"},
+		},
+	})
+	ts.Require().NoError(err, "create flat role")
+	ts.flatRoleID = flatRoleID
 }
 
 func (ts *AuthZENAPITestSuite) TearDownSuite() {
+	if ts.flatRoleID != "" {
+		_ = testutils.DeleteRole(ts.flatRoleID)
+	}
+	if ts.subtreeRoleID != "" {
+		_ = testutils.DeleteRole(ts.subtreeRoleID)
+	}
 	if ts.roleID != "" {
 		_ = testutils.DeleteRole(ts.roleID)
 	}
 	if ts.resourceServerID != "" {
-		_ = testutils.DeleteResourceServer(ts.resourceServerID)
+		ts.NoError(testutils.DeleteResourceServerWithChildren(ts.resourceServerID))
 	}
 	if ts.otherServerID != "" {
-		_ = testutils.DeleteResourceServer(ts.otherServerID)
+		ts.NoError(testutils.DeleteResourceServerWithChildren(ts.otherServerID))
+	}
+	if ts.flatServerID != "" {
+		ts.NoError(testutils.DeleteResourceServerWithChildren(ts.flatServerID))
+	}
+	if ts.subtreeUserID != "" {
+		ts.NoError(testutils.DeleteUser(ts.subtreeUserID))
 	}
 	if ts.deniedUserID != "" {
 		_ = testutils.DeleteUser(ts.deniedUserID)
@@ -895,6 +976,97 @@ func (ts *AuthZENAPITestSuite) TestEvaluateAccessBatchKeepsDecisionsSeparateForD
 	ts.True(result.Evaluations[2].Decision)
 }
 
+func (ts *AuthZENAPITestSuite) TestEvaluateAccessBatchAppliesTopLevelDefaults() {
+	resp, body := ts.doRequest(http.MethodPost, "/access/v1/evaluations", mustJSON(evaluationsRequest{
+		Subject:  &subject{Type: "user", ID: ts.userID},
+		Resource: &resource{Type: authzenResourceIdentifier, ID: "booking-1"},
+		Action:   &action{Name: ts.readPermission},
+		Evaluations: []evaluationRequest{
+			{},
+			{Action: action{Name: ts.writePermission}},
+			{Subject: subject{Type: "user", ID: ts.deniedUserID}},
+		},
+	}))
+	ts.Require().Equal(http.StatusOK, resp.StatusCode, string(body))
+
+	var result evaluationsResponse
+	ts.Require().NoError(json.Unmarshal(body, &result))
+	ts.Require().Len(result.Evaluations, 3)
+	ts.True(result.Evaluations[0].Decision)
+	ts.False(result.Evaluations[1].Decision)
+	ts.False(result.Evaluations[2].Decision)
+}
+
+func (ts *AuthZENAPITestSuite) TestEvaluateAccessBatchEmptyMemberDoesNotTakeDefault() {
+	resp, body := ts.doRequest(http.MethodPost, "/access/v1/evaluations", []byte(`{
+		"subject": {"type": "user", "id": "`+ts.userID+`"},
+		"resource": {"type": "`+authzenResourceIdentifier+`", "id": "booking-1"},
+		"action": {"name": "`+ts.readPermission+`"},
+		"evaluations": [{}, {"subject": {}}]
+	}`))
+	ts.Require().Equal(http.StatusOK, resp.StatusCode, string(body))
+
+	var result evaluationsResponse
+	ts.Require().NoError(json.Unmarshal(body, &result))
+	ts.Require().Len(result.Evaluations, 2)
+	ts.True(result.Evaluations[0].Decision)
+	ts.False(result.Evaluations[1].Decision)
+	ts.Equal("Missing subject", errorMessage(result.Evaluations[1].Context))
+}
+
+func (ts *AuthZENAPITestSuite) TestEvaluateAccessBatchEvaluationsSemantic() {
+	evaluations := []evaluationRequest{
+		{Action: action{Name: ts.readPermission}},
+		{Action: action{Name: ts.writePermission}},
+		{Action: action{Name: ts.approvePermission}},
+	}
+	tests := []struct {
+		semantic  string
+		decisions []bool
+	}{
+		{semantic: "execute_all", decisions: []bool{true, false, true}},
+		{semantic: "deny_on_first_deny", decisions: []bool{true, false}},
+		{semantic: "permit_on_first_permit", decisions: []bool{true}},
+	}
+
+	for _, tc := range tests {
+		ts.Run(tc.semantic, func() {
+			resp, body := ts.doRequest(http.MethodPost, "/access/v1/evaluations", mustJSON(evaluationsRequest{
+				Subject:     &subject{Type: "user", ID: ts.userID},
+				Resource:    &resource{Type: authzenResourceIdentifier, ID: "booking-1"},
+				Evaluations: evaluations,
+				Options:     &evaluationsOptions{EvaluationsSemantic: tc.semantic},
+			}))
+			ts.Require().Equal(http.StatusOK, resp.StatusCode, string(body))
+
+			var result evaluationsResponse
+			ts.Require().NoError(json.Unmarshal(body, &result))
+			ts.Require().Len(result.Evaluations, len(tc.decisions))
+			for i, expectedDecision := range tc.decisions {
+				ts.Equal(expectedDecision, result.Evaluations[i].Decision)
+			}
+		})
+	}
+
+	resp, body := ts.doRequest(http.MethodPost, "/access/v1/evaluations", mustJSON(evaluationsRequest{
+		Subject:     &subject{Type: "user", ID: ts.userID},
+		Resource:    &resource{Type: authzenResourceIdentifier, ID: "booking-1"},
+		Evaluations: evaluations,
+		Options:     &evaluationsOptions{EvaluationsSemantic: "bogus_value"},
+	}))
+	ts.Require().Equal(http.StatusBadRequest, resp.StatusCode, string(body))
+}
+
+func (ts *AuthZENAPITestSuite) TestEvaluateAccessEchoesXRequestID() {
+	resp, body := ts.doRequestWithHeaders(http.MethodPost, "/access/v1/evaluation", mustJSON(evaluationRequest{
+		Subject:  subject{Type: "user", ID: ts.userID},
+		Resource: resource{Type: authzenResourceIdentifier, ID: "booking-1"},
+		Action:   action{Name: ts.readPermission},
+	}), map[string]string{"X-Request-ID": "authzen-request-1"})
+	ts.Require().Equal(http.StatusOK, resp.StatusCode, string(body))
+	ts.Equal("authzen-request-1", resp.Header.Get("X-Request-ID"))
+}
+
 func (ts *AuthZENAPITestSuite) TestEvaluateAccessBatchRejectsEmptyEvaluations() {
 	resp, body := ts.doRequest(http.MethodPost, "/access/v1/evaluations", mustJSON(evaluationsRequest{}))
 	ts.Require().Equal(http.StatusBadRequest, resp.StatusCode, string(body))
@@ -915,7 +1087,7 @@ func (ts *AuthZENAPITestSuite) TestSearchActionReturnsAllowedActionsOnly() {
 	ts.Require().NoError(json.Unmarshal(body, &result))
 	ts.ElementsMatch([]action{
 		{Name: ts.readPermission},
-		{Name: ts.approvePermission},
+		{Name: authzenBookingApprovePermission},
 	}, result.Results)
 }
 
@@ -929,6 +1101,142 @@ func (ts *AuthZENAPITestSuite) TestSearchActionDeniedUserReturnsEmptyResults() {
 	var result searchActionResponse
 	ts.Require().NoError(json.Unmarshal(body, &result))
 	ts.Empty(result.Results)
+}
+
+// A suspended subject is denied whatever its roles allow, in a single evaluation, a batch and an
+// action search. The lock an unsuspend leaves is not a denial, and a decision on a subject with no
+// stored account state creates none.
+// An agent whose lifespan has ended is denied whatever its roles allow, as a suspended subject is, and
+// the denial names the ended lifespan.
+func (ts *AuthZENAPITestSuite) TestAnExpiredAgentIsDenied() {
+	// An agent is placed within its agent type's organization unit tree, so it is of a type of the suite's
+	// unit.
+	agentTypeID, err := testutils.CreateNewAgentType(testutils.UserType{
+		Handle: "authzen-expiring-agents", DisplayName: "AuthZEN Expiring Agents", OUID: ts.ouID,
+		Schema: map[string]interface{}{"name": map[string]interface{}{"type": "string", "required": true}},
+	})
+	ts.Require().NoError(err, "create the expiring agent's type")
+	ts.T().Cleanup(func() { _ = testutils.DeleteAgentType(agentTypeID) })
+	validUntil := time.Now().UTC().Add(4 * time.Second).Truncate(time.Second)
+	agentID, err := testutils.CreateAgent(testutils.Agent{
+		OUID:       ts.ouID,
+		Type:       "authzen-expiring-agents",
+		Attributes: map[string]interface{}{"name": "authzen-expiring-agent"},
+		ValidUntil: validUntil.Format(time.RFC3339),
+	})
+	ts.Require().NoError(err, "create the expiring agent")
+	ts.T().Cleanup(func() { _ = testutils.DeleteAgent(agentID) })
+	roleID, err := testutils.CreateRole(testutils.Role{
+		Name:        "AuthZEN Expiring Agent Reader",
+		Description: "Role granting the expiring agent the read permission",
+		OUID:        ts.ouID,
+		Permissions: []testutils.ResourcePermissions{
+			{ResourceServerID: ts.resourceServerID, Permissions: []string{ts.readPermission}},
+		},
+		Assignments: []testutils.Assignment{{ID: agentID, Type: "agent"}},
+	})
+	ts.Require().NoError(err, "create the expiring agent's role")
+	ts.T().Cleanup(func() { _ = testutils.DeleteRole(roleID) })
+
+	read := evaluationRequest{
+		Subject:  subject{Type: "agent", ID: agentID},
+		Resource: resource{Type: authzenResourceIdentifier, ID: ts.resourceID},
+		Action:   action{Name: ts.readPermission},
+	}
+	ts.True(ts.evaluate(read).Decision, "an agent within its lifespan must be decided by its roles")
+
+	time.Sleep(time.Until(validUntil) + time.Second)
+
+	denied := ts.evaluate(read)
+	ts.False(denied.Decision, "an expired agent must be denied whatever its roles allow")
+	ts.Equal("Subject's lifespan has ended", denied.Context["reason"])
+
+	resp, body := ts.doRequest(http.MethodPost, "/access/v1/search/action", mustJSON(searchActionRequest{
+		Subject:  subject{Type: "agent", ID: agentID},
+		Resource: resource{Type: authzenResourceIdentifier, ID: ts.resourceID},
+	}))
+	ts.Require().Equal(http.StatusOK, resp.StatusCode, string(body))
+	var search searchActionResponse
+	ts.Require().NoError(json.Unmarshal(body, &search))
+	ts.Empty(search.Results, "an expired agent must have no allowed actions")
+}
+
+func (ts *AuthZENAPITestSuite) TestASuspendedSubjectIsDeniedAndALockIsNot() {
+	heldUserID, err := testutils.CreateUser(testutils.User{
+		Type:       authzenUserTypeName,
+		OUID:       ts.ouID,
+		Attributes: json.RawMessage(`{"username": "authzen-held-user"}`),
+	})
+	ts.Require().NoError(err, "create the held subject")
+	ts.T().Cleanup(func() { _ = testutils.DeleteUser(heldUserID) })
+	roleID, err := testutils.CreateRole(testutils.Role{
+		Name:        "AuthZEN Held Reader",
+		Description: "Role granting the held subject the read permission",
+		OUID:        ts.ouID,
+		Permissions: []testutils.ResourcePermissions{
+			{ResourceServerID: ts.resourceServerID, Permissions: []string{ts.readPermission}},
+		},
+		Assignments: []testutils.Assignment{{ID: heldUserID, Type: "user"}},
+	})
+	ts.Require().NoError(err, "create the held subject's role")
+	ts.T().Cleanup(func() { _ = testutils.DeleteRole(roleID) })
+
+	read := func(subjectID string) evaluationRequest {
+		return evaluationRequest{
+			Subject:  subject{Type: "user", ID: subjectID},
+			Resource: resource{Type: authzenResourceIdentifier, ID: ts.resourceID},
+			Action:   action{Name: ts.readPermission},
+		}
+	}
+
+	ts.Require().NoError(testutils.DeleteRuntimeRow(heldUserID))
+	ts.True(ts.evaluate(read(heldUserID)).Decision, "a subject with no stored state must be decided as active")
+	rows, err := testutils.QueryRuntimeDB(fmt.Sprintf(
+		`SELECT COUNT(*) FROM "ENTITY_RUNTIME_DATA" WHERE ENTITY_ID = '%s';`, heldUserID))
+	ts.Require().NoError(err)
+	ts.Equal("0", rows, "a decision must create no account state")
+
+	adminFlowID, err := testutils.GetFlowIDByHandle("default-user-suspend-flow", "ADMINISTRATION")
+	ts.Require().NoError(err)
+	flowResult, err := common.ExecuteAdministrationFlow(adminFlowID, map[string]string{"subject": heldUserID}, true)
+	ts.Require().NoError(err)
+	ts.Require().Equal(http.StatusOK, flowResult.StatusCode, "%+v", flowResult.Error)
+	ts.Require().Equal("COMPLETE", flowResult.Step.FlowStatus, "the subject must be suspended")
+
+	denied := ts.evaluate(read(heldUserID))
+	ts.False(denied.Decision, "a suspended subject must be denied whatever its roles allow")
+	ts.Equal("Subject is suspended", denied.Context["reason"])
+
+	resp, body := ts.doRequest(http.MethodPost, "/access/v1/evaluations", mustJSON(evaluationsRequest{
+		Evaluations: []evaluationRequest{read(heldUserID), read(ts.userID)},
+	}))
+	ts.Require().Equal(http.StatusOK, resp.StatusCode, string(body))
+	var batch evaluationsResponse
+	ts.Require().NoError(json.Unmarshal(body, &batch))
+	ts.Require().Len(batch.Evaluations, 2)
+	ts.False(batch.Evaluations[0].Decision, "the suspended subject must be denied in a batch")
+	ts.Equal("Subject is suspended", batch.Evaluations[0].Context["reason"])
+	ts.True(batch.Evaluations[1].Decision, "another subject in the batch must be decided as usual")
+
+	resp, body = ts.doRequest(http.MethodPost, "/access/v1/search/action", mustJSON(searchActionRequest{
+		Subject:  subject{Type: "user", ID: heldUserID},
+		Resource: resource{Type: authzenResourceIdentifier, ID: ts.resourceID},
+	}))
+	ts.Require().Equal(http.StatusOK, resp.StatusCode, string(body))
+	var search searchActionResponse
+	ts.Require().NoError(json.Unmarshal(body, &search))
+	ts.Empty(search.Results, "a suspended subject must have no allowed actions")
+
+	adminFlowID, err = testutils.GetFlowIDByHandle("default-user-unsuspend-flow", "ADMINISTRATION")
+	ts.Require().NoError(err)
+	flowResult, err = common.ExecuteAdministrationFlow(adminFlowID, map[string]string{"subject": heldUserID}, true)
+	ts.Require().NoError(err)
+	ts.Require().Equal(http.StatusOK, flowResult.StatusCode, "%+v", flowResult.Error)
+	ts.Require().Equal("COMPLETE", flowResult.Step.FlowStatus, "the subject must be unsuspended")
+	access, err := testutils.GetAccessStatus("users", heldUserID)
+	ts.Require().NoError(err)
+	ts.Require().Equal("LOCKED", access.Value, "an unsuspended user must be left under a lock")
+	ts.True(ts.evaluate(read(heldUserID)).Decision, "a lock must not deny")
 }
 
 func (ts *AuthZENAPITestSuite) TestSearchActionResourceIDDoesNotScopeCurrentResults() {
@@ -958,7 +1266,7 @@ func (ts *AuthZENAPITestSuite) TestSearchActionResourceIDDoesNotScopeCurrentResu
 			ts.Require().NoError(json.Unmarshal(body, &result))
 			ts.ElementsMatch([]action{
 				{Name: ts.readPermission},
-				{Name: ts.approvePermission},
+				{Name: authzenBookingApprovePermission},
 			}, result.Results)
 		})
 	}
@@ -1308,4 +1616,59 @@ func errorMessage(context map[string]interface{}) string {
 
 func stringPtr(value string) *string {
 	return &value
+}
+
+// A role granting a resource authorizes the actions beneath it, without those being granted
+// individually, and still refuses anything the resource does not contain.
+func (ts *AuthZENAPITestSuite) TestEvaluateAccessGrantedThroughTheResourceItself() {
+	beneath := ts.evaluate(evaluationRequest{
+		Subject:  subject{Type: "user", ID: ts.subtreeUserID},
+		Resource: resource{Type: authzenResourceIdentifier, ID: ts.resourceID},
+		Action:   action{Name: ts.approvePermission},
+	})
+	ts.True(beneath.Decision, "booking:approve is beneath the granted booking resource")
+
+	itself := ts.evaluate(evaluationRequest{
+		Subject:  subject{Type: "user", ID: ts.subtreeUserID},
+		Resource: resource{Type: authzenResourceIdentifier, ID: ts.resourceID},
+		Action:   action{Name: authzenBookingPermission},
+	})
+	ts.True(itself.Decision, "the granted resource permission authorizes itself")
+
+	// A server-level action is a sibling of the booking resource, not something it contains.
+	sibling := ts.evaluate(evaluationRequest{
+		Subject:  subject{Type: "user", ID: ts.subtreeUserID},
+		Resource: resource{Type: authzenResourceIdentifier, ID: ts.resourceID},
+		Action:   action{Name: ts.readPermission},
+	})
+	ts.False(sibling.Decision, "read is not beneath booking")
+}
+
+// Holding an action never confers the resource it sits under, which would carry every other action
+// beneath it as well.
+func (ts *AuthZENAPITestSuite) TestEvaluateAccessDoesNotGrantTheResourceFromAnActionBeneathIt() {
+	result := ts.evaluate(evaluationRequest{
+		Subject:  subject{Type: "user", ID: ts.userID},
+		Resource: resource{Type: authzenResourceIdentifier, ID: ts.resourceID},
+		Action:   action{Name: authzenBookingPermission},
+	})
+	ts.False(result.Decision, "booking:approve must not confer booking")
+}
+
+// The relation applies only where the resource server declared it. The same grant of the booking
+// resource, on a server that did not, authorizes the resource itself and nothing beneath it.
+func (ts *AuthZENAPITestSuite) TestEvaluateAccessIsExactWhenTheServerIsNotHierarchical() {
+	beneath := ts.evaluate(evaluationRequest{
+		Subject:  subject{Type: "user", ID: ts.subtreeUserID},
+		Resource: resource{Type: authzenFlatResourceIdentifier, ID: ts.flatResourceID},
+		Action:   action{Name: ts.flatPermission},
+	})
+	ts.False(beneath.Decision, "booking:approve is not conferred where permissions do not nest")
+
+	itself := ts.evaluate(evaluationRequest{
+		Subject:  subject{Type: "user", ID: ts.subtreeUserID},
+		Resource: resource{Type: authzenFlatResourceIdentifier, ID: ts.flatResourceID},
+		Action:   action{Name: authzenBookingPermission},
+	})
+	ts.True(itself.Decision, "the granted permission still authorizes itself")
 }

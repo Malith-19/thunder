@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package user
 
@@ -28,12 +13,16 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
+
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
+	"github.com/thunder-id/thunderid/internal/sharing"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/error/apierror"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/security"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
@@ -76,7 +65,19 @@ func (uh *userHandler) HandleUserListRequest(w http.ResponseWriter, r *http.Requ
 	includeDisplay := r.URL.Query().Get(sysutils.QueryParamInclude) == sysutils.IncludeValueDisplay
 
 	// Get the user list using the user service.
-	userListResponse, svcErr := uh.userService.GetUserList(ctx, limit, offset, filters, includeDisplay)
+	var userListResponse *UserListResponse
+	if query := r.URL.Query(); query.Has(queryParamProjectID) {
+		userListResponse, svcErr = uh.userService.GetUserListByProject(ctx,
+			sysutils.SanitizeString(query.Get(queryParamProjectID)), limit, offset, filters, includeDisplay)
+	} else {
+		includeAll, parseErr := sysutils.ParseIncludeAllQueryParam(query)
+		if parseErr != nil {
+			handleError(ctx, w, &ErrorInvalidIncludeAll)
+			return
+		}
+		userListResponse, svcErr = uh.userService.GetOrganizationUserList(ctx, limit, offset, filters,
+			includeDisplay, includeAll)
+	}
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -111,8 +112,18 @@ func (uh *userHandler) HandleUserPostRequest(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	user := &User{
+	// A user in no project must name its organization unit; one in a project may leave it to the system
+	// organization unit.
+	projectID := sysutils.SanitizeString(createRequest.ProjectID)
+	if createRequest.OUID == "" && projectID == "" {
+		sysutils.WriteStructuredErrorResponse(w, http.StatusBadRequest, "Validation Failed",
+			map[string]string{"ouId": "The field 'ouId' is missing but is strictly required."})
+		return
+	}
+
+	user := &providers.User{
 		OUID:       createRequest.OUID,
+		ProjectID:  projectID,
 		Type:       createRequest.Type,
 		Attributes: createRequest.Attributes,
 	}
@@ -149,8 +160,14 @@ func (uh *userHandler) HandleUserGetRequest(w http.ResponseWriter, r *http.Reque
 	// Parse include parameter to check if display name should be included.
 	includeDisplay := r.URL.Query().Get(sysutils.QueryParamInclude) == sysutils.IncludeValueDisplay
 
-	// Get the user using the user service.
-	user, svcErr := uh.userService.GetUser(ctx, id, includeDisplay)
+	// With an organization unit, the user is read as that unit sees it.
+	var user *providers.User
+	var svcErr *tidcommon.ServiceError
+	if ouID := r.URL.Query().Get(queryParamOUID); ouID != "" {
+		user, svcErr = uh.userService.GetUserInOU(ctx, id, ouID, includeDisplay)
+	} else {
+		user, svcErr = uh.userService.GetUser(ctx, id, includeDisplay)
+	}
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -234,7 +251,7 @@ func (uh *userHandler) HandleUserPutRequest(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	updateRequest, err := sysutils.DecodeJSONBody[User](r)
+	updateRequest, err := sysutils.DecodeJSONBody[providers.User](r)
 	if err != nil {
 		var valErr *sysutils.ValidationError
 		if errors.As(err, &valErr) {
@@ -393,7 +410,7 @@ func (uh *userHandler) HandleSelfUserGetRequest(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, user)
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, withoutOperatorNote(user))
 
 	logger.Debug(ctx, "Self user GET response sent", log.MaskedString(log.LoggerKeyUserID, userID))
 }
@@ -425,15 +442,82 @@ func (uh *userHandler) HandleSelfUserPutRequest(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	updatedUser, svcErr := uh.userService.UpdateUserAttributes(ctx, userID, updateRequest.Attributes)
+	updatedUser, svcErr := uh.userService.UpdateSelfUserAttributes(ctx, updateRequest.Attributes)
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
 	}
 
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, updatedUser)
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, withoutOperatorNote(updatedUser))
 
 	logger.Debug(ctx, "Self user PUT response sent", log.MaskedString(log.LoggerKeyUserID, userID))
+}
+
+// HandleSelfUserMetadataGetRequest handles the self user metadata retrieval.
+func (uh *userHandler) HandleSelfUserMetadataGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, handlerLoggerComponentName))
+
+	userID := security.GetSubject(ctx)
+	if strings.TrimSpace(userID) == "" {
+		handleError(ctx, w, &ErrorAuthenticationFailed)
+		return
+	}
+
+	userMetadata, svcErr := uh.userService.GetUserMetadata(ctx, userID)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+
+	response := map[string]interface{}{
+		"schema": userMetadata.Schema,
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, response)
+
+	logger.Debug(ctx, "Self user metadata GET response sent", log.MaskedString(log.LoggerKeyUserID, userID))
+}
+
+// HandleSelfOrganizationUnitsGetRequest lists the organization units the signed-in user can access.
+func (uh *userHandler) HandleSelfOrganizationUnitsGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	limit, offset, svcErr := parsePaginationParams(r.URL.Query())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	if limit == 0 {
+		limit = serverconst.DefaultPageSize
+	}
+
+	list, svcErr := uh.userService.GetAccessibleOrganizationUnits(ctx, r.URL.Query().Get("scope"), limit, offset)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, list)
+}
+
+// HandleUserOrganizationUnitsGetRequest lists the organization units a user can access.
+func (uh *userHandler) HandleUserOrganizationUnitsGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	limit, offset, svcErr := parsePaginationParams(r.URL.Query())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	if limit == 0 {
+		limit = serverconst.DefaultPageSize
+	}
+
+	list, svcErr := uh.userService.GetUserOrganizationUnits(ctx, r.PathValue("id"), limit, offset)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, list)
 }
 
 // HandleSelfUserCredentialUpdateRequest handles the credential update for the authenticated user.
@@ -446,8 +530,12 @@ func (uh *userHandler) HandleSelfUserCredentialUpdateRequest(w http.ResponseWrit
 		handleError(ctx, w, &ErrorAuthenticationFailed)
 		return
 	}
+	if security.IsDelegated(ctx) {
+		handleError(ctx, w, &ErrorDelegatedTokenNotAllowed)
+		return
+	}
 
-	updateRequest, err := sysutils.DecodeJSONBody[UpdateSelfUserRequest](r)
+	updateRequest, err := sysutils.DecodeJSONBody[UpdateSelfUserCredentialRequest](r)
 	if err != nil {
 		var valErr *sysutils.ValidationError
 		if errors.As(err, &valErr) {
@@ -461,13 +549,8 @@ func (uh *userHandler) HandleSelfUserCredentialUpdateRequest(w http.ResponseWrit
 		handleError(ctx, w, &ErrorInvalidRequestFormat)
 		return
 	}
-	attrStr := strings.TrimSpace(string(updateRequest.Attributes))
-	if len(updateRequest.Attributes) == 0 || attrStr == "{}" {
-		handleError(ctx, w, &ErrorMissingCredentials)
-		return
-	}
 
-	if svcErr := uh.userService.UpdateUserCredentials(ctx, userID, updateRequest.Attributes); svcErr != nil {
+	if svcErr := uh.userService.UpdateSelfUserCredential(ctx, *updateRequest); svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
 	}
@@ -553,10 +636,15 @@ func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.S
 		switch svcErr.Code {
 		case ErrorMissingUserID.Code,
 			ErrorUserNotFound.Code,
-			ErrorOrganizationUnitNotFound.Code:
+			ErrorOrganizationUnitNotFound.Code,
+			ErrorSharingPolicyNotFound.Code,
+			ErrorUserNotSharedToOU.Code:
 			statusCode = http.StatusNotFound
 		case ErrorAttributeConflict.Code,
-			ErrorUserHasBlockingDependencies.Code:
+			ErrorUserHasBlockingDependencies.Code,
+			ErrorSharingPolicyExists.Code,
+			ErrorSharingPolicyVersionMismatch.Code,
+			ErrorSharedUserCannotMove.Code:
 			statusCode = http.StatusConflict
 		case ErrorHandlePathRequired.Code,
 			ErrorInvalidHandlePath.Code,
@@ -566,7 +654,11 @@ func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.S
 			statusCode = http.StatusBadRequest
 		case ErrorAuthenticationFailed.Code:
 			statusCode = http.StatusUnauthorized
-		case tidcommon.ErrorUnauthorized.Code:
+		case apierror.ErrRecentAuthenticationRequired.Code:
+			security.SetAuthenticationAgeChallenge(w, svcErr.ErrorDescription.Params[apierror.ErrorParamMaxAge])
+			statusCode = http.StatusUnauthorized
+		case tidcommon.ErrorUnauthorized.Code, sysauthz.ErrorGrantNotPermitted.Code, ErrorSharedUserReadOnly.Code,
+			ErrorDelegatedTokenNotAllowed.Code, ErrorInvalidCurrentCredential.Code:
 			statusCode = http.StatusForbidden
 		default:
 			statusCode = http.StatusBadRequest
@@ -662,6 +754,20 @@ func parseFilterExpression(filterStr string) (map[string]interface{}, error) {
 	}
 }
 
+// withoutOperatorNote returns the user with the operator note cleared from its status.
+func withoutOperatorNote(user *providers.User) *providers.User {
+	if user == nil || user.Status == nil || user.Status.Details == nil || user.Status.Details.OperatorNote == "" {
+		return user
+	}
+	details := *user.Status.Details
+	details.OperatorNote = ""
+	status := *user.Status
+	status.Details = &details
+	stripped := *user
+	stripped.Status = &status
+	return &stripped
+}
+
 // sanitizeFilter performs additional sanitization on parsed filters
 func sanitizeFilter(filters map[string]interface{}) map[string]interface{} {
 	sanitized := make(map[string]interface{})
@@ -677,4 +783,104 @@ func sanitizeFilter(filters map[string]interface{}) map[string]interface{} {
 	}
 
 	return sanitized
+}
+
+// HandleSharingPolicyPostRequest records a sharing policy on a user.
+func (uh *userHandler) HandleSharingPolicyPostRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	wire, ok := sharing.DecodePolicyBody[sharing.PolicyCreateBody](ctx, w, r, ErrorInvalidRequestFormat)
+	if !ok {
+		return
+	}
+	req := wire.ToPolicyRequest()
+	// A reach not bounded by the issuer's place in the tree is a deployment decision, as for
+	// applications; the framework refuses an edit that would introduce one.
+	if req.IsDeploymentWide() {
+		handleError(ctx, w, &ErrorDeploymentWideSharingNotAllowed)
+		return
+	}
+
+	policy, svcErr := uh.userService.CreateSharingPolicy(ctx, r.PathValue("id"), req)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusCreated, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyListRequest returns one page of a user's sharing policies.
+func (uh *userHandler) HandleSharingPolicyListRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	limit, offset, svcErr := parsePaginationParams(r.URL.Query())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	if limit == 0 {
+		limit = serverconst.DefaultPageSize
+	}
+
+	userID := r.PathValue("id")
+	list, svcErr := uh.userService.ListSharingPolicies(ctx, userID, limit, offset)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyListResponse(
+		list, "/users/"+userID+"/sharing-policies", limit, offset))
+}
+
+// HandleSharingPolicyGetRequest returns one of a user's sharing policies.
+func (uh *userHandler) HandleSharingPolicyGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	policy, svcErr := uh.userService.GetSharingPolicy(ctx, r.PathValue("id"), r.PathValue("policyId"))
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyPutRequest replaces a sharing policy's contents.
+func (uh *userHandler) HandleSharingPolicyPutRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	wire, ok := sharing.DecodePolicyBody[sharing.PolicyUpdateBody](ctx, w, r, ErrorInvalidRequestFormat)
+	if !ok {
+		return
+	}
+
+	policy, svcErr := uh.userService.UpdateSharingPolicy(
+		ctx, r.PathValue("id"), r.PathValue("policyId"), wire.ToPolicyRequest())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyDeleteRequest removes a sharing policy.
+func (uh *userHandler) HandleSharingPolicyDeleteRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	if svcErr := uh.userService.DeleteSharingPolicy(ctx, r.PathValue("id"), r.PathValue("policyId")); svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleOverlayRuleGetRequest answers what the organization unit named in ouId may do with the user.
+func (uh *userHandler) HandleOverlayRuleGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	overlay, svcErr := uh.userService.ResolveSharingOverlay(ctx, r.PathValue("id"), r.URL.Query().Get(queryParamOUID))
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToResolvedOverlayResponse(overlay))
 }

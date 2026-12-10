@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {render, cleanup} from '@testing-library/react';
 import type {ReactNode} from 'react';
@@ -27,6 +12,7 @@ vi.mock('@thunderid/contexts', () => ({
 }));
 
 vi.mock('@thunderid/components', () => ({
+  DocumentTitle: () => <title>Default Title</title>,
   Helmet: ({children = undefined}: {children?: ReactNode}) => children,
 }));
 
@@ -49,6 +35,11 @@ describe('Head', () => {
   afterEach(() => {
     cleanup();
     document.head.querySelectorAll('link[rel="icon"]').forEach((el) => el.remove());
+  });
+
+  it('renders the default document title', () => {
+    render(<Head />);
+    expect(document.title).toBe('Default Title');
   });
 
   it('renders a light and a dark favicon link, each scoped to a prefers-color-scheme media query', () => {

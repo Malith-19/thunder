@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package model
 
@@ -48,15 +33,24 @@ func (p *boolean) getDisplayName() string {
 	return p.displayName
 }
 
+// getEnum returns no values: boolean properties do not constrain their value to a fixed set.
+func (p *boolean) getEnum() []string {
+	return nil
+}
+
 func (p *boolean) isUnique() bool {
 	return false
+}
+
+func (p *boolean) getType() string {
+	return TypeBoolean
 }
 
 func (p *boolean) validateValue(ctx context.Context, value interface{}, path string, logger *log.Logger) (bool, error) {
 	_, ok := value.(bool)
 	if !ok {
 		logger.Debug(ctx, "Expected boolean but got different type",
-			log.String("property", path), log.String("value", fmt.Sprintf("%v", value)))
+			log.String("property", path))
 		return false, nil
 	}
 	return true, nil

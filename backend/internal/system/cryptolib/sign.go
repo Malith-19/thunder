@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package cryptolib
 
@@ -22,6 +7,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -29,8 +15,6 @@ import (
 	"errors"
 	"hash"
 	"math/big"
-
-	"github.com/cloudflare/circl/sign"
 )
 
 // Sign errors.
@@ -235,36 +219,23 @@ func verifyED25519(data, signature []byte, publicKey crypto.PublicKey) error {
 }
 
 // newMLDSASign produces an ML-DSA signature over data with an empty context, as
-// required for the JOSE binding (RFC 9964). The scheme is taken from the key.
+// required for the JOSE binding (RFC 9964).
 func newMLDSASign(data []byte, privateKey crypto.PrivateKey) ([]byte, error) {
-	sk, ok := privateKey.(sign.PrivateKey)
-	if !ok || !isMLDSAScheme(sk.Scheme().Name()) {
+	sk, ok := privateKey.(*mldsa.PrivateKey)
+	if !ok {
 		return nil, ErrInvalidPrivateKey
 	}
-	return sk.Scheme().Sign(sk, data, nil), nil
+	return sk.Sign(nil, data, &mldsa.Options{})
 }
 
 // verifyMLDSA verifies an ML-DSA signature over data with an empty context.
 func verifyMLDSA(data, signature []byte, publicKey crypto.PublicKey) error {
-	pk, ok := publicKey.(sign.PublicKey)
-	if !ok || !isMLDSAScheme(pk.Scheme().Name()) {
+	pk, ok := publicKey.(*mldsa.PublicKey)
+	if !ok {
 		return ErrInvalidPublicKey
 	}
-	if !pk.Scheme().Verify(pk, data, signature, nil) {
+	if err := mldsa.Verify(pk, data, signature, &mldsa.Options{}); err != nil {
 		return ErrInvalidSignature
 	}
 	return nil
-}
-
-// isMLDSAScheme reports whether a circl scheme name is one of the ML-DSA
-// parameter sets. sign.PrivateKey/sign.PublicKey are implemented by other
-// circl schemes (e.g. Ed448, SLH-DSA); this rejects those before signing or
-// verifying with the ML-DSA scheme.
-func isMLDSAScheme(name string) bool {
-	switch SignAlgorithm(name) {
-	case MLDSA44, MLDSA65, MLDSA87:
-		return true
-	default:
-		return false
-	}
 }

@@ -1,26 +1,12 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -28,8 +14,8 @@ import (
 	authnprovidermgr "github.com/thunder-id/thunderid/internal/authnprovider/manager"
 	"github.com/thunder-id/thunderid/internal/entitytype"
 	"github.com/thunder-id/thunderid/internal/flow/core"
-	"github.com/thunder-id/thunderid/internal/ou"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	systemutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
 const (
@@ -39,7 +25,7 @@ const (
 // ouExecutor is responsible for creating organizational units (OUs) within the system.
 type ouExecutor struct {
 	providers.Executor
-	ouService         ou.OrganizationUnitServiceInterface
+	ouService         providers.OrganizationUnitProvider
 	authnProvider     providers.AuthnProviderManager
 	entityTypeService entitytype.EntityTypeServiceInterface
 	logger            *log.Logger
@@ -50,7 +36,7 @@ var _ providers.Executor = (*ouExecutor)(nil)
 // newOUExecutor creates a new instance of OUExecutor with the given parameters.
 func newOUExecutor(
 	flowFactory core.FlowFactoryInterface,
-	ouService ou.OrganizationUnitServiceInterface,
+	ouService providers.OrganizationUnitProvider,
 	authnProvider providers.AuthnProviderManager,
 	entityTypeService entitytype.EntityTypeServiceInterface,
 ) *ouExecutor {
@@ -74,6 +60,7 @@ func newOUExecutor(
 		defaultInputs, []providers.Input{}, &providers.ExecutorMeta{
 			SupportedProperties: []providers.ExecutorSupportedProperties{
 				{Property: "parentOuId"},
+				{Property: propertyKeyGenerateOUHandle},
 			},
 		})
 
@@ -112,7 +99,7 @@ func (o *ouExecutor) Execute(ctx *providers.NodeContext) (*providers.ExecutorRes
 			if svcErr.Code != authnprovidermgr.ErrorUserNotFound.Code &&
 				svcErr.Code != authnprovidermgr.ErrorAmbiguousUser.Code {
 				execResp.Status = providers.ExecFailure
-				execResp.Error = &ErrFailedToIdentifyUser
+				execResp.Error = errForEntityCategory(ErrFailedToIdentifyEntity, categoryUnscoped)
 				return execResp, nil
 			}
 			logger.Debug(ctx.Context, "User not found or ambiguous, proceeding with OU creation")
@@ -125,14 +112,26 @@ func (o *ouExecutor) Execute(ctx *providers.NodeContext) (*providers.ExecutorRes
 		}
 	}
 
-	if !o.HasRequiredInputs(ctx, execResp) {
+	if !o.hasRequiredInputs(ctx, execResp) {
 		logger.Debug(ctx.Context, "Required inputs for OU creation is not provided")
 		execResp.Status = providers.ExecUserInputRequired
 		return execResp, nil
 	}
 
+	handle := ctx.UserInputs[userInputOuHandle]
+	if strings.TrimSpace(handle) == "" && isOUHandleGenerationEnabled(ctx) {
+		handle = systemutils.GenerateHandle(ctx.UserInputs[userInputOuName])
+		if handle == "" {
+			logger.Debug(ctx.Context, "Could not generate an organization unit handle from the name")
+			execResp.Status = providers.ExecUserInputRequired
+			execResp.Inputs = o.GetRequiredInputs(ctx)
+			execResp.Error = &ErrOUHandleNotGenerated
+			return execResp, nil
+		}
+	}
+
 	// Create the OU using the OU service.
-	ouRequest, err := o.getOrganizationUnitRequest(ctx)
+	ouRequest, err := o.getOrganizationUnitRequest(ctx, handle)
 	if err != nil {
 		logger.Error(ctx.Context, "Failed to build organization unit request",
 			log.String("error", err.Error()))
@@ -145,9 +144,9 @@ func (o *ouExecutor) Execute(ctx *providers.NodeContext) (*providers.ExecutorRes
 			execResp.Inputs = o.GetRequiredInputs(ctx)
 
 			switch svcErr.Code {
-			case ou.ErrorOrganizationUnitNameConflict.Code:
+			case providers.ErrorOrganizationUnitNameConflict.Code:
 				execResp.Error = &ErrOUNameConflict
-			case ou.ErrorOrganizationUnitHandleConflict.Code:
+			case providers.ErrorOrganizationUnitHandleConflict.Code:
 				execResp.Error = &ErrOUHandleConflict
 			default:
 				execResp.Error = tidcommon.CustomServiceError(ErrOUCreationFailed, tidcommon.I18nMessage{
@@ -178,13 +177,48 @@ func (o *ouExecutor) Execute(ctx *providers.NodeContext) (*providers.ExecutorRes
 	return execResp, nil
 }
 
-// getOrganizationUnitRequest constructs an OrganizationUnitRequest from the NodeContext.
+// hasRequiredInputs checks the required inputs for OU creation. When the node generates the handle,
+// a missing handle does not block the node, and the handle is requested as an optional input.
+func (o *ouExecutor) hasRequiredInputs(ctx *providers.NodeContext, execResp *providers.ExecutorResponse) bool {
+	if !isOUHandleGenerationEnabled(ctx) {
+		return o.HasRequiredInputs(ctx, execResp)
+	}
+
+	withoutHandle := *ctx
+	withoutHandle.NodeInputs = nil
+	var optionalHandle []providers.Input
+	for _, input := range o.GetRequiredInputs(ctx) {
+		if input.Identifier == userInputOuHandle {
+			input.Required = false
+			optionalHandle = append(optionalHandle, input)
+			continue
+		}
+		withoutHandle.NodeInputs = append(withoutHandle.NodeInputs, input)
+	}
+
+	// The base check falls back to the default inputs when the node inputs are empty.
+	if len(withoutHandle.NodeInputs) == 0 || o.HasRequiredInputs(&withoutHandle, execResp) {
+		return true
+	}
+	if _, provided := ctx.UserInputs[userInputOuHandle]; !provided {
+		execResp.Inputs = append(execResp.Inputs, optionalHandle...)
+	}
+	return false
+}
+
+// isOUHandleGenerationEnabled reports whether the node generates the OU handle from the name.
+func isOUHandleGenerationEnabled(ctx *providers.NodeContext) bool {
+	enabled, _ := ctx.NodeProperties[propertyKeyGenerateOUHandle].(bool)
+	return enabled
+}
+
+// getOrganizationUnitRequest constructs an OrganizationUnitRequest from the NodeContext and the handle.
 func (o *ouExecutor) getOrganizationUnitRequest(
-	ctx *providers.NodeContext,
+	ctx *providers.NodeContext, handle string,
 ) (providers.OrganizationUnitRequestWithID, error) {
 	ouRequest := providers.OrganizationUnitRequestWithID{
 		Name:        ctx.UserInputs[userInputOuName],
-		Handle:      ctx.UserInputs[userInputOuHandle],
+		Handle:      handle,
 		Description: ctx.UserInputs[userInputOuDesc],
 	}
 
@@ -223,7 +257,7 @@ func (o *ouExecutor) getDefaultOUID(ctx *providers.NodeContext) (string, error) 
 
 	selfRegEnabledSchemas := make([]entitytype.EntityType, 0)
 	for _, userType := range ctx.Application.AllowedUserTypes {
-		et, svcErr := o.entityTypeService.GetEntityTypeByName(ctx.Context,
+		et, svcErr := o.entityTypeService.GetEntityTypeByHandle(ctx.Context,
 			entitytype.TypeCategoryUser, userType)
 		if svcErr != nil {
 			return "", fmt.Errorf("failed to retrieve entity type for user type %q: %s",

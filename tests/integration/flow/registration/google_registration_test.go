@@ -1,25 +1,9 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package registration
 
 import (
-	"encoding/json"
 	"net/url"
 	"strings"
 	"testing"
@@ -197,7 +181,8 @@ var (
 	}
 
 	googleRegEntityType = testutils.UserType{
-		Name: "google_reg_flow_user",
+		Handle:      "google_reg_flow_user",
+		DisplayName: "Google Reg Flow User",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -205,9 +190,6 @@ var (
 			"password": map[string]interface{}{
 				"type":       "string",
 				"credential": true,
-			},
-			"sub": map[string]interface{}{
-				"type": "string",
 			},
 			"email": map[string]interface{}{
 				"type": "string",
@@ -246,9 +228,9 @@ var (
 		ClientID:                  "google_reg_flow_test_client",
 		ClientSecret:              "google_reg_flow_test_secret",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{googleRegEntityType.Name},
+		AllowedUserTypes:          []string{googleRegEntityType.Handle},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 )
@@ -256,10 +238,6 @@ var (
 var (
 	googleRegTestAppID string
 	googleRegTestOUID  string
-)
-
-const (
-	mockGoogleRegFlowPort = 8093
 )
 
 type GoogleRegistrationFlowTestSuite struct {
@@ -277,9 +255,8 @@ func TestGoogleRegistrationFlowTestSuite(t *testing.T) {
 func (ts *GoogleRegistrationFlowTestSuite) SetupSuite() {
 	ts.config = &common.TestSuiteConfig{}
 
-	// Start mock Google server
-	mockServer, err := testutils.NewMockGoogleOIDCServer(mockGoogleRegFlowPort,
-		"test_google_client", "test_google_secret")
+	// Create mock Google server
+	mockServer, err := testutils.NewMockGoogleOIDCServer("google_registration_client", "google_registration_secret")
 	ts.Require().NoError(err, "Failed to create mock Google server")
 	ts.mockGoogleServer = mockServer
 
@@ -293,9 +270,6 @@ func (ts *GoogleRegistrationFlowTestSuite) SetupSuite() {
 		Picture:       "https://example.com/regpicture.jpg",
 		Locale:        "en",
 	})
-
-	err = ts.mockGoogleServer.Start()
-	ts.Require().NoError(err, "Failed to start mock Google server")
 
 	// Create test organization unit for Google registration tests
 	ouID, err := testutils.CreateOrganizationUnit(googleRegTestOU)
@@ -319,12 +293,12 @@ func (ts *GoogleRegistrationFlowTestSuite) SetupSuite() {
 		Properties: []testutils.IDPProperty{
 			{
 				Name:     "client_id",
-				Value:    "test_google_client",
+				Value:    "google_registration_client",
 				IsSecret: false,
 			},
 			{
 				Name:     "client_secret",
-				Value:    "test_google_secret",
+				Value:    "google_registration_secret",
 				IsSecret: true,
 			},
 			{
@@ -412,13 +386,6 @@ func (ts *GoogleRegistrationFlowTestSuite) TearDownSuite() {
 		}
 	}
 
-	// Delete test organization unit
-	if googleRegTestOUID != "" {
-		if err := testutils.DeleteOrganizationUnit(googleRegTestOUID); err != nil {
-			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
 	// Clean up any remaining users
 	if len(ts.config.CreatedUserIDs) > 0 {
 		if err := testutils.CleanupUsers(ts.config.CreatedUserIDs); err != nil {
@@ -428,6 +395,13 @@ func (ts *GoogleRegistrationFlowTestSuite) TearDownSuite() {
 
 	if ts.entityTypeID != "" {
 		_ = testutils.DeleteUserType(ts.entityTypeID)
+	}
+
+	// Delete test organization unit
+	if googleRegTestOUID != "" {
+		if err := testutils.DeleteOrganizationUnit(googleRegTestOUID); err != nil {
+			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
+		}
 	}
 
 	// Stop mock server
@@ -524,27 +498,21 @@ func (ts *GoogleRegistrationFlowTestSuite) TestGoogleRegistrationFlowCompleteSuc
 	ts.Require().NotNil(jwtClaims, "JWT claims should not be nil")
 
 	// Validate JWT contains expected user type and OU ID
-	ts.Require().Equal(googleRegEntityType.Name, jwtClaims.UserType, "Expected userType to match created schema")
+	ts.Require().Equal(googleRegEntityType.Handle, jwtClaims.UserTypeHandle, "Expected userTypeHandle to match created schema")
 	ts.Require().NotEmpty(jwtClaims.OUID, "Expected ouId to be present")
 	ts.Require().Equal(googleRegTestAppID, jwtClaims.Aud, "Expected aud to match the application ID")
 	ts.Require().NotEmpty(jwtClaims.Sub, "JWT subject should not be empty")
 
 	// Verify the user was created by searching via the user API
-	user, err := testutils.FindUserByAttribute("sub", "google-reg-user-456")
+	user, err := testutils.GetUserFromAssertion(completeFlowStep.Assertion)
 	if err != nil {
-		ts.T().Fatalf("Failed to retrieve user by sub: %v", err)
+		ts.T().Fatalf("Failed to retrieve the user the assertion was issued for: %v", err)
 	}
 	ts.Require().NotNil(user, "User should be found in user list after registration")
 
 	// Store the created user for cleanup
 	if user != nil {
 		ts.config.CreatedUserIDs = append(ts.config.CreatedUserIDs, user.ID)
-
-		// Verify user attributes
-		var attributes map[string]interface{}
-		err = json.Unmarshal(user.Attributes, &attributes)
-		ts.Require().NoError(err, "Should be able to unmarshal user attributes")
-		ts.Require().Equal("google-reg-user-456", attributes["sub"], "User sub should match")
 	}
 }
 
@@ -626,7 +594,7 @@ func (ts *GoogleRegistrationFlowTestSuite) TestGoogleRegistrationFlowDuplicateUs
 	ts.Require().Equal("COMPLETE", completeFlowStep.FlowStatus, "First registration should complete successfully")
 
 	// Store created user for cleanup
-	user, err := testutils.FindUserByAttribute("sub", "google-reg-user-456")
+	user, err := testutils.GetUserFromAssertion(completeFlowStep.Assertion)
 	if err == nil && user != nil {
 		ts.config.CreatedUserIDs = append(ts.config.CreatedUserIDs, user.ID)
 	}
@@ -685,7 +653,7 @@ func (ts *GoogleRegistrationFlowTestSuite) TestGoogleRegistrationFlowWithExistin
 	ts.Require().Equal("COMPLETE", completeFlowStep.FlowStatus, "First registration should complete successfully")
 
 	// Store created user for cleanup
-	user, err := testutils.FindUserByAttribute("sub", "google-reg-user-456")
+	user, err := testutils.GetUserFromAssertion(completeFlowStep.Assertion)
 	if err == nil && user != nil {
 		ts.config.CreatedUserIDs = append(ts.config.CreatedUserIDs, user.ID)
 	}
@@ -737,11 +705,11 @@ func (ts *GoogleRegistrationFlowTestSuite) TestGoogleRegistrationFlowWithExistin
 
 	// Verify that the JWT is for the same user (existing user ID should match)
 	ts.Require().Equal(firstUserID, jwtClaims.Sub, "JWT subject should match the existing user ID")
-	ts.Require().Equal(googleRegEntityType.Name, jwtClaims.UserType, "User type should match")
+	ts.Require().Equal(googleRegEntityType.Handle, jwtClaims.UserTypeHandle, "User type handle should match")
 	ts.Require().Equal(googleRegTestAppID, jwtClaims.Aud, "Audience should match the application ID")
 
 	// Verify that no new user was created - should still be the same user
-	userAfter, err := testutils.FindUserByAttribute("sub", "google-reg-user-456")
+	userAfter, err := testutils.FindUserByAttribute("email", "reguser@gmail.com")
 	ts.Require().NoError(err, "Should be able to find the user")
 	ts.Require().NotNil(userAfter, "User should still exist")
 	ts.Require().Equal(firstUserID, userAfter.ID, "User ID should be the same (no new user created)")

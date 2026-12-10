@@ -10,6 +10,7 @@ import (
 
 	mock "github.com/stretchr/testify/mock"
 	"github.com/thunder-id/thunderid/internal/flow/session"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 )
 
 // NewServiceMock creates a new instance of ServiceMock. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
@@ -18,10 +19,19 @@ func NewServiceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *ServiceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &ServiceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -39,46 +49,52 @@ func (_m *ServiceMock) EXPECT() *ServiceMock_Expecter {
 	return &ServiceMock_Expecter{mock: &_m.Mock}
 }
 
-// HasCheckpoint provides a mock function for the type ServiceMock
-func (_mock *ServiceMock) HasCheckpoint(ctx context.Context, sessionID string, checkpoint string) (bool, error) {
-	ret := _mock.Called(ctx, sessionID, checkpoint)
+// AbsoluteDeadline provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) AbsoluteDeadline(ctx context.Context, sessionID string, now time.Time) (time.Time, bool, error) {
+	ret := _mock.Called(ctx, sessionID, now)
 
 	if len(ret) == 0 {
-		panic("no return value specified for HasCheckpoint")
+		panic("no return value specified for AbsoluteDeadline")
 	}
 
-	var r0 bool
-	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (bool, error)); ok {
-		return returnFunc(ctx, sessionID, checkpoint)
+	var r0 time.Time
+	var r1 bool
+	var r2 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, time.Time) (time.Time, bool, error)); ok {
+		return returnFunc(ctx, sessionID, now)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) bool); ok {
-		r0 = returnFunc(ctx, sessionID, checkpoint)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, time.Time) time.Time); ok {
+		r0 = returnFunc(ctx, sessionID, now)
 	} else {
-		r0 = ret.Get(0).(bool)
+		r0 = ret.Get(0).(time.Time)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
-		r1 = returnFunc(ctx, sessionID, checkpoint)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, time.Time) bool); ok {
+		r1 = returnFunc(ctx, sessionID, now)
 	} else {
-		r1 = ret.Error(1)
+		r1 = ret.Get(1).(bool)
 	}
-	return r0, r1
+	if returnFunc, ok := ret.Get(2).(func(context.Context, string, time.Time) error); ok {
+		r2 = returnFunc(ctx, sessionID, now)
+	} else {
+		r2 = ret.Error(2)
+	}
+	return r0, r1, r2
 }
 
-// ServiceMock_HasCheckpoint_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'HasCheckpoint'
-type ServiceMock_HasCheckpoint_Call struct {
+// ServiceMock_AbsoluteDeadline_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AbsoluteDeadline'
+type ServiceMock_AbsoluteDeadline_Call struct {
 	*mock.Call
 }
 
-// HasCheckpoint is a helper method to define mock.On call
+// AbsoluteDeadline is a helper method to define mock.On call
 //   - ctx context.Context
 //   - sessionID string
-//   - checkpoint string
-func (_e *ServiceMock_Expecter) HasCheckpoint(ctx interface{}, sessionID interface{}, checkpoint interface{}) *ServiceMock_HasCheckpoint_Call {
-	return &ServiceMock_HasCheckpoint_Call{Call: _e.mock.On("HasCheckpoint", ctx, sessionID, checkpoint)}
+//   - now time.Time
+func (_e *ServiceMock_Expecter) AbsoluteDeadline(ctx any, sessionID any, now any) *ServiceMock_AbsoluteDeadline_Call {
+	return &ServiceMock_AbsoluteDeadline_Call{Call: _e.mock.On("AbsoluteDeadline", ctx, sessionID, now)}
 }
 
-func (_c *ServiceMock_HasCheckpoint_Call) Run(run func(ctx context.Context, sessionID string, checkpoint string)) *ServiceMock_HasCheckpoint_Call {
+func (_c *ServiceMock_AbsoluteDeadline_Call) Run(run func(ctx context.Context, sessionID string, now time.Time)) *ServiceMock_AbsoluteDeadline_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -87,6 +103,329 @@ func (_c *ServiceMock_HasCheckpoint_Call) Run(run func(ctx context.Context, sess
 		var arg1 string
 		if args[1] != nil {
 			arg1 = args[1].(string)
+		}
+		var arg2 time.Time
+		if args[2] != nil {
+			arg2 = args[2].(time.Time)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ServiceMock_AbsoluteDeadline_Call) Return(time1 time.Time, b bool, err error) *ServiceMock_AbsoluteDeadline_Call {
+	_c.Call.Return(time1, b, err)
+	return _c
+}
+
+func (_c *ServiceMock_AbsoluteDeadline_Call) RunAndReturn(run func(ctx context.Context, sessionID string, now time.Time) (time.Time, bool, error)) *ServiceMock_AbsoluteDeadline_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// AbsoluteDeadlineForApp provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) AbsoluteDeadlineForApp(ctx context.Context, sessionID string, appID string, now time.Time) (time.Time, bool, error) {
+	ret := _mock.Called(ctx, sessionID, appID, now)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AbsoluteDeadlineForApp")
+	}
+
+	var r0 time.Time
+	var r1 bool
+	var r2 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, time.Time) (time.Time, bool, error)); ok {
+		return returnFunc(ctx, sessionID, appID, now)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, time.Time) time.Time); ok {
+		r0 = returnFunc(ctx, sessionID, appID, now)
+	} else {
+		r0 = ret.Get(0).(time.Time)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, time.Time) bool); ok {
+		r1 = returnFunc(ctx, sessionID, appID, now)
+	} else {
+		r1 = ret.Get(1).(bool)
+	}
+	if returnFunc, ok := ret.Get(2).(func(context.Context, string, string, time.Time) error); ok {
+		r2 = returnFunc(ctx, sessionID, appID, now)
+	} else {
+		r2 = ret.Error(2)
+	}
+	return r0, r1, r2
+}
+
+// ServiceMock_AbsoluteDeadlineForApp_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AbsoluteDeadlineForApp'
+type ServiceMock_AbsoluteDeadlineForApp_Call struct {
+	*mock.Call
+}
+
+// AbsoluteDeadlineForApp is a helper method to define mock.On call
+//   - ctx context.Context
+//   - sessionID string
+//   - appID string
+//   - now time.Time
+func (_e *ServiceMock_Expecter) AbsoluteDeadlineForApp(ctx any, sessionID any, appID any, now any) *ServiceMock_AbsoluteDeadlineForApp_Call {
+	return &ServiceMock_AbsoluteDeadlineForApp_Call{Call: _e.mock.On("AbsoluteDeadlineForApp", ctx, sessionID, appID, now)}
+}
+
+func (_c *ServiceMock_AbsoluteDeadlineForApp_Call) Run(run func(ctx context.Context, sessionID string, appID string, now time.Time)) *ServiceMock_AbsoluteDeadlineForApp_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 time.Time
+		if args[3] != nil {
+			arg3 = args[3].(time.Time)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ServiceMock_AbsoluteDeadlineForApp_Call) Return(time1 time.Time, b bool, err error) *ServiceMock_AbsoluteDeadlineForApp_Call {
+	_c.Call.Return(time1, b, err)
+	return _c
+}
+
+func (_c *ServiceMock_AbsoluteDeadlineForApp_Call) RunAndReturn(run func(ctx context.Context, sessionID string, appID string, now time.Time) (time.Time, bool, error)) *ServiceMock_AbsoluteDeadlineForApp_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// AbsoluteTimeout provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) AbsoluteTimeout(ctx context.Context) time.Duration {
+	ret := _mock.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AbsoluteTimeout")
+	}
+
+	var r0 time.Duration
+	if returnFunc, ok := ret.Get(0).(func(context.Context) time.Duration); ok {
+		r0 = returnFunc(ctx)
+	} else {
+		r0 = ret.Get(0).(time.Duration)
+	}
+	return r0
+}
+
+// ServiceMock_AbsoluteTimeout_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AbsoluteTimeout'
+type ServiceMock_AbsoluteTimeout_Call struct {
+	*mock.Call
+}
+
+// AbsoluteTimeout is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *ServiceMock_Expecter) AbsoluteTimeout(ctx any) *ServiceMock_AbsoluteTimeout_Call {
+	return &ServiceMock_AbsoluteTimeout_Call{Call: _e.mock.On("AbsoluteTimeout", ctx)}
+}
+
+func (_c *ServiceMock_AbsoluteTimeout_Call) Run(run func(ctx context.Context)) *ServiceMock_AbsoluteTimeout_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *ServiceMock_AbsoluteTimeout_Call) Return(duration time.Duration) *ServiceMock_AbsoluteTimeout_Call {
+	_c.Call.Return(duration)
+	return _c
+}
+
+func (_c *ServiceMock_AbsoluteTimeout_Call) RunAndReturn(run func(ctx context.Context) time.Duration) *ServiceMock_AbsoluteTimeout_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// CreateDirect provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) CreateDirect(ctx context.Context, in session.CreateDirectInput) error {
+	ret := _mock.Called(ctx, in)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreateDirect")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, session.CreateDirectInput) error); ok {
+		r0 = returnFunc(ctx, in)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// ServiceMock_CreateDirect_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreateDirect'
+type ServiceMock_CreateDirect_Call struct {
+	*mock.Call
+}
+
+// CreateDirect is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in session.CreateDirectInput
+func (_e *ServiceMock_Expecter) CreateDirect(ctx any, in any) *ServiceMock_CreateDirect_Call {
+	return &ServiceMock_CreateDirect_Call{Call: _e.mock.On("CreateDirect", ctx, in)}
+}
+
+func (_c *ServiceMock_CreateDirect_Call) Run(run func(ctx context.Context, in session.CreateDirectInput)) *ServiceMock_CreateDirect_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 session.CreateDirectInput
+		if args[1] != nil {
+			arg1 = args[1].(session.CreateDirectInput)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ServiceMock_CreateDirect_Call) Return(err error) *ServiceMock_CreateDirect_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *ServiceMock_CreateDirect_Call) RunAndReturn(run func(ctx context.Context, in session.CreateDirectInput) error) *ServiceMock_CreateDirect_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DetachApplication provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) DetachApplication(ctx context.Context, appID string) error {
+	ret := _mock.Called(ctx, appID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DetachApplication")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) error); ok {
+		r0 = returnFunc(ctx, appID)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// ServiceMock_DetachApplication_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DetachApplication'
+type ServiceMock_DetachApplication_Call struct {
+	*mock.Call
+}
+
+// DetachApplication is a helper method to define mock.On call
+//   - ctx context.Context
+//   - appID string
+func (_e *ServiceMock_Expecter) DetachApplication(ctx any, appID any) *ServiceMock_DetachApplication_Call {
+	return &ServiceMock_DetachApplication_Call{Call: _e.mock.On("DetachApplication", ctx, appID)}
+}
+
+func (_c *ServiceMock_DetachApplication_Call) Run(run func(ctx context.Context, appID string)) *ServiceMock_DetachApplication_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ServiceMock_DetachApplication_Call) Return(err error) *ServiceMock_DetachApplication_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *ServiceMock_DetachApplication_Call) RunAndReturn(run func(ctx context.Context, appID string) error) *ServiceMock_DetachApplication_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// FindCheckpoint provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) FindCheckpoint(ctx context.Context, sess *session.Session, checkpoint string) (*session.SessionContext, error) {
+	ret := _mock.Called(ctx, sess, checkpoint)
+
+	if len(ret) == 0 {
+		panic("no return value specified for FindCheckpoint")
+	}
+
+	var r0 *session.SessionContext
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *session.Session, string) (*session.SessionContext, error)); ok {
+		return returnFunc(ctx, sess, checkpoint)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, *session.Session, string) *session.SessionContext); ok {
+		r0 = returnFunc(ctx, sess, checkpoint)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*session.SessionContext)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, *session.Session, string) error); ok {
+		r1 = returnFunc(ctx, sess, checkpoint)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// ServiceMock_FindCheckpoint_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'FindCheckpoint'
+type ServiceMock_FindCheckpoint_Call struct {
+	*mock.Call
+}
+
+// FindCheckpoint is a helper method to define mock.On call
+//   - ctx context.Context
+//   - sess *session.Session
+//   - checkpoint string
+func (_e *ServiceMock_Expecter) FindCheckpoint(ctx any, sess any, checkpoint any) *ServiceMock_FindCheckpoint_Call {
+	return &ServiceMock_FindCheckpoint_Call{Call: _e.mock.On("FindCheckpoint", ctx, sess, checkpoint)}
+}
+
+func (_c *ServiceMock_FindCheckpoint_Call) Run(run func(ctx context.Context, sess *session.Session, checkpoint string)) *ServiceMock_FindCheckpoint_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 *session.Session
+		if args[1] != nil {
+			arg1 = args[1].(*session.Session)
 		}
 		var arg2 string
 		if args[2] != nil {
@@ -101,50 +440,40 @@ func (_c *ServiceMock_HasCheckpoint_Call) Run(run func(ctx context.Context, sess
 	return _c
 }
 
-func (_c *ServiceMock_HasCheckpoint_Call) Return(b bool, err error) *ServiceMock_HasCheckpoint_Call {
-	_c.Call.Return(b, err)
+func (_c *ServiceMock_FindCheckpoint_Call) Return(sessionContext *session.SessionContext, err error) *ServiceMock_FindCheckpoint_Call {
+	_c.Call.Return(sessionContext, err)
 	return _c
 }
 
-func (_c *ServiceMock_HasCheckpoint_Call) RunAndReturn(run func(ctx context.Context, sessionID string, checkpoint string) (bool, error)) *ServiceMock_HasCheckpoint_Call {
+func (_c *ServiceMock_FindCheckpoint_Call) RunAndReturn(run func(ctx context.Context, sess *session.Session, checkpoint string) (*session.SessionContext, error)) *ServiceMock_FindCheckpoint_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // LoadCheckpoint provides a mock function for the type ServiceMock
-func (_mock *ServiceMock) LoadCheckpoint(ctx context.Context, handle string, checkpoint string, appID string, tokenFamilyID string) (*session.Session, *session.SessionContext, error) {
-	ret := _mock.Called(ctx, handle, checkpoint, appID, tokenFamilyID)
+func (_mock *ServiceMock) LoadCheckpoint(ctx context.Context, in session.LoadCheckpointInput) (session.LoadCheckpointResult, error) {
+	ret := _mock.Called(ctx, in)
 
 	if len(ret) == 0 {
 		panic("no return value specified for LoadCheckpoint")
 	}
 
-	var r0 *session.Session
-	var r1 *session.SessionContext
-	var r2 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, string) (*session.Session, *session.SessionContext, error)); ok {
-		return returnFunc(ctx, handle, checkpoint, appID, tokenFamilyID)
+	var r0 session.LoadCheckpointResult
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, session.LoadCheckpointInput) (session.LoadCheckpointResult, error)); ok {
+		return returnFunc(ctx, in)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, string) *session.Session); ok {
-		r0 = returnFunc(ctx, handle, checkpoint, appID, tokenFamilyID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, session.LoadCheckpointInput) session.LoadCheckpointResult); ok {
+		r0 = returnFunc(ctx, in)
 	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(*session.Session)
-		}
+		r0 = ret.Get(0).(session.LoadCheckpointResult)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string, string) *session.SessionContext); ok {
-		r1 = returnFunc(ctx, handle, checkpoint, appID, tokenFamilyID)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, session.LoadCheckpointInput) error); ok {
+		r1 = returnFunc(ctx, in)
 	} else {
-		if ret.Get(1) != nil {
-			r1 = ret.Get(1).(*session.SessionContext)
-		}
+		r1 = ret.Error(1)
 	}
-	if returnFunc, ok := ret.Get(2).(func(context.Context, string, string, string, string) error); ok {
-		r2 = returnFunc(ctx, handle, checkpoint, appID, tokenFamilyID)
-	} else {
-		r2 = ret.Error(2)
-	}
-	return r0, r1, r2
+	return r0, r1
 }
 
 // ServiceMock_LoadCheckpoint_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'LoadCheckpoint'
@@ -154,15 +483,128 @@ type ServiceMock_LoadCheckpoint_Call struct {
 
 // LoadCheckpoint is a helper method to define mock.On call
 //   - ctx context.Context
-//   - handle string
-//   - checkpoint string
-//   - appID string
-//   - tokenFamilyID string
-func (_e *ServiceMock_Expecter) LoadCheckpoint(ctx interface{}, handle interface{}, checkpoint interface{}, appID interface{}, tokenFamilyID interface{}) *ServiceMock_LoadCheckpoint_Call {
-	return &ServiceMock_LoadCheckpoint_Call{Call: _e.mock.On("LoadCheckpoint", ctx, handle, checkpoint, appID, tokenFamilyID)}
+//   - in session.LoadCheckpointInput
+func (_e *ServiceMock_Expecter) LoadCheckpoint(ctx any, in any) *ServiceMock_LoadCheckpoint_Call {
+	return &ServiceMock_LoadCheckpoint_Call{Call: _e.mock.On("LoadCheckpoint", ctx, in)}
 }
 
-func (_c *ServiceMock_LoadCheckpoint_Call) Run(run func(ctx context.Context, handle string, checkpoint string, appID string, tokenFamilyID string)) *ServiceMock_LoadCheckpoint_Call {
+func (_c *ServiceMock_LoadCheckpoint_Call) Run(run func(ctx context.Context, in session.LoadCheckpointInput)) *ServiceMock_LoadCheckpoint_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 session.LoadCheckpointInput
+		if args[1] != nil {
+			arg1 = args[1].(session.LoadCheckpointInput)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ServiceMock_LoadCheckpoint_Call) Return(loadCheckpointResult session.LoadCheckpointResult, err error) *ServiceMock_LoadCheckpoint_Call {
+	_c.Call.Return(loadCheckpointResult, err)
+	return _c
+}
+
+func (_c *ServiceMock_LoadCheckpoint_Call) RunAndReturn(run func(ctx context.Context, in session.LoadCheckpointInput) (session.LoadCheckpointResult, error)) *ServiceMock_LoadCheckpoint_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RecordActivity provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) RecordActivity(ctx context.Context, sessionID string) error {
+	ret := _mock.Called(ctx, sessionID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RecordActivity")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) error); ok {
+		r0 = returnFunc(ctx, sessionID)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// ServiceMock_RecordActivity_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RecordActivity'
+type ServiceMock_RecordActivity_Call struct {
+	*mock.Call
+}
+
+// RecordActivity is a helper method to define mock.On call
+//   - ctx context.Context
+//   - sessionID string
+func (_e *ServiceMock_Expecter) RecordActivity(ctx any, sessionID any) *ServiceMock_RecordActivity_Call {
+	return &ServiceMock_RecordActivity_Call{Call: _e.mock.On("RecordActivity", ctx, sessionID)}
+}
+
+func (_c *ServiceMock_RecordActivity_Call) Run(run func(ctx context.Context, sessionID string)) *ServiceMock_RecordActivity_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ServiceMock_RecordActivity_Call) Return(err error) *ServiceMock_RecordActivity_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *ServiceMock_RecordActivity_Call) RunAndReturn(run func(ctx context.Context, sessionID string) error) *ServiceMock_RecordActivity_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RemoveParticipant provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) RemoveParticipant(ctx context.Context, tokenFamilyID string, appID string, actor audit.Actor) error {
+	ret := _mock.Called(ctx, tokenFamilyID, appID, actor)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RemoveParticipant")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, audit.Actor) error); ok {
+		r0 = returnFunc(ctx, tokenFamilyID, appID, actor)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// ServiceMock_RemoveParticipant_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RemoveParticipant'
+type ServiceMock_RemoveParticipant_Call struct {
+	*mock.Call
+}
+
+// RemoveParticipant is a helper method to define mock.On call
+//   - ctx context.Context
+//   - tokenFamilyID string
+//   - appID string
+//   - actor audit.Actor
+func (_e *ServiceMock_Expecter) RemoveParticipant(ctx any, tokenFamilyID any, appID any, actor any) *ServiceMock_RemoveParticipant_Call {
+	return &ServiceMock_RemoveParticipant_Call{Call: _e.mock.On("RemoveParticipant", ctx, tokenFamilyID, appID, actor)}
+}
+
+func (_c *ServiceMock_RemoveParticipant_Call) Run(run func(ctx context.Context, tokenFamilyID string, appID string, actor audit.Actor)) *ServiceMock_RemoveParticipant_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -176,31 +618,26 @@ func (_c *ServiceMock_LoadCheckpoint_Call) Run(run func(ctx context.Context, han
 		if args[2] != nil {
 			arg2 = args[2].(string)
 		}
-		var arg3 string
+		var arg3 audit.Actor
 		if args[3] != nil {
-			arg3 = args[3].(string)
-		}
-		var arg4 string
-		if args[4] != nil {
-			arg4 = args[4].(string)
+			arg3 = args[3].(audit.Actor)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
 			arg3,
-			arg4,
 		)
 	})
 	return _c
 }
 
-func (_c *ServiceMock_LoadCheckpoint_Call) Return(session1 *session.Session, sessionContext *session.SessionContext, err error) *ServiceMock_LoadCheckpoint_Call {
-	_c.Call.Return(session1, sessionContext, err)
+func (_c *ServiceMock_RemoveParticipant_Call) Return(err error) *ServiceMock_RemoveParticipant_Call {
+	_c.Call.Return(err)
 	return _c
 }
 
-func (_c *ServiceMock_LoadCheckpoint_Call) RunAndReturn(run func(ctx context.Context, handle string, checkpoint string, appID string, tokenFamilyID string) (*session.Session, *session.SessionContext, error)) *ServiceMock_LoadCheckpoint_Call {
+func (_c *ServiceMock_RemoveParticipant_Call) RunAndReturn(run func(ctx context.Context, tokenFamilyID string, appID string, actor audit.Actor) error) *ServiceMock_RemoveParticipant_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -244,7 +681,7 @@ type ServiceMock_Resolve_Call struct {
 //   - flowID string
 //   - flowVersion int
 //   - now time.Time
-func (_e *ServiceMock_Expecter) Resolve(ctx interface{}, handle interface{}, flowID interface{}, flowVersion interface{}, now interface{}) *ServiceMock_Resolve_Call {
+func (_e *ServiceMock_Expecter) Resolve(ctx any, handle any, flowID any, flowVersion any, now any) *ServiceMock_Resolve_Call {
 	return &ServiceMock_Resolve_Call{Call: _e.mock.On("Resolve", ctx, handle, flowID, flowVersion, now)}
 }
 
@@ -325,7 +762,7 @@ type ServiceMock_SaveCheckpoint_Call struct {
 // SaveCheckpoint is a helper method to define mock.On call
 //   - ctx context.Context
 //   - in session.SaveCheckpointInput
-func (_e *ServiceMock_Expecter) SaveCheckpoint(ctx interface{}, in interface{}) *ServiceMock_SaveCheckpoint_Call {
+func (_e *ServiceMock_Expecter) SaveCheckpoint(ctx any, in any) *ServiceMock_SaveCheckpoint_Call {
 	return &ServiceMock_SaveCheckpoint_Call{Call: _e.mock.On("SaveCheckpoint", ctx, in)}
 }
 
@@ -394,7 +831,7 @@ type ServiceMock_Terminate_Call struct {
 //   - ctx context.Context
 //   - handle string
 //   - flowID string
-func (_e *ServiceMock_Expecter) Terminate(ctx interface{}, handle interface{}, flowID interface{}) *ServiceMock_Terminate_Call {
+func (_e *ServiceMock_Expecter) Terminate(ctx any, handle any, flowID any) *ServiceMock_Terminate_Call {
 	return &ServiceMock_Terminate_Call{Call: _e.mock.On("Terminate", ctx, handle, flowID)}
 }
 
@@ -427,6 +864,63 @@ func (_c *ServiceMock_Terminate_Call) Return(session1 *session.Session, err erro
 }
 
 func (_c *ServiceMock_Terminate_Call) RunAndReturn(run func(ctx context.Context, handle string, flowID string) (*session.Session, error)) *ServiceMock_Terminate_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// TerminateBySubject provides a mock function for the type ServiceMock
+func (_mock *ServiceMock) TerminateBySubject(ctx context.Context, subjectID string) error {
+	ret := _mock.Called(ctx, subjectID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for TerminateBySubject")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) error); ok {
+		r0 = returnFunc(ctx, subjectID)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// ServiceMock_TerminateBySubject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'TerminateBySubject'
+type ServiceMock_TerminateBySubject_Call struct {
+	*mock.Call
+}
+
+// TerminateBySubject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - subjectID string
+func (_e *ServiceMock_Expecter) TerminateBySubject(ctx any, subjectID any) *ServiceMock_TerminateBySubject_Call {
+	return &ServiceMock_TerminateBySubject_Call{Call: _e.mock.On("TerminateBySubject", ctx, subjectID)}
+}
+
+func (_c *ServiceMock_TerminateBySubject_Call) Run(run func(ctx context.Context, subjectID string)) *ServiceMock_TerminateBySubject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ServiceMock_TerminateBySubject_Call) Return(err error) *ServiceMock_TerminateBySubject_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *ServiceMock_TerminateBySubject_Call) RunAndReturn(run func(ctx context.Context, subjectID string) error) *ServiceMock_TerminateBySubject_Call {
 	_c.Call.Return(run)
 	return _c
 }

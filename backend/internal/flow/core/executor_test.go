@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
@@ -222,19 +207,20 @@ func (s *ExecutorTestSuite) TestHasRequiredInputs() {
 				RuntimeData: tt.runtimeData,
 			}
 
-			if tt.name == "Data in forwarded data (string)" {
+			switch tt.name {
+			case "Data in forwarded data (string)":
 				ctx.ForwardedData = map[string]interface{}{
 					testInputName: testInputValue,
 				}
-			} else if tt.name == "Data in forwarded data (non-string)" {
+			case "Data in forwarded data (non-string)":
 				ctx.ForwardedData = map[string]interface{}{
 					testInputName: 123,
 				}
-			} else if tt.name == "Partial data with forwarded data" {
+			case "Partial data with forwarded data":
 				ctx.ForwardedData = map[string]interface{}{
 					"password": "pass123",
 				}
-			} else if tt.name == "All sources empty" {
+			case "All sources empty":
 				ctx.ForwardedData = map[string]interface{}{}
 			}
 
@@ -444,6 +430,24 @@ func (s *ExecutorTestSuite) TestValidatePrerequisites() {
 			func(m *managermock.AuthnProviderManagerMock) {
 				m.EXPECT().GetEntityReference(mock.Anything, mock.Anything).
 					Return(providers.AuthUser{}, &providers.EntityReference{EntityID: ""}, nil)
+				m.EXPECT().GetUserAttributes(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+					Return(providers.AuthUser{}, &providers.AttributesResponse{}, nil)
+			},
+			map[string]string{},
+			map[string]string{},
+			nil,
+			false,
+			providers.ExecFailure,
+			true,
+		},
+		{
+			// A federated identity with no local user yet resolves to no reference and no error.
+			"Entity reference not resolved yet - attribute still checked",
+			[]providers.Input{{Identifier: userAttributeUserID, Required: true}},
+			providers.AuthUser{},
+			func(m *managermock.AuthnProviderManagerMock) {
+				m.EXPECT().GetEntityReference(mock.Anything, mock.Anything).
+					Return(providers.AuthUser{}, nil, nil)
 				m.EXPECT().GetUserAttributes(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 					Return(providers.AuthUser{}, &providers.AttributesResponse{}, nil)
 			},

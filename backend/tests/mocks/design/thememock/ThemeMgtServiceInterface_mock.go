@@ -19,10 +19,19 @@ func NewThemeMgtServiceInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *ThemeMgtServiceInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &ThemeMgtServiceInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -78,7 +87,7 @@ type ThemeMgtServiceInterfaceMock_CreateTheme_Call struct {
 // CreateTheme is a helper method to define mock.On call
 //   - ctx context.Context
 //   - theme thememgt.CreateThemeRequestWithID
-func (_e *ThemeMgtServiceInterfaceMock_Expecter) CreateTheme(ctx interface{}, theme interface{}) *ThemeMgtServiceInterfaceMock_CreateTheme_Call {
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) CreateTheme(ctx any, theme any) *ThemeMgtServiceInterfaceMock_CreateTheme_Call {
 	return &ThemeMgtServiceInterfaceMock_CreateTheme_Call{Call: _e.mock.On("CreateTheme", ctx, theme)}
 }
 
@@ -137,7 +146,7 @@ type ThemeMgtServiceInterfaceMock_DeleteTheme_Call struct {
 // DeleteTheme is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
-func (_e *ThemeMgtServiceInterfaceMock_Expecter) DeleteTheme(ctx interface{}, id interface{}) *ThemeMgtServiceInterfaceMock_DeleteTheme_Call {
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) DeleteTheme(ctx any, id any) *ThemeMgtServiceInterfaceMock_DeleteTheme_Call {
 	return &ThemeMgtServiceInterfaceMock_DeleteTheme_Call{Call: _e.mock.On("DeleteTheme", ctx, id)}
 }
 
@@ -207,7 +216,7 @@ type ThemeMgtServiceInterfaceMock_GetTheme_Call struct {
 // GetTheme is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
-func (_e *ThemeMgtServiceInterfaceMock_Expecter) GetTheme(ctx interface{}, id interface{}) *ThemeMgtServiceInterfaceMock_GetTheme_Call {
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) GetTheme(ctx any, id any) *ThemeMgtServiceInterfaceMock_GetTheme_Call {
 	return &ThemeMgtServiceInterfaceMock_GetTheme_Call{Call: _e.mock.On("GetTheme", ctx, id)}
 }
 
@@ -278,7 +287,7 @@ type ThemeMgtServiceInterfaceMock_GetThemeList_Call struct {
 //   - ctx context.Context
 //   - limit int
 //   - offset int
-func (_e *ThemeMgtServiceInterfaceMock_Expecter) GetThemeList(ctx interface{}, limit interface{}, offset interface{}) *ThemeMgtServiceInterfaceMock_GetThemeList_Call {
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) GetThemeList(ctx any, limit any, offset any) *ThemeMgtServiceInterfaceMock_GetThemeList_Call {
 	return &ThemeMgtServiceInterfaceMock_GetThemeList_Call{Call: _e.mock.On("GetThemeList", ctx, limit, offset)}
 }
 
@@ -311,6 +320,88 @@ func (_c *ThemeMgtServiceInterfaceMock_GetThemeList_Call) Return(themeList *them
 }
 
 func (_c *ThemeMgtServiceInterfaceMock_GetThemeList_Call) RunAndReturn(run func(ctx context.Context, limit int, offset int) (*thememgt.ThemeList, *common.ServiceError)) *ThemeMgtServiceInterfaceMock_GetThemeList_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetThemeListByProject provides a mock function for the type ThemeMgtServiceInterfaceMock
+func (_mock *ThemeMgtServiceInterfaceMock) GetThemeListByProject(ctx context.Context, projectID string, limit int, offset int) (*thememgt.ThemeList, *common.ServiceError) {
+	ret := _mock.Called(ctx, projectID, limit, offset)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetThemeListByProject")
+	}
+
+	var r0 *thememgt.ThemeList
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int) (*thememgt.ThemeList, *common.ServiceError)); ok {
+		return returnFunc(ctx, projectID, limit, offset)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int) *thememgt.ThemeList); ok {
+		r0 = returnFunc(ctx, projectID, limit, offset)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*thememgt.ThemeList)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, int, int) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, projectID, limit, offset)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetThemeListByProject'
+type ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call struct {
+	*mock.Call
+}
+
+// GetThemeListByProject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - projectID string
+//   - limit int
+//   - offset int
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) GetThemeListByProject(ctx any, projectID any, limit any, offset any) *ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call {
+	return &ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call{Call: _e.mock.On("GetThemeListByProject", ctx, projectID, limit, offset)}
+}
+
+func (_c *ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call) Run(run func(ctx context.Context, projectID string, limit int, offset int)) *ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 int
+		if args[2] != nil {
+			arg2 = args[2].(int)
+		}
+		var arg3 int
+		if args[3] != nil {
+			arg3 = args[3].(int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call) Return(themeList *thememgt.ThemeList, serviceError *common.ServiceError) *ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call {
+	_c.Call.Return(themeList, serviceError)
+	return _c
+}
+
+func (_c *ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call) RunAndReturn(run func(ctx context.Context, projectID string, limit int, offset int) (*thememgt.ThemeList, *common.ServiceError)) *ThemeMgtServiceInterfaceMock_GetThemeListByProject_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -355,7 +446,7 @@ type ThemeMgtServiceInterfaceMock_GetThemeUsages_Call struct {
 //   - id string
 //   - limit int
 //   - offset int
-func (_e *ThemeMgtServiceInterfaceMock_Expecter) GetThemeUsages(ctx interface{}, id interface{}, limit interface{}, offset interface{}) *ThemeMgtServiceInterfaceMock_GetThemeUsages_Call {
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) GetThemeUsages(ctx any, id any, limit any, offset any) *ThemeMgtServiceInterfaceMock_GetThemeUsages_Call {
 	return &ThemeMgtServiceInterfaceMock_GetThemeUsages_Call{Call: _e.mock.On("GetThemeUsages", ctx, id, limit, offset)}
 }
 
@@ -433,7 +524,7 @@ type ThemeMgtServiceInterfaceMock_IsThemeExist_Call struct {
 // IsThemeExist is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
-func (_e *ThemeMgtServiceInterfaceMock_Expecter) IsThemeExist(ctx interface{}, id interface{}) *ThemeMgtServiceInterfaceMock_IsThemeExist_Call {
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) IsThemeExist(ctx any, id any) *ThemeMgtServiceInterfaceMock_IsThemeExist_Call {
 	return &ThemeMgtServiceInterfaceMock_IsThemeExist_Call{Call: _e.mock.On("IsThemeExist", ctx, id)}
 }
 
@@ -465,6 +556,74 @@ func (_c *ThemeMgtServiceInterfaceMock_IsThemeExist_Call) RunAndReturn(run func(
 	return _c
 }
 
+// ProjectHasThemes provides a mock function for the type ThemeMgtServiceInterfaceMock
+func (_mock *ThemeMgtServiceInterfaceMock) ProjectHasThemes(ctx context.Context, projectID string) (bool, *common.ServiceError) {
+	ret := _mock.Called(ctx, projectID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ProjectHasThemes")
+	}
+
+	var r0 bool
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (bool, *common.ServiceError)); ok {
+		return returnFunc(ctx, projectID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) bool); ok {
+		r0 = returnFunc(ctx, projectID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, projectID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ProjectHasThemes'
+type ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call struct {
+	*mock.Call
+}
+
+// ProjectHasThemes is a helper method to define mock.On call
+//   - ctx context.Context
+//   - projectID string
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) ProjectHasThemes(ctx any, projectID any) *ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call {
+	return &ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call{Call: _e.mock.On("ProjectHasThemes", ctx, projectID)}
+}
+
+func (_c *ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call) Run(run func(ctx context.Context, projectID string)) *ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call) Return(b bool, serviceError *common.ServiceError) *ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call {
+	_c.Call.Return(b, serviceError)
+	return _c
+}
+
+func (_c *ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call) RunAndReturn(run func(ctx context.Context, projectID string) (bool, *common.ServiceError)) *ThemeMgtServiceInterfaceMock_ProjectHasThemes_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // SetDependencyRegistry provides a mock function for the type ThemeMgtServiceInterfaceMock
 func (_mock *ThemeMgtServiceInterfaceMock) SetDependencyRegistry(r resourcedependency.Registry) {
 	_mock.Called(r)
@@ -478,7 +637,7 @@ type ThemeMgtServiceInterfaceMock_SetDependencyRegistry_Call struct {
 
 // SetDependencyRegistry is a helper method to define mock.On call
 //   - r resourcedependency.Registry
-func (_e *ThemeMgtServiceInterfaceMock_Expecter) SetDependencyRegistry(r interface{}) *ThemeMgtServiceInterfaceMock_SetDependencyRegistry_Call {
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) SetDependencyRegistry(r any) *ThemeMgtServiceInterfaceMock_SetDependencyRegistry_Call {
 	return &ThemeMgtServiceInterfaceMock_SetDependencyRegistry_Call{Call: _e.mock.On("SetDependencyRegistry", r)}
 }
 
@@ -544,7 +703,7 @@ type ThemeMgtServiceInterfaceMock_UpdateTheme_Call struct {
 //   - ctx context.Context
 //   - id string
 //   - theme thememgt.UpdateThemeRequest
-func (_e *ThemeMgtServiceInterfaceMock_Expecter) UpdateTheme(ctx interface{}, id interface{}, theme interface{}) *ThemeMgtServiceInterfaceMock_UpdateTheme_Call {
+func (_e *ThemeMgtServiceInterfaceMock_Expecter) UpdateTheme(ctx any, id any, theme any) *ThemeMgtServiceInterfaceMock_UpdateTheme_Call {
 	return &ThemeMgtServiceInterfaceMock_UpdateTheme_Call{Call: _e.mock.On("UpdateTheme", ctx, id, theme)}
 }
 

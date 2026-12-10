@@ -1,25 +1,12 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-explicit-any */
-import {render, screen, waitFor, within, userEvent} from '@thunderid/test-utils';
+import {CapabilitiesProvider} from '@thunderid/contexts';
+import {fireEvent, render, screen, waitFor, within, userEvent} from '@thunderid/test-utils';
 import type {ReactNode} from 'react';
 import {describe, it, expect, vi, beforeEach} from 'vitest';
+import UserTypeConstraints from '../../constants/user-type-constraints';
 import type {ApiUserType, ApiError, LibraryAttribute} from '../../types/user-types';
 import ViewUserTypePage from '../ViewUserTypePage';
 
@@ -76,7 +63,6 @@ const mockNavigate = vi.fn();
 const mockRefetch = vi.fn();
 const mockUpdateMutateAsync = vi.fn();
 const mockResetUpdateError = vi.fn();
-const mockShowToast = vi.fn();
 
 // Mock react-router
 vi.mock('react-router', async () => {
@@ -132,15 +118,6 @@ vi.mock('@thunderid/configure-organization-units', () => ({
   ),
 }));
 
-// Mock shared-contexts (useToast)
-vi.mock('@thunderid/contexts', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@thunderid/contexts')>();
-  return {
-    ...actual,
-    useToast: () => ({showToast: mockShowToast}),
-  };
-});
-
 /**
  * Helper to navigate to the Schema tab.
  */
@@ -168,10 +145,16 @@ const addAttribute = async (user: ReturnType<typeof userEvent.setup>, id: string
   });
 };
 
+const viewOnly = {
+  can: (_resource: string, action = 'view') => action === 'view',
+  isLoading: false,
+};
+
 describe('ViewUserTypePage', () => {
   const mockUserType: ApiUserType = {
     id: 'schema-123',
-    name: 'Employee Schema',
+    handle: 'employee',
+    displayName: 'Employee Schema',
     ouId: 'root-ou',
     allowSelfRegistration: false,
     schema: {
@@ -290,6 +273,12 @@ describe('ViewUserTypePage', () => {
       expect(screen.getByDisplayValue('schema-123')).toBeInTheDocument();
     });
 
+    it('renders the immutable handle as a read-only copy field', () => {
+      render(<ViewUserTypePage />);
+
+      expect(screen.getByDisplayValue('employee')).toHaveAttribute('readonly');
+    });
+
     it('displays General and Schema tabs', () => {
       render(<ViewUserTypePage />);
 
@@ -325,6 +314,45 @@ describe('ViewUserTypePage', () => {
         expect(screen.getByText('Updated Schema')).toBeInTheDocument();
       });
     });
+
+    it('hides the unsaved-changes bar when the name is retyped back to its original value', async () => {
+      const user = userEvent.setup();
+      render(<ViewUserTypePage />);
+
+      await user.click(screen.getByRole('button', {name: /edit user type name/i}));
+      let nameInput = screen.getByRole('textbox', {name: /user type name/i});
+      await user.clear(nameInput);
+      await user.type(nameInput, 'Renamed Schema{Enter}');
+
+      await waitFor(() => {
+        expect(screen.getByText('You have unsaved changes')).toBeInTheDocument();
+      });
+
+      await user.click(screen.getByRole('button', {name: /edit user type name/i}));
+      nameInput = screen.getByRole('textbox', {name: /user type name/i});
+      await user.clear(nameInput);
+      await user.type(nameInput, 'Employee Schema{Enter}');
+
+      await waitFor(() => {
+        expect(screen.queryByText('You have unsaved changes')).not.toBeInTheDocument();
+      });
+    });
+
+    it('discards a rename that exceeds the maximum length', async () => {
+      const user = userEvent.setup();
+      render(<ViewUserTypePage />);
+
+      await user.click(screen.getByRole('button', {name: /edit user type name/i}));
+      const nameInput = screen.getByRole('textbox', {name: /user type name/i});
+      await user.clear(nameInput);
+      fireEvent.change(nameInput, {target: {value: 'a'.repeat(UserTypeConstraints.NAME_MAX_LENGTH + 1)}});
+      fireEvent.keyDown(nameInput, {key: 'Enter'});
+
+      await waitFor(() => {
+        expect(screen.getByText('Employee Schema')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('You have unsaved changes')).not.toBeInTheDocument();
+    });
   });
 
   describe('General Tab', () => {
@@ -349,7 +377,7 @@ describe('ViewUserTypePage', () => {
     it('displays self registration toggle', () => {
       render(<ViewUserTypePage />);
 
-      expect(screen.getByText('Self Registration')).toBeInTheDocument();
+      expect(screen.getByText('Self registration')).toBeInTheDocument();
       // SettingsCard renders a Switch component with role="switch"
       const toggle = screen.getByRole('switch');
       expect(toggle).not.toBeChecked();
@@ -370,13 +398,16 @@ describe('ViewUserTypePage', () => {
     it('displays display attribute section', () => {
       render(<ViewUserTypePage />);
 
-      expect(screen.getByText('Display Attribute')).toBeInTheDocument();
+      expect(screen.getByText('Display attribute')).toBeInTheDocument();
     });
 
-    it('displays danger zone with delete button', () => {
+    it('displays danger zone with delete button', async () => {
+      const user = userEvent.setup();
       render(<ViewUserTypePage />);
 
-      expect(screen.getByText('Danger Zone')).toBeInTheDocument();
+      await user.click(screen.getByRole('tab', {name: /advanced/i}));
+
+      expect(screen.getByText('Danger zone')).toBeInTheDocument();
       expect(screen.getByRole('button', {name: /^delete$/i})).toBeInTheDocument();
     });
 
@@ -700,10 +731,28 @@ describe('ViewUserTypePage', () => {
     });
   });
 
+  describe('Without write access', () => {
+    it('hides delete and keeps the fields read-only when the admin may only view user types', async () => {
+      const user = userEvent.setup();
+      render(
+        <CapabilitiesProvider capabilities={viewOnly}>
+          <ViewUserTypePage />
+        </CapabilitiesProvider>,
+      );
+
+      await user.click(screen.getByTestId('select-ou-child'));
+      expect(screen.queryByRole('button', {name: /^save$/i})).not.toBeInTheDocument();
+
+      expect(screen.queryByRole('tab', {name: /advanced/i})).not.toBeInTheDocument();
+    });
+  });
+
   describe('Delete Functionality', () => {
     it('opens delete confirmation dialog from danger zone', async () => {
       const user = userEvent.setup();
       render(<ViewUserTypePage />);
+
+      await user.click(screen.getByRole('tab', {name: /advanced/i}));
 
       const deleteButton = screen.getByRole('button', {name: /^delete$/i});
       await user.click(deleteButton);
@@ -719,6 +768,7 @@ describe('ViewUserTypePage', () => {
       const user = userEvent.setup();
       render(<ViewUserTypePage />);
 
+      await user.click(screen.getByRole('tab', {name: /advanced/i}));
       await user.click(screen.getByRole('button', {name: /^delete$/i}));
 
       await waitFor(() => {
@@ -808,7 +858,7 @@ describe('ViewUserTypePage', () => {
         expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
           userTypeId: 'schema-123',
           data: expect.objectContaining({
-            name: 'Employee Schema',
+            displayName: 'Employee Schema',
             ouId: 'child-ou',
             allowSelfRegistration: false,
             schema: expect.any(Object) as Record<string, unknown>,
@@ -839,10 +889,12 @@ describe('ViewUserTypePage', () => {
         expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
           userTypeId: 'schema-123',
           data: expect.objectContaining({
-            name: 'Updated Schema',
+            displayName: 'Updated Schema',
           }),
         });
       });
+      const [{data: sentData}] = mockUpdateMutateAsync.mock.calls[0] as [{data: Record<string, unknown>}];
+      expect(sentData).not.toHaveProperty('handle');
     });
 
     it('saves schema changes from Schema tab', async () => {
@@ -1263,9 +1315,15 @@ describe('ViewUserTypePage', () => {
       });
     });
 
-    it('handles save error and shows toast', async () => {
+    it('shows the mutation error inline via the unsaved changes bar', async () => {
       const user = userEvent.setup();
       mockUpdateMutateAsync.mockRejectedValue(new Error('Save failed'));
+      mockUseUpdateUserType.mockReturnValue({
+        mutateAsync: mockUpdateMutateAsync,
+        error: new Error('Save failed'),
+        reset: mockResetUpdateError,
+        isPending: false,
+      });
 
       render(<ViewUserTypePage />);
 
@@ -1276,8 +1334,24 @@ describe('ViewUserTypePage', () => {
       await user.click(saveButton);
 
       await waitFor(() => {
-        expect(mockShowToast).toHaveBeenCalledWith('Save failed', 'error');
+        expect(screen.getByText('Failed to update user type. Please try again.')).toBeInTheDocument();
       });
+    });
+
+    it('resets the save error as soon as a field changes', async () => {
+      const user = userEvent.setup();
+      mockUseUpdateUserType.mockReturnValue({
+        mutateAsync: mockUpdateMutateAsync,
+        error: new Error('Save failed'),
+        reset: mockResetUpdateError,
+        isPending: false,
+      });
+
+      render(<ViewUserTypePage />);
+
+      await user.click(screen.getByTestId('select-ou-child'));
+
+      expect(mockResetUpdateError).toHaveBeenCalled();
     });
 
     it('shows validation error when saving with empty organization unit', async () => {
@@ -1313,7 +1387,7 @@ describe('ViewUserTypePage', () => {
       await user.click(saveButton);
 
       await waitFor(() => {
-        expect(mockShowToast).toHaveBeenCalledWith('Please provide an organization unit ID', 'error');
+        expect(screen.getByText('Please provide an organization unit ID')).toBeInTheDocument();
       });
 
       expect(mockUpdateMutateAsync).not.toHaveBeenCalled();
@@ -1507,7 +1581,7 @@ describe('ViewUserTypePage', () => {
     });
   });
 
-  describe('Display Attribute Eligibility', () => {
+  describe('Display attribute Eligibility', () => {
     it('clears display attribute when the selected property is removed', async () => {
       const user = userEvent.setup();
       const userTypeWithDisplay: ApiUserType = {
@@ -1539,8 +1613,8 @@ describe('ViewUserTypePage', () => {
       // Go to schema tab and remove the email property (the display attribute).
       await goToSchemaTab(user);
 
-      const emailHeader = screen.getByRole('button', {name: 'email'});
-      const removeButton = within(emailHeader).getByRole('button', {name: /remove property/i});
+      const emailRow = screen.getByRole('button', {name: 'email'}).parentElement!;
+      const removeButton = within(emailRow).getByRole('button', {name: /remove property/i});
       await user.click(removeButton);
 
       // Save should not include the display attribute since it became ineligible.
@@ -1606,7 +1680,7 @@ describe('ViewUserTypePage', () => {
   });
 
   describe('Save Error Handling', () => {
-    it('handles non-Error save rejection with fallback message', async () => {
+    it('handles a non-Error save rejection without crashing', async () => {
       const user = userEvent.setup();
       mockUpdateMutateAsync.mockRejectedValue('string error');
 
@@ -1618,8 +1692,11 @@ describe('ViewUserTypePage', () => {
       await user.click(saveButton);
 
       await waitFor(() => {
-        expect(mockShowToast).toHaveBeenCalledWith(expect.stringContaining('Failed to save user type'), 'error');
+        expect(mockUpdateMutateAsync).toHaveBeenCalled();
       });
+      // The unsaved changes bar stays up so the user can retry, since a non-Error
+      // rejection carries no message to resolve into the mutation's own error state.
+      expect(screen.getByText('You have unsaved changes')).toBeInTheDocument();
     });
   });
 
@@ -1681,5 +1758,300 @@ describe('ViewUserTypePage', () => {
         expect(mockNavigate).toHaveBeenCalledWith('/user-types');
       });
     });
+  });
+  it.each(['email', 'mobile'] as const)('blocks saving with a specific missing primary %s message', async (type) => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {...mockUserType, schema: {contact: {type}, backup: {type}}, systemAttributes: {}},
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    render(<ViewUserTypePage />);
+    await user.click(screen.getByTestId('select-ou-child'));
+    await user.click(screen.getByRole('button', {name: /^save$/i}));
+    expect(
+      screen.getByText(
+        type === 'email'
+          ? 'Select one email attribute as the primary email.'
+          : 'Select one mobile attribute as the primary mobile.',
+      ),
+    ).toBeInTheDocument();
+    expect(mockUpdateMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it('reports a missing primary before the breaking schema change warning', async () => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {
+        ...mockUserType,
+        schema: {
+          status: {type: 'string', required: true, enum: ['ACTIVE', 'INACTIVE']},
+          contact: {type: 'email'},
+          backup: {type: 'email'},
+        },
+        systemAttributes: {},
+      },
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    render(<ViewUserTypePage />);
+    await goToSchemaTab(user);
+    await expandProperty(user, 'status');
+    const activeChip = (await screen.findByText('ACTIVE')).closest('.MuiChip-root');
+    await user.click(within(activeChip as HTMLElement).getByTestId('CancelIcon'));
+    await user.click(screen.getByRole('button', {name: /^save$/i}));
+    expect(screen.getAllByText('Select one email attribute as the primary email.').length).toBeGreaterThan(0);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(mockUpdateMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it.each(['@example.com$', ''])('preserves saved contact regex %j during unrelated edits', async (regex) => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {
+        ...mockUserType,
+        systemAttributes: {display: 'work', primaryEmail: 'recovery', primaryMobile: 'phone'},
+        schema: {
+          work: {type: 'email', unique: true, regex},
+          recovery: {type: 'email', regex: '@recover.example.com$'},
+          phone: {type: 'mobile'},
+        },
+      },
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    mockUpdateMutateAsync.mockResolvedValue(undefined);
+    render(<ViewUserTypePage />);
+    await user.click(screen.getByRole('button', {name: /edit user type name/i}));
+    const name = screen.getByRole('textbox', {name: /user type name/i});
+    await user.clear(name);
+    await user.type(name, 'Renamed{Enter}');
+    await user.click(screen.getByRole('button', {name: /^save$/i}));
+    await waitFor(() =>
+      expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
+        userTypeId: 'schema-123',
+        data: expect.objectContaining({
+          systemAttributes: {display: 'work', primaryEmail: 'recovery', primaryMobile: 'phone'},
+          schema: {
+            work: {
+              type: 'email',
+              required: false,
+              unique: true,
+              regex: regex || '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$',
+            },
+            recovery: {type: 'email', required: false, regex: '@recover.example.com$'},
+            phone: {type: 'mobile', required: false, regex: '^\\+[1-9]\\d{1,14}$'},
+          },
+        }),
+      }),
+    );
+  });
+  it('lists attributes by display order and saves the order after a move', async () => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {
+        ...mockUserType,
+        systemAttributes: {display: 'username'},
+        schema: {
+          nickname: {type: 'string'},
+          email: {type: 'string', display: {order: 1}},
+          username: {type: 'string', required: true, display: {order: 0}},
+        },
+      },
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    mockUpdateMutateAsync.mockResolvedValue(undefined);
+    render(<ViewUserTypePage />);
+    await user.click(screen.getByRole('tab', {name: /schema/i}));
+
+    const rowNames = (): string[] =>
+      screen
+        .getAllByRole('button', {expanded: false})
+        .map((row) => row.getAttribute('aria-label') ?? '')
+        .filter((label) => ['username', 'email', 'nickname'].includes(label));
+    expect(rowNames()).toEqual(['username', 'email', 'nickname']);
+
+    expect(screen.getAllByRole('button', {name: 'Move up'})[0]).toBeDisabled();
+    expect(screen.getAllByRole('button', {name: 'Move down'})[2]).toBeDisabled();
+    await user.click(screen.getAllByRole('button', {name: 'Move up'})[2]);
+    expect(rowNames()).toEqual(['username', 'nickname', 'email']);
+
+    await user.click(screen.getByRole('button', {name: /^save$/i}));
+    await waitFor(() =>
+      expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
+        userTypeId: 'schema-123',
+        data: expect.objectContaining({
+          schema: {
+            username: {type: 'string', required: true, display: {order: 0}},
+            nickname: {type: 'string', required: false, display: {order: 1}},
+            email: {type: 'string', required: false, display: {order: 2}},
+          },
+        }),
+      }),
+    );
+  });
+
+  it('adds no display settings when a rename keeps the default order', async () => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {
+        ...mockUserType,
+        systemAttributes: {display: 'username'},
+        schema: {
+          sub: {type: 'string'},
+          email: {type: 'string', required: true},
+          username: {type: 'string', required: true},
+          given_name: {type: 'string'},
+        },
+      },
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    mockUpdateMutateAsync.mockResolvedValue(undefined);
+    render(<ViewUserTypePage />);
+    await user.click(screen.getByRole('button', {name: /edit user type name/i}));
+    const name = screen.getByRole('textbox', {name: /user type name/i});
+    await user.clear(name);
+    await user.type(name, 'Renamed{Enter}');
+    await user.click(screen.getByRole('button', {name: /^save$/i}));
+
+    await waitFor(() =>
+      expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
+        userTypeId: 'schema-123',
+        data: expect.objectContaining({
+          schema: {
+            email: {type: 'string', required: true},
+            username: {type: 'string', required: true},
+            given_name: {type: 'string', required: false},
+            sub: {type: 'string', required: false},
+          },
+        }),
+      }),
+    );
+  });
+
+  it('moves an attribute from the keyboard without toggling its row', async () => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {
+        ...mockUserType,
+        systemAttributes: {display: 'username'},
+        schema: {
+          username: {type: 'string', required: true, display: {order: 0}},
+          nickname: {type: 'string', display: {order: 1}},
+        },
+      },
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    render(<ViewUserTypePage />);
+    await user.click(screen.getByRole('tab', {name: /schema/i}));
+
+    screen.getAllByRole('button', {name: 'Move up'})[1].focus();
+    await user.keyboard('{Enter}');
+
+    const rows = screen
+      .getAllByRole('button', {expanded: false})
+      .map((row) => row.getAttribute('aria-label'))
+      .filter((label) => label === 'username' || label === 'nickname');
+    expect(rows).toEqual(['nickname', 'username']);
+    // Move up is now disabled on the moved row, so focus stays on the row's Move down button.
+    expect(screen.getAllByRole('button', {name: 'Move down'})[0]).toHaveFocus();
+  });
+
+  it('saves an optional attribute hidden on create', async () => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {
+        ...mockUserType,
+        systemAttributes: {display: 'username'},
+        schema: {
+          username: {type: 'string', required: true, display: {order: 0}},
+          nickname: {type: 'string', display: {order: 1}},
+        },
+      },
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    mockUpdateMutateAsync.mockResolvedValue(undefined);
+    render(<ViewUserTypePage />);
+    await user.click(screen.getByRole('tab', {name: /schema/i}));
+
+    await user.click(screen.getByRole('button', {name: 'username'}));
+    expect(screen.queryByLabelText(/ask when created/i)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', {name: 'username'}));
+
+    await user.click(screen.getByRole('button', {name: 'nickname'}));
+    const prompt = screen.getByLabelText(/ask when created/i);
+    expect(prompt).toBeChecked();
+    await user.click(prompt);
+    expect(prompt).not.toBeChecked();
+
+    await user.click(screen.getByRole('button', {name: /^save$/i}));
+    await waitFor(() =>
+      expect(mockUpdateMutateAsync).toHaveBeenCalledWith({
+        userTypeId: 'schema-123',
+        data: expect.objectContaining({
+          schema: {
+            username: {type: 'string', required: true},
+            nickname: {type: 'string', required: false, display: {onCreate: {hidden: true}}},
+          },
+        }),
+      }),
+    );
+  });
+
+  it.each(['email', 'mobile'] as const)('blocks saving an empty %s regex', async (type) => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {
+        ...mockUserType,
+        schema: {contact: {type, regex: '^custom$'}},
+        systemAttributes: type === 'email' ? {primaryEmail: 'contact'} : {primaryMobile: 'contact'},
+      },
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    render(<ViewUserTypePage />);
+    await user.click(screen.getByRole('tab', {name: /schema/i}));
+    await user.click(screen.getByText('contact'));
+    await user.clear(screen.getByDisplayValue('^custom$'));
+    await user.click(screen.getByRole('button', {name: /^save$/i}));
+    expect(
+      screen.getAllByText(
+        type === 'email'
+          ? 'Enter a regular expression for email attributes.'
+          : 'Enter a regular expression for mobile attributes.',
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(mockUpdateMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it('blocks saving an enum attribute with no allowed values', async () => {
+    const user = userEvent.setup();
+    mockUseGetUserType.mockReturnValue({
+      data: {...mockUserType, schema: {tier: {type: 'string', enum: ['gold']}}},
+      isLoading: false,
+      error: null,
+      refetch: mockRefetch,
+    });
+    render(<ViewUserTypePage />);
+    await goToSchemaTab(user);
+    await expandProperty(user, 'tier');
+    const goldChip = (await screen.findByText('gold')).closest('.MuiChip-root');
+    await user.click(within(goldChip as HTMLElement).getByTestId('CancelIcon'));
+    await user.click(screen.getByRole('button', {name: /^save$/i}));
+
+    expect(screen.getAllByText('Add at least one allowed value to: tier').length).toBeGreaterThan(0);
+    expect(mockUpdateMutateAsync).not.toHaveBeenCalled();
   });
 });

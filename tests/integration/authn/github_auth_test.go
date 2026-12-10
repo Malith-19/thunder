@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authn
 
@@ -28,13 +13,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/suite"
+	flowcommon "github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
 const (
 	githubAuthStart  = "/auth/oauth/github/start"
 	githubAuthFinish = "/auth/oauth/github/finish"
-	mockGithubPort   = 8092
 )
 
 var githubAuthTestOU = testutils.OrganizationUnit{
@@ -45,7 +30,8 @@ var githubAuthTestOU = testutils.OrganizationUnit{
 }
 
 var githubEntityType = testutils.UserType{
-	Name: "github_user",
+	Handle:      "github_user",
+	DisplayName: "Github User",
 	Schema: map[string]interface{}{
 		"username": map[string]interface{}{
 			"type": "string",
@@ -53,9 +39,6 @@ var githubEntityType = testutils.UserType{
 		"password": map[string]interface{}{
 			"type":       "string",
 			"credential": true,
-		},
-		"sub": map[string]interface{}{
-			"type": "string",
 		},
 		"email": map[string]interface{}{
 			"type": "string",
@@ -83,8 +66,9 @@ func TestGithubAuthTestSuite(t *testing.T) {
 }
 
 func (suite *GithubAuthTestSuite) SetupSuite() {
-	suite.mockGithubServer = testutils.NewMockGithubOAuthServer(mockGithubPort,
-		"test-github-client", "test-github-secret")
+	var err error
+	suite.mockGithubServer, err = testutils.NewMockGithubOAuthServer("test-github-client", "test-github-secret")
+	suite.Require().NoError(err, "Failed to create mock GitHub server")
 
 	email := "testuser@github.com"
 	suite.mockGithubServer.AddUser(&testutils.GithubUserInfo{
@@ -105,9 +89,6 @@ func (suite *GithubAuthTestSuite) SetupSuite() {
 		},
 	})
 
-	err := suite.mockGithubServer.Start()
-	suite.Require().NoError(err, "Failed to start mock GitHub server")
-
 	ouID, err := testutils.CreateOrganizationUnit(githubAuthTestOU)
 	suite.Require().NoError(err, "Failed to create test organization unit")
 	suite.ouID = ouID
@@ -120,7 +101,6 @@ func (suite *GithubAuthTestSuite) SetupSuite() {
 	userAttributes := map[string]interface{}{
 		"username":   "githubuser",
 		"password":   "Test@1234",
-		"sub":        "12345",
 		"email":      "testuser@github.com",
 		"givenName":  "Test",
 		"familyName": "User",
@@ -130,7 +110,7 @@ func (suite *GithubAuthTestSuite) SetupSuite() {
 	suite.Require().NoError(err)
 
 	user := testutils.User{
-		Type:       githubEntityType.Name,
+		Type:       githubEntityType.Handle,
 		OUID:       suite.ouID,
 		Attributes: json.RawMessage(attributesJSON),
 	}
@@ -165,11 +145,27 @@ func (suite *GithubAuthTestSuite) SetupSuite() {
 				IsSecret: false,
 			},
 		},
+		// Link on email so SetupSuite can record the link below.
+		AttributeConfiguration: &testutils.AttributeConfiguration{
+			AccountLinking: &testutils.AccountLinking{Attributes: []string{"email"}},
+		},
 	}
 
 	idpID, err := testutils.CreateIDP(idp)
 	suite.Require().NoError(err, "Failed to create GitHub IDP")
 	suite.idpID = idpID
+
+	// Record the link the federated sign-ins below resolve through.
+	err = flowcommon.LinkAccount(flowcommon.LinkRequest{
+		Handle:       "authn-github-link",
+		ExecutorName: "GithubOAuthExecutor",
+		IDPID:        idpID,
+		OUID:         suite.ouID,
+		UserType:     githubEntityType.Handle,
+		Username:     "githubuser",
+		Password:     "Test@1234",
+	})
+	suite.Require().NoError(err, "Failed to record the federated link for the local user")
 }
 
 func (suite *GithubAuthTestSuite) TearDownSuite() {

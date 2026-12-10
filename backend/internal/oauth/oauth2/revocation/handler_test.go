@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package revocation
 
@@ -45,7 +30,7 @@ func TestRevocationHandlerTestSuite(t *testing.T) {
 
 func (s *RevocationHandlerTestSuite) SetupTest() {
 	s.serviceMock = NewRevocationServiceInterfaceMock(s.T())
-	s.handler = newRevocationHandler(s.serviceMock)
+	s.handler = newRevocationHandler(s.serviceMock, discardingBus{})
 }
 
 // newRevokeRequest builds a POST /oauth2/revoke request with a form body and an authenticated client.
@@ -58,7 +43,7 @@ func newRevokeRequest(body string) *http.Request {
 }
 
 func (s *RevocationHandlerTestSuite) TestHandleRevoke_Success() {
-	s.serviceMock.On("RevokeToken", mock.Anything, "tok", "", testClientID).
+	s.serviceMock.On("RevokeToken", mock.Anything, "tok", "", testClientID, mock.Anything, mock.Anything).
 		Return(RevokeOutcomeRevoked, nil)
 
 	rec := httptest.NewRecorder()
@@ -69,7 +54,7 @@ func (s *RevocationHandlerTestSuite) TestHandleRevoke_Success() {
 }
 
 func (s *RevocationHandlerTestSuite) TestHandleRevoke_PassesTokenTypeHintAndClient() {
-	s.serviceMock.On("RevokeToken", mock.Anything, "tok", "refresh_token", testClientID).
+	s.serviceMock.On("RevokeToken", mock.Anything, "tok", "refresh_token", testClientID, mock.Anything, mock.Anything).
 		Return(RevokeOutcomeRevoked, nil)
 
 	rec := httptest.NewRecorder()
@@ -85,11 +70,12 @@ func (s *RevocationHandlerTestSuite) TestHandleRevoke_MissingToken() {
 
 	assert.Equal(s.T(), http.StatusBadRequest, rec.Code)
 	assert.Contains(s.T(), rec.Body.String(), "invalid_request")
-	s.serviceMock.AssertNotCalled(s.T(), "RevokeToken", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	s.serviceMock.AssertNotCalled(s.T(), "RevokeToken", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything)
 }
 
 func (s *RevocationHandlerTestSuite) TestHandleRevoke_NotOwnedReturnsInvalidGrant() {
-	s.serviceMock.On("RevokeToken", mock.Anything, "tok", "", testClientID).
+	s.serviceMock.On("RevokeToken", mock.Anything, "tok", "", testClientID, mock.Anything, mock.Anything).
 		Return(RevokeOutcomeNotOwned, nil)
 
 	rec := httptest.NewRecorder()
@@ -100,7 +86,7 @@ func (s *RevocationHandlerTestSuite) TestHandleRevoke_NotOwnedReturnsInvalidGran
 }
 
 func (s *RevocationHandlerTestSuite) TestHandleRevoke_ServerError() {
-	s.serviceMock.On("RevokeToken", mock.Anything, "tok", "", testClientID).
+	s.serviceMock.On("RevokeToken", mock.Anything, "tok", "", testClientID, mock.Anything, mock.Anything).
 		Return(RevokeOutcomeRevoked, errors.New("db down"))
 
 	rec := httptest.NewRecorder()

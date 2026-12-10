@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package thememgt
 
@@ -328,7 +313,7 @@ func (s *ThemeDeclarativeSuite) TestLoadDeclarativeResources_WithDBStore() {
 	store := &themeFileBasedStore{GenericFileBasedStore: genericStore}
 
 	dbStore := newThemeMgtStoreInterfaceMock(s.T())
-	dbStore.On("IsThemeExist", "theme-dup").Return(false, nil)
+	dbStore.On("IsThemeExist", context.Background(), "theme-dup").Return(false, nil)
 
 	err = loadDeclarativeResources(store, dbStore)
 	s.NoError(err)
@@ -394,7 +379,7 @@ func (s *ThemeDeclarativeSuite) TestValidateThemeWrapper_DBStoreDuplicate() {
 	}
 
 	dbStore := newThemeMgtStoreInterfaceMock(s.T())
-	dbStore.On("IsThemeExist", "theme1").Return(true, nil)
+	dbStore.On("IsThemeExist", context.Background(), "theme1").Return(true, nil)
 
 	err := validateThemeWrapper(theme, dbStore)
 	s.Error(err)
@@ -409,7 +394,7 @@ func (s *ThemeDeclarativeSuite) TestValidateThemeWrapper_DBStoreError() {
 	}
 
 	dbStore := newThemeMgtStoreInterfaceMock(s.T())
-	dbStore.On("IsThemeExist", "theme1").Return(false, errors.New("db error"))
+	dbStore.On("IsThemeExist", context.Background(), "theme1").Return(false, errors.New("db error"))
 
 	err := validateThemeWrapper(theme, dbStore)
 	s.Error(err)
@@ -420,4 +405,18 @@ func (s *ThemeDeclarativeSuite) TestValidateThemeWrapper_InvalidType() {
 	err := validateThemeWrapper("not a theme", nil)
 	s.Error(err)
 	s.Contains(err.Error(), "invalid type")
+}
+
+// A theme file can place the theme in a project.
+func (s *ThemeDeclarativeSuite) TestParseToTheme_ProjectID() {
+	theme, err := parseToTheme([]byte(`
+id: theme-002
+displayName: Project Theme
+projectId: project-1
+theme:
+  primaryColor: "#1976d2"
+`))
+
+	s.NoError(err)
+	s.Equal("project-1", theme.ProjectID)
 }

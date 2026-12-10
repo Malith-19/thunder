@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package role
 
@@ -23,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,12 +16,15 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/declarative_resource/entity"
+	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
 )
 
 // InitTestSuite contains tests for store initialization.
@@ -238,9 +227,9 @@ func (suite *LoadDeclarativeResourcesTestSuite) SetupTest() {
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesWithFileStore() {
 	// Create a generic file-based store for testing
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
-	err := loadDeclarativeResources(fileStore, nil, nil)
+	err := loadDeclarativeResources(fileStore, nil, nil, nil)
 
 	// Should not error even if no resources are found (empty directory)
 	suite.NoError(err)
@@ -249,10 +238,10 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesWith
 // TestLoadDeclarativeResourcesWithNilDbStore tests loading with nil database store (declarative mode).
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesWithNilDbStore() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
 	// Should handle nil dbStore gracefully (no duplicate checking against DB)
-	err := loadDeclarativeResources(fileStore, nil, nil)
+	err := loadDeclarativeResources(fileStore, nil, nil, nil)
 
 	suite.NoError(err)
 }
@@ -260,13 +249,13 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesWith
 // TestLoadDeclarativeResourcesWithDbStore tests loading with database store (composite mode).
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesWithDbStore() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
 	// Create a mock database store
 	mockDbStore := newRoleStoreInterfaceMock(suite.T())
 	// Don't setup any expectations since no resources are loaded by default
 
-	err := loadDeclarativeResources(fileStore, mockDbStore, nil)
+	err := loadDeclarativeResources(fileStore, mockDbStore, nil, nil)
 
 	suite.NoError(err)
 }
@@ -274,7 +263,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesWith
 // TestLoadDeclarativeResourcesValidatorFunction tests that validator is properly configured.
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesValidatorFunction() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
 	// Test the validator function directly without mocks
 	testRole := &RoleWithPermissionsAndAssignments{
@@ -291,7 +280,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 	}
 
 	// Validate the role with no dbStore (validation should pass for valid role)
-	err := validateRoleWrapper(testRole, fileStore, nil, nil)
+	err := validateRoleWrapper(testRole, fileStore, nil, nil, nil)
 
 	suite.NoError(err)
 }
@@ -299,7 +288,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 // TestLoadDeclarativeResourcesIDExtractorFunction tests ID extraction from role data.
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesIDExtractorFunction() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
 	// Add a role with explicit ID
 	testRole := &RoleWithPermissionsAndAssignments{
@@ -311,7 +300,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesIDEx
 	suite.NoError(err)
 
 	// Load should correctly extract the ID
-	err = loadDeclarativeResources(fileStore, nil, nil)
+	err = loadDeclarativeResources(fileStore, nil, nil, nil)
 
 	suite.NoError(err)
 	// Verify the role is still in the store with correct ID
@@ -359,14 +348,14 @@ assignments:
 // TestLoadDeclarativeResourcesValidateRoleWrapperRequiredFields tests validation of required fields.
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesValidateRoleWrapperRequiredFields() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
 	// Test missing ID
 	roleNoID := &RoleWithPermissionsAndAssignments{
 		Name: "No ID",
 		OUID: "ou1",
 	}
-	err := validateRoleWrapper(roleNoID, fileStore, nil, nil)
+	err := validateRoleWrapper(roleNoID, fileStore, nil, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "role ID is required")
 
@@ -375,7 +364,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 		ID:   "role1",
 		OUID: "ou1",
 	}
-	err = validateRoleWrapper(roleNoName, fileStore, nil, nil)
+	err = validateRoleWrapper(roleNoName, fileStore, nil, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "role name is required")
 
@@ -384,7 +373,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 		ID:   "role1",
 		Name: "Test Role",
 	}
-	err = validateRoleWrapper(roleNoOU, fileStore, nil, nil)
+	err = validateRoleWrapper(roleNoOU, fileStore, nil, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "ouId or ouHandle is required for role 'Test Role'")
 }
@@ -392,7 +381,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 // TestLoadDeclarativeResourcesValidateAssignmentTypes tests validation of assignment types.
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesValidateAssignmentTypes() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
 	// Test role with valid user assignment
 	roleValidUser := &RoleWithPermissionsAndAssignments{
@@ -403,7 +392,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 			{ID: "user1", Type: assigneeTypeEntity},
 		},
 	}
-	err := validateRoleWrapper(roleValidUser, fileStore, nil, nil)
+	err := validateRoleWrapper(roleValidUser, fileStore, nil, nil, nil)
 	suite.NoError(err)
 
 	// Test role with valid group assignment
@@ -415,7 +404,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 			{ID: "group1", Type: AssigneeTypeGroup},
 		},
 	}
-	err = validateRoleWrapper(roleValidGroup, fileStore, nil, nil)
+	err = validateRoleWrapper(roleValidGroup, fileStore, nil, nil, nil)
 	suite.NoError(err)
 
 	// Test role with invalid assignment type
@@ -427,7 +416,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 			{ID: "invalid1", Type: "invalid_type"},
 		},
 	}
-	err = validateRoleWrapper(roleInvalidType, fileStore, nil, nil)
+	err = validateRoleWrapper(roleInvalidType, fileStore, nil, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "invalid assignment type")
 
@@ -440,7 +429,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 			{Type: assigneeTypeEntity},
 		},
 	}
-	err = validateRoleWrapper(roleNoAssignmentID, fileStore, nil, nil)
+	err = validateRoleWrapper(roleNoAssignmentID, fileStore, nil, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "assignment ID is required")
 }
@@ -448,7 +437,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 // TestLoadDeclarativeResourcesValidatePermissions tests validation of resource permissions.
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesValidatePermissions() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
 	// Test role with missing resource_server_id
 	roleNoResourceServer := &RoleWithPermissionsAndAssignments{
@@ -459,7 +448,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 			{Permissions: []string{"read"}},
 		},
 	}
-	err := validateRoleWrapper(roleNoResourceServer, fileStore, nil, nil)
+	err := validateRoleWrapper(roleNoResourceServer, fileStore, nil, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "resource server ID is required")
 
@@ -475,14 +464,14 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 			},
 		},
 	}
-	err = validateRoleWrapper(roleValidPermission, fileStore, nil, nil)
+	err = validateRoleWrapper(roleValidPermission, fileStore, nil, nil, nil)
 	suite.NoError(err)
 }
 
 // TestLoadDeclarativeResourcesValidateDuplicateFileStore tests duplicate detection in file store.
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesValidateDuplicateFileStore() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 
 	// Add a role to file store
 	existingRole := &RoleWithPermissionsAndAssignments{
@@ -494,7 +483,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 	suite.NoError(err)
 
 	// Try to validate same role again
-	err = validateRoleWrapper(existingRole, fileStore, nil, nil)
+	err = validateRoleWrapper(existingRole, fileStore, nil, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "duplicate role ID")
 	suite.Contains(err.Error(), "declarative resources")
@@ -503,7 +492,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 // TestLoadDeclarativeResourcesValidateDuplicateDbStore tests duplicate detection in database store.
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesValidateDuplicateDbStore() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 	mockDbStore := newRoleStoreInterfaceMock(suite.T())
 
 	role := &RoleWithPermissionsAndAssignments{
@@ -515,7 +504,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 	// Mock database store to indicate role exists
 	mockDbStore.On("IsRoleExist", mock.Anything, "db-duplicate").Return(true, nil).Once()
 
-	err := validateRoleWrapper(role, fileStore, mockDbStore, nil)
+	err := validateRoleWrapper(role, fileStore, mockDbStore, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "duplicate role ID")
 	suite.Contains(err.Error(), "database store")
@@ -525,7 +514,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 // TestLoadDeclarativeResourcesValidateDbStoreError tests handling of database errors.
 func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesValidateDbStoreError() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore}
+	fileStore := &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 	mockDbStore := newRoleStoreInterfaceMock(suite.T())
 
 	role := &RoleWithPermissionsAndAssignments{
@@ -539,7 +528,7 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestLoadDeclarativeResourcesVali
 		false, fmt.Errorf("database error"),
 	).Once()
 
-	err := validateRoleWrapper(role, fileStore, mockDbStore, nil)
+	err := validateRoleWrapper(role, fileStore, mockDbStore, nil, nil)
 	suite.Error(err)
 	suite.Contains(err.Error(), "database error")
 	mockDbStore.AssertExpectations(suite.T())
@@ -643,6 +632,14 @@ func (suite *LoadDeclarativeResourcesTestSuite) TestMatchesAssigneeEmptyAssignme
 	suite.False(matchesAssignee(assignments, "", groupSet))
 }
 
+// sharingForInit returns a sharing service that accepts the role type's registration, which
+// Initialize makes once the store is ready.
+func (suite *InitTestSuite) sharingForInit() *sharingmock.SharingServiceInterfaceMock {
+	sharingService := sharingmock.NewSharingServiceInterfaceMock(suite.T())
+	sharingService.EXPECT().RegisterResourceType(mock.Anything).Maybe()
+	return sharingService
+}
+
 // TestInitialize_DBClientError tests Initialize when DB client retrieval fails
 func (suite *InitTestSuite) TestInitialize_DBClientError() {
 	mockProvider := &providermock.DBProviderInterfaceMock{}
@@ -657,7 +654,7 @@ func (suite *InitTestSuite) TestInitialize_DBClientError() {
 	}()
 
 	mux := http.NewServeMux()
-	_, _, _, _, err := Initialize(mux, nil, nil, nil, nil, nil)
+	_, _, _, _, err := Initialize(mux, nil, nil, nil, nil, nil, nil, suite.sharingForInit(), discardingBus{}, nil)
 
 	suite.Error(err)
 	suite.Equal("mock db client error", err.Error())
@@ -681,7 +678,7 @@ func (suite *InitTestSuite) TestInitialize_TransactionerError() {
 	}()
 
 	mux := http.NewServeMux()
-	_, _, _, _, err := Initialize(mux, nil, nil, nil, nil, nil)
+	_, _, _, _, err := Initialize(mux, nil, nil, nil, nil, nil, nil, suite.sharingForInit(), discardingBus{}, nil)
 
 	suite.Error(err)
 	suite.Equal("mock transactioner error", err.Error())
@@ -699,6 +696,8 @@ func (m *mockTransactioner) Transact(ctx context.Context, operation func(txCtx c
 func (suite *InitTestSuite) TestInitialize_Success() {
 	mockClient := &providermock.DBClientInterfaceMock{}
 	mockClient.On("GetTransactioner").Return(&mockTransactioner{}, nil)
+	mockClient.On("QueryContext", mock.Anything, queryGetMandatedRoleUnits, mock.Anything).
+		Return([]map[string]interface{}{}, nil)
 
 	mockProvider := &providermock.DBProviderInterfaceMock{}
 	mockProvider.On("GetConfigDBClient").Return(mockClient, nil)
@@ -712,13 +711,39 @@ func (suite *InitTestSuite) TestInitialize_Success() {
 	}()
 
 	mux := http.NewServeMux()
-	svc, _, _, exporter, err := Initialize(mux, nil, nil, nil, nil, nil)
+	svc, _, _, exporter, err := Initialize(mux, nil, nil, nil, nil, nil, nil, suite.sharingForInit(),
+		discardingBus{}, nil)
 
 	suite.NoError(err)
 	suite.NotNil(svc)
 	suite.NotNil(exporter)
 	mockProvider.AssertExpectations(suite.T())
 	mockClient.AssertExpectations(suite.T())
+}
+
+// A startup that cannot read the mandated assignments fails rather than leaving stale mandates in place.
+func (suite *InitTestSuite) TestInitialize_ReconcileErrorFails() {
+	mockClient := &providermock.DBClientInterfaceMock{}
+	mockClient.On("GetTransactioner").Return(&mockTransactioner{}, nil)
+	mockClient.On("QueryContext", mock.Anything, queryGetMandatedRoleUnits, mock.Anything).
+		Return(nil, errors.New("query failed"))
+
+	mockProvider := &providermock.DBProviderInterfaceMock{}
+	mockProvider.On("GetConfigDBClient").Return(mockClient, nil)
+
+	originalGetDBProvider := getDBProvider
+	getDBProvider = func() provider.DBProviderInterface {
+		return mockProvider
+	}
+	defer func() {
+		getDBProvider = originalGetDBProvider
+	}()
+
+	_, _, _, _, err := Initialize(http.NewServeMux(), nil, nil, nil, nil, nil, nil, suite.sharingForInit(),
+		discardingBus{}, nil)
+
+	suite.Require().Error(err)
+	suite.Contains(err.Error(), "failed to reconcile mandated role assignments")
 }
 
 // TestInitialize_StoreInitError tests Initialize when store initialization fails
@@ -748,7 +773,8 @@ func (suite *InitTestSuite) TestInitialize_StoreInitError() {
 	}()
 
 	mux := http.NewServeMux()
-	svc, _, _, exporter, err := Initialize(mux, nil, nil, nil, nil, nil)
+	svc, _, _, exporter, err := Initialize(mux, nil, nil, nil, nil, nil, nil, suite.sharingForInit(),
+		discardingBus{}, nil)
 
 	suite.Error(err)
 	if err != nil {
@@ -756,4 +782,91 @@ func (suite *InitTestSuite) TestInitialize_StoreInitError() {
 	}
 	suite.Nil(svc)
 	suite.Nil(exporter)
+}
+
+// writeDeclaredRole puts one role document where a declarative-mode Initialize reads it, and
+// restores the runtime the suite set up when the test ends.
+func (suite *InitTestSuite) writeDeclaredRole(document string) {
+	// The declarative store is shared by the whole process, so a role an earlier test loaded would
+	// be reported as a duplicate.
+	suite.Require().NoError(entity.GetInstance().Clear())
+	config.ResetServerRuntime()
+	testDir := suite.T().TempDir()
+	rolesDir := filepath.Join(testDir, "config", "resources", "roles")
+	suite.Require().NoError(os.MkdirAll(rolesDir, 0750))
+	suite.Require().NoError(os.WriteFile(filepath.Join(rolesDir, "role.yaml"), []byte(document), 0600))
+
+	testConfig := &config.Config{
+		Role:                 config.RoleConfig{Store: string(serverconst.StoreModeDeclarative)},
+		DeclarativeResources: config.DeclarativeResources{Enabled: true},
+	}
+	suite.Require().NoError(config.InitializeServerRuntime(testDir, testConfig))
+	suite.T().Cleanup(func() {
+		suite.NoError(entity.GetInstance().Clear())
+		config.ResetServerRuntime()
+		suite.SetupSuite()
+	})
+}
+
+const declaredSharedRole = `
+id: role1
+name: Support Agent
+ouId: ou-owner
+permissions: []
+sharingPolicies:
+  - id: role1-policy-owner
+    childUnits:
+      mode: all
+`
+
+// A declared role's policies are loaded through the sharing framework.
+func (suite *InitTestSuite) TestInitialize_DeclaredRoleSharing() {
+	suite.writeDeclaredRole(declaredSharedRole)
+
+	sharingService := sharingmock.NewSharingServiceInterfaceMock(suite.T())
+	sharingService.EXPECT().RegisterResourceType(mock.Anything).Once()
+	sharingService.EXPECT().LoadDeclarativeResources(mock.Anything, mock.MatchedBy(
+		func(cfg sharing.DeclarativeLoaderConfig) bool {
+			return cfg.ResourceType == RoleSharingType && cfg.DirectoryName == "roles"
+		})).Return(nil).Once()
+
+	svc, _, _, _, err := Initialize(http.NewServeMux(), nil, nil, nil, nil, nil, nil, sharingService,
+		discardingBus{}, nil)
+
+	suite.NoError(err)
+	suite.NotNil(svc)
+}
+
+func (suite *InitTestSuite) TestInitialize_DeclaredSharingPolicyRefused() {
+	suite.writeDeclaredRole(declaredSharedRole)
+
+	sharingService := sharingmock.NewSharingServiceInterfaceMock(suite.T())
+	sharingService.EXPECT().RegisterResourceType(mock.Anything).Once()
+	sharingService.EXPECT().LoadDeclarativeResources(mock.Anything, mock.Anything).
+		Return(errors.New("policy refused")).Once()
+
+	svc, _, _, _, err := Initialize(http.NewServeMux(), nil, nil, nil, nil, nil, nil, sharingService,
+		discardingBus{}, nil)
+
+	suite.ErrorContains(err, "policy refused")
+	suite.Nil(svc)
+}
+
+// Every sharing path answers its own preflight, so a browser can call it with credentials.
+func (suite *InitTestSuite) TestRegisterRoutes_SharingPathsAnswerPreflight() {
+	mux := http.NewServeMux()
+	registerRoutes(mux, newRoleHandler(nil, nil))
+
+	for _, path := range []string{
+		"/roles/role1/sharing-policies",
+		"/roles/role1/sharing-policies/p1",
+		"/roles/role1/overlay-rules",
+	} {
+		suite.Run(path, func() {
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest(http.MethodOptions, path, nil))
+
+			suite.Equal(http.StatusNoContent, w.Code)
+		})
+	}
 }

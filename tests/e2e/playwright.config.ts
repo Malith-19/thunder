@@ -1,26 +1,15 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /**
  * Playwright E2E Test Configuration
  *
  * This configuration sets up test projects for Chromium, Firefox, and Webkit.
- * All projects depend on the `setup` project for authentication.
+ * There is no dedicated login project: the `authenticatedPage` fixture lazily logs in on a
+ * test's first use and caches the session per worker (see console-admin-auth-utils.ts) so
+ * concurrent workers never share a single-use refresh token. globalSetup (below) clears any such
+ * cached files left on disk by a previous run against a different server instance, so every
+ * project - regardless of `--project`/`--grep` filtering - always logs in fresh against this run.
  *
  * Reports are generated in both HTML and Blob format (for merging).
  *
@@ -35,8 +24,6 @@ import { Timeouts } from "./constants/timeouts";
 const envPath = path.resolve(__dirname, ".env");
 dotenv.config({ path: envPath });
 
-const STORAGE_STATE = path.join(__dirname, "playwright/.auth/console-admin.json");
-
 /**
  * Configure number of workers. Workers parallelize test *files* across all projects (including the
  * three browser projects), so one shared pool fans out chromium/firefox/webkit files simultaneously.
@@ -45,20 +32,57 @@ const STORAGE_STATE = path.join(__dirname, "playwright/.auth/console-admin.json"
  */
 const WORKERS = process.env.PLAYWRIGHT_WORKERS ? parseInt(process.env.PLAYWRIGHT_WORKERS, 10) : 6;
 
-/**
- * Specs that mutate global, non-partitionable server state and cannot run in parallel with themselves
- * across browsers:
- *   - CORS allowed-origins is a server-wide list; the console does read-modify-write on Save, so
- *     concurrent workers overwrite each other's list.
- *   - MFA suite reconfigures the shared sample-app's auth flow and depends on the one notification
- *     sender pointing at the one mock SMS server; parallel workers step on each other's OTPs.
- * These files are excluded from the fan-out projects below and re-added as a serial chain
- * (chromium -> firefox -> webkit) so at most one worker is executing them at any moment.
- */
-const SERIAL_SPECS = [
-  "**/settings/cors-allowed-origins.spec.ts",
-  "**/sample-app-authentication/sample-app-mfa-login.spec.ts",
+const BROWSERS = [
+  { id: "chromium", device: devices["Desktop Chrome"] },
+  { id: "firefox", device: devices["Desktop Firefox"] },
+  // Desktop Safari renders at a device scale factor of 2. WebKit on Linux paints in software and a
+  // click waits for that paint, so 2x (four times the pixels) made every click several times slower
+  // than in the other browsers and pushed click-heavy specs past their timeouts in CI.
+  { id: "webkit", device: { ...devices["Desktop Safari"], deviceScaleFactor: 1 } },
 ];
+
+/**
+ * Specs that mutate global, non-partitionable server state: the shared sample app's flow bindings,
+ * the server-wide notification-sender and identity_provider.<vendor>_base_url settings, and each
+ * mock server's fixed port. Running them in more than one browser project at a time is not just
+ * racy, it cannot work - the mock ports the backend is configured to call collide outright.
+ *
+ * They assert server behavior (flow COMPLETE, /user/emails called), so one run is the whole
+ * coverage. They run on chromium only.
+ */
+const SERVER_STATE_SPECS = [
+  "**/sample-app-authentication/sample-app-mfa-login.spec.ts",
+  "**/sample-app-authentication/sample-app-social-login.spec.ts",
+];
+
+/**
+ * The accessibility audits scan the Admin Console's pages, which are the same in every browser, so
+ * one browser's run is the whole coverage. They run on chromium only.
+ */
+const ACCESSIBILITY_SPECS = ["**/accessibility/**/*.spec.ts"];
+
+/**
+ * wayfinder-bundle.spec.ts verifies the Wayfinder config bundle that run-e2e.sh imported (the
+ * bundle replaces the server-wide default resource server and CORS allowed-origins list, so it
+ * only ever runs against the dedicated Wayfinder server); tests/wayfinder/** exercises the
+ * standalone Wayfinder sample app against data that import creates (the seed user, the "Wayfinder"
+ * OAuth client). Both run chromium-only via their own dedicated projects below rather than
+ * SERVER_STATE_SPECS, because the tryout specs additionally need to run strictly *after* the bundle
+ * check finishes - a plain testIgnore exclusion has no ordering mechanism, only a project
+ * `dependencies:` graph does.
+ */
+const WAYFINDER_SETUP_SPEC = "**/wayfinder-setup/wayfinder-bundle.spec.ts";
+// `**` after wayfinder/ matches both direct children (mock-email-flows.spec.ts) and specs grouped
+// into a subdirectory (b2c-tryout/authentication.spec.ts).
+const WAYFINDER_TRYOUT_SPECS = ["**/wayfinder/**/*.spec.ts"];
+
+/**
+ * mock-email-flows.spec.ts reads from the shared mock SMTP inbox (see that file's header), which
+ * has no per-recipient filtering - two of its tests running at once, even in different browsers,
+ * can grab each other's email. It is excluded from WAYFINDER_TRYOUT_SPECS's fully-parallel,
+ * three-browser projects below and instead runs `.serial` in its own single chromium-only project.
+ */
+const MOCK_EMAIL_TRYOUT_SPEC = "**/wayfinder/mock-email-flows.spec.ts";
 
 export default defineConfig({
   /** Directory containing test files */
@@ -105,7 +129,7 @@ export default defineConfig({
 
   /**
    * Run local dev server before starting the tests.
-   * This ensures the server is up before the setup project tries to authenticate.
+   * This ensures the server is up before the first test's fixture tries to authenticate.
    */
   webServer: {
     command:
@@ -135,81 +159,57 @@ export default defineConfig({
     },
   },
 
+  /**
+   * Browser projects deliberately do NOT set `storageState`. The saved state contains localStorage
+   * entries, and restoring those makes `browser.newContext()` navigate to the origin internally
+   * (waiting for `load`) before a test starts, which is charged to the test timeout and is slow
+   * against the console's large bundles. It is also redundant: the `authenticatedPage` fixture
+   * restores cookies and injects both localStorage and sessionStorage itself. Tests that need an
+   * authenticated session take `authenticatedPage`; tests that need a signed-out one take `page`.
+   */
   projects: [
-    /** Setup project - only runs auth.setup.ts */
-    {
-      name: "setup",
-      testMatch: "**/*.setup.ts",
-      use: { ...devices["Desktop Chrome"], ignoreHTTPSErrors: true },
-    },
-
-    /** Main browser projects - run parallel-safe specs. Serial specs are excluded here and
-     *  re-added below in a per-browser chain. */
-    {
-      name: "chromium",
+    /**
+     * Every spec runs in one flat fan-out; the server-state and accessibility specs (see
+     * SERVER_STATE_SPECS and ACCESSIBILITY_SPECS) are excluded from the non-chromium projects
+     * instead of being duplicated and serialized. The
+     * Wayfinder setup/tryout specs are excluded from every browser project unconditionally - they
+     * run exclusively through the two dedicated projects below.
+     */
+    ...BROWSERS.map(browser => ({
+      name: browser.id,
       testMatch: "**/*.spec.ts",
-      testIgnore: SERIAL_SPECS,
-      use: {
-        ...devices["Desktop Chrome"],
-        storageState: STORAGE_STATE,
-      },
-      dependencies: ["setup"],
-    },
-
-    {
-      name: "firefox",
-      testMatch: "**/*.spec.ts",
-      testIgnore: SERIAL_SPECS,
-      use: {
-        ...devices["Desktop Firefox"],
-        storageState: STORAGE_STATE,
-      },
-      dependencies: ["setup"],
-    },
-
-    {
-      name: "webkit",
-      testMatch: "**/*.spec.ts",
-      testIgnore: SERIAL_SPECS,
-      use: {
-        ...devices["Desktop Safari"],
-        storageState: STORAGE_STATE,
-      },
-      dependencies: ["setup"],
-    },
+      testIgnore: [
+        WAYFINDER_SETUP_SPEC,
+        ...WAYFINDER_TRYOUT_SPECS,
+        ...(browser.id === "chromium" ? [] : [...SERVER_STATE_SPECS, ...ACCESSIBILITY_SPECS]),
+      ],
+      use: { ...browser.device },
+    })),
 
     /**
-     * Serial chain for CORS + MFA specs. Each browser depends on the previous one so Playwright's
-     * scheduler runs them one at a time even when 6 workers are otherwise fanning out. If a project
-     * in the chain fails, later browsers in the chain are skipped (dependency semantics); the job
-     * still fails and per-test retries still apply.
+     * tests/wayfinder/** reads data (the seed user, the "Wayfinder" OAuth client) that only
+     * exists once wayfinder-sample-setup.spec.ts's import has completed, so wayfinder-tryout must
+     * not start until the bundle check finishes.
      */
     {
-      name: "serial-chromium",
-      testMatch: SERIAL_SPECS,
-      use: {
-        ...devices["Desktop Chrome"],
-        storageState: STORAGE_STATE,
-      },
-      dependencies: ["setup"],
+      name: "wayfinder-setup",
+      testMatch: WAYFINDER_SETUP_SPEC,
+      use: { ...devices["Desktop Chrome"] },
     },
+    ...BROWSERS.map(browser => ({
+      name: `${browser.id}-wayfinder-tryout`,
+      testMatch: WAYFINDER_TRYOUT_SPECS,
+      testIgnore: [MOCK_EMAIL_TRYOUT_SPEC],
+      // Run the tryout specs in parallel across browsers, but only after wayfinder-setup has completed
+      fullyParallel: true,
+      use: { ...browser.device },
+      dependencies: ["wayfinder-setup"],
+    })),
     {
-      name: "serial-firefox",
-      testMatch: SERIAL_SPECS,
-      use: {
-        ...devices["Desktop Firefox"],
-        storageState: STORAGE_STATE,
-      },
-      dependencies: ["serial-chromium"],
-    },
-    {
-      name: "serial-webkit",
-      testMatch: SERIAL_SPECS,
-      use: {
-        ...devices["Desktop Safari"],
-        storageState: STORAGE_STATE,
-      },
-      dependencies: ["serial-firefox"],
+      name: "wayfinder-mock-email",
+      testMatch: MOCK_EMAIL_TRYOUT_SPEC,
+      use: { ...devices["Desktop Chrome"] },
+      dependencies: ["wayfinder-setup"],
     },
   ],
 });

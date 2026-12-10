@@ -1,26 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package registration
 
 import (
 	"encoding/json"
-	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -96,7 +81,7 @@ var magicLinkRegistrationFlow = testutils.Flow{
 				},
 			},
 			"properties": map[string]interface{}{
-				"emailTemplate": "MAGIC_LINK",
+				"emailTemplate": "magic-link",
 			},
 			"onSuccess": "verify_magic_link",
 		},
@@ -155,12 +140,13 @@ var magicLinkRegTestApp = testutils.Application{
 	RedirectURIs:              []string{"http://localhost:3000/callback"},
 	AllowedUserTypes:          []string{"magic_link_reg_test_user"},
 	AssertionConfig: map[string]interface{}{
-		"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+		"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 	},
 }
 
 var magicLinkRegTestUserSchema = testutils.UserType{
-	Name: "magic_link_reg_test_user",
+	Handle:      "magic_link_reg_test_user",
+	DisplayName: "Magic Link Reg Test User",
 	Schema: map[string]interface{}{
 		"username": map[string]interface{}{
 			"type": "string",
@@ -175,6 +161,10 @@ var magicLinkRegTestUserSchema = testutils.UserType{
 		"family_name": map[string]interface{}{
 			"type":     "string",
 			"required": true,
+		},
+		"password": map[string]interface{}{
+			"type":       "string",
+			"credential": true,
 		},
 	},
 	AllowSelfRegistration: true,
@@ -195,6 +185,7 @@ type MagicLinkRegistrationTestSuite struct {
 	shortTTLAppID    string
 	reusedTokenAppID string
 	userSchemaID     string
+	senderID         string
 	originalPatchSet bool
 }
 
@@ -209,17 +200,6 @@ func (ts *MagicLinkRegistrationTestSuite) SetupSuite() {
 	ts.Require().NoError(ts.mockSMTP.Start(), "Failed to start mock SMTP server")
 
 	patch := map[string]interface{}{
-		"email": map[string]interface{}{
-			"smtp": map[string]interface{}{
-				"host":                  "localhost",
-				"port":                  ts.mockSMTP.GetPort(),
-				"username":              "",
-				"password":              "",
-				"from_address":          "no-reply@example.com",
-				"enable_start_tls":      false,
-				"enable_authentication": false,
-			},
-		},
 		"jwt": map[string]interface{}{
 			"leeway": 1,
 		},
@@ -231,11 +211,22 @@ func (ts *MagicLinkRegistrationTestSuite) SetupSuite() {
 	ts.originalPatchSet = true
 
 	if err := testutils.RestartServer(); err != nil {
-		ts.T().Fatalf("Failed to restart server with SMTP configuration: %v", err)
+		ts.T().Fatalf("Failed to restart server with the patched JWT leeway: %v", err)
 	}
 	if err := testutils.ObtainAdminAccessToken(); err != nil {
 		ts.T().Fatalf("Failed to re-obtain admin token after restart: %v", err)
 	}
+
+	// Email providers are configured only through the connections API, so point one at the mock
+	// SMTP server and name it on the node that sends the magic link. Every flow below is derived
+	// from magicLinkRegistrationFlow, so setting it here covers all of them.
+	senderID, err := testutils.CreateSMTPEmailProvider("Magic Link Registration Test Provider",
+		"localhost", ts.mockSMTP.GetPort(), "no-reply@example.com")
+	ts.Require().NoError(err, "Failed to create the SMTP email provider")
+	ts.senderID = senderID
+	ts.Require().NoError(
+		testutils.SetFlowNodeProperty(&magicLinkRegistrationFlow, "email_magic_link", "senderId", senderID),
+		"Failed to set the email provider on the magic link node")
 
 	ouID, err := testutils.CreateOrganizationUnit(magicLinkRegTestOU)
 	ts.Require().NoError(err, "Failed to create test organization unit")
@@ -271,14 +262,8 @@ func (ts *MagicLinkRegistrationTestSuite) SetupSuite() {
 	shortTTLFlow.Handle = "reg_flow_magic_link_test_short_ttl"
 	shortTTLFlow.Name = "Magic Link Reg Flow Short TTL"
 
-	ts.modifyFlowNode(&shortTTLFlow, "send_magic_link", func(node map[string]interface{}) {
-		props, ok := node["properties"].(map[string]interface{})
-		if !ok {
-			props = make(map[string]interface{})
-			node["properties"] = props
-		}
-		props["tokenExpiry"] = "2"
-	})
+	ts.Require().NoError(testutils.SetFlowNodeProperty(&shortTTLFlow, "send_magic_link", "tokenExpiry", "2"),
+		"Failed to set the token expiry on the short TTL flow")
 
 	shortFlowID, err := testutils.CreateFlow(shortTTLFlow)
 	ts.Require().NoError(err, "Failed to create short TTL magic link reg flow")
@@ -300,9 +285,10 @@ func (ts *MagicLinkRegistrationTestSuite) SetupSuite() {
 	reusedTokenFlow.Handle = "reg_flow_magic_link_test_reused"
 	reusedTokenFlow.Name = "Magic Link Reg Flow Reused Token"
 
-	ts.modifyFlowNode(&reusedTokenFlow, "verify_magic_link", func(node map[string]interface{}) {
-		node["onSuccess"] = "dummy_prompt"
-	})
+	ts.Require().NoError(testutils.ModifyFlowNode(&reusedTokenFlow, "verify_magic_link",
+		func(node map[string]interface{}) {
+			node["onSuccess"] = "dummy_prompt"
+		}), "Failed to loop the reused token flow back to verify_magic_link")
 
 	// Create a new slice to add the dummy prompt before provisioning
 	var newNodes []interface{}
@@ -379,6 +365,11 @@ func (ts *MagicLinkRegistrationTestSuite) TearDownSuite() {
 	if ts.ouID != "" {
 		_ = testutils.DeleteOrganizationUnit(ts.ouID)
 	}
+	if ts.senderID != "" {
+		if err := testutils.DeleteNotificationSender(ts.senderID); err != nil {
+			ts.T().Logf("Failed to delete email provider during teardown: %v", err)
+		}
+	}
 	if ts.mockSMTP != nil {
 		_ = ts.mockSMTP.Stop()
 	}
@@ -393,22 +384,6 @@ func (ts *MagicLinkRegistrationTestSuite) TearDownSuite() {
 			ts.T().Logf("teardown: failed to re-obtain admin token after restore: %v", err)
 		}
 	}
-}
-
-// modifyFlowNode safely finds a node by ID in a Flow and applies a modifier function to it.
-func (ts *MagicLinkRegistrationTestSuite) modifyFlowNode(flow *testutils.Flow, nodeID string, modifier func(node map[string]interface{})) {
-	nodesArray, ok := flow.Nodes.([]interface{})
-	ts.Require().True(ok, "flow.Nodes is not a slice of interfaces")
-
-	for _, n := range nodesArray {
-		node, ok := n.(map[string]interface{})
-		ts.Require().True(ok, "flow node is not a map[string]interface{}")
-		if node["id"] == nodeID {
-			modifier(node)
-			return
-		}
-	}
-	ts.Require().FailNow(fmt.Sprintf("Node with ID %s not found in flow", nodeID))
 }
 
 // waitForEmail polls the mock SMTP server until an email is received or the timeout is reached.
@@ -437,6 +412,7 @@ func (ts *MagicLinkRegistrationTestSuite) TestMagicLinkRegistration_Success() {
 	ts.Require().True(common.HasInput(step2.Data.Inputs, "token"))
 
 	emailMessage := ts.waitForEmail()
+	ts.Require().Equal([]string{emailAddr}, emailMessage.To, "A new user receives the link at the submitted email")
 	token := common.ExtractMagicLinkToken(emailMessage)
 	ts.Require().NotEmpty(token)
 
@@ -467,6 +443,51 @@ func (ts *MagicLinkRegistrationTestSuite) TestMagicLinkRegistration_Success() {
 	ts.config.CreatedUserIDs = append(ts.config.CreatedUserIDs, user.ID)
 }
 
+// TestMagicLinkRegistration_PasswordSentWithEmail tests that a password sent along with the email,
+// which no step of the flow asks for, is not set on the user created after the link is opened.
+func (ts *MagicLinkRegistrationTestSuite) TestMagicLinkRegistration_PasswordSentWithEmail() {
+	ts.mockSMTP.ClearEmails()
+	emailAddr := common.GenerateUniqueUsername("sentwithemail") + "@example.com"
+	username := common.GenerateUniqueUsername("sentwithemail")
+	earlyPassword := "SentWithEmail789!"
+
+	flowStep, err := common.InitiateRegistrationFlow(ts.appID, false, nil, "")
+	ts.Require().NoError(err)
+
+	step2, err := common.CompleteFlow(flowStep.ExecutionID,
+		map[string]string{"email": emailAddr, "password": earlyPassword},
+		"magic_link_action", flowStep.ChallengeToken)
+	ts.Require().NoError(err)
+	ts.Require().Equal("INCOMPLETE", step2.FlowStatus)
+
+	token := common.ExtractMagicLinkToken(ts.waitForEmail())
+	ts.Require().NotEmpty(token)
+
+	// Open the link the way the gate does: the execution ID and the token, nothing else.
+	step3, err := common.CompleteFlow(flowStep.ExecutionID, map[string]string{"token": token}, "", "")
+	ts.Require().NoError(err)
+	ts.Require().Equal("INCOMPLETE", step3.FlowStatus)
+
+	inputs := map[string]string{
+		"username":    username,
+		"given_name":  "Test",
+		"family_name": "User",
+	}
+	step4, err := common.CompleteFlow(flowStep.ExecutionID, inputs, "action_schema_attrs",
+		step3.ChallengeToken)
+	ts.Require().NoError(err)
+	ts.Require().Equal("COMPLETE", step4.FlowStatus)
+
+	user, err := testutils.FindUserByAttribute("email", emailAddr)
+	ts.Require().NoError(err)
+	ts.Require().NotNil(user)
+	ts.config.CreatedUserIDs = append(ts.config.CreatedUserIDs, user.ID)
+
+	status, _, err := testutils.AuthenticateWithCredentialRaw("username", username, "password", earlyPassword)
+	ts.Require().NoError(err)
+	ts.NotEqual(http.StatusOK, status, "The password sent with the email is not set on the created user")
+}
+
 func (ts *MagicLinkRegistrationTestSuite) TestMagicLinkRegistration_ExistingUser() {
 	ts.mockSMTP.ClearEmails()
 
@@ -474,7 +495,7 @@ func (ts *MagicLinkRegistrationTestSuite) TestMagicLinkRegistration_ExistingUser
 	emailAddr := common.GenerateUniqueUsername("existing") + "@example.com"
 	existingUsername := common.GenerateUniqueUsername("existinguser")
 	userIDs, err := testutils.CreateMultipleUsers(testutils.User{
-		Type: magicLinkRegTestUserSchema.Name,
+		Type: magicLinkRegTestUserSchema.Handle,
 		OUID: ts.ouID,
 		Attributes: json.RawMessage(`{
 			"email": "` + emailAddr + `",

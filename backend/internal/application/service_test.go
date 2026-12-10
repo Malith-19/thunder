@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package application
 
@@ -23,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 
@@ -35,27 +21,44 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/application/model"
 	"github.com/thunder-id/thunderid/internal/cert"
-	"github.com/thunder-id/thunderid/internal/entityprovider"
+	"github.com/thunder-id/thunderid/internal/cimd"
+	"github.com/thunder-id/thunderid/internal/entity"
+	"github.com/thunder-id/thunderid/internal/identitygovernance"
 	"github.com/thunder-id/thunderid/internal/inboundclient"
 	inboundmodel "github.com/thunder-id/thunderid/internal/inboundclient/model"
+	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/tokenservice"
+	"github.com/thunder-id/thunderid/internal/ou"
+	"github.com/thunder-id/thunderid/internal/project"
 	"github.com/thunder-id/thunderid/internal/serverconfig"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/cors"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
+	"github.com/thunder-id/thunderid/internal/system/security"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 	"github.com/thunder-id/thunderid/tests/mocks/crypto/cryptomock"
-	"github.com/thunder-id/thunderid/tests/mocks/entityprovidermock"
+	"github.com/thunder-id/thunderid/tests/mocks/entitymock"
 	"github.com/thunder-id/thunderid/tests/mocks/i18n/mgtmock"
+	"github.com/thunder-id/thunderid/tests/mocks/identitygovernancemock"
 	"github.com/thunder-id/thunderid/tests/mocks/inboundclientmock"
 	"github.com/thunder-id/thunderid/tests/mocks/oumock"
 	"github.com/thunder-id/thunderid/tests/mocks/serverconfigmock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
+	"github.com/thunder-id/thunderid/tests/mocks/sysauthzmock"
 )
 
 const testServiceAppID = "app123"
 const testClientID = "test-client-id"
-const testOUID = "default-ou"
+const (
+	testOUID      = "default-ou"
+	testProjectID = "project-1"
+	testSystemOU  = "system-ou"
+)
+
 const testConflictingAppID = "app456"
 
 type ServiceTestSuite struct {
@@ -148,30 +151,95 @@ func (suite *ServiceTestSuite) setupTestService() (
 	*inboundclientmock.InboundClientServiceInterfaceMock,
 ) {
 	mockStore := inboundclientmock.NewInboundClientServiceInterfaceMock(suite.T())
-	mockEntityProvider := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
-	epNotFound := entityprovider.NewEntityProviderError(
-		entityprovider.ErrorCodeEntityNotFound, "not found", "")
-	var noEPErr *entityprovider.EntityProviderError
-	mockEntityProvider.On("IdentifyEntity", mock.Anything).Maybe().Return((*string)(nil), epNotFound)
-	mockEntityProvider.On("GetEntity", mock.Anything).Maybe().Return((*providers.Entity)(nil), epNotFound)
-	mockEntityProvider.On("GetEntitiesByIDs", mock.Anything).Maybe().Return([]providers.Entity{}, noEPErr)
-	mockEntityProvider.On("CreateEntity", mock.Anything, mock.Anything).
+	mockEntityService := entitymock.NewEntityServiceInterfaceMock(suite.T())
+	epNotFound := entity.ErrEntityNotFound
+	var noEPErr error
+	mockEntityService.On("IdentifyEntity", mock.Anything, mock.Anything).Maybe().Return((*string)(nil), epNotFound)
+	mockEntityService.On("GetEntity", mock.Anything, mock.Anything).
+		Maybe().Return((*providers.Entity)(nil), epNotFound)
+	mockEntityService.On("GetEntityProfile", mock.Anything, mock.Anything).
+		Maybe().Return((*providers.Entity)(nil), epNotFound)
+	mockEntityService.On("IsEntityDeclarative", mock.Anything, mock.Anything).Maybe().Return(false, noEPErr)
+	mockEntityService.On("GetEntitiesByIDs", mock.Anything, mock.Anything).
+		Maybe().Return([]providers.Entity{}, noEPErr)
+	mockEntityService.On("CreateEntity", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Maybe().Return(&providers.Entity{}, noEPErr)
-	mockEntityProvider.On("DeleteEntity", mock.Anything).Maybe().Return(noEPErr)
-	mockEntityProvider.On("UpdateSystemAttributes", mock.Anything, mock.Anything).Maybe().Return(noEPErr)
-	mockEntityProvider.On("UpdateSystemCredentials", mock.Anything, mock.Anything).Maybe().Return(noEPErr)
-	mockStore.On("Validate", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Maybe().Return(nil)
+	mockEntityService.On("DeleteEntity", mock.Anything, mock.Anything).Maybe().Return(noEPErr)
+	mockEntityService.On("UpdateSystemAttributes", mock.Anything, mock.Anything, mock.Anything).Maybe().Return(noEPErr)
+	mockEntityService.On("UpdateOwnership", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Maybe().Return(noEPErr)
+	mockEntityService.On("UpdateSystemCredentials", mock.Anything, mock.Anything, mock.Anything).
+		Maybe().Return(noEPErr)
+	// No client secret so far: an update that supplies one sets it rather than rotating it. A test
+	// about rotation resets this and says what is stored.
+	mockEntityService.On("GetCredentialsByType", mock.Anything, mock.Anything, mock.Anything).
+		Maybe().Return([]entity.StoredCredential{}, noEPErr)
+	mockStore.On("Validate", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Maybe().Return(nil)
 	mockStore.On("ResolveInboundAuthProfileHandles", mock.Anything, mock.Anything).Maybe().Return(nil)
 	mockOUService := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
 	mockOUService.On("IsOrganizationUnitExists", mock.Anything, mock.Anything).Maybe().Return(true, nil)
+	mockOUService.On("GetSystemOUID", mock.Anything).Maybe().Return(testSystemOU, nil)
+	// Production always wires a sharing service, so the default service carries one too. It
+	// answers permissively: a test that cares about sharing installs its own through
+	// sharingServiceOnly.
+	mockSharing := sharingmock.NewSharingServiceInterfaceMock(suite.T())
+	mockSharing.EXPECT().DeletePoliciesForResource(mock.Anything, mock.Anything, mock.Anything).
+		Maybe().Return(nil)
+	mockSharing.EXPECT().ReplacePoliciesForResource(mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything).Maybe().Return(sharing.PolicyReplay{}, nil)
+	mockSharing.EXPECT().ListPolicies(mock.Anything, mock.Anything, mock.Anything).Maybe().Return(nil, nil)
+	governance := identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(suite.T())
+	governance.EXPECT().ReadAccess(mock.Anything, mock.Anything).RunAndReturn(activeReads).Maybe()
+	governance.EXPECT().ReadEntityAccess(mock.Anything, mock.Anything).
+		Return(identitygovernance.AccessRead{
+			Status: providers.AccessStatusReport{Value: providers.AccessStatusActive},
+		}).Maybe()
 	service := &applicationService{
 		logger:               log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationService")),
 		inboundClientService: mockStore,
-		entityProvider:       mockEntityProvider,
+		entityService:        mockEntityService,
 		ouService:            mockOUService,
 		dependencyRegistry:   noopDepRegistry{},
+		sharingService:       mockSharing,
+		authzService:         allowAllAuthz(suite.T()),
+		governance:           governance,
+		bus:                  discardingBus{},
 	}
 	return service, mockStore
+}
+
+// allowAllAuthz returns an authorization mock that allows every action and every list, so tests not
+// about authorization reach the logic they cover.
+func allowAllAuthz(t interface {
+	mock.TestingT
+	Cleanup(func())
+}) *sysauthzmock.SystemAuthorizationServiceInterfaceMock {
+	m := sysauthzmock.NewSystemAuthorizationServiceInterfaceMock(t)
+	m.On("IsActionAllowed", mock.Anything, mock.Anything, mock.Anything).Return(true, nil).Maybe()
+	m.On("GetAccessibleResources", mock.Anything, mock.Anything, mock.Anything).
+		Return(&sysauthz.AccessibleResources{AllAllowed: true}, nil).Maybe()
+	m.On("CanControlEntity", mock.Anything, mock.Anything).Return(nil).Maybe()
+	return m
+}
+
+// activeReads answers a governance read with ACTIVE for every entity.
+func activeReads(_ context.Context, entities []providers.Entity) []identitygovernance.AccessRead {
+	reads := make([]identitygovernance.AccessRead, len(entities))
+	for i := range reads {
+		reads[i].Status.Value = providers.AccessStatusActive
+	}
+	return reads
+}
+
+// withMutableRuntime initializes a server runtime without declarative resources for the test.
+func (suite *ServiceTestSuite) withMutableRuntime() {
+	config.ResetServerRuntime()
+	err := config.InitializeServerRuntime("/tmp/test", &config.Config{
+		DeclarativeResources: config.DeclarativeResources{Enabled: false},
+	})
+	require.NoError(suite.T(), err)
+	suite.T().Cleanup(config.ResetServerRuntime)
 }
 
 // noopDepRegistry is a no-op resourcedependency.Registry for tests that don't exercise cascade.
@@ -181,16 +249,25 @@ func (noopDepRegistry) RegisterProvider(resourcedependency.Provider) {}
 
 func (noopDepRegistry) GetDependencies(
 	context.Context, string, string) (*resourcedependency.DependenciesResponse, error) {
-	return &resourcedependency.DependenciesResponse{}, nil
+	none := 0
+	return &resourcedependency.DependenciesResponse{TotalResults: &none}, nil
 }
 
 func (r noopDepRegistry) CascadeDelete(context.Context, string, string) (int, error) {
 	return 0, r.cascadeErr
 }
 
+func (r noopDepRegistry) SuspensionDependents(context.Context, string, string) ([]string, error) {
+	return nil, nil
+}
+
 func (noopDepRegistry) ValidateReferenceUpdate(
 	context.Context, string, string) *tidcommon.ServiceError {
 	return nil
+}
+
+func (noopDepRegistry) HasDependenciesInOU(context.Context, string, string, string) (bool, error) {
+	return false, nil
 }
 
 // recordingDepRegistry is a resourcedependency.Registry that records CascadeDelete invocations so
@@ -201,7 +278,8 @@ func (recordingDepRegistry) RegisterProvider(resourcedependency.Provider) {}
 
 func (recordingDepRegistry) GetDependencies(
 	context.Context, string, string) (*resourcedependency.DependenciesResponse, error) {
-	return &resourcedependency.DependenciesResponse{}, nil
+	none := 0
+	return &resourcedependency.DependenciesResponse{TotalResults: &none}, nil
 }
 
 func (r recordingDepRegistry) CascadeDelete(context.Context, string, string) (int, error) {
@@ -209,23 +287,31 @@ func (r recordingDepRegistry) CascadeDelete(context.Context, string, string) (in
 	return 1, nil
 }
 
+func (r recordingDepRegistry) SuspensionDependents(context.Context, string, string) ([]string, error) {
+	return nil, nil
+}
+
 func (recordingDepRegistry) ValidateReferenceUpdate(
 	context.Context, string, string) *tidcommon.ServiceError {
 	return nil
 }
 
-// resetIdentifyEntity removes broad IdentifyEntity expectations from the entity provider mock
-// so a test can register a specific expectation without conflict.
-func resetIdentifyEntity(service *applicationService) *entityprovidermock.EntityProviderInterfaceMock {
-	return resetEntityProviderMethod(service, "IdentifyEntity")
+func (recordingDepRegistry) HasDependenciesInOU(context.Context, string, string, string) (bool, error) {
+	return false, nil
 }
 
-// resetEntityProviderMethod removes any broad expectation for the named method on the
-// entity provider mock attached to the service.
-func resetEntityProviderMethod(
+// resetIdentifyEntity removes broad IdentifyEntity expectations from the entity provider mock
+// so a test can register a specific expectation without conflict.
+func resetIdentifyEntity(service *applicationService) *entitymock.EntityServiceInterfaceMock {
+	return resetEntityServiceMethod(service, "IdentifyEntity")
+}
+
+// resetEntityServiceMethod removes any broad expectation for the named method on the
+// entity service mock attached to the service.
+func resetEntityServiceMethod(
 	service *applicationService, method string,
-) *entityprovidermock.EntityProviderInterfaceMock {
-	ep := service.entityProvider.(*entityprovidermock.EntityProviderInterfaceMock)
+) *entitymock.EntityServiceInterfaceMock {
+	ep := service.entityService.(*entitymock.EntityServiceInterfaceMock)
 	var kept []*mock.Call
 	for _, c := range ep.ExpectedCalls {
 		if c.Method != method {
@@ -271,15 +357,16 @@ func mockLoadFullApplication(
 		sysAttrs["clientId"] = oauthProcessed.OAuthConfig.ClientID
 	}
 	sysAttrsJSON, _ := json.Marshal(sysAttrs)
-	ep := resetEntityProviderMethod(service, "GetEntity")
-	ep.On("GetEntity", dto.ID).Return(
+	ep := resetEntityServiceMethod(service, "GetEntity")
+	ep.On("GetEntity", mock.Anything, dto.ID).Return(
 		&providers.Entity{
 			ID:               dto.ID,
 			Category:         providers.EntityCategoryApp,
 			OUID:             dto.OUID,
+			ProjectID:        dto.ProjectID,
 			SystemAttributes: sysAttrsJSON,
 		},
-		(*entityprovider.EntityProviderError)(nil),
+		nil,
 	)
 }
 
@@ -320,11 +407,11 @@ func (suite *ServiceTestSuite) TestGetOAuthApplication_Success() {
 
 	mockStore.EXPECT().GetOAuthClientByClientID(mock.Anything, "client123").
 		Return(&providers.OAuthClient{ClientID: "client123", ID: "app123"}, nil)
-	resetEntityProviderMethod(service, "GetEntity")
-	service.entityProvider.(*entityprovidermock.EntityProviderInterfaceMock).
-		On("GetEntity", "app123").Return(
+	resetEntityServiceMethod(service, "GetEntityProfile")
+	service.entityService.(*entitymock.EntityServiceInterfaceMock).
+		On("GetEntityProfile", mock.Anything, "app123").Return(
 		&providers.Entity{ID: "app123", Category: providers.EntityCategoryApp},
-		(*entityprovider.EntityProviderError)(nil))
+		nil)
 
 	result, svcErr := service.GetOAuthApplication(context.Background(), "client123")
 
@@ -340,11 +427,11 @@ func (suite *ServiceTestSuite) TestGetOAuthApplication_AgentEntity() {
 
 	mockStore.EXPECT().GetOAuthClientByClientID(mock.Anything, "agent-client").
 		Return(&providers.OAuthClient{ClientID: "agent-client", ID: "agent-id"}, nil)
-	resetEntityProviderMethod(service, "GetEntity")
-	service.entityProvider.(*entityprovidermock.EntityProviderInterfaceMock).
-		On("GetEntity", "agent-id").Return(
+	resetEntityServiceMethod(service, "GetEntityProfile")
+	service.entityService.(*entitymock.EntityServiceInterfaceMock).
+		On("GetEntityProfile", mock.Anything, "agent-id").Return(
 		&providers.Entity{ID: "agent-id", Category: providers.EntityCategoryAgent},
-		(*entityprovider.EntityProviderError)(nil))
+		nil)
 
 	result, svcErr := service.GetOAuthApplication(context.Background(), "agent-client")
 
@@ -374,10 +461,10 @@ func (suite *ServiceTestSuite) TestGetOAuthApplication_EntityLoadError() {
 
 	mockStore.EXPECT().GetOAuthClientByClientID(mock.Anything, "client-y").
 		Return(&providers.OAuthClient{ClientID: "client-y", ID: "app-y"}, nil)
-	ep := resetEntityProviderMethod(service, "GetEntity")
-	ep.On("GetEntity", "app-y").Return(
+	ep := resetEntityServiceMethod(service, "GetEntityProfile")
+	ep.On("GetEntityProfile", mock.Anything, "app-y").Return(
 		(*providers.Entity)(nil),
-		entityprovider.NewEntityProviderError("INTERNAL_ERROR", "boom", ""))
+		errors.New("boom"))
 
 	result, svcErr := service.GetOAuthApplication(context.Background(), "client-y")
 
@@ -444,10 +531,10 @@ func (suite *ServiceTestSuite) TestGetApplication_AgentEntity() {
 
 	mockStore.On("GetInboundClientByEntityID", mock.Anything, testServiceAppID).
 		Return(&inboundmodel.InboundClient{ID: testServiceAppID}, nil)
-	ep := resetEntityProviderMethod(service, "GetEntity")
-	ep.On("GetEntity", testServiceAppID).Return(
+	ep := resetEntityServiceMethod(service, "GetEntity")
+	ep.On("GetEntity", mock.Anything, testServiceAppID).Return(
 		&providers.Entity{ID: testServiceAppID, Category: providers.EntityCategoryAgent},
-		(*entityprovider.EntityProviderError)(nil))
+		nil)
 
 	result, svcErr := service.GetApplication(context.Background(), testServiceAppID)
 
@@ -521,39 +608,217 @@ func (suite *ServiceTestSuite) TestGetApplicationList_Success() {
 	cfg1 := inboundmodel.InboundClient{ID: "app1"}
 	cfg2 := inboundmodel.InboundClient{ID: "app2"}
 
-	ep := resetEntityProviderMethod(service, "GetEntityList")
-	ep.On("GetEntityList", providers.EntityCategoryApp,
+	ep := resetEntityServiceMethod(service, "GetEntityList")
+	ep.On("GetEntityList", mock.Anything, providers.EntityCategoryApp,
 		mock.AnythingOfType("int"), mock.AnythingOfType("int"), mock.Anything).
-		Return(entities, (*entityprovider.EntityProviderError)(nil))
-	resetEntityProviderMethod(service, "GetEntityListCount").
-		On("GetEntityListCount", providers.EntityCategoryApp, mock.Anything).
-		Return(2, (*entityprovider.EntityProviderError)(nil))
+		Return(entities, nil)
+	resetEntityServiceMethod(service, "GetEntityListCount").
+		On("GetEntityListCount", mock.Anything, providers.EntityCategoryApp, mock.Anything).
+		Return(2, nil)
 
 	mockStore.On("GetInboundClientList", mock.Anything).
 		Return([]inboundmodel.InboundClient{cfg1, cfg2}, nil)
 
-	result, svcErr := service.GetApplicationList(context.Background())
+	result, svcErr := service.GetApplicationList(context.Background(), nil)
 
 	assert.NotNil(suite.T(), result)
 	assert.Nil(suite.T(), svcErr)
 	assert.Equal(suite.T(), 2, result.TotalResults)
 	assert.Equal(suite.T(), 2, result.Count)
 	assert.Len(suite.T(), result.Applications, 2)
+	for _, app := range result.Applications {
+		assert.Equal(suite.T(), new(true), app.IsOwnedByOU, app.ID)
+	}
+}
+
+func (suite *ServiceTestSuite) TestGetApplicationList_InOrganizationUnit() {
+	service, mockStore := suite.setupTestService()
+
+	resetEntityServiceMethod(service, "GetEntityPageInOU").
+		On("GetEntityPageInOU", mock.Anything, providers.EntityCategoryApp, "ou-1", entity.OUEntityScopeAll,
+			serverconst.MaxCompositeStoreRecords, 0, map[string]interface{}(nil)).
+		Return(&entity.OUEntityPage{
+			Owned:        []providers.Entity{{ID: "owned-app", Category: providers.EntityCategoryApp}},
+			Shared:       []providers.Entity{{ID: "shared-app", Category: providers.EntityCategoryApp}},
+			TotalResults: 2,
+		}, nil)
+	mockStore.On("GetInboundClientList", mock.Anything).Return([]inboundmodel.InboundClient{
+		{ID: "owned-app"}, {ID: "shared-app"}, {ID: "other-app"},
+	}, nil)
+
+	result, svcErr := service.GetApplicationList(context.Background(),
+		map[string]interface{}{"ouId": "ou-1"})
+
+	suite.Require().Nil(svcErr)
+	assert.Equal(suite.T(), 2, result.TotalResults)
+	assert.Equal(suite.T(), 2, result.Count)
+	suite.Require().Len(result.Applications, 2)
+	assert.Equal(suite.T(), "owned-app", result.Applications[0].ID)
+	assert.Equal(suite.T(), new(true), result.Applications[0].IsOwnedByOU)
+	assert.False(suite.T(), result.Applications[0].IsReadOnly)
+	assert.Equal(suite.T(), "shared-app", result.Applications[1].ID)
+	assert.Equal(suite.T(), new(false), result.Applications[1].IsOwnedByOU)
+	assert.True(suite.T(), result.Applications[1].IsReadOnly)
+}
+
+func (suite *ServiceTestSuite) TestGetApplicationList_InOrganizationUnitWithNoApplications() {
+	service, _ := suite.setupTestService()
+
+	resetEntityServiceMethod(service, "GetEntityPageInOU").
+		On("GetEntityPageInOU", mock.Anything, providers.EntityCategoryApp, "ou-1", entity.OUEntityScopeAll,
+			mock.Anything, 0, mock.Anything).
+		Return(&entity.OUEntityPage{}, nil)
+
+	result, svcErr := service.GetApplicationList(context.Background(),
+		map[string]interface{}{"ouId": "ou-1"})
+
+	suite.Require().Nil(svcErr)
+	assert.Zero(suite.T(), result.TotalResults)
+	assert.Empty(suite.T(), result.Applications)
+}
+
+func (suite *ServiceTestSuite) TestGetApplicationList_InOrganizationUnitError() {
+	service, _ := suite.setupTestService()
+
+	resetEntityServiceMethod(service, "GetEntityPageInOU").
+		On("GetEntityPageInOU", mock.Anything, providers.EntityCategoryApp, "ou-1", entity.OUEntityScopeAll,
+			mock.Anything, 0, mock.Anything).
+		Return(nil, errors.New("db error"))
+
+	result, svcErr := service.GetApplicationList(context.Background(),
+		map[string]interface{}{"ouId": "ou-1"})
+
+	assert.Nil(suite.T(), result)
+	assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
+}
+
+func (suite *ServiceTestSuite) TestGetApplicationList_InvalidFilter() {
+	service, _ := suite.setupTestService()
+
+	for name, filters := range map[string]map[string]interface{}{
+		"a number":           {"ouId": int64(5)},
+		"an empty ID":        {"ouId": ""},
+		"another attribute":  {"name": "App 1"},
+		"a second attribute": {"ouId": "ou-1", "name": "App 1"},
+	} {
+		suite.Run(name, func() {
+			result, svcErr := service.GetApplicationList(context.Background(), filters)
+
+			assert.Nil(suite.T(), result)
+			assert.Equal(suite.T(), &ErrorInvalidFilter, svcErr)
+		})
+	}
+}
+
+func (suite *ServiceTestSuite) TestGetApplicationListByProject() {
+	for name, tc := range map[string]struct {
+		filters map[string]interface{}
+		ouIDs   []string
+	}{
+		"the whole project": {},
+		"an organization unit filter": {
+			filters: map[string]interface{}{"ouId": "child-ou"}, ouIDs: []string{"child-ou"},
+		},
+	} {
+		suite.Run(name, func() {
+			service, mockStore := suite.setupTestService()
+			resetEntityServiceMethod(service, "GetEntityListCountByProject").
+				On("GetEntityListCountByProject", mock.Anything, providers.EntityCategoryApp, testProjectID, tc.ouIDs).
+				Return(1, nil)
+			resetEntityServiceMethod(service, "GetEntityListByProject").
+				On("GetEntityListByProject", mock.Anything, providers.EntityCategoryApp, testProjectID, tc.ouIDs,
+					serverconst.MaxCompositeStoreRecords, 0).
+				Return([]providers.Entity{{ID: "project-app", Category: providers.EntityCategoryApp,
+					ProjectID: testProjectID}}, nil)
+			mockStore.On("GetInboundClientList", mock.Anything).Return([]inboundmodel.InboundClient{
+				{ID: "project-app"},
+			}, nil)
+
+			result, svcErr := service.GetApplicationListByProject(context.Background(), testProjectID, tc.filters)
+
+			suite.Require().Nil(svcErr)
+			assert.Equal(suite.T(), 1, result.TotalResults)
+			suite.Require().Len(result.Applications, 1)
+			assert.Equal(suite.T(), "project-app", result.Applications[0].ID)
+			assert.Equal(suite.T(), testProjectID, result.Applications[0].ProjectID)
+			assert.Equal(suite.T(), new(true), result.Applications[0].IsOwnedByOU)
+		})
+	}
+}
+
+func (suite *ServiceTestSuite) TestGetApplicationListByProject_EmptyProjectID() {
+	service, _ := suite.setupTestService()
+
+	result, svcErr := service.GetApplicationListByProject(context.Background(), "", nil)
+
+	suite.Require().Nil(svcErr)
+	assert.Zero(suite.T(), result.TotalResults)
+	assert.Empty(suite.T(), result.Applications)
+}
+
+func (suite *ServiceTestSuite) TestGetApplicationListByProject_StoreErrors() {
+	suite.Run("count fails", func() {
+		service, _ := suite.setupTestService()
+		resetEntityServiceMethod(service, "GetEntityListCountByProject").
+			On("GetEntityListCountByProject", mock.Anything, providers.EntityCategoryApp, testProjectID,
+				[]string(nil)).
+			Return(0, errors.New("db"))
+
+		result, svcErr := service.GetApplicationListByProject(context.Background(), testProjectID, nil)
+
+		assert.Nil(suite.T(), result)
+		assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
+	})
+	suite.Run("list fails", func() {
+		service, _ := suite.setupTestService()
+		resetEntityServiceMethod(service, "GetEntityListCountByProject").
+			On("GetEntityListCountByProject", mock.Anything, providers.EntityCategoryApp, testProjectID,
+				[]string(nil)).
+			Return(1, nil)
+		resetEntityServiceMethod(service, "GetEntityListByProject").
+			On("GetEntityListByProject", mock.Anything, providers.EntityCategoryApp, testProjectID,
+				[]string(nil), serverconst.MaxCompositeStoreRecords, 0).
+			Return(nil, errors.New("db"))
+
+		result, svcErr := service.GetApplicationListByProject(context.Background(), testProjectID, nil)
+
+		assert.Nil(suite.T(), result)
+		assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
+	})
+}
+
+func (suite *ServiceTestSuite) TestGetApplicationListByProject_InvalidFilter() {
+	service, _ := suite.setupTestService()
+
+	result, svcErr := service.GetApplicationListByProject(context.Background(), testProjectID,
+		map[string]interface{}{"name": "App 1"})
+
+	assert.Nil(suite.T(), result)
+	assert.Equal(suite.T(), &ErrorInvalidFilter, svcErr)
+}
+
+// projectValidatorReturning builds a project validator that fails with the given error.
+func (suite *ServiceTestSuite) projectValidatorReturning(svcErr *tidcommon.ServiceError) func() projectOUValidator {
+	return func() projectOUValidator {
+		resolver := newProjectOUValidatorMock(suite.T())
+		resolver.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, mock.Anything).Return(svcErr).Once()
+		return resolver
+	}
 }
 
 func (suite *ServiceTestSuite) TestGetApplicationList_ListError() {
 	service, _ := suite.setupTestService()
 
-	resetEntityProviderMethod(service, "GetEntityListCount").
-		On("GetEntityListCount", providers.EntityCategoryApp, mock.Anything).
-		Return(0, (*entityprovider.EntityProviderError)(nil))
-	ep := resetEntityProviderMethod(service, "GetEntityList")
-	epErr := &entityprovider.EntityProviderError{Code: "INTERNAL_ERROR"}
-	ep.On("GetEntityList", providers.EntityCategoryApp,
+	resetEntityServiceMethod(service, "GetEntityListCount").
+		On("GetEntityListCount", mock.Anything, providers.EntityCategoryApp, mock.Anything).
+		Return(0, nil)
+	ep := resetEntityServiceMethod(service, "GetEntityList")
+	epErr := errors.New("internal error")
+	ep.On("GetEntityList", mock.Anything, providers.EntityCategoryApp,
 		mock.AnythingOfType("int"), mock.AnythingOfType("int"), mock.Anything).
 		Return(([]providers.Entity)(nil), epErr)
 
-	result, svcErr := service.GetApplicationList(context.Background())
+	result, svcErr := service.GetApplicationList(context.Background(), nil)
 
 	assert.Nil(suite.T(), result)
 	assert.NotNil(suite.T(), svcErr)
@@ -565,18 +830,18 @@ func (suite *ServiceTestSuite) TestGetApplicationList_InboundFetchError() {
 	entities := []providers.Entity{
 		{ID: "app1", Category: providers.EntityCategoryApp},
 	}
-	resetEntityProviderMethod(service, "GetEntityListCount").
-		On("GetEntityListCount", providers.EntityCategoryApp, mock.Anything).
-		Return(1, (*entityprovider.EntityProviderError)(nil))
-	ep := resetEntityProviderMethod(service, "GetEntityList")
-	ep.On("GetEntityList", providers.EntityCategoryApp,
+	resetEntityServiceMethod(service, "GetEntityListCount").
+		On("GetEntityListCount", mock.Anything, providers.EntityCategoryApp, mock.Anything).
+		Return(1, nil)
+	ep := resetEntityServiceMethod(service, "GetEntityList")
+	ep.On("GetEntityList", mock.Anything, providers.EntityCategoryApp,
 		mock.AnythingOfType("int"), mock.AnythingOfType("int"), mock.Anything).
-		Return(entities, (*entityprovider.EntityProviderError)(nil))
+		Return(entities, nil)
 
 	mockStore.On("GetInboundClientList", mock.Anything).
 		Return(([]inboundmodel.InboundClient)(nil), errors.New("db error"))
 
-	result, svcErr := service.GetApplicationList(context.Background())
+	result, svcErr := service.GetApplicationList(context.Background(), nil)
 
 	assert.Nil(suite.T(), result)
 	assert.NotNil(suite.T(), svcErr)
@@ -617,10 +882,9 @@ func (suite *ServiceTestSuite) TestValidateApplication_ExistingName() {
 
 	mockEP := resetIdentifyEntity(service)
 	existingID := "existing-id"
-	mockEP.On("IdentifyEntity",
-		map[string]interface{}{"name": "Existing App"}).
+	mockEP.On("IdentifyEntity", mock.Anything, map[string]interface{}{"name": "Existing App"}).
 		Return(
-			&existingID, (*entityprovider.EntityProviderError)(nil))
+			&existingID, nil)
 
 	result, inboundAuth, svcErr := service.ValidateApplication(context.Background(), app)
 
@@ -690,7 +954,6 @@ func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_ApplicationNotFo
 		OUID: testOUID,
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockStore.On("GetInboundClientByEntityID", mock.Anything, testServiceAppID).
 		Return(nil, inboundclient.ErrInboundClientNotFound)
 
@@ -720,7 +983,6 @@ func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_ApplicationNilFr
 		OUID: testOUID,
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockStore.On("GetInboundClientByEntityID", mock.Anything, testServiceAppID).Return(nil, nil)
 
 	result, inboundAuth, svcErr := service.validateApplicationForUpdate(context.Background(), testServiceAppID, app)
@@ -749,7 +1011,6 @@ func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_StoreError() {
 		OUID: testOUID,
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockStore.On("GetInboundClientByEntityID", mock.Anything, testServiceAppID).
 		Return(nil, errors.New("database error"))
 
@@ -781,24 +1042,22 @@ func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_NameConflict() {
 
 	sysAttrs, _ := json.Marshal(map[string]interface{}{"name": "Old Name"})
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockStore.On("GetInboundClientByEntityID", mock.Anything, testServiceAppID).
 		Return(&inboundmodel.InboundClient{ID: testServiceAppID}, nil)
 	mockStore.On("GetOAuthProfileByEntityID", mock.Anything, testServiceAppID).
 		Return((*providers.OAuthProfile)(nil), nil)
 	mockEP := resetIdentifyEntity(service)
-	mockEP.On("GetEntity", testServiceAppID).Unset()
-	mockEP.On("GetEntity", testServiceAppID).Return(
+	mockEP.On("GetEntity", mock.Anything, testServiceAppID).Unset()
+	mockEP.On("GetEntity", mock.Anything, testServiceAppID).Return(
 		&providers.Entity{
 			ID:               testServiceAppID,
 			Category:         providers.EntityCategoryApp,
 			SystemAttributes: sysAttrs,
-		}, (*entityprovider.EntityProviderError)(nil))
+		}, nil)
 	conflictingID := testConflictingAppID
-	mockEP.On("IdentifyEntity",
-		map[string]interface{}{"name": "New Name"}).
+	mockEP.On("IdentifyEntity", mock.Anything, map[string]interface{}{"name": "New Name"}).
 		Return(
-			&conflictingID, (*entityprovider.EntityProviderError)(nil))
+			&conflictingID, nil)
 
 	result, inboundAuth, svcErr := service.validateApplicationForUpdate(context.Background(), testServiceAppID, app)
 
@@ -831,14 +1090,11 @@ func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_NameCheckStoreEr
 		OUID: testOUID,
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 	mockEP := resetIdentifyEntity(service)
-	mockEP.On("IdentifyEntity",
-		map[string]interface{}{"name": "New Name"}).
+	mockEP.On("IdentifyEntity", mock.Anything, map[string]interface{}{"name": "New Name"}).
 		Return((*string)(nil),
-			entityprovider.NewEntityProviderError(
-				entityprovider.ErrorCodeSystemError, "database error", ""))
+			errors.New("internal error"))
 
 	result, inboundAuth, svcErr := service.validateApplicationForUpdate(context.Background(), testServiceAppID, app)
 
@@ -873,7 +1129,6 @@ func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_Success() {
 		LogoURL: "https://example.com/logo.png",
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	result, inboundAuth, svcErr := service.validateApplicationForUpdate(context.Background(), testServiceAppID, app)
@@ -912,7 +1167,6 @@ func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_TypeImmutable() 
 		LogoURL: "https://example.com/logo.png",
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	result, _, svcErr := service.validateApplicationForUpdate(context.Background(), testServiceAppID, app)
@@ -948,7 +1202,6 @@ func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_TypeInheritedWhe
 		LogoURL: "https://example.com/logo.png",
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	result, _, svcErr := service.validateApplicationForUpdate(context.Background(), testServiceAppID, app)
@@ -1037,6 +1290,68 @@ func (suite *ServiceTestSuite) TestDeleteApplication_Success() {
 	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
 
 	assert.Nil(suite.T(), svcErr)
+}
+
+// Deleting an application removes its client before its record. The client's removal revokes what it issued
+// and the record's removal what was issued to the application, both in the services that own them.
+func (suite *ServiceTestSuite) TestDeleteApplication_RemovesTheClientBeforeTheRecord() {
+	suite.withMutableRuntime()
+	service, mockStore := suite.setupTestService()
+	ep := resetEntityServiceMethod(service, "GetEntityProfile")
+	ep.On("GetEntityProfile", mock.Anything, testServiceAppID).
+		Return(&providers.Entity{ID: testServiceAppID, Category: providers.EntityCategoryApp}, nil)
+	var order []string
+	mockStore.On("DeleteInboundClient", mock.Anything, testServiceAppID).
+		Run(func(mock.Arguments) { order = append(order, "client") }).Return(nil)
+	resetEntityServiceMethod(service, "DeleteEntity").On("DeleteEntity", mock.Anything, testServiceAppID).
+		Run(func(mock.Arguments) { order = append(order, "entity") }).Return(nil)
+
+	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), svcErr)
+	assert.Equal(suite.T(), []string{"client", "entity"}, order)
+}
+
+// A client whose tokens could not be revoked is kept, and so is the record, so deleting again revokes them.
+func (suite *ServiceTestSuite) TestDeleteApplication_FailedClientRevocationKeepsTheRecord() {
+	suite.withMutableRuntime()
+	service, mockStore := suite.setupTestService()
+	ep := resetEntityServiceMethod(service, "GetEntityProfile")
+	ep.On("GetEntityProfile", mock.Anything, testServiceAppID).
+		Return(&providers.Entity{ID: testServiceAppID, Category: providers.EntityCategoryApp}, nil)
+	mockStore.On("DeleteInboundClient", mock.Anything, testServiceAppID).Return(errors.New("revocation failed"))
+	entities := resetEntityServiceMethod(service, "DeleteEntity")
+
+	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
+	entities.AssertNotCalled(suite.T(), "DeleteEntity", mock.Anything, testServiceAppID)
+}
+
+// Deletion must stay idempotent. On a retry after a partial delete the entity is already gone, and
+// an entity-not-found must not abort the call, otherwise deleteLocalizedVariants never runs and the
+// application is left with orphaned localized variants.
+func (suite *ServiceTestSuite) TestDeleteApplication_MissingEntityIsNonFatal() {
+	testConfig := &config.Config{
+		DeclarativeResources: config.DeclarativeResources{
+			Enabled: false,
+		},
+	}
+	config.ResetServerRuntime()
+	err := config.InitializeServerRuntime("/tmp/test", testConfig)
+	require.NoError(suite.T(), err)
+	defer config.ResetServerRuntime()
+
+	service, mockStore := suite.setupTestService()
+	mockStore.On("DeleteInboundClient", mock.Anything, testServiceAppID).Return(nil)
+
+	ep := resetEntityServiceMethod(service, "DeleteEntity")
+	ep.On("DeleteEntity", mock.Anything, testServiceAppID).Return(entity.ErrEntityNotFound).Once()
+
+	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), svcErr, "a missing entity must not fail the delete")
+	ep.AssertExpectations(suite.T())
 }
 
 // TestDeleteApplication_OAuthCertError verifies that when the inbound-client layer reports an
@@ -1129,10 +1444,10 @@ func (suite *ServiceTestSuite) TestDeleteApplication_AgentEntity() {
 	defer config.ResetServerRuntime()
 
 	service, _ := suite.setupTestService()
-	ep := resetEntityProviderMethod(service, "GetEntity")
-	ep.On("GetEntity", testServiceAppID).Return(
+	ep := resetEntityServiceMethod(service, "GetEntityProfile")
+	ep.On("GetEntityProfile", mock.Anything, testServiceAppID).Return(
 		&providers.Entity{ID: testServiceAppID, Category: providers.EntityCategoryAgent},
-		(*entityprovider.EntityProviderError)(nil))
+		nil)
 
 	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
 
@@ -1149,10 +1464,10 @@ func (suite *ServiceTestSuite) TestDeleteApplication_EntityLoadError() {
 	defer config.ResetServerRuntime()
 
 	service, _ := suite.setupTestService()
-	ep := resetEntityProviderMethod(service, "GetEntity")
-	ep.On("GetEntity", testServiceAppID).Return(
+	ep := resetEntityServiceMethod(service, "GetEntityProfile")
+	ep.On("GetEntityProfile", mock.Anything, testServiceAppID).Return(
 		(*providers.Entity)(nil),
-		entityprovider.NewEntityProviderError("INTERNAL_ERROR", "boom", ""))
+		errors.New("boom"))
 
 	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
 
@@ -1426,11 +1741,9 @@ func (suite *ServiceTestSuite) TestValidateApplication_StoreErrorNonNotFound() {
 
 	// Return an entity provider error that's not EntityNotFound
 	mockEP := resetIdentifyEntity(service)
-	mockEP.On("IdentifyEntity",
-		map[string]interface{}{"name": "Test App"}).
+	mockEP.On("IdentifyEntity", mock.Anything, map[string]interface{}{"name": "Test App"}).
 		Return((*string)(nil),
-			entityprovider.NewEntityProviderError(
-				entityprovider.ErrorCodeSystemError, "database connection error", ""))
+			errors.New("internal error"))
 
 	result, inboundAuth, svcErr := service.ValidateApplication(context.Background(), app)
 
@@ -1595,7 +1908,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_StoreErrorNonNotFound() {
 		OUID: testOUID,
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	// Return an error that's not ApplicationNotFoundError
 	mockStore.On("GetInboundClientByEntityID", mock.Anything, testServiceAppID).
 		Return(nil, errors.New("database connection error"))
@@ -1630,15 +1942,12 @@ func (suite *ServiceTestSuite) TestUpdateApplication_StoreErrorWhenCheckingName(
 		OUID: testOUID,
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 	// Return an entity provider error when checking name uniqueness
 	mockEP := resetIdentifyEntity(service)
-	mockEP.On("IdentifyEntity",
-		map[string]interface{}{"name": "New App"}).
+	mockEP.On("IdentifyEntity", mock.Anything, map[string]interface{}{"name": "New App"}).
 		Return((*string)(nil),
-			entityprovider.NewEntityProviderError(
-				entityprovider.ErrorCodeSystemError, "database connection error", ""))
+			errors.New("internal error"))
 
 	result, svcErr := service.UpdateApplication(context.Background(), testServiceAppID, app)
 
@@ -1689,15 +1998,12 @@ func (suite *ServiceTestSuite) TestUpdateApplication_StoreErrorWhenCheckingClien
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 	// Return an entity provider error when checking client ID uniqueness
 	mockEP := resetIdentifyEntity(service)
-	mockEP.On("IdentifyEntity",
-		map[string]interface{}{"clientId": "new-client-id"}).
+	mockEP.On("IdentifyEntity", mock.Anything, map[string]interface{}{"clientId": "new-client-id"}).
 		Return((*string)(nil),
-			entityprovider.NewEntityProviderError(
-				entityprovider.ErrorCodeSystemError, "database connection error", ""))
+			errors.New("internal error"))
 
 	result, svcErr := service.UpdateApplication(context.Background(), testServiceAppID, app)
 
@@ -1734,7 +2040,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_StoreErrorWithRollback() {
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 	mockStore.On("UpdateInboundClient",
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
@@ -1763,7 +2068,7 @@ func (suite *ServiceTestSuite) TestCreateApplication_WithAttestation_EncryptsAnd
 	service.cryptoSvc = mockCrypto
 
 	const rawCreds = `{"type":"service_account"}`
-	mockCrypto.EXPECT().Encrypt(mock.Anything, mock.Anything, mock.Anything, []byte(rawCreds)).
+	mockCrypto.EXPECT().Encrypt(mock.Anything, mock.Anything, mock.Anything, mock.Anything, []byte(rawCreds)).
 		Return([]byte("encrypted-creds"), nil, nil)
 
 	var persistedClient *inboundmodel.InboundClient
@@ -1846,6 +2151,30 @@ func (suite *ServiceTestSuite) TestResolveAttestationCredentials_PreservesExisti
 	require.Nil(suite.T(), svcErr)
 	assert.Equal(suite.T(), "stored-encrypted", inboundClient.Attestation.Android.ServiceAccountCredentials)
 	assert.Equal(suite.T(), "com.example.app", inboundClient.Attestation.Android.PackageName)
+}
+
+// The Android credential rebuild must not drop a DevMode setting configured alongside it.
+func (suite *ServiceTestSuite) TestResolveAttestationCredentials_PreservesDevMode() {
+	service, mockStore := suite.setupTestService()
+
+	const appID = "app-1"
+	mockStore.On("GetInboundClientByEntityID", mock.Anything, appID).Return(
+		&inboundmodel.InboundClient{
+			Attestation: &providers.AttestationConfig{
+				Android: &providers.AndroidAttestationConfig{ServiceAccountCredentials: "stored-encrypted"},
+			},
+		}, nil)
+
+	inboundClient := &inboundmodel.InboundClient{
+		Attestation: &providers.AttestationConfig{
+			Android: &providers.AndroidAttestationConfig{PackageName: "com.example.app"},
+			DevMode: true,
+		},
+	}
+
+	svcErr := service.resolveAttestationCredentialsForPersist(context.Background(), appID, inboundClient)
+	require.Nil(suite.T(), svcErr)
+	assert.True(suite.T(), inboundClient.Attestation.DevMode)
 }
 
 // A non-"not found" lookup failure while preserving omitted credentials is propagated as an internal
@@ -1968,12 +2297,12 @@ func (suite *ServiceTestSuite) TestCreateApplication_IssuesFlowSecretForEmbedded
 	}
 
 	var capturedCreds json.RawMessage
-	ep := resetEntityProviderMethod(service, "CreateEntity")
-	ep.On("CreateEntity", mock.Anything, mock.Anything).
+	ep := resetEntityServiceMethod(service, "CreateEntity")
+	ep.On("CreateEntity", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
-			capturedCreds = args.Get(1).(json.RawMessage)
+			capturedCreds = args.Get(2).(json.RawMessage)
 		}).
-		Return(&providers.Entity{}, (*entityprovider.EntityProviderError)(nil))
+		Return(&providers.Entity{}, nil)
 	mockStore.On("CreateInboundClient",
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
@@ -1990,55 +2319,77 @@ func (suite *ServiceTestSuite) TestCreateApplication_IssuesFlowSecretForEmbedded
 	assert.Equal(suite.T(), result.FlowSecret, creds[fieldFlowSecret])
 }
 
-func (suite *ServiceTestSuite) TestCreateApplication_NoFlowSecretForM2MClient() {
-	testConfig := &config.Config{DeclarativeResources: config.DeclarativeResources{Enabled: false}}
-	config.ResetServerRuntime()
-	require.NoError(suite.T(), config.InitializeServerRuntime("/tmp/test", testConfig))
-	defer config.ResetServerRuntime()
-
-	service, mockStore := suite.setupTestService()
-
-	// A machine-to-machine app using client_credentials only. It obtains tokens directly and cannot
-	// consume a flow assertion, so it gets no Flow Secret. A caller-supplied FlowSecret is ignored.
-	app := &model.ApplicationDTO{
-		Type:       model.ApplicationTypeM2M,
-		Name:       "M2M App",
-		OUID:       testOUID,
-		FlowSecret: "caller-supplied-secret",
-		InboundAuthConfig: []providers.InboundAuthConfigWithSecret{
-			{
-				Type: providers.OAuthInboundAuthType,
-				OAuthConfig: &providers.OAuthConfigWithSecret{
-					ClientID:                testClientID,
-					GrantTypes:              []providers.GrantType{providers.GrantTypeClientCredentials},
-					TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodClientSecretBasic,
-					PublicClient:            false,
-				},
-			},
+func (suite *ServiceTestSuite) TestCreateApplication_NoFlowSecretWithoutTokenExchange() {
+	// Clients without the token-exchange grant cannot redeem a flow assertion, so they never run a
+	// sign-in flow themselves and get no Flow Secret. A caller-supplied FlowSecret is ignored.
+	cases := []struct {
+		name       string
+		appType    model.ApplicationType
+		grantTypes []providers.GrantType
+	}{
+		{
+			name: "CustomClientCredentialsOnly", appType: model.ApplicationTypeCustom,
+			grantTypes: []providers.GrantType{providers.GrantTypeClientCredentials},
+		},
+		{
+			name: "MCPJWTBearerOnly", appType: model.ApplicationTypeMCP,
+			grantTypes: []providers.GrantType{providers.GrantTypeJWTBearer},
+		},
+		{
+			name: "FullStackCIBAOnly", appType: model.ApplicationTypeFullStack,
+			grantTypes: []providers.GrantType{providers.GrantTypeCIBA},
 		},
 	}
 
-	var capturedCreds json.RawMessage
-	ep := resetEntityProviderMethod(service, "CreateEntity")
-	ep.On("CreateEntity", mock.Anything, mock.Anything).
-		Run(func(args mock.Arguments) {
-			capturedCreds = args.Get(1).(json.RawMessage)
-		}).
-		Return(&providers.Entity{}, (*entityprovider.EntityProviderError)(nil))
-	mockStore.On("CreateInboundClient",
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			testConfig := &config.Config{DeclarativeResources: config.DeclarativeResources{Enabled: false}}
+			config.ResetServerRuntime()
+			require.NoError(suite.T(), config.InitializeServerRuntime("/tmp/test", testConfig))
+			defer config.ResetServerRuntime()
 
-	result, svcErr := service.CreateApplication(context.Background(), app)
+			service, mockStore := suite.setupTestService()
 
-	require.Nil(suite.T(), svcErr)
-	require.NotNil(suite.T(), result)
-	// M2M apps never receive a Flow Secret.
-	assert.Empty(suite.T(), result.FlowSecret)
-	if capturedCreds != nil {
-		var creds map[string]interface{}
-		require.NoError(suite.T(), json.Unmarshal(capturedCreds, &creds))
-		_, hasFlowSecret := creds[fieldFlowSecret]
-		assert.False(suite.T(), hasFlowSecret)
+			app := &model.ApplicationDTO{
+				Type:       tc.appType,
+				Name:       "No Token Exchange App",
+				OUID:       testOUID,
+				FlowSecret: "caller-supplied-secret",
+				InboundAuthConfig: []providers.InboundAuthConfigWithSecret{
+					{
+						Type: providers.OAuthInboundAuthType,
+						OAuthConfig: &providers.OAuthConfigWithSecret{
+							ClientID:                testClientID,
+							GrantTypes:              tc.grantTypes,
+							TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodClientSecretBasic,
+							PublicClient:            false,
+						},
+					},
+				},
+			}
+
+			var capturedCreds json.RawMessage
+			ep := resetEntityServiceMethod(service, "CreateEntity")
+			ep.On("CreateEntity", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Run(func(args mock.Arguments) {
+					capturedCreds = args.Get(2).(json.RawMessage)
+				}).
+				Return(&providers.Entity{}, nil)
+			mockStore.On("CreateInboundClient",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+			result, svcErr := service.CreateApplication(context.Background(), app)
+
+			require.Nil(suite.T(), svcErr)
+			require.NotNil(suite.T(), result)
+			assert.Empty(suite.T(), result.FlowSecret)
+			if capturedCreds != nil {
+				var creds map[string]interface{}
+				require.NoError(suite.T(), json.Unmarshal(capturedCreds, &creds))
+				_, hasFlowSecret := creds[fieldFlowSecret]
+				assert.False(suite.T(), hasFlowSecret)
+			}
+		})
 	}
 }
 
@@ -2077,12 +2428,12 @@ func (suite *ServiceTestSuite) TestCreateApplication_NoFlowSecretForRedirectClie
 	}
 
 	var capturedCreds json.RawMessage
-	ep := resetEntityProviderMethod(service, "CreateEntity")
-	ep.On("CreateEntity", mock.Anything, mock.Anything).
+	ep := resetEntityServiceMethod(service, "CreateEntity")
+	ep.On("CreateEntity", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
-			capturedCreds = args.Get(1).(json.RawMessage)
+			capturedCreds = args.Get(2).(json.RawMessage)
 		}).
-		Return(&providers.Entity{}, (*entityprovider.EntityProviderError)(nil))
+		Return(&providers.Entity{}, nil)
 	mockStore.On("CreateInboundClient",
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
@@ -2134,12 +2485,12 @@ func (suite *ServiceTestSuite) TestCreateApplication_NoFlowSecretForPublicClient
 	}
 
 	var capturedCreds json.RawMessage
-	ep := resetEntityProviderMethod(service, "CreateEntity")
-	ep.On("CreateEntity", mock.Anything, mock.Anything).
+	ep := resetEntityServiceMethod(service, "CreateEntity")
+	ep.On("CreateEntity", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
-			capturedCreds = args.Get(1).(json.RawMessage)
+			capturedCreds = args.Get(2).(json.RawMessage)
 		}).
-		Return(&providers.Entity{}, (*entityprovider.EntityProviderError)(nil))
+		Return(&providers.Entity{}, nil)
 	mockStore.On("CreateInboundClient",
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
@@ -2155,6 +2506,18 @@ func (suite *ServiceTestSuite) TestCreateApplication_NoFlowSecretForPublicClient
 		_, hasFlowSecret := creds[fieldFlowSecret]
 		assert.False(suite.T(), hasFlowSecret)
 	}
+}
+
+// TestTranslateInboundClientError_CIMDValidationError tests that a CIMD rule violation maps to the
+// application error and keeps the description of the broken rule.
+func (suite *ServiceTestSuite) TestTranslateInboundClientError_CIMDValidationError() {
+	svcErr := (&applicationService{}).translateInboundClientError(context.Background(),
+		&inboundclient.CIMDValidationError{Underlying: &cimd.ErrorInvalidRedirectURI})
+
+	suite.Require().NotNil(svcErr)
+	assert.Equal(suite.T(), ErrorInvalidCIMDClient.Code, svcErr.Code)
+	assert.Equal(suite.T(), ErrorInvalidCIMDClient.Error, svcErr.Error)
+	assert.Equal(suite.T(), cimd.ErrorInvalidRedirectURI.ErrorDescription, svcErr.ErrorDescription)
 }
 
 func (suite *ServiceTestSuite) TestCreateApplication_StoreErrorWithOAuthCertRollback() {
@@ -2225,7 +2588,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_NotFound() {
 		OUID: testOUID,
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockStore.On("GetInboundClientByEntityID", mock.Anything, testServiceAppID).
 		Return(nil, inboundclient.ErrInboundClientNotFound)
 
@@ -2259,14 +2621,12 @@ func (suite *ServiceTestSuite) TestUpdateApplication_NameConflict() {
 		OUID: testOUID,
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 	mockEP := resetIdentifyEntity(service)
 	conflictingID := testConflictingAppID
-	mockEP.On("IdentifyEntity",
-		map[string]interface{}{"name": "New Name"}).
+	mockEP.On("IdentifyEntity", mock.Anything, map[string]interface{}{"name": "New Name"}).
 		Return(
-			&conflictingID, (*entityprovider.EntityProviderError)(nil))
+			&conflictingID, nil)
 
 	result, svcErr := service.UpdateApplication(context.Background(), testServiceAppID, app)
 
@@ -2313,7 +2673,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_MetadataUpdate() {
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 	mockStore.On("UpdateInboundClient",
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -2354,7 +2713,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_AppCertificateUpdateError()
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 	mockStore.On("UpdateInboundClient",
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
@@ -2519,7 +2877,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_StoreFails_RollbackCertFail
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, "app123").Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 	mockStore.On("UpdateInboundClient",
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
@@ -2593,7 +2950,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_WithOAuthConfig_Success() {
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	mockStore.On("UpdateInboundClient",
@@ -2659,7 +3015,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_AddOAuthConfig_Success() {
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	mockStore.On("UpdateInboundClient",
@@ -2734,7 +3089,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_UpdateOAuthClientID_Success
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	mockStore.On("UpdateInboundClient",
@@ -2812,7 +3166,6 @@ func (suite *ServiceTestSuite) runUpdateApplicationWithJWKSCert(jwksValue string
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	mockStore.On("UpdateInboundClient",
@@ -2895,16 +3248,14 @@ func (suite *ServiceTestSuite) TestUpdateApplication_OAuthClientIDConflict() {
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	// Mock that another app already has this client ID via entity provider.
 	mockEP := resetIdentifyEntity(service)
 	conflictingEntityID := testConflictingAppID
-	mockEP.On("IdentifyEntity",
-		map[string]interface{}{"clientId": "existing-client-id"}).
+	mockEP.On("IdentifyEntity", mock.Anything, map[string]interface{}{"clientId": "existing-client-id"}).
 		Return(
-			&conflictingEntityID, (*entityprovider.EntityProviderError)(nil))
+			&conflictingEntityID, nil)
 
 	result, svcErr := service.UpdateApplication(context.Background(), testServiceAppID, updatedApp)
 
@@ -2980,7 +3331,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_OAuthStoreErrorWithRollback
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	// Mock store update failure
@@ -3067,7 +3417,6 @@ func (suite *ServiceTestSuite) TestUpdateApplication_OAuthTokenConfigUpdate() {
 		},
 	}
 
-	mockStore.On("IsDeclarative", mock.Anything, testServiceAppID).Maybe().Return(false)
 	mockLoadFullApplication(mockStore, service, existingApp)
 
 	mockStore.On("UpdateInboundClient",
@@ -3318,7 +3667,7 @@ func TestAcrValidationTestSuite(t *testing.T) {
 func (s *AcrValidationTestSuite) initRegistry(mapping engineconfig.AuthClassConfig) {
 	config.ResetServerRuntime()
 	s.Require().NoError(config.InitializeServerRuntime("", &config.Config{
-		OAuth: engineconfig.OAuthConfig{
+		OAuth: config.OAuthConfig{
 			AuthClass: mapping,
 		},
 	}))
@@ -3502,28 +3851,46 @@ func (suite *ServiceTestSuite) TestTranslateOAuthValidationError() {
 			wantDescKey: "error.applicationservice.private_key_jwt_cannot_have_client_secret_description",
 		},
 		{
-			name:        "ClientSecretCannotHaveCertificate",
-			err:         inboundclient.ErrOAuthClientSecretCannotHaveCertificate,
-			wantCode:    ErrorInvalidOAuthConfiguration.Code,
-			wantDescKey: "error.applicationservice.client_secret_cannot_have_certificate_description",
-		},
-		{
 			name:        "NoneAuthRequiresPublicClient",
 			err:         inboundclient.ErrOAuthNoneAuthRequiresPublicClient,
 			wantCode:    ErrorInvalidOAuthConfiguration.Code,
 			wantDescKey: "error.applicationservice.none_auth_method_requires_public_client_description",
 		},
 		{
-			name:        "NoneAuthCannotHaveCertOrSecret",
-			err:         inboundclient.ErrOAuthNoneAuthCannotHaveCertOrSecret,
+			name:        "NoneAuthCannotHaveSecret",
+			err:         inboundclient.ErrOAuthNoneAuthCannotHaveSecret,
 			wantCode:    ErrorInvalidOAuthConfiguration.Code,
-			wantDescKey: "error.applicationservice.none_auth_method_cannot_have_cert_or_secret_description",
+			wantDescKey: "error.applicationservice.none_auth_method_cannot_have_secret_description",
 		},
 		{
 			name:        "ClientCredentialsCannotUseNoneAuth",
 			err:         inboundclient.ErrOAuthClientCredentialsCannotUseNoneAuth,
 			wantCode:    ErrorInvalidOAuthConfiguration.Code,
 			wantDescKey: "error.applicationservice.client_credentials_cannot_use_none_auth_description",
+		},
+		{
+			name:        "ClientJWTBearerCannotUseNoneAuth",
+			err:         inboundclient.ErrOAuthClientJWTBearerCannotUseNoneAuth,
+			wantCode:    ErrorInvalidOAuthConfiguration.Code,
+			wantDescKey: "error.applicationservice.jwt_bearer_cannot_use_none_auth_description",
+		},
+		{
+			name:        "ClientIDJAGCannotUseNoneAuth",
+			err:         inboundclient.ErrOAuthClientIDJAGCannotUseNoneAuth,
+			wantCode:    ErrorInvalidOAuthConfiguration.Code,
+			wantDescKey: "error.applicationservice.idjag_cannot_use_none_auth_description",
+		},
+		{
+			name:        "ClientIDJAGRequiresTokenExchange",
+			err:         inboundclient.ErrOAuthClientIDJAGRequiresTokenExchange,
+			wantCode:    ErrorInvalidOAuthConfiguration.Code,
+			wantDescKey: "error.applicationservice.idjag_requires_token_exchange_description",
+		},
+		{
+			name:        "ClientIDJAGRequiresAllowedAudience",
+			err:         inboundclient.ErrOAuthClientIDJAGRequiresAllowedAudience,
+			wantCode:    ErrorInvalidOAuthConfiguration.Code,
+			wantDescKey: "error.applicationservice.idjag_requires_allowed_audience_description",
 		},
 		{
 			name:        "PublicClientMustUseNoneAuth",
@@ -3536,6 +3903,24 @@ func (suite *ServiceTestSuite) TestTranslateOAuthValidationError() {
 			err:         inboundclient.ErrOAuthPublicClientMustHavePKCE,
 			wantCode:    ErrorInvalidPublicClientConfiguration.Code,
 			wantDescKey: "error.applicationservice.public_client_must_have_pkce_description",
+		},
+		{
+			name:        "InvalidBackchannelLogoutURI",
+			err:         inboundclient.ErrOAuthInvalidBackchannelLogoutURI,
+			wantCode:    ErrorInvalidOAuthConfiguration.Code,
+			wantDescKey: "error.applicationservice.invalid_backchannel_logout_uri_description",
+		},
+		{
+			name:        "BackchannelLogoutURIRequiresHTTPS",
+			err:         inboundclient.ErrOAuthBackchannelLogoutURIRequiresHTTPS,
+			wantCode:    ErrorInvalidOAuthConfiguration.Code,
+			wantDescKey: "error.applicationservice.backchannel_logout_uri_requires_https_description",
+		},
+		{
+			name:        "BackchannelLogoutURIPrivateHost",
+			err:         inboundclient.ErrOAuthBackchannelLogoutURIPrivateHost,
+			wantCode:    ErrorInvalidOAuthConfiguration.Code,
+			wantDescKey: "error.applicationservice.backchannel_logout_uri_private_host_description",
 		},
 	}
 	for _, tc := range cases {
@@ -3598,11 +3983,6 @@ func (suite *ServiceTestSuite) TestTranslateUserInfoValidationError() {
 			wantDescKey: "error.applicationservice.userinfo_unsupported_response_type_description",
 		},
 		{
-			name:        "JWSRequiresSigningAlg",
-			err:         inboundclient.ErrOAuthUserInfoJWSRequiresSigningAlg,
-			wantDescKey: "error.applicationservice.userinfo_jws_requires_signing_alg_description",
-		},
-		{
 			name:        "JWERequiresEncryption",
 			err:         inboundclient.ErrOAuthUserInfoJWERequiresEncryption,
 			wantDescKey: "error.applicationservice.userinfo_jwe_requires_encryption_description",
@@ -3635,6 +4015,11 @@ func (suite *ServiceTestSuite) TestTranslateIDTokenValidationError() {
 		err         error
 		wantDescKey string
 	}{
+		{
+			name:        "UnsupportedSigningAlg",
+			err:         inboundclient.ErrOAuthIDTokenUnsupportedSigningAlg,
+			wantDescKey: "error.applicationservice.idtoken_unsupported_signing_alg_description",
+		},
 		{
 			name:        "EncryptionFieldsNotAllowed",
 			err:         inboundclient.ErrOAuthIDTokenEncryptionFieldsNotAllowed,
@@ -3694,6 +4079,16 @@ func (suite *ServiceTestSuite) TestTranslateInboundClientFKError() {
 		wantCode string
 	}{
 		{
+			name:     "DeviceGrantFlowRequired",
+			err:      inboundclient.ErrFKDeviceGrantFlowRequired,
+			wantCode: ErrorDeviceGrantFlowRequired.Code,
+		},
+		{
+			name:     "InvalidDeviceGrantFlow",
+			err:      inboundclient.ErrFKInvalidDeviceGrantFlow,
+			wantCode: ErrorInvalidDeviceGrantFlowID.Code,
+		},
+		{
 			name:     "InvalidAuthFlow",
 			err:      inboundclient.ErrFKInvalidAuthFlow,
 			wantCode: ErrorInvalidAuthFlowID.Code,
@@ -3727,6 +4122,16 @@ func (suite *ServiceTestSuite) TestTranslateInboundClientFKError() {
 			name:     "InvalidUserType",
 			err:      inboundclient.ErrFKInvalidUserType,
 			wantCode: ErrorInvalidUserType.Code,
+		},
+		{
+			name:     "InvalidAgentType",
+			err:      inboundclient.ErrFKInvalidAgentType,
+			wantCode: ErrorInvalidAgentType.Code,
+		},
+		{
+			name:     "AnyAgentTypeNotAlone",
+			err:      inboundclient.ErrFKAnyAgentTypeNotAlone,
+			wantCode: ErrorAnyAgentTypeNotAlone.Code,
 		},
 		{
 			name:     "UserSchemaLookupFailed",
@@ -3795,14 +4200,15 @@ func (suite *ServiceTestSuite) TestValidateApplicationFields_OUHandleResolved() 
 
 	ouMock := service.ouService.(*oumock.OrganizationUnitServiceInterfaceMock)
 	ouMock.On("GetOrganizationUnitByPath", mock.Anything, "default").
-		Return(providers.OrganizationUnit{ID: testOUID}, nil).Once()
+		Return(ou.OrganizationUnit{ID: testOUID}, nil).Once()
 
 	app := &model.ApplicationDTO{
 		Name:     "test-app",
 		OUHandle: "default",
 	}
 
-	mockStore.On("Validate", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Maybe().Return(nil)
+	mockStore.On("Validate", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Maybe().Return(nil)
 
 	svcErr := service.validateApplicationFields(context.Background(), app)
 
@@ -3822,7 +4228,7 @@ func (suite *ServiceTestSuite) TestValidateApplicationFields_OUHandleNotFound() 
 
 	ouMock := service.ouService.(*oumock.OrganizationUnitServiceInterfaceMock)
 	ouMock.On("GetOrganizationUnitByPath", mock.Anything, "bad-handle").
-		Return(providers.OrganizationUnit{}, &tidcommon.ServiceError{Code: "OUS-4004"}).Once()
+		Return(ou.OrganizationUnit{}, &tidcommon.ServiceError{Code: "OUS-4004"}).Once()
 
 	app := &model.ApplicationDTO{
 		Name:     "test-app",
@@ -3862,6 +4268,205 @@ func (suite *ServiceTestSuite) TestValidateApplicationFields_OUIDWinsWhenBothPro
 
 	ouMock := service.ouService.(*oumock.OrganizationUnitServiceInterfaceMock)
 	ouMock.AssertNotCalled(suite.T(), "GetOrganizationUnitByPath", mock.Anything, mock.Anything)
+}
+
+func (suite *ServiceTestSuite) TestValidateApplicationFields_ProjectResolved() {
+	for name, tc := range map[string]struct {
+		app      *model.ApplicationDTO
+		callerOU string
+		ouID     string
+	}{
+		"no organization unit": {
+			app:  &model.ApplicationDTO{Name: "test-app", ProjectID: testProjectID},
+			ouID: testSystemOU,
+		},
+		"no organization unit from a caller in one": {
+			app:      &model.ApplicationDTO{Name: "test-app", ProjectID: testProjectID},
+			callerOU: "caller-ou",
+			ouID:     testSystemOU,
+		},
+		"an organization unit ID": {
+			app:  &model.ApplicationDTO{Name: "test-app", ProjectID: testProjectID, OUID: "child-ou"},
+			ouID: "child-ou",
+		},
+		"an organization unit handle": {
+			app:  &model.ApplicationDTO{Name: "test-app", ProjectID: testProjectID, OUHandle: "child"},
+			ouID: "child-ou",
+		},
+	} {
+		suite.Run(name, func() {
+			service, _ := suite.setupTestService()
+			resolver := newProjectOUValidatorMock(suite.T())
+			resolver.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, tc.ouID).Return(nil).Once()
+			service.projectValidator = resolver
+			service.ouService.(*oumock.OrganizationUnitServiceInterfaceMock).
+				On("GetOrganizationUnitByPath", mock.Anything, "child").
+				Return(ou.OrganizationUnit{ID: "child-ou"}, nil).Maybe()
+
+			ctx := security.WithSecurityContextTest(context.Background(),
+				security.NewSecurityContextForTest("admin-1", tc.callerOU, "", nil, nil))
+
+			svcErr := service.validateApplicationFields(ctx, tc.app)
+
+			assert.Nil(suite.T(), svcErr)
+			assert.Equal(suite.T(), tc.ouID, tc.app.OUID)
+		})
+	}
+}
+
+func (suite *ServiceTestSuite) TestValidateApplicationFields_DefaultOU() {
+	for name, callerOU := range map[string]string{
+		"a caller without an organization unit": "",
+		"a caller with an organization unit":    "caller-ou",
+	} {
+		suite.Run(name, func() {
+			service, _ := suite.setupTestService()
+			ctx := security.WithSecurityContextTest(context.Background(),
+				security.NewSecurityContextForTest("admin-1", callerOU, "", nil, nil))
+			app := &model.ApplicationDTO{Name: "test-app"}
+
+			svcErr := service.validateApplicationFields(ctx, app)
+
+			assert.Nil(suite.T(), svcErr)
+			assert.Equal(suite.T(), testSystemOU, app.OUID)
+		})
+	}
+}
+
+func (suite *ServiceTestSuite) TestCheckProjectGiven() {
+	for name, tc := range map[string]struct {
+		projectID       string
+		projectRequired bool
+		expected        *tidcommon.ServiceError
+	}{
+		"a project":           {projectID: testProjectID, projectRequired: true},
+		"no project required": {},
+		"a missing project":   {projectRequired: true, expected: &ErrorProjectRequired},
+	} {
+		suite.Run(name, func() {
+			service, _ := suite.setupTestService()
+			service.projectRequired = tc.projectRequired
+
+			assert.Equal(suite.T(), tc.expected, service.checkProjectGiven(tc.projectID))
+		})
+	}
+}
+
+func (suite *ServiceTestSuite) TestCreateApplication_ProjectRequired() {
+	suite.withServerRuntime()
+	service, _ := suite.setupTestService()
+	service.projectValidator = newProjectOUValidatorMock(suite.T())
+	service.projectRequired = true
+
+	_, svcErr := service.createApplication(context.Background(), &model.ApplicationDTO{Name: "test-app"})
+
+	assert.Equal(suite.T(), &ErrorProjectRequired, svcErr)
+}
+
+// A system organization unit that is not configured or does not exist is a server error when the
+// application defaults to it.
+func (suite *ServiceTestSuite) TestValidateApplicationFields_NoSystemOU() {
+	service, _ := suite.setupTestService()
+	ouService := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	ouService.On("GetSystemOUID", mock.Anything).Return("", &tidcommon.InternalServerError)
+	service.ouService = ouService
+
+	svcErr := service.validateApplicationFields(context.Background(), &model.ApplicationDTO{Name: "test-app"})
+
+	assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
+}
+
+// withServerRuntime loads a server runtime with the default configuration.
+func (suite *ServiceTestSuite) withServerRuntime() {
+	cfg := &config.Config{}
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", cfg))
+	suite.T().Cleanup(config.ResetServerRuntime)
+}
+
+func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_KeepsOUWhenOmitted() {
+	testConfig := &config.Config{
+		DeclarativeResources: config.DeclarativeResources{
+			Enabled: false,
+		},
+	}
+	config.ResetServerRuntime()
+	err := config.InitializeServerRuntime("/tmp/test", testConfig)
+	require.NoError(suite.T(), err)
+	defer config.ResetServerRuntime()
+
+	service, mockStore := suite.setupTestService()
+	resolver := newProjectOUValidatorMock(suite.T())
+	resolver.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, "child-ou").Return(nil)
+	service.projectValidator = resolver
+
+	existingApp := &model.ApplicationProcessedDTO{
+		ID:        testServiceAppID,
+		Name:      "Test App",
+		OUID:      "child-ou",
+		ProjectID: testProjectID,
+	}
+	app := &model.ApplicationDTO{Name: "Test App", ProjectID: testProjectID}
+
+	mockLoadFullApplication(mockStore, service, existingApp)
+
+	_, _, svcErr := service.validateApplicationForUpdate(context.Background(), testServiceAppID, app)
+
+	assert.Nil(suite.T(), svcErr)
+	assert.Equal(suite.T(), "child-ou", app.OUID)
+}
+
+func (suite *ServiceTestSuite) TestValidateApplicationFields_ProjectWithoutProjectService() {
+	for name, tc := range map[string]struct {
+		ouID     string
+		expected string
+	}{
+		"no organization unit": {expected: testSystemOU},
+		"an organization unit": {ouID: "child-ou", expected: "child-ou"},
+	} {
+		suite.Run(name, func() {
+			service, _ := suite.setupTestService()
+			service.projectValidator = nil
+			app := &model.ApplicationDTO{Name: "test-app", ProjectID: testProjectID, OUID: tc.ouID}
+
+			svcErr := service.validateApplicationFields(context.Background(), app)
+
+			assert.Nil(suite.T(), svcErr)
+			assert.Equal(suite.T(), tc.expected, app.OUID)
+			assert.Equal(suite.T(), testProjectID, app.ProjectID)
+		})
+	}
+}
+
+func (suite *ServiceTestSuite) TestValidateApplicationFields_ProjectNotResolved() {
+	for name, tc := range map[string]struct {
+		resolver func() projectOUValidator
+		expected *tidcommon.ServiceError
+	}{
+		"an unknown project": {
+			resolver: suite.projectValidatorReturning(&project.ErrorProjectNotFound),
+			expected: &ErrorInvalidProject,
+		},
+		"an organization unit outside the project": {
+			resolver: suite.projectValidatorReturning(&project.ErrorOUNotInProject),
+			expected: &ErrorOUNotInProject,
+		},
+		"a lookup failure": {
+			resolver: suite.projectValidatorReturning(&tidcommon.InternalServerError),
+			expected: &tidcommon.InternalServerError,
+		},
+	} {
+		suite.Run(name, func() {
+			service, _ := suite.setupTestService()
+			service.projectValidator = tc.resolver()
+			app := &model.ApplicationDTO{Name: "test-app", ProjectID: testProjectID, OUID: "child-ou"}
+
+			svcErr := service.validateApplicationFields(context.Background(), app)
+
+			assert.Equal(suite.T(), tc.expected, svcErr)
+			assert.Equal(suite.T(), "child-ou", app.OUID)
+		})
+	}
 }
 
 func (suite *ServiceTestSuite) TestValidateApplicationFields_FlowHandleResolutionError() {
@@ -3942,9 +4547,9 @@ func (suite *ServiceTestSuite) TestGetResourceDependencies_EntityProviderError()
 			mock.Anything, resourcedependency.ResourceTypeTheme, "theme-1", serverconst.MaxCompositeStoreRecords, 0).
 		Return([]string{"app-1"}, 1, nil)
 
-	ep := resetEntityProviderMethod(service, "GetEntitiesByIDs")
-	epErr := entityprovider.NewEntityProviderError(entityprovider.ErrorCodeEntityNotFound, "error", "")
-	ep.On("GetEntitiesByIDs", []string{"app-1"}).Return([]providers.Entity{}, epErr)
+	ep := resetEntityServiceMethod(service, "GetEntitiesByIDs")
+	epErr := entity.ErrEntityNotFound
+	ep.On("GetEntitiesByIDs", mock.Anything, []string{"app-1"}).Return([]providers.Entity{}, epErr)
 
 	result, err := service.GetResourceDependencies(
 		context.Background(), resourcedependency.ResourceTypeTheme, "theme-1")
@@ -3961,11 +4566,11 @@ func (suite *ServiceTestSuite) TestGetResourceDependencies_Success() {
 
 	sysAttrs1, _ := json.Marshal(map[string]interface{}{"name": "Portal App"})
 	sysAttrs2, _ := json.Marshal(map[string]interface{}{"name": "Admin App"})
-	ep := resetEntityProviderMethod(service, "GetEntitiesByIDs")
-	ep.On("GetEntitiesByIDs", []string{"app-1", "app-2"}).Return([]providers.Entity{
+	ep := resetEntityServiceMethod(service, "GetEntitiesByIDs")
+	ep.On("GetEntitiesByIDs", mock.Anything, []string{"app-1", "app-2"}).Return([]providers.Entity{
 		{ID: "app-1", Category: providers.EntityCategoryApp, SystemAttributes: sysAttrs1},
 		{ID: "app-2", Category: providers.EntityCategoryApp, SystemAttributes: sysAttrs2},
-	}, (*entityprovider.EntityProviderError)(nil))
+	}, nil)
 
 	result, err := service.GetResourceDependencies(
 		context.Background(), resourcedependency.ResourceTypeTheme, "theme-1")
@@ -3979,6 +4584,28 @@ func (suite *ServiceTestSuite) TestGetResourceDependencies_Success() {
 	assert.Equal(suite.T(), "Admin App", result[1].DisplayName)
 }
 
+// An application that allows an agent type blocks its deletion: the handle could otherwise be recreated
+// in another organization unit and inherit the allowance.
+func (suite *ServiceTestSuite) TestGetResourceDependencies_AllowedAgentTypeBlocksDelete() {
+	service, mockStore := suite.setupTestService()
+	mockStore.EXPECT().
+		GetEntityIDsByReference(
+			mock.Anything, resourcedependency.ResourceTypeAgentType, "support-agents",
+			serverconst.MaxCompositeStoreRecords, 0).
+		Return([]string{"app-1"}, 1, nil)
+
+	ep := resetEntityServiceMethod(service, "GetEntitiesByIDs")
+	ep.On("GetEntitiesByIDs", mock.Anything, []string{"app-1"}).Return([]providers.Entity{
+		{ID: "app-1", Category: providers.EntityCategoryApp},
+	}, nil)
+
+	result, err := service.GetResourceDependencies(
+		context.Background(), resourcedependency.ResourceTypeAgentType, "support-agents")
+	assert.NoError(suite.T(), err)
+	require.Len(suite.T(), result, 1)
+	assert.Equal(suite.T(), resourcedependency.BehaviorRestrict, result[0].BehaviorOnDelete)
+}
+
 // Agents share the inbound-client store; the application provider must skip non-app entities.
 func (suite *ServiceTestSuite) TestGetResourceDependencies_FiltersOutNonAppEntities() {
 	service, mockStore := suite.setupTestService()
@@ -3988,11 +4615,11 @@ func (suite *ServiceTestSuite) TestGetResourceDependencies_FiltersOutNonAppEntit
 		Return([]string{"app-1", "agent-1"}, 2, nil)
 
 	sysAttrs, _ := json.Marshal(map[string]interface{}{"name": "Portal App"})
-	ep := resetEntityProviderMethod(service, "GetEntitiesByIDs")
-	ep.On("GetEntitiesByIDs", []string{"app-1", "agent-1"}).Return([]providers.Entity{
+	ep := resetEntityServiceMethod(service, "GetEntitiesByIDs")
+	ep.On("GetEntitiesByIDs", mock.Anything, []string{"app-1", "agent-1"}).Return([]providers.Entity{
 		{ID: "app-1", Category: providers.EntityCategoryApp, SystemAttributes: sysAttrs},
 		{ID: "agent-1", Category: providers.EntityCategoryAgent},
-	}, (*entityprovider.EntityProviderError)(nil))
+	}, nil)
 
 	result, err := service.GetResourceDependencies(
 		context.Background(), resourcedependency.ResourceTypeTheme, "theme-1")
@@ -4008,10 +4635,10 @@ func (suite *ServiceTestSuite) TestGetResourceDependencies_NoSystemAttributes() 
 			mock.Anything, resourcedependency.ResourceTypeTheme, "theme-1", serverconst.MaxCompositeStoreRecords, 0).
 		Return([]string{"app-1"}, 1, nil)
 
-	ep := resetEntityProviderMethod(service, "GetEntitiesByIDs")
-	ep.On("GetEntitiesByIDs", []string{"app-1"}).Return([]providers.Entity{
+	ep := resetEntityServiceMethod(service, "GetEntitiesByIDs")
+	ep.On("GetEntitiesByIDs", mock.Anything, []string{"app-1"}).Return([]providers.Entity{
 		{ID: "app-1", Category: providers.EntityCategoryApp},
-	}, (*entityprovider.EntityProviderError)(nil))
+	}, nil)
 
 	result, err := service.GetResourceDependencies(
 		context.Background(), resourcedependency.ResourceTypeTheme, "theme-1")
@@ -4029,16 +4656,96 @@ func (suite *ServiceTestSuite) TestGetResourceDependencies_SystemAttributesWitho
 		Return([]string{"app-1"}, 1, nil)
 
 	sysAttrs, _ := json.Marshal(map[string]interface{}{"description": "some desc"})
-	ep := resetEntityProviderMethod(service, "GetEntitiesByIDs")
-	ep.On("GetEntitiesByIDs", []string{"app-1"}).Return([]providers.Entity{
+	ep := resetEntityServiceMethod(service, "GetEntitiesByIDs")
+	ep.On("GetEntitiesByIDs", mock.Anything, []string{"app-1"}).Return([]providers.Entity{
 		{ID: "app-1", Category: providers.EntityCategoryApp, SystemAttributes: sysAttrs},
-	}, (*entityprovider.EntityProviderError)(nil))
+	}, nil)
 
 	result, err := service.GetResourceDependencies(
 		context.Background(), resourcedependency.ResourceTypeTheme, "theme-1")
 	assert.NoError(suite.T(), err)
 	require.Len(suite.T(), result, 1)
 	assert.Equal(suite.T(), "", result[0].DisplayName)
+}
+
+func (suite *ServiceTestSuite) TestGetResourceDependencies_OUReportsOwnedApplications() {
+	service, mockStore := suite.setupTestService()
+	sysAttrs, _ := json.Marshal(map[string]interface{}{"name": "Portal App"})
+	ep := resetEntityServiceMethod(service, "GetEntityListByOUIDs")
+	ep.On("GetEntityListByOUIDs", mock.Anything, providers.EntityCategoryApp, []string{"ou-1"},
+		serverconst.MaxCompositeStoreRecords, 0, map[string]interface{}(nil)).Return([]providers.Entity{
+		{ID: "app-1", Category: providers.EntityCategoryApp, SystemAttributes: sysAttrs},
+		{ID: "app-2", Category: providers.EntityCategoryApp},
+	}, nil)
+
+	result, err := service.GetResourceDependencies(context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), []resourcedependency.ResourceDependency{
+		{
+			ResourceType:     resourcedependency.ResourceTypeApplication,
+			ID:               "app-1",
+			DisplayName:      "Portal App",
+			BehaviorOnDelete: resourcedependency.BehaviorRestrict,
+		},
+		{
+			ResourceType:     resourcedependency.ResourceTypeApplication,
+			ID:               "app-2",
+			DisplayName:      "",
+			BehaviorOnDelete: resourcedependency.BehaviorRestrict,
+		},
+	}, result)
+	mockStore.AssertNotCalled(suite.T(), "GetEntityIDsByReference", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything)
+}
+
+func (suite *ServiceTestSuite) TestGetResourceDependencies_OUWithoutApplications() {
+	service, _ := suite.setupTestService()
+	ep := resetEntityServiceMethod(service, "GetEntityListByOUIDs")
+	ep.On("GetEntityListByOUIDs", mock.Anything, providers.EntityCategoryApp, []string{"ou-1"},
+		serverconst.MaxCompositeStoreRecords, 0, map[string]interface{}(nil)).Return([]providers.Entity{}, nil)
+
+	result, err := service.GetResourceDependencies(context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	assert.NoError(suite.T(), err)
+	assert.NotNil(suite.T(), result)
+	assert.Empty(suite.T(), result)
+}
+
+func (suite *ServiceTestSuite) TestGetResourceDependencies_OUEntityServiceError() {
+	service, _ := suite.setupTestService()
+	ep := resetEntityServiceMethod(service, "GetEntityListByOUIDs")
+	ep.On("GetEntityListByOUIDs", mock.Anything, providers.EntityCategoryApp, []string{"ou-1"},
+		serverconst.MaxCompositeStoreRecords, 0, map[string]interface{}(nil)).Return(nil, errors.New("store error"))
+
+	result, err := service.GetResourceDependencies(context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	assert.EqualError(suite.T(), err, "store error")
+	assert.Nil(suite.T(), result)
+}
+
+func (suite *ServiceTestSuite) TestApplicationName() {
+	withName, _ := json.Marshal(map[string]interface{}{"name": "Portal App"})
+	withoutName, _ := json.Marshal(map[string]interface{}{"description": "some desc"})
+	nonStringName, _ := json.Marshal(map[string]interface{}{"name": 42})
+
+	testCases := []struct {
+		name     string
+		sysAttrs json.RawMessage
+		expected string
+	}{
+		{name: "WithName", sysAttrs: withName, expected: "Portal App"},
+		{name: "WithoutName", sysAttrs: withoutName, expected: ""},
+		{name: "NonStringName", sysAttrs: nonStringName, expected: ""},
+		{name: "NoSystemAttributes", sysAttrs: nil, expected: ""},
+		{name: "MalformedSystemAttributes", sysAttrs: json.RawMessage("{"), expected: ""},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			assert.Equal(suite.T(), tc.expected, applicationName(providers.Entity{SystemAttributes: tc.sysAttrs}))
+		})
+	}
 }
 
 func (suite *ServiceTestSuite) TestCreateApplication_CreateInboundClientFailsAndCompensationFails() {
@@ -4067,10 +4774,9 @@ func (suite *ServiceTestSuite) TestCreateApplication_CreateInboundClientFailsAnd
 	mockStore.On("CreateInboundClient",
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(errors.New("internal server error"))
 
-	ep := resetEntityProviderMethod(service, "DeleteEntity")
-	ep.On("DeleteEntity", mock.Anything).
-		Return(entityprovider.NewEntityProviderError(
-			entityprovider.ErrorCodeSystemError, "delete failed", ""))
+	ep := resetEntityServiceMethod(service, "DeleteEntity")
+	ep.On("DeleteEntity", mock.Anything, mock.Anything).
+		Return(errors.New("internal error"))
 
 	result, svcErr := service.CreateApplication(context.Background(), app)
 
@@ -4103,7 +4809,7 @@ func (suite *ServiceTestSuite) TestValidateApplication_InboundClientValidateErro
 			break
 		}
 	}
-	mockStore.On("Validate", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	mockStore.On("Validate", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(errors.New("validation failed"))
 
 	app := &model.ApplicationDTO{
@@ -4122,12 +4828,11 @@ func (suite *ServiceTestSuite) TestValidateApplication_InboundClientValidateErro
 func (suite *ServiceTestSuite) TestGetApplicationList_CountError() {
 	service, _ := suite.setupTestService()
 
-	resetEntityProviderMethod(service, "GetEntityListCount").
-		On("GetEntityListCount", providers.EntityCategoryApp, mock.Anything).
-		Return(0, entityprovider.NewEntityProviderError(
-			entityprovider.ErrorCodeSystemError, "count failed", ""))
+	resetEntityServiceMethod(service, "GetEntityListCount").
+		On("GetEntityListCount", mock.Anything, providers.EntityCategoryApp, mock.Anything).
+		Return(0, errors.New("internal error"))
 
-	result, svcErr := service.GetApplicationList(context.Background())
+	result, svcErr := service.GetApplicationList(context.Background(), nil)
 
 	assert.Nil(suite.T(), result)
 	assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
@@ -4139,18 +4844,18 @@ func (suite *ServiceTestSuite) TestGetApplicationList_EntityWithoutInboundClient
 	entities := []providers.Entity{
 		{ID: "app1", Category: providers.EntityCategoryApp},
 	}
-	resetEntityProviderMethod(service, "GetEntityListCount").
-		On("GetEntityListCount", providers.EntityCategoryApp, mock.Anything).
-		Return(1, (*entityprovider.EntityProviderError)(nil))
-	ep := resetEntityProviderMethod(service, "GetEntityList")
-	ep.On("GetEntityList", providers.EntityCategoryApp,
+	resetEntityServiceMethod(service, "GetEntityListCount").
+		On("GetEntityListCount", mock.Anything, providers.EntityCategoryApp, mock.Anything).
+		Return(1, nil)
+	ep := resetEntityServiceMethod(service, "GetEntityList")
+	ep.On("GetEntityList", mock.Anything, providers.EntityCategoryApp,
 		mock.AnythingOfType("int"), mock.AnythingOfType("int"), mock.Anything).
-		Return(entities, (*entityprovider.EntityProviderError)(nil))
+		Return(entities, nil)
 
 	mockStore.On("GetInboundClientList", mock.Anything).
 		Return([]inboundmodel.InboundClient{}, nil)
 
-	result, svcErr := service.GetApplicationList(context.Background())
+	result, svcErr := service.GetApplicationList(context.Background(), nil)
 
 	assert.Nil(suite.T(), svcErr)
 	assert.NotNil(suite.T(), result)
@@ -4162,12 +4867,11 @@ func (suite *ServiceTestSuite) TestUpdateEntityDataForApplicationUpdate_UpdateSy
 
 	app := &model.ApplicationDTO{Name: "Test App", OUID: testOUID}
 
-	ep := resetEntityProviderMethod(service, "UpdateSystemAttributes")
-	ep.On("UpdateSystemAttributes", mock.Anything, mock.Anything).
-		Return(entityprovider.NewEntityProviderError(
-			entityprovider.ErrorCodeSystemError, "update failed", ""))
+	ep := resetEntityServiceMethod(service, "UpdateSystemAttributes")
+	ep.On("UpdateSystemAttributes", mock.Anything, mock.Anything, mock.Anything).
+		Return(errors.New("internal error"))
 
-	svcErr := service.updateEntityDataForApplicationUpdate(context.Background(), testServiceAppID, app, nil)
+	svcErr := service.updateEntityDataForApplicationUpdate(context.Background(), testServiceAppID, app, nil, true)
 
 	assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
 }
@@ -4177,12 +4881,11 @@ func (suite *ServiceTestSuite) TestUpdateEntityDataForApplicationUpdate_FlowSecr
 
 	app := &model.ApplicationDTO{Name: "Test App", OUID: testOUID, FlowSecret: "new-app-secret"}
 
-	ep := resetEntityProviderMethod(service, "UpdateSystemCredentials")
-	ep.On("UpdateSystemCredentials", mock.Anything, mock.Anything).
-		Return(entityprovider.NewEntityProviderError(
-			entityprovider.ErrorCodeSystemError, "update failed", ""))
+	ep := resetEntityServiceMethod(service, "UpdateSystemCredentials")
+	ep.On("UpdateSystemCredentials", mock.Anything, mock.Anything, mock.Anything).
+		Return(errors.New("internal error"))
 
-	svcErr := service.updateEntityDataForApplicationUpdate(context.Background(), testServiceAppID, app, nil)
+	svcErr := service.updateEntityDataForApplicationUpdate(context.Background(), testServiceAppID, app, nil, true)
 
 	assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
 }
@@ -4202,10 +4905,10 @@ func (suite *ServiceTestSuite) TestUpdateEntityDataForApplicationUpdate_NoFlowSe
 		},
 	}
 
-	ep := service.entityProvider.(*entityprovidermock.EntityProviderInterfaceMock)
+	ep := service.entityService.(*entitymock.EntityServiceInterfaceMock)
 
 	svcErr := service.updateEntityDataForApplicationUpdate(
-		context.Background(), testServiceAppID, app, inboundAuthConfig)
+		context.Background(), testServiceAppID, app, inboundAuthConfig, true)
 
 	assert.Nil(suite.T(), svcErr)
 	ep.AssertNotCalled(suite.T(), "UpdateSystemCredentials", mock.Anything, mock.Anything)
@@ -4223,13 +4926,12 @@ func (suite *ServiceTestSuite) TestUpdateEntityDataForApplicationUpdate_UpdateCr
 		},
 	}
 
-	ep := resetEntityProviderMethod(service, "UpdateSystemCredentials")
-	ep.On("UpdateSystemCredentials", mock.Anything, mock.Anything).
-		Return(entityprovider.NewEntityProviderError(
-			entityprovider.ErrorCodeSystemError, "update creds failed", ""))
+	ep := resetEntityServiceMethod(service, "UpdateSystemCredentials")
+	ep.On("UpdateSystemCredentials", mock.Anything, mock.Anything, mock.Anything).
+		Return(errors.New("internal error"))
 
 	svcErr := service.updateEntityDataForApplicationUpdate(
-		context.Background(), testServiceAppID, app, inboundAuthConfig)
+		context.Background(), testServiceAppID, app, inboundAuthConfig, true)
 
 	assert.Equal(suite.T(), &tidcommon.InternalServerError, svcErr)
 }
@@ -4248,10 +4950,9 @@ func (suite *ServiceTestSuite) TestDeleteApplication_DeleteEntityError() {
 	service, mockStore := suite.setupTestService()
 
 	mockStore.On("DeleteInboundClient", mock.Anything, testServiceAppID).Return(nil)
-	ep := resetEntityProviderMethod(service, "DeleteEntity")
-	ep.On("DeleteEntity", testServiceAppID).
-		Return(entityprovider.NewEntityProviderError(
-			entityprovider.ErrorCodeSystemError, "delete failed", ""))
+	ep := resetEntityServiceMethod(service, "DeleteEntity")
+	ep.On("DeleteEntity", mock.Anything, testServiceAppID).
+		Return(errors.New("internal error"))
 
 	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
 
@@ -4264,10 +4965,9 @@ func (suite *ServiceTestSuite) TestGetApplication_GetEntityError() {
 	inboundClient := &inboundmodel.InboundClient{ID: testServiceAppID}
 	mockStore.On("GetInboundClientByEntityID", mock.Anything, testServiceAppID).Return(inboundClient, nil)
 
-	ep := resetEntityProviderMethod(service, "GetEntity")
-	ep.On("GetEntity", testServiceAppID).
-		Return((*providers.Entity)(nil), entityprovider.NewEntityProviderError(
-			entityprovider.ErrorCodeSystemError, "get failed", ""))
+	ep := resetEntityServiceMethod(service, "GetEntity")
+	ep.On("GetEntity", mock.Anything, testServiceAppID).
+		Return((*providers.Entity)(nil), errors.New("internal error"))
 
 	result, svcErr := service.getApplication(context.Background(), testServiceAppID)
 
@@ -4283,10 +4983,10 @@ func (suite *ServiceTestSuite) TestGetApplication_GetOAuthProfileError() {
 	mockStore.On("GetOAuthProfileByEntityID", mock.Anything, testServiceAppID).
 		Return((*providers.OAuthProfile)(nil), errors.New("oauth profile load failed"))
 
-	ep := resetEntityProviderMethod(service, "GetEntity")
-	ep.On("GetEntity", testServiceAppID).
+	ep := resetEntityServiceMethod(service, "GetEntity")
+	ep.On("GetEntity", mock.Anything, testServiceAppID).
 		Return(&providers.Entity{ID: testServiceAppID, Category: providers.EntityCategoryApp},
-			(*entityprovider.EntityProviderError)(nil))
+			nil)
 
 	result, svcErr := service.getApplication(context.Background(), testServiceAppID)
 
@@ -4348,9 +5048,9 @@ func (suite *ServiceTestSuite) TestDeleteApplication_EntityDeleteFailsAfterCasca
 	service.SetDependencyRegistry(recordingDepRegistry{cascadeCalls: &cascadeCalls})
 
 	mockStore.On("DeleteInboundClient", mock.Anything, testServiceAppID).Return(nil)
-	ep := resetEntityProviderMethod(service, "DeleteEntity")
-	ep.On("DeleteEntity", mock.Anything).Return(
-		entityprovider.NewEntityProviderError(entityprovider.ErrorCodeSystemError, "delete failed", ""))
+	ep := resetEntityServiceMethod(service, "DeleteEntity")
+	ep.On("DeleteEntity", mock.Anything, mock.Anything).Return(
+		errors.New("internal error"))
 
 	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
 
@@ -4358,7 +5058,7 @@ func (suite *ServiceTestSuite) TestDeleteApplication_EntityDeleteFailsAfterCasca
 	assert.Equal(suite.T(), tidcommon.InternalServerError.Code, svcErr.Code)
 	// Dependents were removed even though the application delete did not complete.
 	assert.Equal(suite.T(), 1, cascadeCalls)
-	ep.AssertCalled(suite.T(), "DeleteEntity", mock.Anything)
+	ep.AssertCalled(suite.T(), "DeleteEntity", mock.Anything, mock.Anything)
 }
 
 // ----- syncPasskeyOriginsToCORS -----
@@ -4388,14 +5088,20 @@ func (suite *ServiceTestSuite) TestSyncPasskeyOriginsToCORS_AddsNewOrigins() {
 	mockCfgSvc.On("GetWritableConfig", mock.Anything, string(serverconfig.ConfigNameCORS)).
 		Return(existing, (*tidcommon.ServiceError)(nil))
 
+	// The write runs as an internal operation, so a data plane does not refuse it, and keeps the caller
+	// the audit event names.
 	var capturedRaw json.RawMessage
-	mockCfgSvc.On("SetConfig", mock.Anything, serverconfig.ConfigNameCORS, mock.MatchedBy(
+	mockCfgSvc.On("SetConfig", mock.MatchedBy(func(ctx context.Context) bool {
+		return security.IsRuntimeContext(ctx) && security.GetSubject(ctx) == "admin-1"
+	}), serverconfig.ConfigNameCORS, mock.MatchedBy(
 		func(raw json.RawMessage) bool {
 			capturedRaw = raw
 			return true
 		})).Return((*tidcommon.ServiceError)(nil))
 
-	svc.syncPasskeyOriginsToCORS(context.Background(), []string{"https://app.example.com"})
+	ctx := security.WithSecurityContextTest(context.Background(),
+		security.NewSecurityContextForTest("admin-1", "ou-1", "", nil, nil))
+	svc.syncPasskeyOriginsToCORS(ctx, []string{"https://app.example.com"})
 
 	var saved map[string]json.RawMessage
 	require.NoError(suite.T(), json.Unmarshal(capturedRaw, &saved))
@@ -4446,4 +5152,1295 @@ func (suite *ServiceTestSuite) TestSyncPasskeyOriginsToCORS_SkipsInvalidOrigins(
 	// SetConfig must NOT be called because all origins are invalid
 
 	svc.syncPasskeyOriginsToCORS(context.Background(), invalidOrigins)
+}
+
+// oauthClientWithValidity builds an OAuth client whose access and refresh token validity are set, so
+// the deny-list row lifetime can be asserted against known numbers.
+func oauthClientWithValidity(accessSeconds, refreshSeconds int64, allowRefresh bool) *providers.OAuthClient {
+	client := &providers.OAuthClient{
+		Token: &providers.OAuthTokenConfig{
+			AccessToken: &providers.AccessTokenConfig{
+				UserConfig: &providers.AccessTokenSubConfig{ValidityPeriod: accessSeconds},
+			},
+			RefreshToken: &providers.RefreshTokenConfig{ValidityPeriod: refreshSeconds},
+		},
+	}
+	if allowRefresh {
+		client.GrantTypes = []providers.GrantType{providers.GrantTypeRefreshToken}
+	}
+	return client
+}
+
+func appEntityWithClientID(clientID string) *providers.Entity {
+	attrs, _ := json.Marshal(map[string]interface{}{fieldClientID: clientID})
+	return &providers.Entity{Category: providers.EntityCategoryApp, SystemAttributes: attrs}
+}
+
+// newFlowTargetTestService builds an application service whose entity provider returns the given app
+// entity, so the flow-facing validation paths can be exercised against a real client id.
+func (suite *ServiceTestSuite) newFlowTargetTestService(entity *providers.Entity) (
+	*applicationService, *inboundclientmock.InboundClientServiceInterfaceMock) {
+	mockStore := inboundclientmock.NewInboundClientServiceInterfaceMock(suite.T())
+	mockEntityService := entitymock.NewEntityServiceInterfaceMock(suite.T())
+	var noEPErr error
+	mockEntityService.On("GetEntityProfile", mock.Anything, mock.Anything).Maybe().Return(entity, noEPErr)
+	mockEntityService.On("IsEntityDeclarative", mock.Anything, mock.Anything).Maybe().Return(false, noEPErr)
+	service := &applicationService{
+		logger:               log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationService")),
+		inboundClientService: mockStore,
+		entityService:        mockEntityService,
+		dependencyRegistry:   noopDepRegistry{},
+		authzService:         allowAllAuthz(suite.T()),
+		bus:                  discardingBus{},
+	}
+	return service, mockStore
+}
+
+// blockingDepRegistry reports one dependent that forbids deletion.
+type blockingDepRegistry struct{}
+
+func (blockingDepRegistry) RegisterProvider(resourcedependency.Provider) {}
+
+func (blockingDepRegistry) GetDependencies(
+	context.Context, string, string) (*resourcedependency.DependenciesResponse, error) {
+	one := 1
+	return &resourcedependency.DependenciesResponse{
+		TotalResults: &one,
+		Count:        1,
+		Summary:      map[string]int{"agent": 1},
+		Usages: []resourcedependency.ResourceDependency{
+			{ResourceType: "agent", ID: "agent-1", BehaviorOnDelete: resourcedependency.BehaviorRestrict},
+		},
+	}, nil
+}
+
+func (blockingDepRegistry) CascadeDelete(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
+func (blockingDepRegistry) SuspensionDependents(context.Context, string, string) ([]string, error) {
+	return nil, nil
+}
+
+func (blockingDepRegistry) ValidateReferenceUpdate(
+	context.Context, string, string) *tidcommon.ServiceError {
+	return nil
+}
+
+func (blockingDepRegistry) HasDependenciesInOU(context.Context, string, string, string) (bool, error) {
+	return false, nil
+}
+
+// unknownDepRegistry reports that dependency data is unavailable, which a nil TotalResults denotes.
+type unknownDepRegistry struct{}
+
+func (unknownDepRegistry) RegisterProvider(resourcedependency.Provider) {}
+
+func (unknownDepRegistry) GetDependencies(
+	context.Context, string, string) (*resourcedependency.DependenciesResponse, error) {
+	return &resourcedependency.DependenciesResponse{}, nil
+}
+
+func (unknownDepRegistry) CascadeDelete(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
+func (unknownDepRegistry) SuspensionDependents(context.Context, string, string) ([]string, error) {
+	return nil, nil
+}
+
+func (unknownDepRegistry) ValidateReferenceUpdate(
+	context.Context, string, string) *tidcommon.ServiceError {
+	return nil
+}
+
+func (unknownDepRegistry) HasDependenciesInOU(context.Context, string, string, string) (bool, error) {
+	return false, nil
+}
+
+// A dependent that forbids deletion must be refused in validation, before the flow revokes anything.
+func (suite *ServiceTestSuite) TestValidateDeleteApplication_RefusesBlockingDependency() {
+	service, _ := suite.newFlowTargetTestService(appEntityWithClientID("client-1"))
+	service.dependencyRegistry = blockingDepRegistry{}
+
+	target, svcErr := service.ValidateDeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), target)
+	assert.NotNil(suite.T(), svcErr)
+	assert.Equal(suite.T(), ErrorApplicationHasBlockingDependencies.Code, svcErr.Code)
+}
+
+// Unknown dependency data must fail closed: deleting on an unknown answer is what the check prevents.
+func (suite *ServiceTestSuite) TestValidateDeleteApplication_RefusesWhenDependencyDataUnavailable() {
+	service, _ := suite.newFlowTargetTestService(appEntityWithClientID("client-1"))
+	service.dependencyRegistry = unknownDepRegistry{}
+
+	target, svcErr := service.ValidateDeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), target)
+	assert.NotNil(suite.T(), svcErr)
+	assert.Equal(suite.T(), tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+// The deletion flow reads the client to revoke from this target, so validation must surface it rather
+// than leaving the flow to rediscover it from the application it is about to delete.
+func (suite *ServiceTestSuite) TestValidateDeleteApplication_ReturnsRevocationTarget() {
+	service, mockStore := suite.newFlowTargetTestService(appEntityWithClientID("client-to-retire"))
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "client-to-retire").
+		Return(nil, errors.New("client not configured in this case"))
+
+	target, svcErr := service.ValidateDeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), svcErr)
+	assert.Equal(suite.T(), "client-to-retire", target.ClientKey)
+}
+
+// An application with no OAuth component issues no artifacts. Validation must still pass, with an empty
+// target, so the flow deletes it rather than refusing on an absent criterion.
+func (suite *ServiceTestSuite) TestValidateDeleteApplication_NoClientIDYieldsEmptyTarget() {
+	service, _ := suite.newFlowTargetTestService(&providers.Entity{Category: providers.EntityCategoryApp})
+
+	target, svcErr := service.ValidateDeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), svcErr)
+	assert.Empty(suite.T(), target.ClientKey)
+}
+
+// Every refusal must land in validation, before the flow has revoked anything.
+func (suite *ServiceTestSuite) TestValidateDeleteApplication_RefusesDeclarativeResource() {
+	mockStore := inboundclientmock.NewInboundClientServiceInterfaceMock(suite.T())
+	mockEntityService := entitymock.NewEntityServiceInterfaceMock(suite.T())
+	var noEPErr error
+	mockEntityService.On("GetEntityProfile", mock.Anything, mock.Anything).
+		Return(appEntityWithClientID("client-x"), noEPErr)
+	mockEntityService.On("IsEntityDeclarative", mock.Anything, testServiceAppID).Return(true, noEPErr)
+	service := &applicationService{
+		logger:               log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationService")),
+		inboundClientService: mockStore,
+		entityService:        mockEntityService,
+		dependencyRegistry:   noopDepRegistry{},
+		authzService:         allowAllAuthz(suite.T()),
+	}
+
+	target, svcErr := service.ValidateDeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), target)
+	assert.Equal(suite.T(), ErrorCannotModifyDeclarativeResource.Code, svcErr.Code)
+}
+
+// A public client authenticates without a secret, so rotating one would write a credential that is
+// never used while revoking artifacts that are still legitimate.
+func (suite *ServiceTestSuite) TestValidateRegenerateClientSecret_RefusesPublicClient() {
+	service, mockStore := suite.newFlowTargetTestService(appEntityWithClientID("public-client"))
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "public-client").
+		Return(&providers.OAuthClient{PublicClient: true}, nil)
+
+	svcErr := service.ValidateClientSecretRegeneration(context.Background(), testServiceAppID)
+
+	assert.Equal(suite.T(), ErrorApplicationHasNoClientSecret.Code, svcErr.Code)
+}
+
+// An application with no OAuth component has no secret to rotate at all.
+func (suite *ServiceTestSuite) TestValidateRegenerateClientSecret_RefusesApplicationWithoutClient() {
+	service, _ := suite.newFlowTargetTestService(&providers.Entity{Category: providers.EntityCategoryApp})
+
+	svcErr := service.ValidateClientSecretRegeneration(context.Background(), testServiceAppID)
+
+	assert.Equal(suite.T(), ErrorApplicationHasNoClientSecret.Code, svcErr.Code)
+}
+
+// A secret-based client is rotatable, and the target names the client whose artifacts the flow revokes.
+func (suite *ServiceTestSuite) TestValidateRegenerateClientSecret_ReturnsRevocationTarget() {
+	service, mockStore := suite.newFlowTargetTestService(appEntityWithClientID("secret-client"))
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "secret-client").Return(
+		&providers.OAuthClient{
+			TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodClientSecretBasic,
+		}, nil)
+
+	assert.Nil(suite.T(), service.ValidateClientSecretRegeneration(context.Background(), testServiceAppID))
+}
+
+// A revocation is sized from the client id recorded in the entity's attributes. When that blob cannot be
+// read the id is unknown rather than absent, so the delete is refused instead of proceeding as though
+// there were nothing to revoke.
+func (suite *ServiceTestSuite) TestValidateDeleteApplication_RefusesUnreadableSystemAttributes() {
+	service, _ := suite.newFlowTargetTestService(&providers.Entity{
+		Category:         providers.EntityCategoryApp,
+		SystemAttributes: []byte("not-json"),
+	})
+
+	target, svcErr := service.ValidateDeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), target)
+	assert.Equal(suite.T(), tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+func (suite *ServiceTestSuite) TestValidateRegenerateClientSecret_RefusesUncoveredApplicationPermissions() {
+	service, _ := suite.newFlowTargetTestService(appEntityWithClientID("client-1"))
+	authzMock := sysauthzmock.NewSystemAuthorizationServiceInterfaceMock(suite.T())
+	authzMock.On("IsActionAllowed", mock.Anything, mock.Anything, mock.Anything).Return(true, nil).Maybe()
+	authzMock.On("CanControlEntity", mock.Anything, testServiceAppID).
+		Return(&sysauthz.ErrorGrantNotPermitted).Once()
+	service.authzService = authzMock
+
+	svcErr := service.ValidateClientSecretRegeneration(context.Background(), testServiceAppID)
+
+	assert.NotNil(suite.T(), svcErr)
+	assert.Equal(suite.T(), sysauthz.ErrorGrantNotPermitted.Code, svcErr.Code)
+}
+
+func (suite *ServiceTestSuite) TestValidateDeleteApplication_RefusesUncoveredApplicationPermissions() {
+	service, _ := suite.newFlowTargetTestService(appEntityWithClientID("client-1"))
+	authzMock := sysauthzmock.NewSystemAuthorizationServiceInterfaceMock(suite.T())
+	authzMock.On("IsActionAllowed", mock.Anything, mock.Anything, mock.Anything).Return(true, nil).Maybe()
+	authzMock.On("CanControlEntity", mock.Anything, testServiceAppID).
+		Return(&sysauthz.ErrorGrantNotPermitted).Once()
+	service.authzService = authzMock
+
+	target, svcErr := service.ValidateDeleteApplication(context.Background(), testServiceAppID)
+
+	assert.Nil(suite.T(), target)
+	assert.NotNil(suite.T(), svcErr)
+	assert.Equal(suite.T(), sysauthz.ErrorGrantNotPermitted.Code, svcErr.Code)
+}
+
+// Any update can set a client secret, switch the authentication method or replace the certificate, so
+// every update needs the caller to hold the application's permissions, not just a secret rotation.
+func (suite *ServiceTestSuite) TestUpdateApplication_RefusesUncoveredApplicationPermissions() {
+	service, mockStore := suite.setupTestService()
+	authzMock := sysauthzmock.NewSystemAuthorizationServiceInterfaceMock(suite.T())
+	authzMock.On("IsActionAllowed", mock.Anything, mock.Anything, mock.Anything).Return(true, nil).Maybe()
+	authzMock.On("CanControlEntity", mock.Anything, testServiceAppID).
+		Return(&sysauthz.ErrorGrantNotPermitted).Once()
+	service.authzService = authzMock
+
+	app, svcErr := service.UpdateApplication(context.Background(), testServiceAppID, &model.ApplicationDTO{
+		Name: "app",
+		InboundAuthConfig: []providers.InboundAuthConfigWithSecret{{
+			Type: providers.OAuthInboundAuthType,
+			OAuthConfig: &providers.OAuthConfigWithSecret{
+				GrantTypes:              []providers.GrantType{providers.GrantTypeClientCredentials},
+				TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodPrivateKeyJWT,
+			},
+		}},
+	})
+
+	suite.Nil(app)
+	suite.Require().NotNil(svcErr)
+	suite.Equal(sysauthz.ErrorGrantNotPermitted.Code, svcErr.Code)
+	suite.Empty(mockStore.Calls)
+}
+
+// An unset token endpoint auth method defaults to client_secret_basic when the client is written, so such
+// a client does hold a secret to rotate. Both paths read one predicate so they cannot disagree on it.
+func (suite *ServiceTestSuite) TestValidateRegenerateClientSecret_AllowsUnspecifiedAuthMethod() {
+	service, mockStore := suite.newFlowTargetTestService(appEntityWithClientID("unset-method-client"))
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "unset-method-client").
+		Return(&providers.OAuthClient{}, nil)
+
+	assert.Nil(suite.T(), service.ValidateClientSecretRegeneration(context.Background(), testServiceAppID))
+}
+
+// The rotation must be refused before anything is written when the application cannot be rotated,
+// so a refusal never leaves a half-rotated credential behind.
+func (suite *ServiceTestSuite) TestRegenerateClientSecret_RefusedBeforePersist() {
+	service, _ := suite.newFlowTargetTestService(&providers.Entity{Category: providers.EntityCategoryApp})
+	regeneratesThroughTheHolder(service, service.entityService.(*entitymock.EntityServiceInterfaceMock))
+
+	secret, svcErr := regeneratedSecret(service.RegenerateClientSecret(
+		context.Background(), testServiceAppID))
+
+	assert.Empty(suite.T(), secret)
+	assert.Equal(suite.T(), ErrorApplicationHasNoClientSecret.Code, svcErr.Code)
+}
+
+// The generated secret is the server's own and is returned exactly once, since no read path exposes it.
+func (suite *ServiceTestSuite) TestRegenerateClientSecret_PersistsAndReturnsNewSecret() {
+	mockStore := inboundclientmock.NewInboundClientServiceInterfaceMock(suite.T())
+	mockEntityService := entitymock.NewEntityServiceInterfaceMock(suite.T())
+	var noEPErr error
+	mockEntityService.On("GetEntityProfile", mock.Anything, mock.Anything).Return(
+		appEntityWithClientID("secret-client"), noEPErr)
+	mockEntityService.On("UpdateSystemCredentials", mock.Anything, testServiceAppID, mock.Anything).Return(noEPErr)
+	mockEntityService.On("IsEntityDeclarative", mock.Anything, mock.Anything).Return(false, noEPErr)
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "secret-client").Return(
+		&providers.OAuthClient{
+			TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodClientSecretPost,
+		}, nil)
+	service := &applicationService{
+		logger:               log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationService")),
+		inboundClientService: mockStore,
+		entityService:        mockEntityService,
+		dependencyRegistry:   noopDepRegistry{},
+		authzService:         allowAllAuthz(suite.T()),
+		bus:                  discardingBus{},
+	}
+	regeneratesThroughTheHolder(service, mockEntityService)
+
+	secret, svcErr := regeneratedSecret(service.RegenerateClientSecret(
+		context.Background(), testServiceAppID))
+
+	assert.Nil(suite.T(), svcErr)
+	assert.Equal(suite.T(), testRegeneratedSecret, secret)
+	mockEntityService.AssertExpectations(suite.T())
+}
+
+func (suite *ServiceTestSuite) TestApplicationClientID() {
+	clientID, err := clientIDFromEntity(appEntityWithClientID("client-1"))
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "client-1", clientID)
+
+	// An application that genuinely has no OAuth client reports an empty id and no error.
+	for _, entity := range []*providers.Entity{nil, {}} {
+		clientID, err = clientIDFromEntity(entity)
+		assert.NoError(suite.T(), err)
+		assert.Empty(suite.T(), clientID)
+	}
+
+	// An unreadable attribute blob must not degrade into "no client, nothing to revoke": that would
+	// delete the application while its issued artifacts stay valid.
+	clientID, err = clientIDFromEntity(&providers.Entity{SystemAttributes: []byte("not-json")})
+	assert.Error(suite.T(), err)
+	assert.Empty(suite.T(), clientID)
+
+	clientID, err = clientIDFromEntity(&providers.Entity{SystemAttributes: []byte(`{"clientId": 42}`)})
+	assert.Error(suite.T(), err)
+	assert.Empty(suite.T(), clientID)
+}
+
+// artifactLifetimeResolverForTest wires the real lifetime computation, as the composition root does.
+// It reads the server runtime, so it must be called after InitializeServerRuntime.
+func artifactLifetimeResolverForTest() artifactLifetimeResolver {
+	oauthCfg := oauthconfig.FromServerRuntime()
+	return func(client *providers.OAuthClient) time.Duration {
+		return tokenservice.ArtifactLifetime(oauthCfg, client)
+	}
+}
+
+// The deny-list row must outlive the artifacts it denies. Token validity is per application and
+// uncapped, so a row sized from the deployment default would go inert while this client's tokens are
+// still valid: the row takes the client's own longest validity instead.
+func (suite *ServiceTestSuite) TestResolveArtifactLifetime_TakesLongestValidity() {
+	const refreshSeconds = int64(30 * 24 * 3600)
+	mockStore := inboundclientmock.NewInboundClientServiceInterfaceMock(suite.T())
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "client-long-lived").
+		Return(oauthClientWithValidity(3600, refreshSeconds, true), nil)
+	config.ResetServerRuntime()
+	require.NoError(suite.T(), config.InitializeServerRuntime("/tmp/test", &config.Config{}))
+	defer config.ResetServerRuntime()
+	authCodeSeconds := oauthconfig.FromServerRuntime().OAuth.AuthorizationCode.ValidityPeriod
+	service := &applicationService{
+		logger:               log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationService")),
+		inboundClientService: mockStore,
+		resolveLifetime:      artifactLifetimeResolverForTest(),
+	}
+
+	ttl := service.resolveArtifactLifetime(context.Background(), "client-long-lived")
+
+	assert.Equal(suite.T(), time.Duration(refreshSeconds+authCodeSeconds)*time.Second, ttl)
+}
+
+// A client that cannot hold refresh tokens must not inherit a refresh-length row.
+func (suite *ServiceTestSuite) TestResolveArtifactLifetime_IgnoresRefreshWhenGrantNotAllowed() {
+	const accessSeconds = int64(7200)
+	mockStore := inboundclientmock.NewInboundClientServiceInterfaceMock(suite.T())
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "client-no-refresh").
+		Return(oauthClientWithValidity(accessSeconds, 30*24*3600, false), nil)
+	config.ResetServerRuntime()
+	require.NoError(suite.T(), config.InitializeServerRuntime("/tmp/test", &config.Config{}))
+	defer config.ResetServerRuntime()
+	authCodeSeconds := oauthconfig.FromServerRuntime().OAuth.AuthorizationCode.ValidityPeriod
+	service := &applicationService{
+		logger:               log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationService")),
+		inboundClientService: mockStore,
+		resolveLifetime:      artifactLifetimeResolverForTest(),
+	}
+
+	ttl := service.resolveArtifactLifetime(context.Background(), "client-no-refresh")
+
+	assert.Equal(suite.T(), time.Duration(accessSeconds+authCodeSeconds)*time.Second, ttl)
+}
+
+// Access token validity is configured per token subject, and client_credentials reads the client
+// sub-config rather than the user one. A row sized from the user config alone would go inert while
+// the machine-to-machine tokens issued to the same client were still valid, which is the case where
+// deleting the application or rotating its secret matters most.
+func (suite *ServiceTestSuite) TestResolveArtifactLifetime_TakesClientSubjectValidity() {
+	const clientAccessSeconds = int64(14 * 24 * 3600)
+	client := oauthClientWithValidity(3600, 0, false)
+	client.Token.AccessToken.ClientConfig = &providers.AccessTokenSubConfig{
+		ValidityPeriod: clientAccessSeconds,
+	}
+	mockStore := inboundclientmock.NewInboundClientServiceInterfaceMock(suite.T())
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "client-m2m").Return(client, nil)
+	config.ResetServerRuntime()
+	require.NoError(suite.T(), config.InitializeServerRuntime("/tmp/test", &config.Config{}))
+	defer config.ResetServerRuntime()
+	authCodeSeconds := oauthconfig.FromServerRuntime().OAuth.AuthorizationCode.ValidityPeriod
+	service := &applicationService{
+		logger:               log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationService")),
+		inboundClientService: mockStore,
+		resolveLifetime:      artifactLifetimeResolverForTest(),
+	}
+
+	ttl := service.resolveArtifactLifetime(context.Background(), "client-m2m")
+
+	assert.Equal(suite.T(), time.Duration(clientAccessSeconds+authCodeSeconds)*time.Second, ttl)
+}
+
+// An unreadable client leaves the lifetime unstated, so the revocation service keeps its own default
+// rather than the operation failing or a short row being written deliberately.
+func (suite *ServiceTestSuite) TestResolveArtifactLifetime_ZeroWhenClientUnreadable() {
+	mockStore := inboundclientmock.NewInboundClientServiceInterfaceMock(suite.T())
+	mockStore.On("GetOAuthClientByClientID", mock.Anything, "client-gone").
+		Return(nil, errors.New("store unavailable"))
+	service := &applicationService{
+		logger:               log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationService")),
+		inboundClientService: mockStore,
+	}
+
+	ttl := service.resolveArtifactLifetime(context.Background(), "client-gone")
+
+	assert.Zero(suite.T(), ttl)
+}
+
+// ----- Sharing policies -----
+
+// sharingServiceOnly builds a service with a mocked sharing framework and nothing preloaded, for
+// the calls that never resolve an application.
+func (suite *ServiceTestSuite) sharingServiceOnly() (
+	*applicationService, *sharingmock.SharingServiceInterfaceMock,
+) {
+	// The sharing writes ask the application store mode, which reads the server runtime. Mutable
+	// unless a test says otherwise.
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", &config.Config{}))
+	suite.T().Cleanup(config.ResetServerRuntime)
+	service, _ := suite.setupTestService()
+	sharingMock := sharingmock.NewSharingServiceInterfaceMock(suite.T())
+	service.sharingService = sharingMock
+	return service, sharingMock
+}
+
+// sharingTestService additionally makes GetApplication succeed for testServiceAppID, which every
+// call that reaches the framework through an application needs.
+func (suite *ServiceTestSuite) sharingTestService() (
+	*applicationService, *sharingmock.SharingServiceInterfaceMock,
+) {
+	service, sharingMock := suite.sharingServiceOnly()
+	mockLoadFullApplication(mockStore(service), service, &model.ApplicationProcessedDTO{
+		ID: testServiceAppID, Name: "Test App", OUID: "owner-ou",
+	})
+	return service, sharingMock
+}
+
+// A shared application stays in its project as well as its organization unit.
+func (suite *ServiceTestSuite) TestUpdateApplication_SharedApplicationCannotChangeProject() {
+	service, sharingMock := suite.sharingTestService()
+	resolver := newProjectOUValidatorMock(suite.T())
+	resolver.EXPECT().ValidateProjectOU(mock.Anything, "project-2", "owner-ou").Return(nil).Once()
+	service.projectValidator = resolver
+	sharingMock.EXPECT().ListPolicies(mock.Anything, ApplicationSharingType, testServiceAppID).
+		Return([]sharing.Policy{{ID: "p1"}}, nil).Once()
+
+	result, svcErr := service.UpdateApplication(context.Background(), testServiceAppID,
+		&model.ApplicationDTO{Name: "Test App", OUID: "owner-ou", ProjectID: "project-2"})
+
+	suite.Nil(result)
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorSharedApplicationCannotMove.Code, svcErr.Code)
+}
+
+// An update that names no project keeps the application in its project, and the organization unit
+// must still belong to it.
+func (suite *ServiceTestSuite) TestValidateApplicationForUpdate_KeepsItsProject() {
+	for name, tc := range map[string]struct {
+		resolveErr *tidcommon.ServiceError
+		expected   *tidcommon.ServiceError
+	}{
+		"an organization unit in the project": {},
+		"an organization unit outside the project": {
+			resolveErr: &project.ErrorOUNotInProject, expected: &ErrorOUNotInProject,
+		},
+	} {
+		suite.Run(name, func() {
+			service, store := suite.setupTestService()
+			mockLoadFullApplication(store, service, &model.ApplicationProcessedDTO{
+				ID: testServiceAppID, Name: "Test App", OUID: "owner-ou", ProjectID: testProjectID,
+			})
+			resolver := newProjectOUValidatorMock(suite.T())
+			resolver.EXPECT().ValidateProjectOU(mock.Anything, testProjectID, "owner-ou").
+				Return(tc.resolveErr).Once()
+			service.projectValidator = resolver
+			app := &model.ApplicationDTO{Name: "Test App", OUID: "owner-ou"}
+
+			_, _, svcErr := service.validateApplicationForUpdate(context.Background(), testServiceAppID, app)
+
+			if tc.expected != nil {
+				suite.Equal(tc.expected, svcErr)
+				return
+			}
+			suite.Nil(svcErr)
+			suite.Equal(testProjectID, app.ProjectID)
+		})
+	}
+}
+
+// mockStore reaches the inbound client mock the service was built with.
+func mockStore(service *applicationService) *inboundclientmock.InboundClientServiceInterfaceMock {
+	return service.inboundClientService.(*inboundclientmock.InboundClientServiceInterfaceMock)
+}
+
+// A create resolves the application first, so the owning organization unit the framework is given
+// is the application's own rather than anything the caller supplied.
+func (suite *ServiceTestSuite) TestCreateSharingPolicyPassesTheApplicationsOwner() {
+	service, sharingMock := suite.sharingTestService()
+	req := sharing.PolicyRequest{ChildUnits: &sharing.ChildUnitsRequest{Mode: sharing.ChildUnitsAll}}
+
+	sharingMock.EXPECT().CreatePolicy(mock.Anything, ApplicationSharingType, testServiceAppID,
+		"owner-ou", mock.Anything).Return(sharing.Policy{ID: "p1"}, nil)
+
+	policy, svcErr := service.CreateSharingPolicy(context.Background(), testServiceAppID, req)
+
+	suite.Require().Nil(svcErr)
+	suite.Equal("p1", policy.ID)
+}
+
+// The id is the framework's to mint on the API path, and the framework's public create is what
+// drops a caller's. This service passes the request through, so what it must not do is add a step
+// that would make a caller's id reach a different path.
+func (suite *ServiceTestSuite) TestCreateSharingPolicyPassesTheRequestToThePublicCreate() {
+	service, sharingMock := suite.sharingTestService()
+
+	var seen sharing.PolicyRequest
+	sharingMock.EXPECT().CreatePolicy(mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything).RunAndReturn(func(_ context.Context, _ sharing.ResourceType, _, _ string,
+		req sharing.PolicyRequest) (sharing.Policy, *tidcommon.ServiceError) {
+		seen = req
+		return sharing.Policy{ID: "minted"}, nil
+	})
+
+	_, svcErr := service.CreateSharingPolicy(context.Background(), testServiceAppID,
+		sharing.PolicyRequest{ID: "caller-chosen", ChildUnits: &sharing.ChildUnitsRequest{
+			Mode: sharing.ChildUnitsAll}})
+
+	suite.Require().Nil(svcErr)
+	suite.Equal("caller-chosen", seen.ID,
+		"the request reaches the framework as sent; dropping the id is the public create's job")
+}
+
+// A policy is only ever reached through the application it governs. Without this a policy id alone
+// would reach any policy in the deployment through any application's path.
+func (suite *ServiceTestSuite) TestSharingPolicyOfAnotherResourceIsNotFound() {
+	for _, tc := range []struct {
+		name   string
+		policy sharing.Policy
+	}{
+		{"another application's policy", sharing.Policy{
+			ID: "p1", ResourceType: ApplicationSharingType, ResourceID: "some-other-app"}},
+		{"another resource type's policy", sharing.Policy{
+			ID: "p1", ResourceType: "resource_server", ResourceID: testServiceAppID}},
+	} {
+		suite.Run(tc.name, func() {
+			service, sharingMock := suite.sharingTestService()
+			sharingMock.EXPECT().GetPolicy(mock.Anything, "p1").Return(tc.policy, nil)
+
+			_, svcErr := service.GetSharingPolicy(context.Background(), testServiceAppID, "p1")
+
+			suite.Require().NotNil(svcErr)
+			suite.Equal(ErrorSharingPolicyNotFound.Code, svcErr.Code)
+		})
+	}
+}
+
+// An edit and a delete go through the same ownership check, so neither can be aimed at a policy
+// the application does not hold.
+func (suite *ServiceTestSuite) TestSharingPolicyEditAndDeleteCheckOwnership() {
+	foreign := sharing.Policy{ID: "p1", ResourceType: ApplicationSharingType, ResourceID: "other"}
+
+	suite.Run("update", func() {
+		service, sharingMock := suite.sharingTestService()
+		sharingMock.EXPECT().GetPolicy(mock.Anything, "p1").Return(foreign, nil)
+
+		_, svcErr := service.UpdateSharingPolicy(context.Background(), testServiceAppID, "p1",
+			sharing.PolicyRequest{})
+
+		suite.Require().NotNil(svcErr)
+		suite.Equal(ErrorSharingPolicyNotFound.Code, svcErr.Code)
+	})
+
+	// A delete says what the state should be afterwards, and for this application it already is,
+	// so it succeeds without touching the other resource's policy and without saying it exists.
+	suite.Run("delete", func() {
+		service, sharingMock := suite.sharingTestService()
+		sharingMock.EXPECT().GetPolicy(mock.Anything, "p1").Return(foreign, nil)
+
+		suite.Nil(service.DeleteSharingPolicy(context.Background(), testServiceAppID, "p1"))
+	})
+}
+
+// A policy the application does hold passes through to the framework.
+func (suite *ServiceTestSuite) TestSharingPolicyOfThisApplicationIsReachable() {
+	service, sharingMock := suite.sharingTestService()
+	own := sharing.Policy{
+		ID: "p1", ResourceType: ApplicationSharingType, ResourceID: testServiceAppID, Version: 3,
+	}
+	sharingMock.EXPECT().GetPolicy(mock.Anything, "p1").Return(own, nil)
+
+	policy, svcErr := service.GetSharingPolicy(context.Background(), testServiceAppID, "p1")
+
+	suite.Require().Nil(svcErr)
+	suite.Equal(3, policy.Version)
+}
+
+// Resolving needs an organization unit to resolve for; without one there is no question to answer.
+// The refusal names the query parameter rather than describing a malformed body, because this
+// endpoint has no body for that description to be about.
+func (suite *ServiceTestSuite) TestResolveSharingOverlayRequiresAnOrganizationUnit() {
+	service, _ := suite.sharingTestService()
+
+	_, svcErr := service.ResolveSharingOverlay(context.Background(), testServiceAppID, "")
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorMissingOUIDParameter.Code, svcErr.Code)
+	suite.NotEqual(ErrorInvalidRequestFormat.Code, svcErr.Code)
+	suite.Contains(svcErr.ErrorDescription.DefaultValue, "ouId")
+}
+
+// An unknown application answers as one rather than as a sharing failure, so a caller is told what
+// is actually wrong.
+func (suite *ServiceTestSuite) TestSharingCallsRefuseAnEmptyApplicationID() {
+	service, _ := suite.sharingServiceOnly()
+
+	_, svcErr := service.ListSharingPolicies(context.Background(), "", 30, 0)
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorInvalidApplicationID.Code, svcErr.Code)
+}
+
+// ----- syncSharingPolicies, the import and export replay -----
+
+// The framework has a vocabulary of its own, and a caller of the application API has no reason to
+// learn it. Every refusal comes back in this service's namespace, with the framework's description
+// carried through so the half that says what is wrong survives.
+func (suite *ServiceTestSuite) TestSharingErrorsAreTranslated() {
+	for _, tc := range []struct {
+		name     string
+		from     *tidcommon.ServiceError
+		wantCode string
+	}{
+		{"no such policy", &sharing.ErrorPolicyNotFound, ErrorSharingPolicyNotFound.Code},
+		{"a second policy for one unit", &sharing.ErrorPolicyExists, ErrorSharingPolicyExists.Code},
+		{"a stale version", &sharing.ErrorVersionMismatch, ErrorSharingPolicyVersionMismatch.Code},
+		{"a declared policy", &sharing.ErrorPolicyDeclared, ErrorSharingPolicyDeclared.Code},
+		{"a section changing kind", &sharing.ErrorScopeFamilyChange, ErrorInvalidSharingPolicy.Code},
+		{"a malformed request", &sharing.ErrorInvalidRequestFormat, ErrorInvalidSharingPolicy.Code},
+		{"a unit the issuer may not name", &sharing.ErrorInvalidTargetOU, ErrorInvalidSharingPolicy.Code},
+		{"an exclusion out of reach", &sharing.ErrorExclusionOutOfReach, ErrorInvalidSharingPolicy.Code},
+	} {
+		suite.Run(tc.name, func() {
+			translated := translateSharingError(tc.from)
+
+			suite.Require().NotNil(translated)
+			suite.Equal(tc.wantCode, translated.Code)
+			suite.Equal(tidcommon.ClientErrorType, translated.Type)
+			suite.Equal(tc.from.ErrorDescription, translated.ErrorDescription,
+				"the framework's description says what is wrong and must survive")
+		})
+	}
+}
+
+// A framework failure is reduced to the generic internal error. The framework logged it where it
+// happened, with the detail only it has, so nothing of its own is carried outward.
+func (suite *ServiceTestSuite) TestSharingServerErrorsCollapseToTheGenericOne() {
+	framework := tidcommon.ServiceError{
+		Type: tidcommon.ServerErrorType,
+		Code: "SHR-5000",
+		ErrorDescription: tidcommon.I18nMessage{
+			DefaultValue: "a detail only the framework should hold",
+		},
+	}
+
+	translated := translateSharingError(&framework)
+
+	suite.Require().NotNil(translated)
+	suite.Equal(tidcommon.InternalServerError.Code, translated.Code)
+	suite.Equal(tidcommon.ServerErrorType, translated.Type)
+	suite.NotContains(translated.ErrorDescription.DefaultValue, "only the framework")
+}
+
+// Nothing to translate stays nothing, so a caller can pass a nil through without a guard.
+func (suite *ServiceTestSuite) TestTranslatingNoErrorIsNoError() {
+	suite.Nil(translateSharingError(nil))
+}
+
+// An organization unit the application never reached holds no terms, so there is nothing to
+// resolve rather than an answer saying it may do nothing.
+func (suite *ServiceTestSuite) TestResolveSharingOverlayRefusesAnUnreachedUnit() {
+	service, sharingMock := suite.sharingTestService()
+	sharingMock.EXPECT().ResolveOverlayRules(mock.Anything, ApplicationSharingType,
+		testServiceAppID, "stranger-ou").
+		Return(sharing.ResolvedOverlay{OUID: "stranger-ou", Visible: false}, nil)
+
+	_, svcErr := service.ResolveSharingOverlay(context.Background(), testServiceAppID, "stranger-ou")
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorApplicationNotSharedToOU.Code, svcErr.Code)
+}
+
+// A unit the application did reach is answered, so the refusal above is about visibility and not
+// about the endpoint.
+func (suite *ServiceTestSuite) TestResolveSharingOverlayAnswersAReachedUnit() {
+	service, sharingMock := suite.sharingTestService()
+	sharingMock.EXPECT().ResolveOverlayRules(mock.Anything, ApplicationSharingType,
+		testServiceAppID, "child-a").
+		Return(sharing.ResolvedOverlay{OUID: "child-a", Visible: true, Owned: false}, nil)
+
+	overlay, svcErr := service.ResolveSharingOverlay(context.Background(), testServiceAppID, "child-a")
+
+	suite.Require().Nil(svcErr)
+	suite.Equal("child-a", overlay.OUID)
+	suite.True(overlay.Visible)
+}
+
+// An id naming no organization unit leaves nothing to resolve either. Answering it as a malformed
+// policy would describe a mistake the caller did not make.
+func (suite *ServiceTestSuite) TestResolveSharingOverlayTreatsAnUnknownUnitAsUnreached() {
+	service, sharingMock := suite.sharingTestService()
+	sharingMock.EXPECT().ResolveOverlayRules(mock.Anything, ApplicationSharingType,
+		testServiceAppID, "no-such-ou").
+		Return(sharing.ResolvedOverlay{}, &ou.ErrorOrganizationUnitNotFound)
+
+	_, svcErr := service.ResolveSharingOverlay(context.Background(), testServiceAppID, "no-such-ou")
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorApplicationNotSharedToOU.Code, svcErr.Code)
+}
+
+// A create through the API is not a replay, so neither the id nor the version it starts at comes
+// from the caller. The specification says as much: version is read only on an edit.
+func (suite *ServiceTestSuite) TestCreateSharingPolicyPassesTheVersionThrough() {
+	service, sharingMock := suite.sharingTestService()
+
+	var seen sharing.PolicyRequest
+	sharingMock.EXPECT().CreatePolicy(mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything).RunAndReturn(func(_ context.Context, _ sharing.ResourceType, _, _ string,
+		req sharing.PolicyRequest) (sharing.Policy, *tidcommon.ServiceError) {
+		seen = req
+		return sharing.Policy{ID: "minted", Version: 1}, nil
+	})
+
+	_, svcErr := service.CreateSharingPolicy(context.Background(), testServiceAppID,
+		sharing.PolicyRequest{Version: 99, ChildUnits: &sharing.ChildUnitsRequest{
+			Mode: sharing.ChildUnitsAll}})
+
+	suite.Require().Nil(svcErr)
+	suite.Equal(99, seen.Version,
+		"the request reaches the framework as sent; dropping the version is the public create's job")
+}
+
+// Nothing else removes the policies recorded against an application, so the delete has to. An
+// application later created with the same id would otherwise come back already shared.
+func (suite *ServiceTestSuite) TestDeleteApplicationRemovesItsSharingPolicies() {
+	testConfig := &config.Config{DeclarativeResources: config.DeclarativeResources{Enabled: false}}
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", testConfig))
+	defer config.ResetServerRuntime()
+
+	service, sharingMock := suite.sharingServiceOnly()
+	mockStore := mockStore(service)
+	mockStore.On("DeleteInboundClient", mock.Anything, testServiceAppID).Maybe().Return(nil)
+	sharingMock.EXPECT().DeletePoliciesForResource(mock.Anything, ApplicationSharingType,
+		testServiceAppID).Return(nil).Once()
+
+	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
+
+	suite.Nil(svcErr)
+}
+
+// The purge sits where the dependency cascade does, before the writes, so a failure leaves the
+// application intact and the delete retriable rather than half done.
+func (suite *ServiceTestSuite) TestDeleteApplicationAbortsWhenThePurgeFails() {
+	testConfig := &config.Config{DeclarativeResources: config.DeclarativeResources{Enabled: false}}
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", testConfig))
+	defer config.ResetServerRuntime()
+
+	service, sharingMock := suite.sharingServiceOnly()
+	sharingMock.EXPECT().DeletePoliciesForResource(mock.Anything, ApplicationSharingType,
+		testServiceAppID).Return(&sharing.ErrorInvalidRequestFormat)
+
+	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorInvalidSharingPolicy.Code, svcErr.Code)
+	// No write mock is registered, so the delete reaching one would fail the test.
+	mockStore(service).AssertNotCalled(suite.T(), "DeleteInboundClient", mock.Anything, mock.Anything)
+}
+
+// Deleting a policy the application does not hold succeeds, the way deleting an application that
+// is not there does. The call says what the state should be afterwards, and it already is.
+func (suite *ServiceTestSuite) TestDeleteSharingPolicyIsIdempotent() {
+	service, sharingMock := suite.sharingTestService()
+	sharingMock.EXPECT().GetPolicy(mock.Anything, "never-existed").
+		Return(sharing.Policy{}, &sharing.ErrorPolicyNotFound)
+
+	suite.Nil(service.DeleteSharingPolicy(context.Background(), testServiceAppID, "never-existed"))
+}
+
+// Only a missing policy reads as already deleted. A missing application is a wrong address, so it
+// answers as one rather than as a delete that succeeded.
+func (suite *ServiceTestSuite) TestDeleteSharingPolicyOnAnUnknownApplicationIsNotFound() {
+	service, sharingMock := suite.sharingServiceOnly()
+	mockStore(service).On("GetInboundClientByEntityID", mock.Anything, "missing-app").Return(nil, nil)
+
+	svcErr := service.DeleteSharingPolicy(context.Background(), "missing-app", "p1")
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorApplicationNotFound.Code, svcErr.Code)
+	sharingMock.AssertNotCalled(suite.T(), "GetPolicy", mock.Anything, mock.Anything)
+	sharingMock.AssertNotCalled(suite.T(), "DeletePolicy", mock.Anything, mock.Anything)
+}
+
+// A declared policy is there and stays there, so reporting success would describe something that
+// did not happen.
+func (suite *ServiceTestSuite) TestDeleteSharingPolicyStillRefusesADeclaredOne() {
+	service, sharingMock := suite.sharingTestService()
+	sharingMock.EXPECT().GetPolicy(mock.Anything, "declared").Return(sharing.Policy{
+		ID: "declared", ResourceType: ApplicationSharingType, ResourceID: testServiceAppID,
+		Declared: true,
+	}, nil)
+
+	svcErr := service.DeleteSharingPolicy(context.Background(), testServiceAppID, "declared")
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorSharingPolicyDeclared.Code, svcErr.Code)
+}
+
+// markAnExistingApplication makes the application's entity readable, which is what puts a delete
+// through the declarative check.
+func markAnExistingApplication(service *applicationService) {
+	resetEntityServiceMethod(service, "GetEntityProfile").On("GetEntityProfile", mock.Anything, testServiceAppID).
+		Return(&providers.Entity{ID: testServiceAppID, Category: providers.EntityCategoryApp}, nil)
+}
+
+// markDeclarative sets what the entity service answers when asked whether the application is
+// declared.
+func markDeclarative(service *applicationService, declarative bool, err error) {
+	resetEntityServiceMethod(service, "IsEntityDeclarative").
+		On("IsEntityDeclarative", mock.Anything, testServiceAppID).Maybe().Return(declarative, err)
+}
+
+// A declared application is refused before anything is removed. The inbound client delete would
+// refuse it too, but only after its role assignments, group memberships and the reshares beneath
+// its declared policies had already been taken.
+func (suite *ServiceTestSuite) TestDeleteApplicationRefusesADeclaredOneBeforeRemovingAnything() {
+	service, sharingMock := suite.sharingServiceOnly()
+	cascadeCalls := 0
+	service.SetDependencyRegistry(recordingDepRegistry{cascadeCalls: &cascadeCalls})
+	markAnExistingApplication(service)
+	markDeclarative(service, true, nil)
+
+	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorCannotModifyDeclarativeResource.Code, svcErr.Code)
+	suite.Zero(cascadeCalls, "its role assignments and group memberships are left alone")
+	sharingMock.AssertNotCalled(suite.T(), "DeletePoliciesForResource", mock.Anything, mock.Anything, mock.Anything)
+	mockStore(service).AssertNotCalled(suite.T(), "DeleteInboundClient", mock.Anything, mock.Anything)
+}
+
+// When the entity store cannot say whether the application is declared, the delete is refused
+// rather than risking the removal of what a declared application depends on.
+func (suite *ServiceTestSuite) TestDeleteApplicationFailsClosedWhenTheDeclarativeCheckFails() {
+	service, sharingMock := suite.sharingServiceOnly()
+	cascadeCalls := 0
+	service.SetDependencyRegistry(recordingDepRegistry{cascadeCalls: &cascadeCalls})
+	markAnExistingApplication(service)
+	markDeclarative(service, false, errors.New("entity store unreachable"))
+
+	svcErr := service.DeleteApplication(context.Background(), testServiceAppID)
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+	suite.Zero(cascadeCalls)
+	sharingMock.AssertNotCalled(suite.T(), "DeletePoliciesForResource", mock.Anything, mock.Anything, mock.Anything)
+}
+
+// An application whose entity is already gone is not asked about: only an entity that exists can be
+// declared. A retried or repeated delete still runs its remaining steps.
+func (suite *ServiceTestSuite) TestDeleteApplicationSkipsTheDeclarativeCheckForAMissingEntity() {
+	testConfig := &config.Config{DeclarativeResources: config.DeclarativeResources{Enabled: false}}
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", testConfig))
+	defer config.ResetServerRuntime()
+
+	service, sharingMock := suite.sharingServiceOnly()
+	ep := resetEntityServiceMethod(service, "GetEntityProfile")
+	ep.On("GetEntityProfile", mock.Anything, testServiceAppID).Return(nil, entity.ErrEntityNotFound)
+	sharingMock.EXPECT().DeletePoliciesForResource(mock.Anything, ApplicationSharingType, testServiceAppID).
+		Return(nil).Once()
+	mockStore(service).On("DeleteInboundClient", mock.Anything, testServiceAppID).Maybe().Return(nil)
+
+	suite.Nil(service.DeleteApplication(context.Background(), testServiceAppID))
+	ep.AssertNotCalled(suite.T(), "IsEntityDeclarative", mock.Anything, mock.Anything)
+}
+
+// The declarative check answers in this service's own codes: a declared application cannot be
+// changed, an id no entity holds is not found, and a failure to read is refused rather than read as
+// "not declared".
+func (suite *ServiceTestSuite) TestCheckApplicationDeclarativeAnswersEachCase() {
+	for _, tc := range []struct {
+		name        string
+		declarative bool
+		err         error
+		want        *tidcommon.ServiceError
+	}{
+		{"a stored application", false, nil, nil},
+		{"a declared application", true, nil, &ErrorCannotModifyDeclarativeResource},
+		{"no such entity", false, entity.ErrEntityNotFound, &ErrorApplicationNotFound},
+		{"an unreadable store", false, errors.New("entity store unreachable"), &tidcommon.InternalServerError},
+	} {
+		suite.Run(tc.name, func() {
+			service, _ := suite.setupTestService()
+			markDeclarative(service, tc.declarative, tc.err)
+
+			svcErr := service.checkApplicationDeclarative(context.Background(), testServiceAppID)
+
+			if tc.want == nil {
+				suite.Nil(svcErr)
+				return
+			}
+			suite.Require().NotNil(svcErr)
+			suite.Equal(tc.want.Code, svcErr.Code)
+		})
+	}
+}
+
+// A create naming the id of a declared application is refused, while an id nothing holds yet is
+// the ordinary case and goes on.
+func (suite *ServiceTestSuite) TestCreateApplicationRefusesTheIDOfADeclaredApplication() {
+	testConfig := &config.Config{DeclarativeResources: config.DeclarativeResources{Enabled: false}}
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", testConfig))
+	defer config.ResetServerRuntime()
+
+	service, _ := suite.setupTestService()
+	markDeclarative(service, true, nil)
+
+	_, svcErr := service.CreateApplication(context.Background(), &model.ApplicationDTO{
+		ID: testServiceAppID, Name: "Shadow", OUID: testOUID, Type: model.ApplicationTypeFullStack,
+	})
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorCannotModifyDeclarativeResource.Code, svcErr.Code)
+}
+
+// An update of a declared application is refused before anything is read or written.
+func (suite *ServiceTestSuite) TestUpdateApplicationRefusesADeclaredApplication() {
+	service, _ := suite.setupTestService()
+	markDeclarative(service, true, nil)
+
+	_, svcErr := service.UpdateApplication(context.Background(), testServiceAppID, &model.ApplicationDTO{
+		Name: "Renamed", OUID: testOUID,
+	})
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorCannotModifyDeclarativeResource.Code, svcErr.Code)
+}
+
+// A declared application's owner policy belongs in its file. Through the API it would collide with
+// one the file declares later, and outlive the file if the application is removed from it.
+func (suite *ServiceTestSuite) TestCreateSharingPolicyRefusesTheOwnerOfADeclaredApplication() {
+	for name, initiator := range map[string]string{
+		"no issuer named": "",
+		"the owner named": "owner-ou",
+	} {
+		suite.Run(name, func() {
+			service, sharingMock := suite.sharingTestService()
+			markDeclarative(service, true, nil)
+
+			_, svcErr := service.CreateSharingPolicy(context.Background(), testServiceAppID,
+				sharing.PolicyRequest{
+					InitiatingOUID: initiator,
+					ChildUnits:     &sharing.ChildUnitsRequest{Mode: sharing.ChildUnitsAll},
+				})
+
+			suite.Require().NotNil(svcErr)
+			suite.Equal(ErrorCannotModifyDeclarativeResource.Code, svcErr.Code)
+			sharingMock.AssertNotCalled(suite.T(), "CreatePolicy",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+// A unit a declared application is shared with has nowhere but the API to record a reshare, so a
+// reshare still reaches the framework.
+func (suite *ServiceTestSuite) TestCreateSharingPolicyLetsADeclaredApplicationBeReshared() {
+	service, sharingMock := suite.sharingTestService()
+	markDeclarative(service, true, nil)
+	req := sharing.PolicyRequest{
+		InitiatingOUID: "child-ou",
+		ChildUnits:     &sharing.ChildUnitsRequest{Mode: sharing.ChildUnitsAll},
+	}
+	sharingMock.EXPECT().CreatePolicy(mock.Anything, ApplicationSharingType, testServiceAppID,
+		"owner-ou", req).Return(sharing.Policy{ID: "reshare"}, nil)
+
+	policy, svcErr := service.CreateSharingPolicy(context.Background(), testServiceAppID, req)
+
+	suite.Require().Nil(svcErr)
+	suite.Equal("reshare", policy.ID)
+}
+
+// declarativeApplicationMode configures applications to load from resource files only.
+func declarativeApplicationMode(suite *ServiceTestSuite) {
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", &config.Config{
+		DeclarativeResources: config.DeclarativeResources{Enabled: true},
+	}))
+	suite.T().Cleanup(config.ResetServerRuntime)
+}
+
+// With applications loading from resource files only, their sharing does too, reshares included.
+// Every write is refused before the framework is asked, while reads still answer.
+func (suite *ServiceTestSuite) TestSharingWritesAreRefusedInDeclarativeMode() {
+	ctx := context.Background()
+	reshare := sharing.PolicyRequest{
+		InitiatingOUID: "child-ou",
+		ChildUnits:     &sharing.ChildUnitsRequest{Mode: sharing.ChildUnitsAll},
+	}
+	stored := sharing.Policy{ID: "p1", ResourceType: ApplicationSharingType, ResourceID: testServiceAppID}
+
+	for name, write := range map[string]func(*applicationService) *tidcommon.ServiceError{
+		"a reshare create": func(svc *applicationService) *tidcommon.ServiceError {
+			_, svcErr := svc.CreateSharingPolicy(ctx, testServiceAppID, reshare)
+			return svcErr
+		},
+		"an edit": func(svc *applicationService) *tidcommon.ServiceError {
+			_, svcErr := svc.UpdateSharingPolicy(ctx, testServiceAppID, "p1", reshare)
+			return svcErr
+		},
+		"a delete": func(svc *applicationService) *tidcommon.ServiceError {
+			return svc.DeleteSharingPolicy(ctx, testServiceAppID, "p1")
+		},
+	} {
+		suite.Run(name, func() {
+			service, sharingMock := suite.sharingTestService()
+			sharingMock.EXPECT().GetPolicy(mock.Anything, "p1").Return(stored, nil).Maybe()
+			declarativeApplicationMode(suite)
+
+			svcErr := write(service)
+
+			suite.Require().NotNil(svcErr)
+			suite.Equal(ErrorCannotModifyDeclarativeResource.Code, svcErr.Code)
+			for _, method := range []string{"CreatePolicy", "UpdatePolicy", "DeletePolicy"} {
+				suite.Empty(callsTo(sharingMock.Calls, method), "%s was not asked", method)
+			}
+		})
+	}
+
+	suite.Run("a read", func() {
+		service, sharingMock := suite.sharingTestService()
+		sharingMock.EXPECT().GetPolicy(mock.Anything, "p1").Return(stored, nil)
+		declarativeApplicationMode(suite)
+
+		policy, svcErr := service.GetSharingPolicy(ctx, testServiceAppID, "p1")
+
+		suite.Require().Nil(svcErr)
+		suite.Equal("p1", policy.ID)
+	})
+}
+
+// callsTo returns the recorded calls to one mock method.
+func callsTo(calls []mock.Call, method string) []mock.Call {
+	var out []mock.Call
+	for _, c := range calls {
+		if c.Method == method {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// An application read reports only the status value, never the suspension details.
+func (suite *ServiceTestSuite) TestGetApplication_ReportsTheGovernedStatus() {
+	service, mockStore := suite.setupTestService()
+	mockLoadFullApplication(mockStore, service, &model.ApplicationProcessedDTO{ID: testServiceAppID})
+	governance := identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(suite.T())
+	governance.EXPECT().ReadEntityAccess(mock.Anything, mock.MatchedBy(func(entity providers.Entity) bool {
+		return entity.ID == testServiceAppID
+	})).Return(identitygovernance.AccessRead{Status: providers.AccessStatusReport{
+		Value:   providers.AccessStatusSuspended,
+		Details: &providers.AccessStatusDetails{OperatorNote: "Operator supplied free text"},
+	}}).Once()
+	service.governance = governance
+
+	result, svcErr := service.GetApplication(context.Background(), testServiceAppID)
+
+	suite.Require().Nil(svcErr)
+	suite.Require().NotNil(result.Status)
+	encoded, err := json.Marshal(result.Status)
+	suite.Require().NoError(err)
+	suite.JSONEq(`{"value":"`+string(providers.AccessStatusSuspended)+`"}`, string(encoded))
+}
+
+// Each listed application keeps its own status when an entity without an inbound client is skipped.
+func (suite *ServiceTestSuite) TestGetApplicationList_StatusesFollowTheListedApplications() {
+	service, mockStore := suite.setupTestService()
+	entities := []providers.Entity{
+		{ID: "app1", Category: providers.EntityCategoryApp},
+		{ID: "orphan", Category: providers.EntityCategoryApp},
+		{ID: "app3", Category: providers.EntityCategoryApp},
+	}
+	resetEntityServiceMethod(service, "GetEntityList").On("GetEntityList", mock.Anything,
+		providers.EntityCategoryApp, mock.AnythingOfType("int"), mock.AnythingOfType("int"), mock.Anything).
+		Return(entities, nil)
+	resetEntityServiceMethod(service, "GetEntityListCount").
+		On("GetEntityListCount", mock.Anything, providers.EntityCategoryApp, mock.Anything).Return(3, nil)
+	mockStore.On("GetInboundClientList", mock.Anything).
+		Return([]inboundmodel.InboundClient{{ID: "app1"}, {ID: "app3"}}, nil)
+	governance := identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(suite.T())
+	governance.EXPECT().ReadAccess(mock.Anything, entities).Return([]identitygovernance.AccessRead{
+		{Status: providers.AccessStatusReport{Value: providers.AccessStatusActive}},
+		{Status: providers.AccessStatusReport{Value: providers.AccessStatusActive}},
+		{Status: providers.AccessStatusReport{Value: providers.AccessStatusSuspended}},
+	}).Once()
+	service.governance = governance
+
+	result, svcErr := service.GetApplicationList(context.Background(), nil)
+
+	suite.Require().Nil(svcErr)
+	suite.Require().Len(result.Applications, 2)
+	suite.Equal("app1", result.Applications[0].ID)
+	suite.Equal(providers.AccessStatusActive, result.Applications[0].Status.Value)
+	suite.Equal("app3", result.Applications[1].ID)
+	suite.Equal(providers.AccessStatusSuspended, result.Applications[1].Status.Value)
+}
+
+// The status is the one read before the write, which the update cannot change.
+func (suite *ServiceTestSuite) TestUpdateApplication_ReportsTheGovernedStatusValue() {
+	testConfig := &config.Config{DeclarativeResources: config.DeclarativeResources{Enabled: false}}
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", testConfig))
+	defer config.ResetServerRuntime()
+
+	for _, value := range []providers.AccessStatus{providers.AccessStatusSuspended, providers.AccessStatusActive} {
+		suite.Run(string(value), func() {
+			service, mockStore := suite.setupTestService()
+			existing := &model.ApplicationProcessedDTO{ID: testServiceAppID, Name: "Test App",
+				InboundAuthProfile: providers.InboundAuthProfile{AuthFlowID: "default-auth-flow"}}
+			mockLoadFullApplication(mockStore, service, existing)
+			mockStore.On("UpdateInboundClient",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			governance := identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(suite.T())
+			governance.EXPECT().ReadEntityAccess(mock.Anything, mock.MatchedBy(func(entity providers.Entity) bool {
+				return entity.ID == testServiceAppID
+			})).Return(identitygovernance.AccessRead{Status: providers.AccessStatusReport{Value: value,
+				Details: &providers.AccessStatusDetails{OperatorNote: "Operator supplied free text"}}}).Once()
+			service.governance = governance
+
+			result, svcErr := service.UpdateApplication(context.Background(), testServiceAppID, &model.ApplicationDTO{
+				Name: "Test App", OUID: testOUID,
+				InboundAuthProfile: providers.InboundAuthProfile{AuthFlowID: "default-auth-flow"},
+			})
+
+			suite.Require().Nil(svcErr)
+			suite.Require().NotNil(result.Status)
+			encoded, err := json.Marshal(result.Status)
+			suite.Require().NoError(err)
+			suite.JSONEq(`{"value":"`+string(value)+`"}`, string(encoded))
+		})
+	}
+}
+
+func (suite *ServiceTestSuite) TestCreateApplication_ReportsNoStatus() {
+	testConfig := &config.Config{DeclarativeResources: config.DeclarativeResources{Enabled: false}}
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", testConfig))
+	defer config.ResetServerRuntime()
+
+	service, mockStore := suite.setupTestService()
+	resetEntityServiceMethod(service, "CreateEntity").On("CreateEntity",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&providers.Entity{}, nil)
+	mockStore.On("CreateInboundClient", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	service.governance = identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(suite.T())
+
+	result, svcErr := service.CreateApplication(context.Background(), &model.ApplicationDTO{
+		Type: model.ApplicationTypeFullStack, Name: "Embedded App", OUID: testOUID,
+		InboundAuthProfile: providers.InboundAuthProfile{AuthFlowID: "auth-flow-id"},
+	})
+
+	suite.Require().Nil(svcErr)
+	suite.Nil(result.Status)
+}
+
+// A shared application stays in its organization unit: its policies were issued against that unit.
+func (suite *ServiceTestSuite) TestUpdateApplication_SharedApplicationCannotMove() {
+	service, sharingMock := suite.sharingTestService()
+	sharingMock.EXPECT().ListPolicies(mock.Anything, ApplicationSharingType, testServiceAppID).
+		Return([]sharing.Policy{{ID: "p1"}}, nil).Once()
+
+	result, svcErr := service.UpdateApplication(context.Background(), testServiceAppID,
+		&model.ApplicationDTO{Name: "Test App", OUID: "another-ou"})
+
+	suite.Nil(result)
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorSharedApplicationCannotMove.Code, svcErr.Code)
+	mockStore(service).AssertNotCalled(suite.T(), "UpdateInboundClient",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+func (suite *ServiceTestSuite) TestUpdateApplication_SharingLookupFailureOnMove() {
+	service, sharingMock := suite.sharingTestService()
+	sharingMock.EXPECT().ListPolicies(mock.Anything, ApplicationSharingType, testServiceAppID).
+		Return(nil, &tidcommon.InternalServerError).Once()
+
+	result, svcErr := service.UpdateApplication(context.Background(), testServiceAppID,
+		&model.ApplicationDTO{Name: "Test App", OUID: "another-ou"})
+
+	suite.Nil(result)
+	suite.Require().NotNil(svcErr)
+	suite.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+// A flow's application deletion and secret regeneration are refused unless the caller may act on applications in
+// the application's unit.
+func (suite *ServiceTestSuite) TestFlowValidations_RequireTheApplicationActionInItsUnit() {
+	cases := map[string]struct {
+		action   security.Action
+		validate func(*applicationService) *tidcommon.ServiceError
+	}{
+		"deletion": {security.ActionDeleteApplication, func(s *applicationService) *tidcommon.ServiceError {
+			_, svcErr := s.ValidateDeleteApplication(context.Background(), testServiceAppID)
+			return svcErr
+		}},
+		"secret regeneration": {security.ActionUpdateApplication, func(s *applicationService) *tidcommon.ServiceError {
+			return s.ValidateClientSecretRegeneration(context.Background(), testServiceAppID)
+		}},
+	}
+	for name, tc := range cases {
+		for outcome, authzErr := range map[string]*tidcommon.ServiceError{
+			"denied": nil, "check failure": &tidcommon.InternalServerError,
+		} {
+			suite.Run(name+" "+outcome, func() {
+				entity := appEntityWithClientID("client-1")
+				entity.OUID = "ou-app"
+				service, _ := suite.newFlowTargetTestService(entity)
+				authz := sysauthzmock.NewSystemAuthorizationServiceInterfaceMock(suite.T())
+				authz.On("IsActionAllowed", mock.Anything, tc.action,
+					&sysauthz.ActionContext{ResourceType: security.ResourceTypeApplication, OUID: "ou-app"}).
+					Return(false, authzErr)
+				service.authzService = authz
+
+				svcErr := tc.validate(service)
+
+				suite.Require().NotNil(svcErr)
+				if authzErr == nil {
+					suite.Equal(tidcommon.ErrorUnauthorized.Code, svcErr.Code)
+				} else {
+					suite.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+				}
+			})
+		}
+	}
 }

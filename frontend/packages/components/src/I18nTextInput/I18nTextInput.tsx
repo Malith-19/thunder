@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {useTemplateLiteralResolver} from '@thunderid/hooks';
 import {
@@ -36,11 +21,10 @@ import {
   CardHeader,
   CircularProgress,
   Divider,
-  FormControl,
-  FormLabel,
   IconButton,
   InputAdornment,
   Popover,
+  Stack,
   TextField,
   Tooltip,
   Typography,
@@ -60,17 +44,17 @@ export interface I18nTextInputLabels {
   triggerTooltip?: string;
   /** Heading inside the popover when selecting an existing key. Default: "Translation". */
   popoverTitle?: string;
-  /** Heading inside the popover when creating a new key. Default: "Create New Translation". */
+  /** Heading inside the popover when creating a new key. Default: "Create new translation". */
   createTitle?: string;
   /** Tooltip on the "create new" button. Default: "Create a new translation key". */
   createTooltip?: string;
   /** Label for the language selector. Default: "Language". */
   languageLabel?: string;
-  /** Label for the translation key field. Default: "Translation Key". */
+  /** Label for the translation key field. Default: "Translation key". */
   keyLabel?: string;
   /** Placeholder for the key autocomplete in select mode. Default: "Select a translation key". */
   selectKeyPlaceholder?: string;
-  /** Label for the translation value field. Default: "Translation Value". */
+  /** Label for the translation value field. Default: "Translation value". */
   valueLabel?: string;
   /** Caption above the rendered translation. Default: "Resolved value". */
   resolvedValueLabel?: string;
@@ -96,12 +80,12 @@ export interface I18nTextInputLabels {
 const DEFAULT_LABELS: Required<I18nTextInputLabels> = {
   triggerTooltip: 'Configure translation',
   popoverTitle: 'Translation',
-  createTitle: 'Create New Translation',
+  createTitle: 'Create new translation',
   createTooltip: 'Create a new translation key',
   languageLabel: 'Language',
-  keyLabel: 'Translation Key',
+  keyLabel: 'Translation key',
   selectKeyPlaceholder: 'Select a translation key',
-  valueLabel: 'Translation Value',
+  valueLabel: 'Translation value',
   resolvedValueLabel: 'Resolved value',
   keyRequiredError: 'Translation key is required',
   valueRequiredError: 'Translation value is required',
@@ -140,6 +124,8 @@ export interface I18nTextInputProps {
    * i18n API. Hosts wire this up to their own translation cache invalidation logic.
    */
   onTranslationCreated?: () => void;
+  /** Disables the text field and the translation popover, for a value that cannot be changed. */
+  disabled?: boolean;
 }
 
 /**
@@ -511,6 +497,7 @@ export default function I18nTextInput({
   defaultNewKey = undefined,
   labels: labelsProp = undefined,
   onTranslationCreated = undefined,
+  disabled = false,
 }: I18nTextInputProps): ReactElement {
   const {t} = useTranslation();
   const {resolve} = useTemplateLiteralResolver();
@@ -522,15 +509,31 @@ export default function I18nTextInput({
   const isDynamic = isI18nTemplatePattern(value);
   const resolvedValue = isDynamic ? (resolve(value, {t}) ?? '') : '';
 
+  const trigger = (
+    <IconButton
+      ref={setIconButtonEl}
+      aria-label={labels.triggerTooltip}
+      onClick={() => setIsPopoverOpen(!isPopoverOpen)}
+      size="small"
+      edge="end"
+      color={isDynamic ? 'primary' : 'default'}
+      disabled={disabled}
+    >
+      <SquareFunction size={16} />
+    </IconButton>
+  );
+
   return (
-    <FormControl fullWidth>
-      <FormLabel>{label}</FormLabel>
+    <Stack>
       <TextField
+        labelPlacement="top"
+        label={label}
         fullWidth
         value={value}
         onChange={(e: ChangeEvent<HTMLInputElement>) => onChange(e.target.value)}
         placeholder={placeholder}
         size="small"
+        disabled={disabled}
         sx={
           isDynamic
             ? {
@@ -546,17 +549,8 @@ export default function I18nTextInput({
         InputProps={{
           endAdornment: (
             <InputAdornment position="end">
-              <Tooltip title={labels.triggerTooltip}>
-                <IconButton
-                  ref={setIconButtonEl}
-                  onClick={() => setIsPopoverOpen(!isPopoverOpen)}
-                  size="small"
-                  edge="end"
-                  color={isDynamic ? 'primary' : 'default'}
-                >
-                  <SquareFunction size={16} />
-                </IconButton>
-              </Tooltip>
+              {/* A disabled button fires no events, so its tooltip could never show. */}
+              {disabled ? trigger : <Tooltip title={labels.triggerTooltip}>{trigger}</Tooltip>}
             </InputAdornment>
           ),
         }}
@@ -581,7 +575,7 @@ export default function I18nTextInput({
         </Box>
       )}
       <I18nPopover
-        open={isPopoverOpen}
+        open={isPopoverOpen && !disabled}
         anchorEl={iconButtonEl}
         onClose={() => setIsPopoverOpen(false)}
         value={value}
@@ -590,6 +584,6 @@ export default function I18nTextInput({
         labels={labels}
         onTranslationCreated={onTranslationCreated}
       />
-    </FormControl>
+    </Stack>
   );
 }

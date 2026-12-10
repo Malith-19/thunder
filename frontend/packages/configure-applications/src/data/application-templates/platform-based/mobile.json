@@ -1,0 +1,56 @@
+{
+  "id": "mobile",
+  "type": "mobile",
+  "displayName": "Mobile",
+  "description": "Native mobile application",
+  "previewDevice": "mobile",
+  "quickstarts": [
+    {
+      "label": "iOS",
+      "docsUrl": "{{applications.templates.ios.docs}}",
+      "promptUrl": "{{applications.templates.ios.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "Android",
+      "docsUrl": "{{applications.templates.android.docs}}",
+      "promptUrl": "{{applications.templates.android.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "Flutter",
+      "docsUrl": "{{applications.templates.flutter.docs}}",
+      "promptUrl": "{{applications.templates.flutter.llmPrompt.redirectBased}}"
+    }
+  ],
+  "creationFlow": {
+    "steps": ["ORGANIZATION_UNIT", "DETAILS", "SECURITY", "DESIGN", "CONFIGURE", "COMPLETE"],
+    "previewSteps": ["DETAILS", "SECURITY", "DESIGN"]
+  },
+  "defaults": {
+    "name": "Mobile Application",
+    "signInApproach": "EMBEDDED",
+    "inboundAuthConfig": [
+      {
+        "type": "oauth2",
+        "config": {
+          "grantTypes": ["authorization_code", "refresh_token"],
+          "responseTypes": ["code"],
+          "redirectUris": [],
+          "pkceRequired": true,
+          "tokenEndpointAuthMethod": "none",
+          "publicClient": true
+        }
+      }
+    ],
+    "allowedUserTypes": []
+  },
+  "fieldConstraints": {
+    "oauth2": {
+      "publicClient": {"readOnly": true, "value": true},
+      "pkceRequired": {"readOnly": true, "value": true},
+      "tokenEndpointAuthMethod": {"readOnly": true, "value": "none"}
+    }
+  },
+  "capabilities": {
+    "attestation": true
+  }
+}

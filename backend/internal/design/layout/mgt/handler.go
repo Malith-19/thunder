@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package layoutmgt
 
@@ -58,7 +43,14 @@ func (lh *layoutMgtHandler) HandleLayoutListRequest(w http.ResponseWriter, r *ht
 		return
 	}
 
-	layoutList, svcErr := lh.layoutMgtService.GetLayoutList(ctx, limit, offset)
+	// With a project, the list is of the project's layouts. Without one, it is of every layout.
+	var layoutList *LayoutList
+	if query := r.URL.Query(); query.Has(projectIDQueryParam) {
+		layoutList, svcErr = lh.layoutMgtService.GetLayoutListByProject(
+			ctx, sysutils.SanitizeString(query.Get(projectIDQueryParam)), limit, offset)
+	} else {
+		layoutList, svcErr = lh.layoutMgtService.GetLayoutList(ctx, limit, offset)
+	}
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -71,6 +63,7 @@ func (lh *layoutMgtHandler) HandleLayoutListRequest(w http.ResponseWriter, r *ht
 			Handle:      layout.Handle,
 			DisplayName: layout.DisplayName,
 			Description: layout.Description,
+			ProjectID:   layout.ProjectID,
 			CreatedAt:   layout.CreatedAt,
 			UpdatedAt:   layout.UpdatedAt,
 			IsReadOnly:  layout.IsReadOnly,
@@ -106,6 +99,7 @@ func (lh *layoutMgtHandler) HandleLayoutPostRequest(w http.ResponseWriter, r *ht
 		Handle:      createRequest.Handle,
 		DisplayName: createRequest.DisplayName,
 		Description: createRequest.Description,
+		ProjectID:   sysutils.SanitizeString(createRequest.ProjectID),
 		Layout:      createRequest.Layout,
 	})
 	if svcErr != nil {
@@ -118,6 +112,7 @@ func (lh *layoutMgtHandler) HandleLayoutPostRequest(w http.ResponseWriter, r *ht
 		Handle:      createdLayout.Handle,
 		DisplayName: createdLayout.DisplayName,
 		Description: createdLayout.Description,
+		ProjectID:   createdLayout.ProjectID,
 		Layout:      createdLayout.Layout,
 		CreatedAt:   createdLayout.CreatedAt,
 		UpdatedAt:   createdLayout.UpdatedAt,
@@ -140,18 +135,7 @@ func (lh *layoutMgtHandler) HandleLayoutGetRequest(w http.ResponseWriter, r *htt
 		return
 	}
 
-	layoutResponse := Layout{
-		ID:          layout.ID,
-		Handle:      layout.Handle,
-		DisplayName: layout.DisplayName,
-		Description: layout.Description,
-		Layout:      layout.Layout,
-		CreatedAt:   layout.CreatedAt,
-		UpdatedAt:   layout.UpdatedAt,
-		IsReadOnly:  layout.IsReadOnly,
-	}
-
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, layoutResponse)
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, toLayoutGetResponse(layout))
 
 	lh.logger.Debug(ctx, "Successfully retrieved layout configuration", log.String("id", id))
 }
@@ -166,6 +150,7 @@ func (lh *layoutMgtHandler) HandleLayoutPutRequest(w http.ResponseWriter, r *htt
 		return
 	}
 
+	updateRequest.ProjectID = sysutils.SanitizeString(updateRequest.ProjectID)
 	updatedLayout, svcErr := lh.layoutMgtService.UpdateLayout(ctx, id, *updateRequest)
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
@@ -177,6 +162,7 @@ func (lh *layoutMgtHandler) HandleLayoutPutRequest(w http.ResponseWriter, r *htt
 		Handle:      updatedLayout.Handle,
 		DisplayName: updatedLayout.DisplayName,
 		Description: updatedLayout.Description,
+		ProjectID:   updatedLayout.ProjectID,
 		Layout:      updatedLayout.Layout,
 		CreatedAt:   updatedLayout.CreatedAt,
 		UpdatedAt:   updatedLayout.UpdatedAt,
@@ -267,6 +253,8 @@ func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.S
 			statusCode = http.StatusNotFound
 		case ErrorLayoutAlreadyExists.Code:
 			statusCode = http.StatusConflict
+		case tidcommon.ErrorUnauthorized.Code:
+			statusCode = http.StatusForbidden
 		case ErrorInvalidLayoutID.Code, ErrorInvalidLayoutData.Code:
 			statusCode = http.StatusBadRequest
 		default:
@@ -281,4 +269,19 @@ func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.S
 	}
 
 	sysutils.WriteErrorResponse(ctx, w, statusCode, errResp)
+}
+
+// toLayoutGetResponse builds the body a read of a layout returns.
+func toLayoutGetResponse(layout *Layout) Layout {
+	return Layout{
+		ID:          layout.ID,
+		Handle:      layout.Handle,
+		DisplayName: layout.DisplayName,
+		Description: layout.Description,
+		ProjectID:   layout.ProjectID,
+		Layout:      layout.Layout,
+		CreatedAt:   layout.CreatedAt,
+		UpdatedAt:   layout.UpdatedAt,
+		IsReadOnly:  layout.IsReadOnly,
+	}
 }

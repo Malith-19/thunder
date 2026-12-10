@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import type {EmbeddedFlowComponent} from '@thunderid/react';
 import {render, screen, waitFor, userEvent} from '@thunderid/test-utils';
@@ -55,6 +40,7 @@ let simulateInviteUserError = false;
 const mockInviteUserError = new Error('Invite user failed');
 
 let capturedOnFlowChange: ((response: unknown) => void) | null = null;
+let capturedOnError: ((error: Error) => void) | null = null;
 
 const defaultRenderProps: TestInviteUserRenderProps = {
   additionalData: undefined,
@@ -110,8 +96,9 @@ vi.mock('@thunderid/react', async (importOriginal) => {
       onError?: (error: Error) => void;
       onFlowChange?: (response: unknown) => void;
     }) => {
-      // Capture onFlowChange so tests can invoke it
+      // Capture onFlowChange and onError so tests can invoke them
       capturedOnFlowChange = onFlowChange ?? null;
+      capturedOnError = onError ?? null;
 
       if (simulateInviteUserError && onError) {
         setTimeout(() => {
@@ -251,6 +238,26 @@ const ouSelect = (ref: string, label: string, opts?: {required?: boolean; id?: s
     id: opts?.id ?? `ou-${ref}`,
   }) as unknown as EmbeddedFlowComponent;
 
+/** Build a numeric input component */
+const numberInput = (ref: string, label: string, opts?: {required?: boolean; id?: string}): EmbeddedFlowComponent =>
+  ({
+    type: 'NUMBER_INPUT',
+    ref,
+    label,
+    required: opts?.required ?? false,
+    id: opts?.id ?? `number-${ref}`,
+  }) as unknown as EmbeddedFlowComponent;
+
+/** Build a boolean (checkbox) component */
+const booleanInput = (ref: string, label: string, opts?: {required?: boolean; id?: string}): EmbeddedFlowComponent =>
+  ({
+    type: 'BOOLEAN_INPUT',
+    ref,
+    label,
+    required: opts?.required ?? false,
+    id: opts?.id ?? `boolean-${ref}`,
+  }) as unknown as EmbeddedFlowComponent;
+
 /** Build a submit action component */
 const submitAction = (label: string, opts?: {variant?: string; id?: string}): EmbeddedFlowComponent =>
   ({
@@ -291,6 +298,7 @@ describe('UserAddPage', () => {
     vi.clearAllMocks();
     simulateInviteUserError = false;
     capturedOnFlowChange = null;
+    capturedOnError = null;
     mockInviteUserRenderProps = {...defaultRenderProps};
     Object.assign(mockInviteUserError, {message: 'Invite user failed', response: undefined});
   });
@@ -324,13 +332,13 @@ describe('UserAddPage', () => {
   /* ----- Default header ----- */
 
   describe('header', () => {
-    it('should display default "Add User" breadcrumb when no steps have been visited', () => {
+    it('should display default "Add user" breadcrumb when no steps have been visited', () => {
       mockInviteUserRenderProps.isLoading = true;
       mockInviteUserRenderProps.components = [];
 
       render(<UserAddPage />);
 
-      expect(screen.getByText('Add User')).toBeInTheDocument();
+      expect(screen.getByText('Add user')).toBeInTheDocument();
     });
 
     it('should render a close button that navigates to /users', async () => {
@@ -348,7 +356,7 @@ describe('UserAddPage', () => {
     it('should reset flow when Add User breadcrumb is clicked', async () => {
       // Use realistic mock data with a step that creates a second breadcrumb item
       mockInviteUserRenderProps.components = [
-        heading('User Type'),
+        heading('User type'),
         block([textInput('type', 'Type'), submitAction('Next')]),
       ];
 
@@ -375,7 +383,7 @@ describe('UserAddPage', () => {
     it('should render a TEXT_INPUT field', () => {
       mockInviteUserRenderProps.components = [
         heading('Step 1'),
-        block([textInput('firstName', 'First Name', {required: true}), submitAction('Next')]),
+        block([textInput('firstName', 'First name', {required: true}), submitAction('Next')]),
       ];
 
       render(<UserAddPage />);
@@ -386,7 +394,7 @@ describe('UserAddPage', () => {
     it('should render an EMAIL_INPUT field', () => {
       mockInviteUserRenderProps.components = [
         heading('Email Step'),
-        block([emailInput('email', 'Email Address', {required: true}), submitAction('Next')]),
+        block([emailInput('email', 'Email address', {required: true}), submitAction('Next')]),
       ];
 
       render(<UserAddPage />);
@@ -464,7 +472,7 @@ describe('UserAddPage', () => {
     it('should render an OU_SELECT field with OrganizationUnitTreePicker', () => {
       mockInviteUserRenderProps.components = [
         heading('OU Step'),
-        block([ouSelect('ou', 'Organization Unit', {required: true}), submitAction('Next')]),
+        block([ouSelect('ou', 'Organization unit', {required: true}), submitAction('Next')]),
       ];
       mockInviteUserRenderProps.additionalData = {rootOuId: 'root-123'};
 
@@ -477,14 +485,14 @@ describe('UserAddPage', () => {
 
     it('should render a heading component as an h1', () => {
       mockInviteUserRenderProps.components = [
-        heading('User Details'),
+        heading('User details'),
         block([textInput('name', 'Name'), submitAction('Submit')]),
       ];
 
       render(<UserAddPage />);
 
       // Heading appears in the form (h1) and in the breadcrumb (h5)
-      const headings = screen.getAllByText('User Details');
+      const headings = screen.getAllByText('User details');
       expect(headings.length).toBeGreaterThanOrEqual(1);
       // The h1 is the form heading
       const h1 = headings.find((el) => el.tagName === 'H1');
@@ -514,6 +522,56 @@ describe('UserAddPage', () => {
       // The text input should NOT render because the block has no submit action
       expect(screen.queryByLabelText(/name/i)).not.toBeInTheDocument();
     });
+
+    it('should render a NUMBER_INPUT field as a numeric input', () => {
+      mockInviteUserRenderProps.components = [
+        heading('Number Step'),
+        block([numberInput('age', 'Age', {required: true}), submitAction('Next')]),
+      ];
+
+      render(<UserAddPage />);
+
+      const input = screen.getByLabelText(/age/i);
+      expect(input).toBeInTheDocument();
+      expect(input).toHaveAttribute('type', 'number');
+    });
+
+    it('should render a BOOLEAN_INPUT field as a checkbox', () => {
+      mockInviteUserRenderProps.components = [
+        heading('Boolean Step'),
+        block([booleanInput('active', 'Active', {required: true}), submitAction('Next')]),
+      ];
+
+      render(<UserAddPage />);
+
+      expect(screen.getByRole('checkbox', {name: 'Active'})).toBeInTheDocument();
+    });
+
+    it('should seed a BOOLEAN_INPUT field with its unchecked value', async () => {
+      mockInviteUserRenderProps.components = [
+        heading('Boolean Step'),
+        block([booleanInput('active', 'Active', {required: true}), submitAction('Next')]),
+      ];
+
+      render(<UserAddPage />);
+
+      await waitFor(() => {
+        expect(mockHandleInputChange).toHaveBeenCalledWith('active', 'false');
+      });
+    });
+
+    it('should report a checked BOOLEAN_INPUT field as true', async () => {
+      mockInviteUserRenderProps.components = [
+        heading('Boolean Step'),
+        block([booleanInput('active', 'Active', {required: true}), submitAction('Next')]),
+      ];
+
+      render(<UserAddPage />);
+
+      await userEvent.click(screen.getByRole('checkbox', {name: 'Active'}));
+
+      expect(mockHandleInputChange).toHaveBeenCalledWith('active', 'true');
+    });
   });
 
   /* ----- Display-only prompt state ----- */
@@ -540,7 +598,7 @@ describe('UserAddPage', () => {
       expect(screen.getByText('Check your email.')).toBeInTheDocument();
     });
 
-    it('should show "Close" and "Add Another User" buttons when no BLOCK components present', () => {
+    it('should show "Close" and "Add another user" buttons when no BLOCK components present', () => {
       mockInviteUserRenderProps.components = [heading('Done')];
 
       render(<UserAddPage />);
@@ -550,7 +608,7 @@ describe('UserAddPage', () => {
       expect(screen.getByRole('button', {name: /add another user/i})).toBeInTheDocument();
     });
 
-    it('should call resetFlow when "Add Another User" is clicked in display-only state', async () => {
+    it('should call resetFlow when "Add another user" is clicked in display-only state', async () => {
       mockInviteUserRenderProps.components = [heading('Done')];
 
       render(<UserAddPage />);
@@ -574,8 +632,8 @@ describe('UserAddPage', () => {
 
     it('should render COPYABLE_TEXT component with value from additionalData', () => {
       mockInviteUserRenderProps.components = [
-        heading('Invite Link Generated'),
-        copyableText('inviteLink', 'Invite Link'),
+        heading('Invite link Generated'),
+        copyableText('inviteLink', 'Invite link'),
       ];
       mockInviteUserRenderProps.additionalData = {inviteLink: 'https://example.com/invite/abc123'};
 
@@ -585,15 +643,15 @@ describe('UserAddPage', () => {
     });
 
     it('should render COPYABLE_TEXT label from component when present', () => {
-      mockInviteUserRenderProps.components = [heading('Link Ready'), copyableText('inviteLink', 'Invite Link')];
+      mockInviteUserRenderProps.components = [heading('Link Ready'), copyableText('inviteLink', 'Invite link')];
       mockInviteUserRenderProps.additionalData = {inviteLink: 'https://example.com/invite/xyz'};
 
       render(<UserAddPage />);
 
-      expect(screen.getByText('Invite Link')).toBeInTheDocument();
+      expect(screen.getByText('Invite link')).toBeInTheDocument();
     });
 
-    it('should not show "Add Another User" button when BLOCK components are present', () => {
+    it('should not show "Add another user" button when BLOCK components are present', () => {
       mockInviteUserRenderProps.components = [
         heading('Step 1'),
         block([textInput('name', 'Name'), submitAction('Next')]),
@@ -615,7 +673,8 @@ describe('UserAddPage', () => {
       render(<UserAddPage />);
 
       expect(screen.getByText('Error')).toBeInTheDocument();
-      expect(screen.getByText('Something went wrong')).toBeInTheDocument();
+      // Resolved through the i18n catalog, not the raw (unlocalized) error message.
+      expect(screen.getByText('An error occurred. Please try again.')).toBeInTheDocument();
     });
 
     it('should show close button in error state without components', () => {
@@ -639,7 +698,8 @@ describe('UserAddPage', () => {
       render(<UserAddPage />);
 
       expect(screen.getByText('Error')).toBeInTheDocument();
-      expect(screen.getByText('Validation failed')).toBeInTheDocument();
+      // Resolved through the i18n catalog, not the raw (unlocalized) error message.
+      expect(screen.getByText('An error occurred. Please try again.')).toBeInTheDocument();
       // Form fields should still be visible
       expect(screen.getByLabelText(/name/i)).toBeInTheDocument();
     });
@@ -667,8 +727,163 @@ describe('UserAddPage', () => {
       rerender(<UserAddPage />);
 
       await waitFor(() => {
-        expect(screen.getByText('User already exists')).toBeInTheDocument();
+        expect(screen.getByText('An error occurred. Please try again.')).toBeInTheDocument();
       });
+    });
+
+    it('should show the mapped message for a known flow executor error code', async () => {
+      mockInviteUserRenderProps.components = [
+        heading('Step 1'),
+        block([textInput('name', 'Name'), submitAction('Next')]),
+      ];
+
+      const {rerender} = render(<UserAddPage />);
+
+      // FET-1080 is the provisioning attribute conflict raised when a unique attribute is taken.
+      if (capturedOnFlowChange) {
+        capturedOnFlowChange({
+          flowStatus: 'ERROR',
+          error: {
+            code: 'FET-1080',
+            message: {
+              key: 'flows.executor.errors.provisioning_attribute_conflict',
+              defaultValue: 'Another user with the provided attributes already exists',
+              params: {entity: 'user'},
+            },
+            description: {
+              key: 'flows.executor.errors.provisioning_attribute_conflict_desc',
+              defaultValue: 'Provisioning failed because one or more unique attribute values are already taken',
+              params: {entity: 'user'},
+            },
+          },
+        });
+      }
+      rerender(<UserAddPage />);
+
+      await waitFor(() => {
+        expect(
+          screen.getByText('Another user with the same unique attribute value already exists.'),
+        ).toBeInTheDocument();
+      });
+      expect(screen.queryByText('An error occurred. Please try again.')).not.toBeInTheDocument();
+    });
+
+    it('should name the conflicting attribute for a parameterized flow executor error', async () => {
+      mockInviteUserRenderProps.components = [
+        heading('Step 1'),
+        block([textInput('email', 'Email'), submitAction('Next')]),
+      ];
+
+      const {rerender} = render(<UserAddPage />);
+
+      // FET-1061 is raised by the uniqueness check on the invite path. It re-prompts rather than
+      // failing the flow, so it arrives through onFlowChange without an ERROR status.
+      if (capturedOnFlowChange) {
+        capturedOnFlowChange({
+          error: {
+            code: 'FET-1061',
+            message: {
+              key: 'flows.executor.errors.attribute_not_unique',
+              defaultValue: 'Another user already exists with the provided email',
+              params: {attribute: 'email', entity: 'user'},
+            },
+          },
+        });
+      }
+      rerender(<UserAddPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText('Another user already exists with the provided email.')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('An error occurred. Please try again.')).not.toBeInTheDocument();
+    });
+
+    it('should keep the mapped message when onError follows onFlowChange for the same failure', async () => {
+      mockInviteUserRenderProps.components = [
+        heading('Step 1'),
+        block([textInput('name', 'Name'), submitAction('Next')]),
+      ];
+
+      const {rerender} = render(<UserAddPage />);
+
+      // The SDK reports a flow failure through both callbacks: onFlowChange receives the full
+      // envelope, then onError receives it flattened into a plain Error with the code stripped.
+      if (capturedOnFlowChange) {
+        capturedOnFlowChange({
+          flowStatus: 'ERROR',
+          error: {
+            code: 'FET-1080',
+            message: {
+              key: 'flows.executor.errors.provisioning_attribute_conflict',
+              defaultValue: 'Another user with the provided attributes already exists',
+              params: {entity: 'user'},
+            },
+          },
+        });
+      }
+      if (capturedOnError) {
+        capturedOnError(new Error('A user with the provided attributes already exists'));
+      }
+      rerender(<UserAddPage />);
+
+      await waitFor(() => {
+        expect(
+          screen.getByText('Another user with the same unique attribute value already exists.'),
+        ).toBeInTheDocument();
+      });
+      expect(screen.queryByText('An error occurred. Please try again.')).not.toBeInTheDocument();
+    });
+
+    it('should fall back to the generic message when onError reports a failure on its own', async () => {
+      mockInviteUserRenderProps.components = [
+        heading('Step 1'),
+        block([textInput('name', 'Name'), submitAction('Next')]),
+      ];
+
+      const {rerender} = render(<UserAddPage />);
+
+      // A thrown network failure never reaches onFlowChange, so onError must still surface something.
+      if (capturedOnError) {
+        capturedOnError(new Error('Network request failed'));
+      }
+      rerender(<UserAddPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText('An error occurred. Please try again.')).toBeInTheDocument();
+      });
+    });
+
+    it('should clear the flow error when the user edits a field', async () => {
+      mockInviteUserRenderProps.components = [
+        heading('Step 1'),
+        block([textInput('name', 'Name'), submitAction('Next')]),
+      ];
+
+      const {rerender} = render(<UserAddPage />);
+
+      if (capturedOnFlowChange) {
+        capturedOnFlowChange({
+          error: {
+            code: 'FEE-60005',
+            message: {key: 'flows.errors.user_exists', defaultValue: 'User already exists'},
+            description: {key: 'flows.errors.user_exists_desc', defaultValue: 'User already exists'},
+          },
+        });
+      }
+      rerender(<UserAddPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText('An error occurred. Please try again.')).toBeInTheDocument();
+      });
+
+      // Editing any field makes the previous submit failure stale.
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText(/name/i), 'J');
+
+      await waitFor(() => {
+        expect(screen.queryByText('An error occurred. Please try again.')).not.toBeInTheDocument();
+      });
+      expect(mockHandleInputChange).toHaveBeenCalled();
     });
 
     it('should call onError callback when simulateInviteUserError is true', async () => {
@@ -681,7 +896,9 @@ describe('UserAddPage', () => {
       });
     });
 
-    it('should fall back to manual user creation when the onboarding flow is missing on error', async () => {
+    // An unresolvable flow is reported where the user is. Redirecting instead would land them on a
+    // page that re-requests the same missing flow.
+    it('should report an unavailable onboarding flow when it is missing on error', async () => {
       simulateInviteUserError = true;
       Object.assign(mockInviteUserError, {
         message: 'Flow not found',
@@ -691,18 +908,23 @@ describe('UserAddPage', () => {
       render(<UserAddPage />);
 
       await waitFor(() => {
-        expect(mockNavigate).toHaveBeenCalledWith('/users/add/create');
+        expect(screen.getByText('User onboarding is unavailable')).toBeInTheDocument();
       });
-
-      expect(mockLoggerInfo).toHaveBeenCalledWith(
-        'Falling back to manual user creation because the onboarding flow is unavailable',
+      expect(
+        screen.getByText(
+          'The user onboarding flow could not be resolved. Check that a user onboarding flow is configured for this deployment and that the flow it names exists.',
+        ),
+      ).toBeInTheDocument();
+      expect(mockNavigate).not.toHaveBeenCalled();
+      expect(mockLoggerError).toHaveBeenCalledWith(
+        'The user onboarding flow could not be resolved, so onboarding cannot start',
       );
 
       simulateInviteUserError = false;
       Object.assign(mockInviteUserError, {message: 'Invite user failed', response: undefined});
     });
 
-    it('should fall back to manual user creation when flow change reports a missing onboarding flow', async () => {
+    it('should report an unavailable onboarding flow when flow change reports it missing', async () => {
       render(<UserAddPage />);
 
       if (capturedOnFlowChange) {
@@ -717,8 +939,38 @@ describe('UserAddPage', () => {
       }
 
       await waitFor(() => {
-        expect(mockNavigate).toHaveBeenCalledWith('/users/add/create');
+        expect(screen.getByText('User onboarding is unavailable')).toBeInTheDocument();
       });
+      expect(mockNavigate).not.toHaveBeenCalled();
+    });
+
+    // The wizard itself must be gone, not merely overlaid, so no step can be interacted with.
+    it('should replace the wizard rather than render it alongside the message', async () => {
+      mockInviteUserRenderProps.components = [heading('Select user type'), block([textInput('type', 'Type')])];
+      render(<UserAddPage />);
+
+      if (capturedOnFlowChange) {
+        capturedOnFlowChange({error: {code: 'FLM-1003'}, response: {status: 404, data: {code: 'FLM-1003'}}});
+      }
+
+      await waitFor(() => {
+        expect(screen.getByText('User onboarding is unavailable')).toBeInTheDocument();
+      });
+      expect(screen.queryByText('Select user type')).not.toBeInTheDocument();
+    });
+
+    // A failure that is not a missing flow keeps the wizard, so a recoverable error stays recoverable.
+    it('should keep the wizard for an error that is not a missing flow', async () => {
+      render(<UserAddPage />);
+
+      if (capturedOnFlowChange) {
+        capturedOnFlowChange({error: {code: 'USR-1014', message: {defaultValue: 'Attribute already taken'}}});
+      }
+
+      await waitFor(() => {
+        expect(screen.queryByText('User onboarding is unavailable')).not.toBeInTheDocument();
+      });
+      expect(mockNavigate).not.toHaveBeenCalled();
     });
   });
 
@@ -727,7 +979,7 @@ describe('UserAddPage', () => {
   describe('breadcrumb and progress tracking', () => {
     it('should update breadcrumb when step label changes', async () => {
       mockInviteUserRenderProps.components = [
-        heading('Select User Type'),
+        heading('Select user type'),
         block([textInput('type', 'Type'), submitAction('Next')]),
       ];
 
@@ -735,7 +987,7 @@ describe('UserAddPage', () => {
 
       await waitFor(() => {
         // Heading appears in form (h1) and breadcrumb (h5)
-        const matches = screen.getAllByText('Select User Type');
+        const matches = screen.getAllByText('Select user type');
         expect(matches.length).toBeGreaterThanOrEqual(2);
         // One should be in a breadcrumb (h5)
         const breadcrumbHeading = matches.find((el) => el.tagName === 'H5');
@@ -763,7 +1015,7 @@ describe('UserAddPage', () => {
     it('should call handleInputChange when typing in a TEXT_INPUT', async () => {
       mockInviteUserRenderProps.components = [
         heading('Details'),
-        block([textInput('firstName', 'First Name'), submitAction('Next')]),
+        block([textInput('firstName', 'First name'), submitAction('Next')]),
       ];
 
       render(<UserAddPage />);
@@ -819,7 +1071,7 @@ describe('UserAddPage', () => {
     it('should call handleInputChange when selecting an OU', async () => {
       mockInviteUserRenderProps.components = [
         heading('OU Step'),
-        block([ouSelect('ou', 'Organization Unit'), submitAction('Next')]),
+        block([ouSelect('ou', 'Organization unit'), submitAction('Next')]),
       ];
 
       render(<UserAddPage />);
@@ -880,7 +1132,7 @@ describe('UserAddPage', () => {
   describe('form submission', () => {
     it('should call handleSubmit when form is submitted and valid', async () => {
       mockInviteUserRenderProps.isValid = true;
-      mockInviteUserRenderProps.values = {name: 'Test User'};
+      mockInviteUserRenderProps.values = {name: 'Test user'};
       mockInviteUserRenderProps.components = [
         heading('Step'),
         block([textInput('name', 'Name'), submitAction('Submit', {variant: 'PRIMARY'})]),
@@ -901,13 +1153,13 @@ describe('UserAddPage', () => {
     it('should detect OU step and adjust total steps to 5', async () => {
       mockInviteUserRenderProps.components = [
         heading('OU Assignment'),
-        block([ouSelect('ou', 'Organization Unit'), submitAction('Next')]),
+        block([ouSelect('ou', 'Organization unit'), submitAction('Next')]),
       ];
 
       render(<UserAddPage />);
 
       // The OU step detection triggers hasOuStep=true, changing totalSteps to 5
-      // With 2 breadcrumbs ("Add User" + step label) and 5 total steps, progress = 40%
+      // With 2 breadcrumbs ("Add user" + step label) and 5 total steps, progress = 40%
       await waitFor(() => {
         const progressBar = screen.getAllByRole('progressbar')[0];
         expect(progressBar).toHaveAttribute('aria-valuenow', '40');
@@ -916,13 +1168,13 @@ describe('UserAddPage', () => {
 
     it('should calculate progress without OU step as 4 total steps', async () => {
       mockInviteUserRenderProps.components = [
-        heading('User Type'),
+        heading('User type'),
         block([textInput('type', 'Type'), submitAction('Next')]),
       ];
 
       render(<UserAddPage />);
 
-      // With 2 breadcrumbs ("Add User" + step label) and 4 total steps, progress = 50%
+      // With 2 breadcrumbs ("Add user" + step label) and 4 total steps, progress = 50%
       await waitFor(() => {
         const progressBar = screen.getAllByRole('progressbar')[0];
         const value = Number(progressBar.getAttribute('aria-valuenow'));
@@ -944,7 +1196,7 @@ describe('UserAddPage', () => {
 
       await waitFor(() => {
         const progressBar = screen.getAllByRole('progressbar')[0];
-        // With OU detected, totalSteps=5, 2 breadcrumbs ("Add User" + step label) -> 40%
+        // With OU detected, totalSteps=5, 2 breadcrumbs ("Add user" + step label) -> 40%
         expect(progressBar).toHaveAttribute('aria-valuenow', '40');
       });
     });
@@ -957,7 +1209,7 @@ describe('UserAddPage', () => {
       mockInviteUserRenderProps.isValid = true;
       mockInviteUserRenderProps.components = [
         heading('Choose Delivery'),
-        block([stack([submitAction('Send Email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
+        block([stack([submitAction('Send email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
       ];
 
       render(<UserAddPage />);
@@ -970,7 +1222,7 @@ describe('UserAddPage', () => {
       mockInviteUserRenderProps.isValid = true;
       mockInviteUserRenderProps.components = [
         heading('Choose Delivery'),
-        block([stack([submitAction('Send Email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
+        block([stack([submitAction('Send email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
       ];
 
       render(<UserAddPage />);
@@ -984,7 +1236,7 @@ describe('UserAddPage', () => {
       mockInviteUserRenderProps.isValid = true;
       mockInviteUserRenderProps.components = [
         heading('Choose Delivery'),
-        block([stack([submitAction('Send Email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
+        block([stack([submitAction('Send email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
       ];
 
       render(<UserAddPage />);
@@ -999,7 +1251,7 @@ describe('UserAddPage', () => {
       mockInviteUserRenderProps.isValid = true;
       mockInviteUserRenderProps.components = [
         heading('Choose Delivery'),
-        block([stack([submitAction('Send Email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
+        block([stack([submitAction('Send email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
       ];
 
       render(<UserAddPage />);
@@ -1023,7 +1275,7 @@ describe('UserAddPage', () => {
 
       mockInviteUserRenderProps.components = [
         heading('Choose Delivery'),
-        block([stack([submitAction('Send Email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
+        block([stack([submitAction('Send email', {id: 'act-email'}), submitAction('Get Link', {id: 'act-link'})])]),
       ];
 
       // Render with loading=false first so buttons are enabled
@@ -1039,7 +1291,7 @@ describe('UserAddPage', () => {
       expect(screen.getByRole('button', {name: /get link/i})).toBeDisabled();
       // "Get Link" (not clicked) still shows its label
       expect(screen.getByRole('button', {name: /get link/i})).toHaveTextContent('Get Link');
-      // "Send Email" (clicked) is disabled and shows no visible label (spinner replaces it)
+      // "Send email" (clicked) is disabled and shows no visible label (spinner replaces it)
       const sendEmailButtons = screen.getAllByRole('button');
       const sendEmailButton = sendEmailButtons.find(
         (btn) => btn.getAttribute('disabled') !== null && !btn.textContent?.includes('Get Link'),
@@ -1062,6 +1314,28 @@ describe('UserAddPage', () => {
       // BLOCK should not render its inner form/button/input elements
       expect(screen.queryByRole('form')).not.toBeInTheDocument();
       expect(screen.queryByRole('button', {name: /submit|create|next/i})).not.toBeInTheDocument();
+    });
+  });
+
+  describe('onFlowChange without a message key', () => {
+    it('falls back to the localized default when the error has no message key', async () => {
+      mockInviteUserRenderProps.components = [
+        heading('Step 1'),
+        block([textInput('name', 'Name'), submitAction('Next')]),
+      ];
+
+      const {rerender} = render(<UserAddPage />);
+
+      if (capturedOnFlowChange) {
+        capturedOnFlowChange({
+          error: {code: 'FEE-60009'},
+        });
+      }
+      rerender(<UserAddPage />);
+
+      await waitFor(() => {
+        expect(screen.getByText('An error occurred. Please try again.')).toBeInTheDocument();
+      });
     });
   });
 
@@ -1089,7 +1363,7 @@ describe('UserAddPage', () => {
       rerender(<UserAddPage />);
 
       await waitFor(() => {
-        expect(screen.getByText('Some error')).toBeInTheDocument();
+        expect(screen.getByText('An error occurred. Please try again.')).toBeInTheDocument();
       });
 
       // Then clear it
@@ -1099,7 +1373,7 @@ describe('UserAddPage', () => {
       rerender(<UserAddPage />);
 
       await waitFor(() => {
-        expect(screen.queryByText('Some error')).not.toBeInTheDocument();
+        expect(screen.queryByText('An error occurred. Please try again.')).not.toBeInTheDocument();
       });
     });
   });

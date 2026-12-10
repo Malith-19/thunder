@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {useRoutes} from '@thunderid/contexts';
 
@@ -32,7 +17,9 @@ export interface UserRoutePaths {
     list: () => string;
     detail: (userId: string) => string;
     add: () => string;
-    addCreate: () => string;
+  };
+  agents: {
+    detail: (agentId: string) => string;
   };
 }
 
@@ -46,7 +33,9 @@ export const defaultUserRoutePaths: UserRoutePaths = {
     list: () => '/users',
     detail: (userId) => `/users/${userId}`,
     add: () => '/users/add',
-    addCreate: () => '/users/add/create',
+  },
+  agents: {
+    detail: (agentId) => `/agents/${agentId}`,
   },
 };
 
@@ -62,4 +51,12 @@ export const defaultUserRoutePaths: UserRoutePaths = {
 export default function useUserRoutes(): UserRoutePaths['users'] {
   const routes = useRoutes<Partial<UserRoutePaths>>();
   return routes.users ?? defaultUserRoutePaths.users;
+}
+
+/**
+ * Resolves the agent route paths the user pages link to, such as the agents a user owns.
+ */
+export function useUserAgentRoutes(): UserRoutePaths['agents'] {
+  const routes = useRoutes<Partial<UserRoutePaths>>();
+  return routes.agents ?? defaultUserRoutePaths.agents;
 }

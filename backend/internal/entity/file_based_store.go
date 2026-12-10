@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entity
 
@@ -22,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
+	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	entitystore "github.com/thunder-id/thunderid/internal/system/declarative_resource/entity"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -113,6 +100,11 @@ func (f *entityFileBasedStore) UpdateSystemAttributes(ctx context.Context, entit
 	return errors.New("UpdateSystemAttributes is not supported in file-based store")
 }
 
+// UpdateOwnership is not supported in file-based store.
+func (f *entityFileBasedStore) UpdateOwnership(ctx context.Context, entityID, ouID, projectID string) error {
+	return errors.New("UpdateOwnership is not supported in file-based store")
+}
+
 // UpdateCredentials is not supported in file-based store.
 func (f *entityFileBasedStore) UpdateCredentials(ctx context.Context, entityID string,
 	creds json.RawMessage) error {
@@ -128,6 +120,45 @@ func (f *entityFileBasedStore) UpdateSystemCredentials(ctx context.Context, enti
 // DeleteEntity is not supported in file-based store.
 func (f *entityFileBasedStore) DeleteEntity(ctx context.Context, id string) error {
 	return errors.New("DeleteEntity is not supported in file-based store")
+}
+
+// LockEntity is not supported in file-based store.
+func (f *entityFileBasedStore) LockEntity(ctx context.Context, id string) (providers.Entity, error) {
+	return providers.Entity{}, errors.New("LockEntity is not supported in file-based store")
+}
+
+// LockEntityWithCredentials is not supported in file-based store.
+func (f *entityFileBasedStore) LockEntityWithCredentials(ctx context.Context,
+	id string) (*entityWithCredentials, error) {
+	return nil, errors.New("LockEntityWithCredentials is not supported in file-based store")
+}
+
+// ResolveLinkedAccounts finds the declarative entities linked to a subject at a connection.
+func (f *entityFileBasedStore) ResolveLinkedAccounts(ctx context.Context,
+	idpID, sub string) ([]string, error) {
+	resources, err := f.listEntityResources()
+	if err != nil {
+		return nil, err
+	}
+
+	var matches []string
+	for _, resource := range resources {
+		if len(resource.Entity.SystemAttributes) == 0 {
+			continue
+		}
+		var attrs map[string]interface{}
+		if err := json.Unmarshal(resource.Entity.SystemAttributes, &attrs); err != nil {
+			continue
+		}
+		links, ok := attrs[authnprovidercm.SystemAttrLinkedIDs].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if hasLinkedSubject(links, idpID, sub) {
+			matches = append(matches, resource.Entity.ID)
+		}
+	}
+	return matches, nil
 }
 
 // IdentifyEntity identifies an entity with the given filters by linear search.
@@ -251,6 +282,105 @@ func (f *entityFileBasedStore) GetEntityListCountByOUIDs(ctx context.Context, ca
 	return count, nil
 }
 
+// GetEntityListCountByProject retrieves the number of entities of a category in a project, narrowed to
+// the given organization units when ouIDs is not nil.
+func (f *entityFileBasedStore) GetEntityListCountByProject(ctx context.Context, category, projectID string,
+	ouIDs []string) (int, error) {
+	entities, err := f.listProjectEntities(category, projectID, ouIDs)
+	if err != nil {
+		return 0, err
+	}
+	return len(entities), nil
+}
+
+// GetEntityListByProject retrieves a page of the entities of a category in a project, narrowed to the
+// given organization units when ouIDs is not nil.
+func (f *entityFileBasedStore) GetEntityListByProject(ctx context.Context, category, projectID string,
+	ouIDs []string, limit, offset int) ([]providers.Entity, error) {
+	entities, err := f.listProjectEntities(category, projectID, ouIDs)
+	if err != nil {
+		return nil, err
+	}
+	return applyPagination(entities, limit, offset), nil
+}
+
+// GetEntityListCountOutsideProjects retrieves the number of entities of a category that belong to no
+// project.
+func (f *entityFileBasedStore) GetEntityListCountOutsideProjects(ctx context.Context, category string,
+	filters map[string]interface{}) (int, error) {
+	entities, err := f.listEntitiesOutsideProjects(category, filters)
+	if err != nil {
+		return 0, err
+	}
+	return len(entities), nil
+}
+
+// GetEntityListOutsideProjects retrieves a page of the entities of a category that belong to no
+// project.
+func (f *entityFileBasedStore) GetEntityListOutsideProjects(ctx context.Context, category string,
+	limit, offset int, filters map[string]interface{}) ([]providers.Entity, error) {
+	entities, err := f.listEntitiesOutsideProjects(category, filters)
+	if err != nil {
+		return nil, err
+	}
+	return applyPagination(entities, limit, offset), nil
+}
+
+// listEntitiesOutsideProjects returns the entities of a category that belong to no project and match
+// the filters.
+func (f *entityFileBasedStore) listEntitiesOutsideProjects(category string,
+	filters map[string]interface{}) ([]providers.Entity, error) {
+	resources, err := f.listEntityResources()
+	if err != nil {
+		return nil, err
+	}
+	entities := make([]providers.Entity, 0)
+	for _, resource := range resources {
+		e := resource.Entity
+		if string(e.Category) != category || e.ProjectID != "" {
+			continue
+		}
+		if matchesFilters(mergeJSONObjects(e.Attributes, e.SystemAttributes), filters) {
+			entities = append(entities, e)
+		}
+	}
+	return entities, nil
+}
+
+// ProjectHasEntities reports whether any entity, of any category, is in a project.
+func (f *entityFileBasedStore) ProjectHasEntities(ctx context.Context, projectID string) (bool, error) {
+	resources, err := f.listEntityResources()
+	if err != nil {
+		return false, err
+	}
+	for _, resource := range resources {
+		if resource.Entity.ProjectID == projectID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// listProjectEntities returns the entities of a category in a project, narrowed to the given
+// organization units when ouIDs is not nil.
+func (f *entityFileBasedStore) listProjectEntities(category, projectID string, ouIDs []string) (
+	[]providers.Entity, error) {
+	resources, err := f.listEntityResources()
+	if err != nil {
+		return nil, err
+	}
+	entities := make([]providers.Entity, 0)
+	for _, resource := range resources {
+		e := resource.Entity
+		if string(e.Category) != category || e.ProjectID != projectID ||
+			(ouIDs != nil && !slices.Contains(ouIDs, e.OUID)) {
+			continue
+		}
+		entities = append(entities, e)
+	}
+	return entities, nil
+}
+
 // GetEntityListByOUIDs retrieves entities scoped to OU IDs with pagination and filtering.
 func (f *entityFileBasedStore) GetEntityListByOUIDs(ctx context.Context, category string,
 	ouIDs []string, limit, offset int, filters map[string]interface{}) ([]providers.Entity, error) {
@@ -279,6 +409,118 @@ func (f *entityFileBasedStore) GetEntityListByOUIDs(ctx context.Context, categor
 	}
 
 	return applyPagination(entities, limit, offset), nil
+}
+
+// GetEntityListCountBySystemAttributes retrieves the number of entities a system attribute query
+// selects from the file store.
+func (f *entityFileBasedStore) GetEntityListCountBySystemAttributes(ctx context.Context, category string,
+	sysQuery SystemAttributeQuery) (int, error) {
+	entities, err := f.listBySystemAttributes(category, sysQuery)
+	if err != nil {
+		return 0, err
+	}
+	return len(entities), nil
+}
+
+// GetEntityListBySystemAttributes retrieves the entities a system attribute query selects from the
+// file store, with pagination.
+func (f *entityFileBasedStore) GetEntityListBySystemAttributes(ctx context.Context, category string,
+	sysQuery SystemAttributeQuery, limit, offset int) ([]providers.Entity, error) {
+	entities, err := f.listBySystemAttributes(category, sysQuery)
+	if err != nil {
+		return nil, err
+	}
+	return applyPagination(entities, limit, offset), nil
+}
+
+// GetEntityListCountBySystemAttributesAndOUIDs retrieves the number of entities a system attribute query
+// selects within the given organization units from the file store.
+func (f *entityFileBasedStore) GetEntityListCountBySystemAttributesAndOUIDs(ctx context.Context,
+	category string, sysQuery SystemAttributeQuery, ouIDs []string) (int, error) {
+	entities, err := f.listBySystemAttributesInOUs(category, sysQuery, ouIDs)
+	if err != nil {
+		return 0, err
+	}
+	return len(entities), nil
+}
+
+// GetEntityListBySystemAttributesAndOUIDs retrieves the entities a system attribute query selects within
+// the given organization units from the file store, with pagination.
+func (f *entityFileBasedStore) GetEntityListBySystemAttributesAndOUIDs(ctx context.Context,
+	category string, sysQuery SystemAttributeQuery, ouIDs []string, limit, offset int) (
+	[]providers.Entity, error) {
+	entities, err := f.listBySystemAttributesInOUs(category, sysQuery, ouIDs)
+	if err != nil {
+		return nil, err
+	}
+	return applyPagination(entities, limit, offset), nil
+}
+
+// GetEntityListByType retrieves up to limit entities of a category that are of the given type from the
+// file store.
+func (f *entityFileBasedStore) GetEntityListByType(ctx context.Context, category, entityType string,
+	limit int) ([]providers.Entity, error) {
+	resources, err := f.listEntityResources()
+	if err != nil {
+		return nil, err
+	}
+
+	entities := make([]providers.Entity, 0)
+	for _, resource := range resources {
+		if string(resource.Entity.Category) == category && resource.Entity.Type == entityType {
+			entities = append(entities, resource.Entity)
+		}
+	}
+	return applyPagination(entities, limit, 0), nil
+}
+
+// listBySystemAttributesInOUs returns the entities a system attribute query selects that belong to one
+// of the given organization units.
+func (f *entityFileBasedStore) listBySystemAttributesInOUs(category string,
+	sysQuery SystemAttributeQuery, ouIDs []string) ([]providers.Entity, error) {
+	entities, err := f.listBySystemAttributes(category, sysQuery)
+	if err != nil {
+		return nil, err
+	}
+
+	ouIDSet := make(map[string]struct{}, len(ouIDs))
+	for _, id := range ouIDs {
+		ouIDSet[id] = struct{}{}
+	}
+	inOUs := make([]providers.Entity, 0, len(entities))
+	for _, e := range entities {
+		if _, ok := ouIDSet[e.OUID]; ok {
+			inOUs = append(inOUs, e)
+		}
+	}
+	return inOUs, nil
+}
+
+// listBySystemAttributes returns the entities of a category that a system attribute query selects. The
+// system attribute values are matched against the system attributes only, and the other filters the
+// way the list filters match them.
+func (f *entityFileBasedStore) listBySystemAttributes(category string,
+	sysQuery SystemAttributeQuery) ([]providers.Entity, error) {
+	resources, err := f.listEntityResources()
+	if err != nil {
+		return nil, err
+	}
+
+	entities := make([]providers.Entity, 0)
+	for _, resource := range resources {
+		if string(resource.Entity.Category) != category {
+			continue
+		}
+		if len(sysQuery.SystemAttributes) == 0 ||
+			!matchesFilters(resource.Entity.SystemAttributes, sysQuery.SystemAttributes) {
+			continue
+		}
+		combined := mergeJSONObjects(resource.Entity.Attributes, resource.Entity.SystemAttributes)
+		if matchesFilters(combined, sysQuery.Attributes) {
+			entities = append(entities, resource.Entity)
+		}
+	}
+	return entities, nil
 }
 
 // GetGroupCountForEntity returns 0 for file-based store (groups are for mutable entities only).
@@ -466,12 +708,27 @@ func matchesFilters(attributes json.RawMessage, filters map[string]interface{}) 
 
 	for key, expected := range filters {
 		value, ok := getNestedValue(attrsMap, key)
-		if !ok || !valuesEqual(value, expected) {
+		if !ok || !matchesValue(value, expected) {
 			return false
 		}
 	}
 
 	return true
+}
+
+// matchesValue reports whether an attribute value matches a filter value. An array matches when
+// any of its elements does, the same way the DB store indexes each array element separately.
+func matchesValue(value interface{}, expected interface{}) bool {
+	items, ok := value.([]interface{})
+	if !ok {
+		return valuesEqual(value, expected)
+	}
+	for _, item := range items {
+		if valuesEqual(item, expected) {
+			return true
+		}
+	}
+	return false
 }
 
 func getNestedValue(data map[string]interface{}, key string) (interface{}, bool) {

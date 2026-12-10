@@ -25,6 +25,7 @@ How clients obtain access tokens, ID tokens, and refresh tokens from <ProductNam
 | [Client Credentials](./client-credentials) | RFC 6749 §4.4 | Machine-to-machine flow for backend services. No user is involved. |
 | [Refresh Token](./refresh-token) | RFC 6749 §6 | Exchange a refresh token for a new access token without re-authenticating the user. |
 | [Token Exchange](./token-exchange) | RFC 8693 | Exchange one token for another to delegate, impersonate, or downscope. |
+| [Identity Assertion Grant](./identity-assertion-grant) | draft-ietf-oauth-identity-assertion-authz-grant | Issue or accept cross-domain identity assertions (ID-JAG) so a user signed in at one provider can obtain tokens from another. |
 | [Backchannel Authentication (CIBA)](./backchannel-authentication) | CIBA Core 1.0 | Decoupled flow where a client triggers user authentication on a separate device, without a browser redirect. |
 
 ## Client Authentication
@@ -46,6 +47,7 @@ Protections layered on top of the core flows.
 | [DPoP: Sender-Constrained Tokens](./dpop) | RFC 9449 | Bind access and refresh tokens to a client-held key. |
 | [Issuer Identification](./issuer-identification) | RFC 9207 | Include `iss` in the authorization response to prevent mix-up attacks. |
 | [Resource Indicators](./resource-indicators) | RFC 8707 | Target an access token to a specific resource server via the `resource` parameter. |
+| [Rich Authorization Requests](./rich-authorization-requests) | RFC 9396 | Request fine-grained authorization, such as a single payment, with the `authorization_details` parameter. The user approves it and the access token carries it. |
 
 ## Token Operations
 
@@ -72,6 +74,8 @@ The identity layer on top of OAuth 2.1.
 | Protocol | Spec | Summary |
 |---|---|---|
 | [OpenID Connect](./openid-connect) | OIDC Core 1.0 | ID tokens, the `openid` scope, and authentication context parameters (`nonce`, `prompt`, `acr_values`). |
+| [RP-Initiated Logout](./rp-initiated-logout) | OIDC RP-Initiated Logout 1.0 | The `end_session_endpoint` that terminates the user's SSO session and returns the browser to your application. |
+| [Back-Channel Logout](./backchannel-logout) | OIDC Back-Channel Logout 1.0 | The signed logout token <ProductName /> posts to each application that took part in an SSO session when that session ends. |
 | [UserInfo](./userinfo) | OIDC Core 1.0 §5.3 | Endpoint that returns claims about the authenticated user. |
 | [Claims & Scopes](./claims-and-scopes) | OIDC Core 1.0 §5 | Standard OIDC scopes, custom scope-to-claim mapping, and the `claims` parameter. |
 | [Token Formats](./token-formats) | RFC 7515 · RFC 7516 | ID Token and UserInfo response formats: JWS, JWE, and NESTED_JWT. |

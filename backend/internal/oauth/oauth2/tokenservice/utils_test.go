@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package tokenservice
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
@@ -35,9 +21,12 @@ import (
 	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/internal/system/config"
+	syscontext "github.com/thunder-id/thunderid/internal/system/context"
+	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/tests/mocks/actorprovidermock"
 	"github.com/thunder-id/thunderid/tests/mocks/attributecachemock"
-	"github.com/thunder-id/thunderid/tests/mocks/oumock"
+	"github.com/thunder-id/thunderid/tests/mocks/authzmock"
+	"github.com/thunder-id/thunderid/tests/mocks/ouprovidermock"
 )
 
 type UtilsTestSuite struct {
@@ -58,6 +47,30 @@ func (suite *UtilsTestSuite) SetupTest() {
 		},
 	}
 	_ = config.InitializeServerRuntime("test", testConfig)
+}
+
+func (suite *UtilsTestSuite) TestReservedAccessTokenClaimNames_IncludesAuthorizationDetails() {
+	reserved := ReservedAccessTokenClaimNames()
+
+	assert.True(suite.T(), reserved[constants.ClaimAuthorizationDetails])
+	assert.True(suite.T(), builderOwnedClaimNames()[constants.ClaimAuthorizationDetails])
+}
+
+func (suite *UtilsTestSuite) TestIDJAGIdentityClaims_WithoutIDTokenConfiguration() {
+	attrs := map[string]interface{}{"email": "user@example.com"}
+	tests := []struct {
+		name     string
+		oauthApp *providers.OAuthClient
+	}{
+		{"no client", nil},
+		{"no token configuration", &providers.OAuthClient{}},
+		{"no ID token configuration", &providers.OAuthClient{Token: &providers.OAuthTokenConfig{}}},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			assert.Empty(suite.T(), idjagIdentityClaims(attrs, tc.oauthApp))
+		})
+	}
 }
 
 func (suite *UtilsTestSuite) TestJoinScopes_WithMultipleScopes() {
@@ -442,6 +455,28 @@ func (suite *UtilsTestSuite) TestFetchUserAttributes_EmptyAllowedClaims() {
 	mockAttrCacheService.AssertExpectations(suite.T())
 }
 
+func (suite *UtilsTestSuite) TestFetchUserAttributes_RawJWTIncludedRegardlessOfAllowedClaims() {
+	mockAttrCacheService := attributecachemock.NewAttributeCacheServiceInterfaceMock(suite.T())
+
+	// Mock GetAttributeCache to return a cache holding only the opaque JWT pseudo-claim
+	mockAttrCacheService.On("GetAttributeCache", mock.Anything, "cache-key-123").
+		Return(&attributecache.AttributeCache{
+			ID: "cache-key-123",
+			Attributes: map[string]interface{}{
+				providers.RawJWTAttributeKey: "header.payload.signature",
+			},
+		}, nil)
+
+	// Empty allowedClaims — _jwt is not a configured claim, so it must still come through
+	attrs, err := FetchUserAttributes(context.Background(), mockAttrCacheService,
+		[]string{}, "cache-key-123")
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "header.payload.signature", attrs[providers.RawJWTAttributeKey])
+
+	mockAttrCacheService.AssertExpectations(suite.T())
+}
+
 func (suite *UtilsTestSuite) TestFetchUserAttributes_NilAllowedClaims() {
 	mockAttrCacheService := attributecachemock.NewAttributeCacheServiceInterfaceMock(suite.T())
 
@@ -782,27 +817,62 @@ func newOAuthAppForClientAttributesWith(ouID string, clientAttributes []string) 
 	}
 }
 
+// The organization claims name the organization the token is for. When the request named one
+// through /ou/{ouId}, that is the accessing unit rather than the application's own: an M2M service
+// acting for a customer must not stamp its own organization onto that customer's token.
+func (suite *UtilsTestSuite) TestBuildClientEffectiveOUAttributes_TheAccessingOUWins() {
+	const accessingOUID = "customer-a"
+	ous := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
+	ous.On("GetOrganizationUnit", mock.Anything, accessingOUID).Return(providers.OrganizationUnit{
+		ID: accessingOUID, Name: "Customer A", Handle: "customer-a",
+	}, (*tidcommon.ServiceError)(nil))
+
+	ctx := syscontext.WithAccessingOUID(context.Background(), accessingOUID)
+	claims, err := BuildClientEffectiveOUAttributes(ctx, newOAuthAppForClientAttributes(testBCCOUID), ous)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), accessingOUID, claims[constants.ClaimOUID])
+	assert.Equal(suite.T(), "Customer A", claims[constants.ClaimOUName])
+	ous.AssertNotCalled(suite.T(), "GetOrganizationUnit", mock.Anything, testBCCOUID)
+}
+
+// An application with no organization unit of its own still answers for one the request named,
+// which is why the two guards are separate rather than one combined check.
+func (suite *UtilsTestSuite) TestBuildClientEffectiveOUAttributes_AnOUlessAppAnswersForTheAccessingOU() {
+	const accessingOUID = "customer-a"
+	ous := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
+	ous.On("GetOrganizationUnit", mock.Anything, accessingOUID).Return(providers.OrganizationUnit{
+		ID: accessingOUID, Name: "Customer A",
+	}, (*tidcommon.ServiceError)(nil))
+
+	ctx := syscontext.WithAccessingOUID(context.Background(), accessingOUID)
+	claims, err := BuildClientEffectiveOUAttributes(ctx, newOAuthAppForClientAttributes(""), ous)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), accessingOUID, claims[constants.ClaimOUID])
+}
+
 func (suite *UtilsTestSuite) TestBuildClientAttributes_NoOUID_ReturnsNil() {
-	ous := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	ous := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 
 	app := newOAuthAppForClientAttributes("")
-	claims, err := BuildClientAttributes(context.Background(), app, ous, nil)
+	claims, err := BuildClientEffectiveOUAttributes(context.Background(), app, ous)
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), claims)
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_NilOAuthApp_ReturnsNil() {
-	ous := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	ous := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 
-	claims, err := BuildClientAttributes(context.Background(), nil, ous, nil)
+	claims, err := BuildClientEffectiveOUAttributes(context.Background(), nil, ous)
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), claims)
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_HappyPath() {
-	ous := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	ous := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 
 	ous.On("GetOrganizationUnit", context.Background(), testBCCOUID).Return(providers.OrganizationUnit{
 		ID:     testBCCOUID,
@@ -811,7 +881,7 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_HappyPath() {
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForClientAttributes(testBCCOUID)
-	claims, err := BuildClientAttributes(context.Background(), app, ous, nil)
+	claims, err := BuildClientEffectiveOUAttributes(context.Background(), app, ous)
 
 	assert.NoError(suite.T(), err)
 	assert.NotNil(suite.T(), claims)
@@ -821,7 +891,7 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_HappyPath() {
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_OULookupError_ReturnsError() {
-	ous := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	ous := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 
 	ous.On("GetOrganizationUnit", context.Background(), testBCCOUID).Return(
 		providers.OrganizationUnit{},
@@ -832,7 +902,7 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_OULookupError_ReturnsErro
 	)
 
 	app := newOAuthAppForClientAttributes(testBCCOUID)
-	claims, err := BuildClientAttributes(context.Background(), app, ous, nil)
+	claims, err := BuildClientEffectiveOUAttributes(context.Background(), app, ous)
 
 	assert.Error(suite.T(), err)
 	assert.Nil(suite.T(), claims)
@@ -840,42 +910,38 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_OULookupError_ReturnsErro
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_NilOUService_ReturnsNil() {
 	app := newOAuthAppForClientAttributes(testBCCOUID)
-	claims, err := BuildClientAttributes(context.Background(), app, nil, nil)
+	claims, err := BuildClientEffectiveOUAttributes(context.Background(), app, nil)
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), claims)
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_OUAttributes_SkippedWhenNotRequested() {
-	ous := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	ous := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 
 	app := newOAuthAppForClientAttributesWith(testBCCOUID, nil)
-	claims, err := BuildClientAttributes(context.Background(), app, ous, nil)
+	claims, err := BuildClientEffectiveOUAttributes(context.Background(), app, ous)
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), claims)
 	ous.AssertNotCalled(suite.T(), "GetOrganizationUnit")
 }
 
+// A client asking only for organization claims needs no entity read: those are resolved from the
+// organization unit service, separately, and nothing here comes from the entity record.
 func (suite *UtilsTestSuite) TestBuildClientAttributes_OUOnly_SkipsEntityFetch() {
-	ous := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
-	ous.On("GetOrganizationUnit", context.Background(), testBCCOUID).Return(providers.OrganizationUnit{
-		ID:     testBCCOUID,
-		Name:   "Engineering",
-		Handle: "eng",
-	}, (*tidcommon.ServiceError)(nil))
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
 
 	app := newOAuthAppForClientAttributesWith(testBCCOUID,
 		[]string{constants.ClaimOUID, constants.ClaimOUName, constants.ClaimOUHandle})
-	claims, err := BuildClientAttributes(context.Background(), app, ous, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
-	assert.Equal(suite.T(), testBCCOUID, claims[constants.ClaimOUID])
-	actors.AssertNotCalled(suite.T(), "GetActor")
+	assert.Nil(suite.T(), claims, "the organization claims are not this function's to return")
+	actors.AssertNotCalled(suite.T(), "GetActor", mock.Anything, mock.Anything)
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_OUAttributes_PartialSelection() {
-	ous := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	ous := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 
 	ous.On("GetOrganizationUnit", context.Background(), testBCCOUID).Return(providers.OrganizationUnit{
 		ID:     testBCCOUID,
@@ -884,7 +950,7 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_OUAttributes_PartialSelec
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForClientAttributesWith(testBCCOUID, []string{constants.ClaimOUID})
-	claims, err := BuildClientAttributes(context.Background(), app, ous, nil)
+	claims, err := BuildClientEffectiveOUAttributes(context.Background(), app, ous)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), testBCCOUID, claims[constants.ClaimOUID])
@@ -906,14 +972,14 @@ func newOAuthAppForOwnAttributes(clientAttributes []string) *providers.OAuthClie
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_ResolvesRegardlessOfEntityCategory() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(&providers.Entity{
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
 		ID:         testBCCAppID,
 		Attributes: []byte(`{"modelProvider":"anthropic"}`),
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"modelProvider"})
 	app.EntityCategory = providers.EntityCategoryUser
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), "anthropic", claims["modelProvider"])
@@ -923,7 +989,7 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_NoClientAttributesConfigu
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
 
 	app := newOAuthAppForOwnAttributes(nil)
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), claims)
@@ -931,13 +997,13 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_NoClientAttributesConfigu
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_AgentOwnAttributes_HappyPath() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(&providers.Entity{
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
 		ID:         testBCCAppID,
 		Attributes: []byte(`{"modelProvider":"anthropic","model":"claude","unrequested":"x"}`),
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"modelProvider", "model"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), "anthropic", claims["modelProvider"])
@@ -947,30 +1013,47 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_AgentOwnAttributes_HappyP
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_AgentOwnAttributes_SkipsReservedClaimNames() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(&providers.Entity{
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
 		ID:         testBCCAppID,
 		Attributes: []byte(`{"scope":"malicious-override","modelProvider":"anthropic"}`),
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"scope", "modelProvider"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), "anthropic", claims["modelProvider"])
 	assert.NotContains(suite.T(), claims, "scope")
 }
 
+// sub_type is reserved, so an agent cannot surface a schema attribute of that name.
+func (suite *UtilsTestSuite) TestBuildClientAttributes_AgentOwnAttributes_SkipsSubType() {
+	actors := actorprovidermock.NewActorProviderMock(suite.T())
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
+		ID:         testBCCAppID,
+		Attributes: []byte(`{"sub_type":"app","modelProvider":"anthropic"}`),
+	}, (*tidcommon.ServiceError)(nil))
+
+	app := newOAuthAppForOwnAttributes([]string{"sub_type", "modelProvider"})
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "anthropic", claims["modelProvider"])
+	assert.NotContains(suite.T(), claims, "sub_type")
+}
+
 func (suite *UtilsTestSuite) TestBuildClientAttributes_AgentSystemAttributes_HappyPath() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(&providers.Entity{
-		ID:               testBCCAppID,
-		Category:         providers.EntityCategoryAgent,
-		Attributes:       []byte(`{"modelProvider":"anthropic"}`),
-		SystemAttributes: []byte(`{"name":"Ledger Agent","owner":"user-123","clientId":"cid","description":"d"}`),
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
+		ID:         testBCCAppID,
+		Category:   providers.EntityCategoryAgent,
+		Attributes: []byte(`{"modelProvider":"anthropic","name":"Ledger Agent"}`),
+		SystemAttributes: []byte(`{"owner":{"id":"user-123","idType":"uuid","isLocal":true},` +
+			`"clientId":"cid","description":"d"}`),
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"modelProvider", "name", "owner"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), "anthropic", claims["modelProvider"])
@@ -980,68 +1063,198 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_AgentSystemAttributes_Hap
 	assert.NotContains(suite.T(), claims, "description")
 }
 
+// The owner is stored as an object; the claim carries only its ID, and nothing when there is none.
+func (suite *UtilsTestSuite) TestBuildClientAttributes_OwnerClaimCarriesID() {
+	tests := []struct {
+		name      string
+		sysAttrs  string
+		wantClaim interface{}
+	}{
+		{"local owner", `{"owner":{"id":"user-123","idType":"uuid","isLocal":true}}`, "user-123"},
+		{"external owner", `{"owner":{"id":"a@example.com","idType":"email","isLocal":false}}`,
+			"a@example.com"},
+		{"no owner", `{"clientId":"cid"}`, nil},
+		{"not an object", `{"owner":"user-123"}`, nil},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			actors := actorprovidermock.NewActorProviderMock(suite.T())
+			actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
+				ID:               testBCCAppID,
+				Category:         providers.EntityCategoryAgent,
+				SystemAttributes: []byte(tc.sysAttrs),
+			}, (*tidcommon.ServiceError)(nil))
+
+			claims, err := BuildClientAttributes(
+				context.Background(), newOAuthAppForOwnAttributes([]string{"owner"}), actors)
+
+			assert.NoError(suite.T(), err)
+			if tc.wantClaim == nil {
+				assert.NotContains(suite.T(), claims, "owner")
+				return
+			}
+			assert.Equal(suite.T(), tc.wantClaim, claims["owner"])
+		})
+	}
+}
+
+// sub_valid_until surfaces the stored validUntil, kept in RFC 3339, in Unix seconds like exp and iat, and
+// only when the lifespan ends: an unbounded agent, or an end that does not parse, carries no claim.
+func (suite *UtilsTestSuite) TestBuildClientAttributes_SubValidUntil() {
+	tests := []struct {
+		name      string
+		sysAttrs  string
+		wantClaim interface{}
+	}{
+		{"bounded", `{"validUntil":"2027-01-27T14:00:00+05:30"}`, int64(1801038600)},
+		{"unbounded sentinel", `{"validUntil":"9999-12-31T23:59:59Z"}`, nil},
+		{"not stored", `{"owner":{"id":"user-123","idType":"uuid","isLocal":true}}`, nil},
+		{"unreadable", `{"validUntil":"2027-01-27"}`, nil},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			actors := actorprovidermock.NewActorProviderMock(suite.T())
+			actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
+				ID:               testBCCAppID,
+				Category:         providers.EntityCategoryAgent,
+				SystemAttributes: []byte(tc.sysAttrs),
+			}, (*tidcommon.ServiceError)(nil))
+
+			claims, err := BuildClientAttributes(
+				context.Background(), newOAuthAppForOwnAttributes([]string{"sub_valid_until"}), actors)
+
+			assert.NoError(suite.T(), err)
+			if tc.wantClaim == nil {
+				assert.NotContains(suite.T(), claims, "sub_valid_until")
+				return
+			}
+			assert.Equal(suite.T(), tc.wantClaim, claims["sub_valid_until"])
+		})
+	}
+}
+
+// The claim is opt-in: an agent with a lifespan that did not select it carries no sub_valid_until.
+func (suite *UtilsTestSuite) TestBuildClientAttributes_SubValidUntilOnlyWhenSelected() {
+	actors := actorprovidermock.NewActorProviderMock(suite.T())
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
+		ID:       testBCCAppID,
+		Category: providers.EntityCategoryAgent,
+		SystemAttributes: []byte(`{"owner":{"id":"user-123","idType":"uuid","isLocal":true},` +
+			`"validUntil":"2027-01-27T08:30:00Z"}`),
+	}, (*tidcommon.ServiceError)(nil))
+
+	claims, err := BuildClientAttributes(context.Background(), newOAuthAppForOwnAttributes([]string{"owner"}), actors)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "user-123", claims["owner"])
+	assert.NotContains(suite.T(), claims, "sub_valid_until")
+}
+
+// Only an agent has a lifespan to surface; an application client never carries the claim.
+func (suite *UtilsTestSuite) TestBuildClientAttributes_SubValidUntilNotForApplications() {
+	actors := actorprovidermock.NewActorProviderMock(suite.T())
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
+		ID:               testBCCAppID,
+		Category:         providers.EntityCategoryApp,
+		SystemAttributes: []byte(`{"validUntil":"2027-01-27T08:30:00Z"}`),
+	}, (*tidcommon.ServiceError)(nil))
+
+	claims, err := BuildClientAttributes(
+		context.Background(), newOAuthAppForOwnAttributes([]string{"sub_valid_until"}), actors)
+
+	assert.NoError(suite.T(), err)
+	assert.NotContains(suite.T(), claims, "sub_valid_until")
+}
+
 func (suite *UtilsTestSuite) TestBuildClientAttributes_GroupsAndRoles_Resolved() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActorGroups", testBCCAppID).Return([]providers.EntityGroup{
+	actors.On("GetActorGroups", mock.Anything, testBCCAppID).Return([]providers.EntityGroup{
 		{ID: "g1", Name: "engineering"},
 		{ID: "g2", Name: "admins"},
 	}, (*tidcommon.ServiceError)(nil))
-	actors.On("GetActorRoles", testBCCAppID, []string{"g1", "g2"}).
+	actors.On("GetActorRoles", mock.Anything, testBCCAppID, []string{"g1", "g2"}).
 		Return([]string{"admin", "editor"}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"groups", "roles"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.ElementsMatch(suite.T(), []string{"engineering", "admins"}, claims["groups"])
 	assert.ElementsMatch(suite.T(), []string{"admin", "editor"}, claims["roles"])
-	actors.AssertNotCalled(suite.T(), "GetActor")
+	actors.AssertNotCalled(suite.T(), "GetActor", mock.Anything, mock.Anything)
+}
+
+// A client's groups and roles are those of its own organization unit. A group of an organization
+// unit it is shared with is left out, and its roles are read from assignments made in its own.
+func (suite *UtilsTestSuite) TestBuildClientAttributes_GroupsAndRoles_OwnOUOnly() {
+	base := actorprovidermock.NewActorProviderMock(suite.T())
+	base.On("GetActorGroups", mock.Anything, testBCCAppID).Return([]providers.EntityGroup{
+		{ID: "g-own", Name: "owners", OUID: "ou-owner"},
+		{ID: "g-sharee", Name: "sharee-team", OUID: "ou-child"},
+	}, (*tidcommon.ServiceError)(nil))
+	inOU := newOuActorRoleProviderMock(suite.T())
+	inOU.On("GetActorRolesInOU", mock.Anything, testBCCAppID, []string{"g-own"}, "ou-owner").
+		Return([]string{"owner-role"}, (*tidcommon.ServiceError)(nil))
+	// The server's own provider reads roles in an organization unit as well.
+	actors := struct {
+		*actorprovidermock.ActorProviderMock
+		*ouActorRoleProviderMock
+	}{base, inOU}
+
+	app := newOAuthAppForOwnAttributes([]string{"groups", "roles"})
+	app.OUID = "ou-owner"
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), []string{"owners"}, claims["groups"])
+	assert.Equal(suite.T(), []string{"owner-role"}, claims["roles"])
+	base.AssertNotCalled(suite.T(), "GetActorRoles")
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_GroupsOnly_DoesNotResolveRoles() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActorGroups", testBCCAppID).Return([]providers.EntityGroup{
+	actors.On("GetActorGroups", mock.Anything, testBCCAppID).Return([]providers.EntityGroup{
 		{ID: "g1", Name: "engineering"},
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"groups"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.ElementsMatch(suite.T(), []string{"engineering"}, claims["groups"])
 	assert.NotContains(suite.T(), claims, "roles")
-	actors.AssertNotCalled(suite.T(), "GetActorRoles")
+	actors.AssertNotCalled(suite.T(), "GetActorRoles", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_GroupRoles_SkippedWhenNotRequested() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(&providers.Entity{
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
 		ID:         testBCCAppID,
 		Category:   providers.EntityCategoryAgent,
 		Attributes: []byte(`{"modelProvider":"anthropic"}`),
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"modelProvider"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), "anthropic", claims["modelProvider"])
 	assert.NotContains(suite.T(), claims, "groups")
 	assert.NotContains(suite.T(), claims, "roles")
-	actors.AssertNotCalled(suite.T(), "GetActorGroups")
-	actors.AssertNotCalled(suite.T(), "GetActorRoles")
+	actors.AssertNotCalled(suite.T(), "GetActorGroups", mock.Anything, mock.Anything)
+	actors.AssertNotCalled(suite.T(), "GetActorRoles", mock.Anything, mock.Anything, mock.Anything)
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_SystemAttributes_SkippedForNonAgentEntity() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(&providers.Entity{
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
 		ID:               testBCCAppID,
 		Category:         providers.EntityCategoryApp,
 		SystemAttributes: []byte(`{"name":"My App"}`),
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"name"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), claims)
@@ -1049,21 +1262,21 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_SystemAttributes_SkippedF
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_SystemAttributes_EmptyWhenNotStored() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(&providers.Entity{
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
 		ID:       testBCCAppID,
 		Category: providers.EntityCategoryAgent,
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"name", "owner"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), claims)
 }
 
-func (suite *UtilsTestSuite) TestBuildClientAttributes_SystemAttributeWinsOverSchemaOnCollision() {
+func (suite *UtilsTestSuite) TestBuildClientAttributes_StaleSystemNameDoesNotOverrideSchemaName() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(&providers.Entity{
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(&providers.Entity{
 		ID:               testBCCAppID,
 		Category:         providers.EntityCategoryAgent,
 		Attributes:       []byte(`{"name":"schema-name"}`),
@@ -1071,15 +1284,15 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_SystemAttributeWinsOverSc
 	}, (*tidcommon.ServiceError)(nil))
 
 	app := newOAuthAppForOwnAttributes([]string{"name"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.NoError(suite.T(), err)
-	assert.Equal(suite.T(), "system-name", claims["name"])
+	assert.Equal(suite.T(), "schema-name", claims["name"])
 }
 
 func (suite *UtilsTestSuite) TestBuildClientAttributes_AgentGetActorError_ReturnsError() {
 	actors := actorprovidermock.NewActorProviderMock(suite.T())
-	actors.On("GetActor", testBCCAppID).Return(
+	actors.On("GetActor", mock.Anything, testBCCAppID).Return(
 		(*providers.Entity)(nil),
 		&tidcommon.ServiceError{
 			Code:  "AGT-0001",
@@ -1088,7 +1301,7 @@ func (suite *UtilsTestSuite) TestBuildClientAttributes_AgentGetActorError_Return
 	)
 
 	app := newOAuthAppForOwnAttributes([]string{"modelProvider"})
-	claims, err := BuildClientAttributes(context.Background(), app, nil, actors)
+	claims, err := BuildClientAttributes(context.Background(), app, actors)
 
 	assert.Error(suite.T(), err)
 	assert.Nil(suite.T(), claims)
@@ -1210,4 +1423,237 @@ func (suite *UtilsTestSuite) TestResolveTokenConfig_RefreshToken_FallsBackToServ
 	result := ResolveTokenConfig(cfg, oauthApp, TokenTypeRefresh, 0)
 
 	suite.Equal(int64(86400), result.ValidityPeriod)
+}
+
+func (suite *UtilsTestSuite) TestBuildAccessEvaluationsRequest_SetsTheContextOnEveryEvaluation() {
+	details := json.RawMessage(`[{"type":"payment_initiation"}]`)
+	request := BuildAccessEvaluationsRequest("app-1", "app", nil, nil, []string{"read", "write"}, "rs-1",
+		map[string]interface{}{providers.AccessEvaluationContextAuthorizationDetails: details})
+
+	suite.Require().Len(request.Evaluations, 2)
+	for _, evaluation := range request.Evaluations {
+		suite.Equal(details, evaluation.Context[providers.AccessEvaluationContextAuthorizationDetails])
+	}
+
+	request = BuildAccessEvaluationsRequest("app-1", "app", nil, nil, []string{"read"}, "rs-1", nil)
+	suite.Nil(request.Evaluations[0].Context, "no context is sent when there is none")
+}
+
+// A refused scope that reports permissions the subject holds beneath it yields those instead, so a
+// client asking for a resource receives the part of it the subject can satisfy.
+func (suite *UtilsTestSuite) TestFilterAuthorizedScopesSubstitutesHeldDescendants() {
+	t := suite.T()
+	scopes := []string{"reservations", "invoices:read"}
+	evaluations := []providers.AccessEvaluationResponse{
+		{Decision: false, GrantedInstead: []string{"reservations:create", "reservations:view"}},
+		{Decision: true},
+	}
+
+	granted := FilterAuthorizedScopes(scopes, evaluations)
+
+	// The resource itself is never substituted in: holding what is beneath it is not holding it.
+	assert.Equal(t, []string{"reservations:create", "reservations:view", "invoices:read"}, granted)
+}
+
+// A refusal with nothing beneath it contributes nothing, exactly as before.
+func (suite *UtilsTestSuite) TestFilterAuthorizedScopesLeavesAPlainRefusalAlone() {
+	t := suite.T()
+	granted := FilterAuthorizedScopes(
+		[]string{"reservations"}, []providers.AccessEvaluationResponse{{Decision: false}})
+
+	assert.Empty(t, granted)
+}
+
+func (suite *UtilsTestSuite) TestFilterAuthorizedScopesIgnoresContextAlternatives() {
+	for _, tc := range []struct {
+		name     string
+		decision bool
+		typed    []string
+		want     []string
+	}{
+		{"context cannot grant", false, nil, []string{}},
+		{"typed alternatives", false, []string{"reports:view"}, []string{"reports:view"}},
+		{"approval keeps requested scope", true, []string{"reports:view"}, []string{"reports"}},
+	} {
+		suite.Run(tc.name, func() {
+			result := FilterAuthorizedScopes([]string{"reports"}, []providers.AccessEvaluationResponse{{
+				Decision:       tc.decision,
+				GrantedInstead: tc.typed,
+				Context: map[string]interface{}{
+					"granted_instead": []string{"admin:everything"},
+				},
+			}})
+			suite.Equal(tc.want, result)
+		})
+	}
+}
+
+func (suite *UtilsTestSuite) TestApplyMappedAuthorizationDirectTargetsAreExact() {
+	for _, tc := range []struct {
+		name, held, requested string
+		want                  []string
+	}{
+		{"parent does not grant child", "reservations", "reservations:create", nil},
+		{"child does not answer parent", "reservations:create", "reservations", nil},
+		{"literal target", "reservations:create", "reservations:create", []string{"reservations:create"}},
+	} {
+		suite.Run(tc.name, func() {
+			authz := authzmock.NewAuthorizationProviderMock(suite.T())
+			targets := []providers.AuthorizationTarget{{
+				Type: providers.AuthorizationTargetPermission, ResourceServerID: "rs-1", Permission: tc.held,
+			}}
+			granted, err := ApplyMappedAuthorization(
+				context.Background(), authz, nil, targets, "rs-1", []string{tc.requested}, true, log.GetLogger())
+			suite.Nil(err)
+			suite.Equal(tc.want, granted)
+		})
+	}
+}
+
+// The mapping is the sole authority for an external token: no targets grant nothing, and permission
+// targets are granted without an authorization provider, which only roles and groups need.
+func (suite *UtilsTestSuite) TestApplyMappedAuthorizationWithoutRolesNeedsNoProvider() {
+	for _, tc := range []struct {
+		name    string
+		targets []providers.AuthorizationTarget
+		want    []string
+	}{
+		{"no targets", nil, nil},
+		{"permission target", []providers.AuthorizationTarget{{
+			Type: providers.AuthorizationTargetPermission, ResourceServerID: "rs-1", Permission: "read",
+		}}, []string{"read"}},
+	} {
+		suite.Run(tc.name, func() {
+			granted, err := ApplyMappedAuthorization(
+				context.Background(), nil, nil, tc.targets, "rs-1", []string{"read", "write"}, true, log.GetLogger())
+			suite.Nil(err)
+			suite.Equal(tc.want, granted)
+		})
+	}
+}
+
+func (suite *UtilsTestSuite) TestApplyMappedAuthorizationPreservesRoleAlternatives() {
+	authz := authzmock.NewAuthorizationProviderMock(suite.T())
+	authz.On("EvaluateAccessBatch", mock.Anything, mock.Anything).Return(
+		&providers.AccessEvaluationsResponse{Evaluations: []providers.AccessEvaluationResponse{{
+			Decision:       false,
+			GrantedInstead: []string{"reservations:view"},
+		}}}, nil).Once()
+	targets := []providers.AuthorizationTarget{{Type: providers.AuthorizationTargetRole, ID: "role-1"}}
+	granted, err := ApplyMappedAuthorization(
+		context.Background(), authz, nil, targets, "rs-1", []string{"reservations"}, true, log.GetLogger())
+	suite.Nil(err)
+	suite.Equal([]string{"reservations:view"}, granted)
+}
+
+func (suite *UtilsTestSuite) TestResolveUserAttributesCacheTTL() {
+	accessToken := func(validity int64) *providers.OAuthTokenConfig {
+		return &providers.OAuthTokenConfig{AccessToken: &providers.AccessTokenConfig{
+			UserConfig: &providers.AccessTokenSubConfig{ValidityPeriod: validity},
+		}}
+	}
+	withRefresh := []providers.GrantType{providers.GrantTypeAuthorizationCode, providers.GrantTypeRefreshToken}
+	withoutRefresh := []providers.GrantType{providers.GrantTypeAuthorizationCode}
+	appRefresh := accessToken(3600)
+	appRefresh.RefreshToken = &providers.RefreshTokenConfig{ValidityPeriod: 86400}
+
+	tests := []struct {
+		name             string
+		serverRefreshTTL int64
+		grants           []providers.GrantType
+		token            *providers.OAuthTokenConfig
+		redemptionWindow int64
+		want             int64
+	}{
+		{"refresh allowed and longer than access", 7200, withRefresh, accessToken(3600), 600, 7860},
+		{"refresh allowed and shorter than access", 1800, withRefresh, accessToken(7200), 600, 7860},
+		{"refresh allowed with the application's refresh validity", 7200, withRefresh, appRefresh, 600, 87060},
+		{"refresh allowed with no refresh validity falls back to JWT", 0, withRefresh, nil, 600, 1560},
+		{"refresh not allowed ignores refresh validity", 7200, withoutRefresh, accessToken(3600), 600, 4260},
+		{"refresh not allowed with no access validity falls back to JWT", 0, withoutRefresh, accessToken(0), 600, 1560},
+		{"no token configuration falls back to JWT", 0, withoutRefresh, nil, 600, 1560},
+		{"no access token configuration falls back to JWT", 0, withoutRefresh,
+			&providers.OAuthTokenConfig{}, 600, 1560},
+		{"the grant's redemption window is added", 0, withoutRefresh, accessToken(3600), 1800, 5460},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			cfg := oauthconfig.Config{
+				JWT: engineconfig.JWTConfig{ValidityPeriod: 900},
+				OAuth: engineconfig.OAuthConfig{
+					RefreshToken: engineconfig.RefreshTokenConfig{ValidityPeriod: tc.serverRefreshTTL},
+				},
+			}
+			app := &providers.OAuthClient{GrantTypes: tc.grants, Token: tc.token}
+
+			assert.Equal(suite.T(), tc.want, ResolveUserAttributesCacheTTL(cfg, app, tc.redemptionWindow))
+		})
+	}
+}
+
+func (suite *UtilsTestSuite) TestResolveBinding() {
+	presented := SessionBinding{SessionID: "sess-1", TokenFamilyID: "tfid-1"}
+	family := SessionBinding{TokenFamilyID: presented.TokenFamilyID}
+
+	tests := []struct {
+		name      string
+		grantType providers.GrantType
+		from      SessionBinding
+		want      SessionBinding
+	}{
+		{"code keeps the assertion's binding", providers.GrantTypeAuthorizationCode, presented, presented},
+		{"CIBA keeps the assertion's binding", providers.GrantTypeCIBA, presented, presented},
+		{"device code keeps the assertion's binding", providers.GrantTypeDeviceCode, presented, presented},
+		{"refresh keeps the refresh token's binding", providers.GrantTypeRefreshToken, presented, presented},
+		{"token exchange keeps the subject token's family", providers.GrantTypeTokenExchange, family, family},
+		{"token exchange of an unbound token stays unbound", providers.GrantTypeTokenExchange,
+			SessionBinding{}, SessionBinding{}},
+		{"client credentials bind nothing", providers.GrantTypeClientCredentials, presented, SessionBinding{}},
+		{"JWT bearer binds nothing", providers.GrantTypeJWTBearer, presented, SessionBinding{}},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			binding, err := ResolveBinding(tc.grantType, tc.from)
+
+			suite.Require().NoError(err)
+			suite.Equal(tc.want, binding)
+		})
+	}
+}
+
+func (suite *UtilsTestSuite) TestResolveBinding_GivesALoginWithoutASessionANewFamily() {
+	for _, grantType := range []providers.GrantType{
+		providers.GrantTypeAuthorizationCode, providers.GrantTypeCIBA, providers.GrantTypeDeviceCode,
+	} {
+		suite.Run(string(grantType), func() {
+			first, err := ResolveBinding(grantType, SessionBinding{})
+			suite.Require().NoError(err)
+			second, err := ResolveBinding(grantType, SessionBinding{})
+			suite.Require().NoError(err)
+
+			suite.Empty(first.SessionID)
+			suite.NotEmpty(first.TokenFamilyID)
+			suite.NotEqual(first.TokenFamilyID, second.TokenFamilyID)
+		})
+	}
+}
+
+func (suite *UtilsTestSuite) TestResolveBinding_KeepsTheSessionWhenOnlyTheFamilyIsMissing() {
+	for _, grantType := range []providers.GrantType{
+		providers.GrantTypeAuthorizationCode, providers.GrantTypeCIBA, providers.GrantTypeDeviceCode,
+	} {
+		suite.Run(string(grantType), func() {
+			binding, err := ResolveBinding(grantType, SessionBinding{SessionID: "sess-1"})
+
+			suite.Require().NoError(err)
+			suite.Equal("sess-1", binding.SessionID)
+			suite.NotEmpty(binding.TokenFamilyID)
+		})
+	}
+}
+
+func (suite *UtilsTestSuite) TestResolveBinding_RefusesAGrantTypeWithoutARule() {
+	_, err := ResolveBinding(providers.GrantType("implicit"), SessionBinding{})
+
+	suite.Error(err)
 }

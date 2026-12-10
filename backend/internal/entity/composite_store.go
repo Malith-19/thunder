@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entity
 
@@ -22,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
@@ -101,6 +87,11 @@ func (c *entityCompositeStore) UpdateSystemAttributes(ctx context.Context, entit
 	return c.dbStore.UpdateSystemAttributes(ctx, entityID, attrs)
 }
 
+// UpdateOwnership updates the organization unit and project in the database store only.
+func (c *entityCompositeStore) UpdateOwnership(ctx context.Context, entityID, ouID, projectID string) error {
+	return c.dbStore.UpdateOwnership(ctx, entityID, ouID, projectID)
+}
+
 // UpdateCredentials updates credentials in the database store only.
 func (c *entityCompositeStore) UpdateCredentials(ctx context.Context, entityID string,
 	creds json.RawMessage) error {
@@ -116,6 +107,37 @@ func (c *entityCompositeStore) UpdateSystemCredentials(ctx context.Context, enti
 // DeleteEntity deletes an entity from the database store only.
 func (c *entityCompositeStore) DeleteEntity(ctx context.Context, id string) error {
 	return c.dbStore.DeleteEntity(ctx, id)
+}
+
+// LockEntity locks an entity in the database store only.
+func (c *entityCompositeStore) LockEntity(ctx context.Context, id string) (providers.Entity, error) {
+	return c.dbStore.LockEntity(ctx, id)
+}
+
+// LockEntityWithCredentials locks an entity in the database store only and returns its credentials.
+func (c *entityCompositeStore) LockEntityWithCredentials(ctx context.Context,
+	id string) (*entityWithCredentials, error) {
+	return c.dbStore.LockEntityWithCredentials(ctx, id)
+}
+
+// ResolveLinkedAccounts returns the entities linked to a subject at a connection in both stores. An
+// entity in both stores is returned once, so it does not read as several holders.
+func (c *entityCompositeStore) ResolveLinkedAccounts(ctx context.Context,
+	idpID, sub string) ([]string, error) {
+	dbIDs, err := c.dbStore.ResolveLinkedAccounts(ctx, idpID, sub)
+	if err != nil {
+		return nil, err
+	}
+	fileIDs, err := c.fileStore.ResolveLinkedAccounts(ctx, idpID, sub)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range fileIDs {
+		if !slices.Contains(dbIDs, id) {
+			dbIDs = append(dbIDs, id)
+		}
+	}
+	return dbIDs, nil
 }
 
 // IdentifyEntity identifies an entity from either store (DB first, then file fallback).
@@ -197,6 +219,117 @@ func (c *entityCompositeStore) GetEntityList(ctx context.Context, category strin
 	return entities, nil
 }
 
+// GetEntityListCountBySystemAttributes retrieves the number of entities a system attribute query
+// selects from both stores.
+func (c *entityCompositeStore) GetEntityListCountBySystemAttributes(ctx context.Context, category string,
+	sysQuery SystemAttributeQuery) (int, error) {
+	return c.getDistinctEntityCount(
+		func() (int, error) { return c.dbStore.GetEntityListCountBySystemAttributes(ctx, category, sysQuery) },
+		func() (int, error) { return c.fileStore.GetEntityListCountBySystemAttributes(ctx, category, sysQuery) },
+		func(count int) ([]providers.Entity, error) {
+			return c.dbStore.GetEntityListBySystemAttributes(ctx, category, sysQuery, count, 0)
+		},
+		func(count int) ([]providers.Entity, error) {
+			return c.fileStore.GetEntityListBySystemAttributes(ctx, category, sysQuery, count, 0)
+		},
+	)
+}
+
+// GetEntityListBySystemAttributes retrieves the entities a system attribute query selects from both
+// stores with pagination.
+func (c *entityCompositeStore) GetEntityListBySystemAttributes(ctx context.Context, category string,
+	sysQuery SystemAttributeQuery, limit, offset int) ([]providers.Entity, error) {
+	entities, limitExceeded, err := declarativeresource.CompositeMergeListHelperWithLimit(
+		func() (int, error) { return c.dbStore.GetEntityListCountBySystemAttributes(ctx, category, sysQuery) },
+		func() (int, error) { return c.fileStore.GetEntityListCountBySystemAttributes(ctx, category, sysQuery) },
+		func(count int) ([]providers.Entity, error) {
+			return c.dbStore.GetEntityListBySystemAttributes(ctx, category, sysQuery, count, 0)
+		},
+		func(count int) ([]providers.Entity, error) {
+			return c.fileStore.GetEntityListBySystemAttributes(ctx, category, sysQuery, count, 0)
+		},
+		mergeAndDeduplicateEntities,
+		limit,
+		offset,
+		serverconst.MaxCompositeStoreRecords,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if limitExceeded {
+		return nil, errResultLimitExceededInCompositeMode
+	}
+	return entities, nil
+}
+
+// GetEntityListCountBySystemAttributesAndOUIDs retrieves the number of entities a system attribute query
+// selects within the given organization units from both stores.
+func (c *entityCompositeStore) GetEntityListCountBySystemAttributesAndOUIDs(ctx context.Context,
+	category string, sysQuery SystemAttributeQuery, ouIDs []string) (int, error) {
+	return c.getDistinctEntityCount(
+		func() (int, error) {
+			return c.dbStore.GetEntityListCountBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs)
+		},
+		func() (int, error) {
+			return c.fileStore.GetEntityListCountBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs)
+		},
+		func(count int) ([]providers.Entity, error) {
+			return c.dbStore.GetEntityListBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs, count, 0)
+		},
+		func(count int) ([]providers.Entity, error) {
+			return c.fileStore.GetEntityListBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs, count, 0)
+		},
+	)
+}
+
+// GetEntityListBySystemAttributesAndOUIDs retrieves the entities a system attribute query selects within
+// the given organization units from both stores with pagination.
+func (c *entityCompositeStore) GetEntityListBySystemAttributesAndOUIDs(ctx context.Context,
+	category string, sysQuery SystemAttributeQuery, ouIDs []string, limit, offset int) (
+	[]providers.Entity, error) {
+	entities, limitExceeded, err := declarativeresource.CompositeMergeListHelperWithLimit(
+		func() (int, error) {
+			return c.dbStore.GetEntityListCountBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs)
+		},
+		func() (int, error) {
+			return c.fileStore.GetEntityListCountBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs)
+		},
+		func(count int) ([]providers.Entity, error) {
+			return c.dbStore.GetEntityListBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs, count, 0)
+		},
+		func(count int) ([]providers.Entity, error) {
+			return c.fileStore.GetEntityListBySystemAttributesAndOUIDs(ctx, category, sysQuery, ouIDs, count, 0)
+		},
+		mergeAndDeduplicateEntities,
+		limit,
+		offset,
+		serverconst.MaxCompositeStoreRecords,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if limitExceeded {
+		return nil, errResultLimitExceededInCompositeMode
+	}
+	return entities, nil
+}
+
+// GetEntityListByType retrieves up to limit entities of a category that are of the given type from both
+// stores. It does not page, so it needs no count of either store: its caller lists the entities of a type up
+// to a bound, such as MaxCompositeStoreRecords, to report what depends on the type.
+func (c *entityCompositeStore) GetEntityListByType(ctx context.Context,
+	category, entityType string, limit int) ([]providers.Entity, error) {
+	dbEntities, err := c.dbStore.GetEntityListByType(ctx, category, entityType, limit)
+	if err != nil {
+		return nil, err
+	}
+	fileEntities, err := c.fileStore.GetEntityListByType(ctx, category, entityType, limit)
+	if err != nil {
+		return nil, err
+	}
+	return applyPagination(mergeAndDeduplicateEntities(dbEntities, fileEntities), limit, 0), nil
+}
+
 // GetEntityListCountByOUIDs retrieves the total count of entities by OU IDs from both stores.
 func (c *entityCompositeStore) GetEntityListCountByOUIDs(ctx context.Context, category string,
 	ouIDs []string, filters map[string]interface{}) (int, error) {
@@ -210,6 +343,104 @@ func (c *entityCompositeStore) GetEntityListCountByOUIDs(ctx context.Context, ca
 			return c.fileStore.GetEntityListByOUIDs(ctx, category, ouIDs, count, 0, filters)
 		},
 	)
+}
+
+// GetEntityListCountByProject retrieves the number of entities of a category in a project from both
+// stores, narrowed to the given organization units when ouIDs is not nil.
+func (c *entityCompositeStore) GetEntityListCountByProject(ctx context.Context, category, projectID string,
+	ouIDs []string) (int, error) {
+	return c.getDistinctEntityCount(
+		func() (int, error) { return c.dbStore.GetEntityListCountByProject(ctx, category, projectID, ouIDs) },
+		func() (int, error) { return c.fileStore.GetEntityListCountByProject(ctx, category, projectID, ouIDs) },
+		func(count int) ([]providers.Entity, error) {
+			return c.dbStore.GetEntityListByProject(ctx, category, projectID, ouIDs, count, 0)
+		},
+		func(count int) ([]providers.Entity, error) {
+			return c.fileStore.GetEntityListByProject(ctx, category, projectID, ouIDs, count, 0)
+		},
+	)
+}
+
+// GetEntityListByProject retrieves a page of the entities of a category in a project from both
+// stores, narrowed to the given organization units when ouIDs is not nil.
+func (c *entityCompositeStore) GetEntityListByProject(ctx context.Context, category, projectID string, ouIDs []string,
+	limit, offset int) ([]providers.Entity, error) {
+	entities, limitExceeded, err := declarativeresource.CompositeMergeListHelperWithLimit(
+		func() (int, error) { return c.dbStore.GetEntityListCountByProject(ctx, category, projectID, ouIDs) },
+		func() (int, error) { return c.fileStore.GetEntityListCountByProject(ctx, category, projectID, ouIDs) },
+		func(count int) ([]providers.Entity, error) {
+			return c.dbStore.GetEntityListByProject(ctx, category, projectID, ouIDs, count, 0)
+		},
+		func(count int) ([]providers.Entity, error) {
+			return c.fileStore.GetEntityListByProject(ctx, category, projectID, ouIDs, count, 0)
+		},
+		mergeAndDeduplicateEntities,
+		limit,
+		offset,
+		serverconst.MaxCompositeStoreRecords,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if limitExceeded {
+		return nil, errResultLimitExceededInCompositeMode
+	}
+	return entities, nil
+}
+
+// GetEntityListCountOutsideProjects retrieves the number of entities of a category that belong to no
+// project from both stores.
+func (c *entityCompositeStore) GetEntityListCountOutsideProjects(ctx context.Context, category string,
+	filters map[string]interface{}) (int, error) {
+	dbCount, fileCount, dbList, fileList := c.outsideProjectsCountAndListFuncs(ctx, category, filters)
+	return c.getDistinctEntityCount(dbCount, fileCount, dbList, fileList)
+}
+
+// GetEntityListOutsideProjects retrieves a page of the entities of a category that belong to no
+// project from both stores.
+func (c *entityCompositeStore) GetEntityListOutsideProjects(ctx context.Context, category string,
+	limit, offset int, filters map[string]interface{}) ([]providers.Entity, error) {
+	dbCount, fileCount, dbList, fileList := c.outsideProjectsCountAndListFuncs(ctx, category, filters)
+	entities, limitExceeded, err := declarativeresource.CompositeMergeListHelperWithLimit(
+		dbCount, fileCount, dbList, fileList, mergeAndDeduplicateEntities,
+		limit, offset, serverconst.MaxCompositeStoreRecords)
+	if err != nil {
+		return nil, err
+	}
+	if limitExceeded {
+		return nil, errResultLimitExceededInCompositeMode
+	}
+	return entities, nil
+}
+
+// outsideProjectsCountAndListFuncs returns the count and list functions of the database and file stores
+// for the entities of a category that belong to no project.
+func (c *entityCompositeStore) outsideProjectsCountAndListFuncs(ctx context.Context, category string,
+	filters map[string]interface{}) (
+	dbCount, fileCount func() (int, error), dbList, fileList func(int) ([]providers.Entity, error),
+) {
+	dbCount = func() (int, error) {
+		return c.dbStore.GetEntityListCountOutsideProjects(ctx, category, filters)
+	}
+	fileCount = func() (int, error) {
+		return c.fileStore.GetEntityListCountOutsideProjects(ctx, category, filters)
+	}
+	dbList = func(count int) ([]providers.Entity, error) {
+		return c.dbStore.GetEntityListOutsideProjects(ctx, category, count, 0, filters)
+	}
+	fileList = func(count int) ([]providers.Entity, error) {
+		return c.fileStore.GetEntityListOutsideProjects(ctx, category, count, 0, filters)
+	}
+	return dbCount, fileCount, dbList, fileList
+}
+
+// ProjectHasEntities reports whether any entity, of any category, is in a project in either store.
+func (c *entityCompositeStore) ProjectHasEntities(ctx context.Context, projectID string) (bool, error) {
+	found, err := c.dbStore.ProjectHasEntities(ctx, projectID)
+	if err != nil || found {
+		return found, err
+	}
+	return c.fileStore.ProjectHasEntities(ctx, projectID)
 }
 
 // GetEntityListByOUIDs retrieves entities scoped to OU IDs from both stores with pagination.
@@ -342,7 +573,8 @@ func (c *entityCompositeStore) LoadIndexedAttributes(attributes []string) error 
 	return c.dbStore.LoadIndexedAttributes(attributes)
 }
 
-// getDistinctEntityCount retrieves the count of distinct entities from both stores.
+// getDistinctEntityCount retrieves the count of distinct entities from both stores. Entities are
+// listed to find the ones both stores hold only when both have matches.
 func (c *entityCompositeStore) getDistinctEntityCount(
 	dbCount func() (int, error),
 	fileCount func() (int, error),
@@ -356,6 +588,9 @@ func (c *entityCompositeStore) getDistinctEntityCount(
 	fileCountValue, err := fileCount()
 	if err != nil {
 		return 0, err
+	}
+	if count == 0 || fileCountValue == 0 {
+		return count + fileCountValue, nil
 	}
 
 	entityIDs := make(map[string]struct{}, count+fileCountValue)

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entitytype
 
@@ -23,6 +8,13 @@ import (
 	"strings"
 
 	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
+)
+
+const (
+	// agentTypeOUIndexName is the partial unique index that keeps an organization unit to one agent
+	// type, and agentTypeOUIndexColumns its column list as SQLite reports it.
+	agentTypeOUIndexName    = "idx_entity_types_agent_deployment_ou"
+	agentTypeOUIndexColumns = "ENTITY_TYPES.DEPLOYMENT_ID, ENTITY_TYPES.OU_ID"
 )
 
 var (
@@ -35,30 +27,31 @@ var (
 	// queryGetEntityTypeList retrieves a paginated list of entity types for a category.
 	queryGetEntityTypeList = dbmodel.DBQuery{
 		ID: "ASQ-ENTITY_TYPE-002",
-		Query: `SELECT ID, CATEGORY, NAME, OU_ID, ALLOW_SELF_REGISTRATION, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
-			`WHERE CATEGORY = $4 AND DEPLOYMENT_ID = $3 ORDER BY NAME LIMIT $1 OFFSET $2`,
+		Query: `SELECT ID, CATEGORY, HANDLE, NAME, OU_ID, ALLOW_SELF_REGISTRATION, SYSTEM_ATTRIBUTES ` +
+			`FROM "ENTITY_TYPES" WHERE CATEGORY = $4 AND DEPLOYMENT_ID = $3 ` +
+			`ORDER BY NAME, HANDLE LIMIT $1 OFFSET $2`,
 	}
 
 	// queryCreateEntityType creates a new entity type.
 	queryCreateEntityType = dbmodel.DBQuery{
 		ID: "ASQ-ENTITY_TYPE-003",
 		Query: `INSERT INTO "ENTITY_TYPES" ` +
-			`(ID, CATEGORY, NAME, OU_ID, ALLOW_SELF_REGISTRATION, SCHEMA_DEF, SYSTEM_ATTRIBUTES, DEPLOYMENT_ID) ` +
-			`VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			`(ID, CATEGORY, HANDLE, NAME, OU_ID, ALLOW_SELF_REGISTRATION, SCHEMA_DEF, SYSTEM_ATTRIBUTES, ` +
+			`DEPLOYMENT_ID) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 	}
 
 	// queryGetEntityTypeByID retrieves an entity type by its ID within a category.
 	queryGetEntityTypeByID = dbmodel.DBQuery{
 		ID: "ASQ-ENTITY_TYPE-004",
-		Query: `SELECT ID, CATEGORY, NAME, OU_ID, ALLOW_SELF_REGISTRATION, SCHEMA_DEF, ` +
+		Query: `SELECT ID, CATEGORY, HANDLE, NAME, OU_ID, ALLOW_SELF_REGISTRATION, SCHEMA_DEF, ` +
 			`SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" WHERE ID = $1 AND CATEGORY = $3 AND DEPLOYMENT_ID = $2`,
 	}
 
-	// queryGetEntityTypeByName retrieves an entity type by its name within a category.
-	queryGetEntityTypeByName = dbmodel.DBQuery{
+	// queryGetEntityTypeByHandle retrieves an entity type by its handle within a category.
+	queryGetEntityTypeByHandle = dbmodel.DBQuery{
 		ID: "ASQ-ENTITY_TYPE-005",
-		Query: `SELECT ID, CATEGORY, NAME, OU_ID, ALLOW_SELF_REGISTRATION, SCHEMA_DEF, ` +
-			`SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" WHERE NAME = $1 AND CATEGORY = $3 AND DEPLOYMENT_ID = $2`,
+		Query: `SELECT ID, CATEGORY, HANDLE, NAME, OU_ID, ALLOW_SELF_REGISTRATION, SCHEMA_DEF, ` +
+			`SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" WHERE HANDLE = $1 AND CATEGORY = $3 AND DEPLOYMENT_ID = $2`,
 	}
 
 	// queryUpdateEntityTypeByID updates an entity type by its ID within a category.
@@ -84,12 +77,12 @@ func buildGetEntityTypeListByOUIDsQuery(ouIDs []string) dbmodel.DBQuery {
 	if n == 0 {
 		return dbmodel.DBQuery{
 			ID: "ASQ-ENTITY_TYPE-008",
-			PostgresQuery: `SELECT ID, CATEGORY, NAME, OU_ID, ALLOW_SELF_REGISTRATION, ` +
+			PostgresQuery: `SELECT ID, CATEGORY, HANDLE, NAME, OU_ID, ALLOW_SELF_REGISTRATION, ` +
 				`SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
-				`WHERE 1=0 AND CATEGORY = $1 AND DEPLOYMENT_ID = $2 ORDER BY NAME LIMIT $3 OFFSET $4`,
-			SQLiteQuery: `SELECT ID, CATEGORY, NAME, OU_ID, ALLOW_SELF_REGISTRATION, ` +
+				`WHERE 1=0 AND CATEGORY = $1 AND DEPLOYMENT_ID = $2 ORDER BY NAME, HANDLE LIMIT $3 OFFSET $4`,
+			SQLiteQuery: `SELECT ID, CATEGORY, HANDLE, NAME, OU_ID, ALLOW_SELF_REGISTRATION, ` +
 				`SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
-				`WHERE 1=0 AND CATEGORY = ? AND DEPLOYMENT_ID = ? ORDER BY NAME LIMIT ? OFFSET ?`,
+				`WHERE 1=0 AND CATEGORY = ? AND DEPLOYMENT_ID = ? ORDER BY NAME, HANDLE LIMIT ? OFFSET ?`,
 		}
 	}
 
@@ -111,15 +104,15 @@ func buildGetEntityTypeListByOUIDsQuery(ouIDs []string) dbmodel.DBQuery {
 
 	return dbmodel.DBQuery{
 		ID: "ASQ-ENTITY_TYPE-008",
-		PostgresQuery: `SELECT ID, CATEGORY, NAME, OU_ID, ALLOW_SELF_REGISTRATION, ` +
+		PostgresQuery: `SELECT ID, CATEGORY, HANDLE, NAME, OU_ID, ALLOW_SELF_REGISTRATION, ` +
 			`SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
 			`WHERE OU_ID IN (` + pgInClause + `) AND CATEGORY = ` + pgCategory +
 			` AND DEPLOYMENT_ID = ` + pgDeploymentID +
-			` ORDER BY NAME LIMIT ` + pgLimit + ` OFFSET ` + pgOffset,
-		SQLiteQuery: `SELECT ID, CATEGORY, NAME, OU_ID, ALLOW_SELF_REGISTRATION, ` +
+			` ORDER BY NAME, HANDLE LIMIT ` + pgLimit + ` OFFSET ` + pgOffset,
+		SQLiteQuery: `SELECT ID, CATEGORY, HANDLE, NAME, OU_ID, ALLOW_SELF_REGISTRATION, ` +
 			`SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
 			`WHERE OU_ID IN (` + sqliteInClause + `) AND CATEGORY = ? AND DEPLOYMENT_ID = ? ` +
-			`ORDER BY NAME LIMIT ? OFFSET ?`,
+			`ORDER BY NAME, HANDLE LIMIT ? OFFSET ?`,
 	}
 }
 
@@ -162,23 +155,23 @@ func buildGetEntityTypeCountByOUIDsQuery(ouIDs []string) dbmodel.DBQuery {
 	}
 }
 
-// buildGetDisplayAttributesByNamesQuery dynamically builds a query to retrieve display attributes
-// for a list of entity type names within a category.
-func buildGetDisplayAttributesByNamesQuery(names []string) dbmodel.DBQuery {
-	n := len(names)
+// buildGetDisplayAttributesByHandlesQuery dynamically builds a query to retrieve display attributes
+// for a list of entity type handles within a category.
+func buildGetDisplayAttributesByHandlesQuery(handles []string) dbmodel.DBQuery {
+	n := len(handles)
 
 	if n == 0 {
 		return dbmodel.DBQuery{
 			ID: "ASQ-ENTITY_TYPE-010",
-			PostgresQuery: `SELECT NAME, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
+			PostgresQuery: `SELECT HANDLE, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
 				`WHERE 1=0 AND CATEGORY = $1 AND DEPLOYMENT_ID = $2`,
-			SQLiteQuery: `SELECT NAME, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
+			SQLiteQuery: `SELECT HANDLE, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
 				`WHERE 1=0 AND CATEGORY = ? AND DEPLOYMENT_ID = ?`,
 		}
 	}
 
 	pgPlaceholders := make([]string, n)
-	for i := range names {
+	for i := range handles {
 		pgPlaceholders[i] = fmt.Sprintf("$%d", i+1)
 	}
 	pgInClause := strings.Join(pgPlaceholders, ", ")
@@ -186,17 +179,17 @@ func buildGetDisplayAttributesByNamesQuery(names []string) dbmodel.DBQuery {
 	pgDeploymentID := fmt.Sprintf("$%d", n+2)
 
 	sqlitePlaceholders := make([]string, n)
-	for i := range names {
+	for i := range handles {
 		sqlitePlaceholders[i] = "?"
 	}
 	sqliteInClause := strings.Join(sqlitePlaceholders, ", ")
 
 	return dbmodel.DBQuery{
 		ID: "ASQ-ENTITY_TYPE-010",
-		PostgresQuery: `SELECT NAME, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
-			`WHERE NAME IN (` + pgInClause + `) AND CATEGORY = ` + pgCategory +
+		PostgresQuery: `SELECT HANDLE, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
+			`WHERE HANDLE IN (` + pgInClause + `) AND CATEGORY = ` + pgCategory +
 			` AND DEPLOYMENT_ID = ` + pgDeploymentID,
-		SQLiteQuery: `SELECT NAME, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
-			`WHERE NAME IN (` + sqliteInClause + `) AND CATEGORY = ? AND DEPLOYMENT_ID = ?`,
+		SQLiteQuery: `SELECT HANDLE, SYSTEM_ATTRIBUTES FROM "ENTITY_TYPES" ` +
+			`WHERE HANDLE IN (` + sqliteInClause + `) AND CATEGORY = ? AND DEPLOYMENT_ID = ?`,
 	}
 }

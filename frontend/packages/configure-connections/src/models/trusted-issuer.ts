@@ -1,20 +1,7 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
+
+import type {AttributeConfiguration} from './connection';
 
 /**
  * A trusted issuer is a trust-only OIDC connection (`/connections/oidc`) that stores just
@@ -58,6 +45,10 @@ export interface TrustedIssuerFormData {
    * @example "thunderid-console"
    */
   trustedTokenAudience?: string;
+  /**
+   * Attribute and authorization mapping stored on the connection. Sent back on save so the update keeps it.
+   */
+  attributeConfiguration?: AttributeConfiguration;
 }
 
 /**
@@ -70,4 +61,26 @@ export interface TrustedIssuer extends TrustedIssuerFormData {
    * @example "8f14e45f-ceea-467e-b0a4-fbc3c7f8b52a"
    */
   id: string;
+  /**
+   * The organization unit the trusted issuer belongs to.
+   * @example "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+   */
+  ouId: string;
+  /**
+   * False for a trusted issuer shared into the organization unit it is read in, which that unit cannot change.
+   */
+  isOwnedByOU?: boolean;
+}
+
+/**
+ * Payload for creating a trusted issuer. The owning organization unit is chosen once at creation and cannot be
+ * changed afterwards, so it is part of the create payload only.
+ * @public
+ */
+export interface CreateTrustedIssuerRequest extends TrustedIssuerFormData {
+  /**
+   * The organization unit that will own the trusted issuer.
+   * @example "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+   */
+  ouId: string;
 }

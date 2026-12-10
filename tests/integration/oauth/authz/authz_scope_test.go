@@ -1,24 +1,10 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authz
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -55,7 +41,8 @@ var (
 	scopeMultiRSRoleID       string
 	scopeSplitRSRoleID       string
 	scopeTestEntityType      = testutils.UserType{
-		Name: "authz-test-person",
+		Handle:      "authz-test-person",
+		DisplayName: "Authz Test Person",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -419,15 +406,15 @@ func (ts *OAuthAuthzScopeTestSuite) TearDownSuite() {
 		}
 	}
 
-	if scopeTestOUID != "" {
-		if err := testutils.DeleteOrganizationUnit(scopeTestOUID); err != nil {
-			ts.T().Logf("Failed to delete organization unit: %v", err)
-		}
-	}
-
 	if scopeEntityTypeID != "" {
 		if err := testutils.DeleteUserType(scopeEntityTypeID); err != nil {
 			ts.T().Logf("Failed to delete user type: %v", err)
+		}
+	}
+
+	if scopeTestOUID != "" {
+		if err := testutils.DeleteOrganizationUnit(scopeTestOUID); err != nil {
+			ts.T().Logf("Failed to delete organization unit: %v", err)
 		}
 	}
 }
@@ -528,6 +515,145 @@ func (ts *OAuthAuthzScopeTestSuite) testOAuthAuthzFlow_WithAuthorizedScopes(user
 	ts.Require().Contains(scopes, "write", "Token should contain write scope")
 }
 
+// TestOAuthAuthzFlow_SharedRoleAssignedInChildOU covers a role the suite's organization unit owns and
+// shares with a child unit. Assigned there to a user of the child, it gives that user its permissions
+// when the user logs in.
+func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_SharedRoleAssignedInChildOU() {
+	childOUID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "oauth-scope-authz-child-ou", Name: "OAuth Scope Authorization Child OU", Parent: &scopeTestOUID,
+	})
+	ts.Require().NoError(err)
+	defer func() { ts.NoError(testutils.DeleteOrganizationUnit(childOUID)) }()
+
+	userID, err := testutils.CreateUser(testutils.User{
+		OUID: childOUID,
+		Type: "authz-test-person",
+		Attributes: json.RawMessage(`{
+			"username": "oauth_shared_role_user",
+			"password": "SecurePass123!",
+			"email": "oauth_shared_role@test.com"
+		}`),
+	})
+	ts.Require().NoError(err)
+	defer func() { ts.NoError(testutils.DeleteUser(userID)) }()
+
+	roleID, err := testutils.CreateRole(testutils.Role{
+		Name: "OAuth_SharedDocumentEditor", OUID: scopeTestOUID,
+		Permissions: []testutils.ResourcePermissions{
+			{ResourceServerID: scopeTestResourceServer, Permissions: []string{"read", "write"}},
+			{ResourceServerID: scopeTestResourceServerB, Permissions: []string{"read", "write"}},
+		},
+	})
+	ts.Require().NoError(err)
+	defer func() { ts.NoError(testutils.DeleteRole(roleID)) }()
+
+	ts.Equal(http.StatusCreated, ts.postJSON("/roles/"+roleID+"/sharing-policies", map[string]interface{}{
+		"childUnits": map[string]interface{}{
+			"mode": "selected", "units": []map[string]string{{"ouId": childOUID, "reach": "unit"}},
+		},
+	}))
+
+	// The user signs in through an application in the child, since a sign-in is bounded to its application's
+	// OU and counts only the role assignments made there.
+	const childClientID = "scope_authz_child_client"
+	childAppID, err := ts.createApplicationRaw(map[string]interface{}{
+		"name":             "OAuth Scope Child Application",
+		"ouId":             childOUID,
+		"authFlowId":       ts.flowID,
+		"allowedUserTypes": []string{"authz-test-person"},
+		"inboundAuthConfig": []map[string]interface{}{
+			{
+				"type": "oauth2",
+				"config": map[string]interface{}{
+					"clientId":                childClientID,
+					"clientSecret":            scopeTestClientSecret,
+					"redirectUris":            []string{scopeTestRedirectURI},
+					"grantTypes":              []string{"authorization_code"},
+					"responseTypes":           []string{"code"},
+					"tokenEndpointAuthMethod": "client_secret_post",
+				},
+			},
+		},
+	})
+	ts.Require().NoError(err)
+	defer func() { ts.NoError(testutils.DeleteApplication(childAppID)) }()
+
+	scopes, _ := ts.obtainScopesAndAudienceAs(childClientID, "oauth_shared_role_user",
+		scopeTestResourceServerIdentifier)
+	ts.NotContains(scopes, "read", "the role is shared with the child but not yet assigned there")
+
+	ts.Equal(http.StatusNoContent, ts.postJSON("/roles/"+roleID+"/assignments/add", map[string]interface{}{
+		"ouId":        childOUID,
+		"assignments": []map[string]string{{"id": userID, "type": "user"}},
+	}))
+
+	scopes, _ = ts.obtainScopesAndAudienceAs(childClientID, "oauth_shared_role_user",
+		scopeTestResourceServerIdentifier)
+	ts.NotContains(scopes, "read", "the role is assigned in the child, but the resource server is not shared there")
+
+	// The role confers the resource server's permissions in the child only once the child may use the server too.
+	defer ts.shareResourceServerWithUnit(scopeTestResourceServer, childOUID)()
+
+	scopes, _ = ts.obtainScopesAndAudienceAs(childClientID, "oauth_shared_role_user",
+		scopeTestResourceServerIdentifier)
+	ts.Contains(scopes, "read")
+	ts.Contains(scopes, "write")
+
+	// The role's other resource server is not shared with the child, so it confers none of that server's permissions.
+	scopes, aud := ts.obtainScopesAndAudienceAs(childClientID, "oauth_shared_role_user",
+		scopeTestResourceServerBIdentifier)
+	ts.Equal(scopeTestResourceServerBIdentifier, aud)
+	ts.NotContains(scopes, "read", "resource server B is not shared with the child")
+	ts.NotContains(scopes, "write", "resource server B is not shared with the child")
+
+	defer ts.shareResourceServerWithUnit(scopeTestResourceServerB, childOUID)()
+
+	scopes, _ = ts.obtainScopesAndAudienceAs(childClientID, "oauth_shared_role_user",
+		scopeTestResourceServerBIdentifier)
+	ts.Contains(scopes, "read", "resource server B is now shared with the child")
+	ts.Contains(scopes, "write", "resource server B is now shared with the child")
+}
+
+// shareResourceServerWithUnit shares a resource server of the suite's organization unit with one child unit, and
+// returns a function that removes the policy. A resource server has one policy of its owner, so each test removes
+// the one it adds.
+func (ts *OAuthAuthzScopeTestSuite) shareResourceServerWithUnit(resourceServerID, ouID string) func() {
+	ts.T().Helper()
+	path := "/resource-servers/" + resourceServerID + "/sharing-policies"
+	raw, err := json.Marshal(map[string]interface{}{"childUnits": map[string]interface{}{
+		"mode": "selected", "units": []map[string]string{{"ouId": ouID, "reach": "unit"}},
+	}})
+	ts.Require().NoError(err)
+	resp, err := ts.client.Post(testutils.TestServerURL+path, "application/json", bytes.NewReader(raw))
+	ts.Require().NoError(err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	ts.Require().NoError(err)
+	ts.Require().Equal(http.StatusCreated, resp.StatusCode, "share resource server: %s", string(body))
+	var policy struct {
+		ID string `json:"id"`
+	}
+	ts.Require().NoError(json.Unmarshal(body, &policy))
+	return func() {
+		req, err := http.NewRequest(http.MethodDelete, testutils.TestServerURL+path+"/"+policy.ID, nil)
+		ts.Require().NoError(err)
+		resp, err := ts.client.Do(req)
+		ts.Require().NoError(err)
+		defer resp.Body.Close()
+		ts.Equal(http.StatusNoContent, resp.StatusCode, "remove the resource server policy")
+	}
+}
+
+// postJSON posts body to a management path and returns the status.
+func (ts *OAuthAuthzScopeTestSuite) postJSON(path string, body interface{}) int {
+	raw, err := json.Marshal(body)
+	ts.Require().NoError(err)
+	resp, err := ts.client.Post(testutils.TestServerURL+path, "application/json", bytes.NewReader(raw))
+	ts.Require().NoError(err)
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
 // TestOAuthAuthzFlow_WithNoAuthorizedScopes tests OAuth flow when user has no custom scopes
 func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_WithNoAuthorizedScopes() {
 	// Step 1: Execute full OAuth flow and obtain token for user without role assignments. Bind the
@@ -611,8 +737,14 @@ func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_CrossResourceServerPermis
 // obtainScopesAndAudience runs the flow for the given user requesting "openid read write" bound to
 // the given resource server, and returns the issued token's scope list and audience.
 func (ts *OAuthAuthzScopeTestSuite) obtainScopesAndAudience(username, resource string) ([]string, string) {
+	return ts.obtainScopesAndAudienceAs(scopeTestClientID, username, resource)
+}
+
+// obtainScopesAndAudienceAs is obtainScopesAndAudience through the client with clientID.
+func (ts *OAuthAuthzScopeTestSuite) obtainScopesAndAudienceAs(clientID, username, resource string) ([]string,
+	string) {
 	tokenResp, err := ts.obtainTokenWithResource(
-		scopeTestClientID, scopeTestClientSecret, "openid read write", username, resource)
+		clientID, scopeTestClientSecret, "openid read write", username, resource)
 	ts.Require().NoError(err, "Failed to obtain access token")
 	ts.Require().NotNil(tokenResp, "Token response should not be nil")
 	ts.Require().NotEmpty(tokenResp.AccessToken, "Access token should not be empty")
@@ -668,9 +800,9 @@ func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_SharedPermissionStringSco
 	ts.Require().NotContains(scopes, "read", "read is not granted on resource server B")
 }
 
-// TestOAuthAuthzFlow_FiltersOIDCScopesByApplicationScopes verifies that requested OIDC scopes are
-// filtered by the application's active scopes before token issuance.
-func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_FiltersOIDCScopesByApplicationScopes() {
+// TestOAuthAuthzFlow_FiltersOIDCScopesByScopeClaims verifies that requested OIDC scopes are
+// filtered by the application's scope-to-claims mapping before token issuance.
+func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_FiltersOIDCScopesByScopeClaims() {
 	const (
 		clientID     = "oidc_scope_filter_test_client"
 		clientSecret = "oidc_scope_filter_test_secret"
@@ -693,7 +825,11 @@ func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_FiltersOIDCScopesByApplic
 					"grantTypes":              []string{"authorization_code", "refresh_token"},
 					"responseTypes":           []string{"code"},
 					"tokenEndpointAuthMethod": "client_secret_post",
-					"scopes":                  []string{"profile"},
+					// A mapping sent at creation is stored as sent, so this is the whole mapping:
+					// the standard scopes it omits are unavailable to the application.
+					"scopeClaims": map[string][]string{
+						"profile": {"name", "given_name", "family_name"},
+					},
 				},
 			},
 		},
@@ -705,10 +841,10 @@ func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_FiltersOIDCScopesByApplic
 		_ = testutils.DeleteApplication(appID)
 	}()
 
-	persistedScopes, err := ts.getApplicationOAuthScopes(appID)
-	ts.Require().NoError(err, "Failed to get persisted OAuth application scopes")
+	persistedScopes, err := ts.getApplicationMappedScopes(appID)
+	ts.Require().NoError(err, "Failed to get persisted OAuth application scope claims")
 	ts.Require().ElementsMatch([]string{"profile"}, persistedScopes,
-		"Application should persist only the active OIDC scope used by this test")
+		"Application should persist only the mapped OIDC scope used by this test")
 
 	tokenResp, err := ts.obtainTokenWithResource(
 		clientID,
@@ -722,8 +858,8 @@ func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_FiltersOIDCScopesByApplic
 	ts.Require().NotEmpty(tokenResp.AccessToken, "Access token should not be empty")
 
 	tokenResponseScopes := strings.Fields(tokenResp.Scope)
-	ts.Require().ElementsMatch([]string{"profile"}, tokenResponseScopes,
-		"Token response scope should only include active requested OIDC scopes")
+	ts.Require().ElementsMatch([]string{"openid", "email", "profile"}, tokenResponseScopes,
+		"Token response scope should drop the unmapped email scope and keep openid")
 
 	claims, err := testutils.DecodeJWT(tokenResp.AccessToken)
 	ts.Require().NoError(err, "Failed to decode access token")
@@ -735,12 +871,90 @@ func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_FiltersOIDCScopesByApplic
 	ts.Require().True(ok, "scope claim should be a string")
 
 	accessTokenScopes := strings.Fields(scopeStr)
-	ts.Require().ElementsMatch([]string{"profile"}, accessTokenScopes,
-		"Access token scope should only include active requested OIDC scopes")
-	ts.Require().Empty(tokenResp.IDToken, "ID token should not be issued when openid is not active")
+	ts.Require().ElementsMatch([]string{"openid", "email", "profile"}, accessTokenScopes,
+		"Access token scope should only include mapped requested OIDC scopes, plus openid")
+	// openid is granted without a mapping entry, so the ID token is still issued; email is not
+	// mapped, so none of its claims can appear.
+	ts.Require().NotEmpty(tokenResp.IDToken, "ID token should be issued for the openid scope")
+
+	idTokenClaims, err := testutils.DecodeJWT(tokenResp.IDToken)
+	ts.Require().NoError(err, "Failed to decode ID token")
+	ts.Require().NotContains(idTokenClaims.Additional, "email",
+		"email claims must not be issued for a scope the mapping does not define")
 }
 
-func (ts *OAuthAuthzScopeTestSuite) getApplicationOAuthScopes(appID string) ([]string, error) {
+// TestOAuthAuthzFlow_LegacyUserTypeClaim tests that an app configured with the legacy userType attribute
+// keeps receiving the user type's display name in the access token and the ID token.
+func (ts *OAuthAuthzScopeTestSuite) TestOAuthAuthzFlow_LegacyUserTypeClaim() {
+	const (
+		clientID     = "legacy_user_type_test_client"
+		clientSecret = "legacy_user_type_test_secret"
+	)
+
+	appConfig := map[string]interface{}{
+		"name":                      "LegacyUserTypeTestApp",
+		"description":               "OAuth application for legacy userType claim integration test",
+		"ouId":                      scopeTestOUID,
+		"authFlowId":                ts.flowID,
+		"isRegistrationFlowEnabled": false,
+		"allowedUserTypes":          []string{scopeTestEntityType.Handle},
+		"inboundAuthConfig": []map[string]interface{}{
+			{
+				"type": "oauth2",
+				"config": map[string]interface{}{
+					"clientId":                clientID,
+					"clientSecret":            clientSecret,
+					"redirectUris":            []string{scopeTestRedirectURI},
+					"grantTypes":              []string{"authorization_code"},
+					"responseTypes":           []string{"code"},
+					"tokenEndpointAuthMethod": "client_secret_post",
+					"token": map[string]interface{}{
+						"idToken": map[string]interface{}{
+							"userAttributes": []string{"userType"},
+						},
+						"accessToken": map[string]interface{}{
+							"userConfig": map[string]interface{}{
+								"attributes": []string{"userType"},
+							},
+						},
+					},
+					"scopeClaims": map[string][]string{
+						"profile": {"userType"},
+					},
+				},
+			},
+		},
+	}
+
+	appID, err := ts.createApplicationRaw(appConfig)
+	ts.Require().NoError(err, "Failed to create OAuth application")
+	defer func() {
+		_ = testutils.DeleteApplication(appID)
+	}()
+
+	tokenResp, err := ts.obtainTokenWithResource(clientID, clientSecret, "openid profile",
+		"oauth_authorized_user", scopeTestResourceServerIdentifier)
+	ts.Require().NoError(err, "Failed to obtain tokens")
+	ts.Require().NotNil(tokenResp, "Token response should not be nil")
+
+	accessTokenClaims, err := testutils.DecodeJWT(tokenResp.AccessToken)
+	ts.Require().NoError(err, "Failed to decode access token")
+	ts.Require().Equal(scopeTestEntityType.DisplayName, accessTokenClaims.UserType,
+		"Access token userType should carry the user type's display name")
+	ts.Require().Empty(accessTokenClaims.UserTypeHandle, "userTypeHandle should NOT be in the access token")
+	ts.Require().Empty(accessTokenClaims.UserTypeName, "userTypeName should NOT be in the access token")
+
+	ts.Require().NotEmpty(tokenResp.IDToken, "ID token should be issued for the openid scope")
+	idTokenClaims, err := testutils.DecodeJWT(tokenResp.IDToken)
+	ts.Require().NoError(err, "Failed to decode ID token")
+	ts.Require().Equal(scopeTestEntityType.DisplayName, idTokenClaims.UserType,
+		"ID token userType should carry the user type's display name")
+	ts.Require().Empty(idTokenClaims.UserTypeHandle, "userTypeHandle should NOT be in the ID token")
+	ts.Require().Empty(idTokenClaims.UserTypeName, "userTypeName should NOT be in the ID token")
+}
+
+// getApplicationMappedScopes returns the scopes the application's scope-to-claims mapping defines.
+func (ts *OAuthAuthzScopeTestSuite) getApplicationMappedScopes(appID string) ([]string, error) {
 	req, err := http.NewRequest(http.MethodGet, testutils.TestServerURL+"/applications/"+appID, nil)
 	if err != nil {
 		return nil, err
@@ -763,7 +977,7 @@ func (ts *OAuthAuthzScopeTestSuite) getApplicationOAuthScopes(appID string) ([]s
 	var app struct {
 		InboundAuthConfig []struct {
 			OAuthConfig struct {
-				Scopes []string `json:"scopes"`
+				ScopeClaims map[string][]string `json:"scopeClaims"`
 			} `json:"config"`
 		} `json:"inboundAuthConfig"`
 	}
@@ -773,7 +987,11 @@ func (ts *OAuthAuthzScopeTestSuite) getApplicationOAuthScopes(appID string) ([]s
 	if len(app.InboundAuthConfig) == 0 {
 		return nil, fmt.Errorf("application has no inbound auth config")
 	}
-	return app.InboundAuthConfig[0].OAuthConfig.Scopes, nil
+	scopes := make([]string, 0, len(app.InboundAuthConfig[0].OAuthConfig.ScopeClaims))
+	for scope := range app.InboundAuthConfig[0].OAuthConfig.ScopeClaims {
+		scopes = append(scopes, scope)
+	}
+	return scopes, nil
 }
 
 // createOAuthApplication creates an OAuth application using the low-level API

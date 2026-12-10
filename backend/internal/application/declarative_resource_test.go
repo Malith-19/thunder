@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package application_test
 
@@ -35,12 +20,18 @@ import (
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/tests/mocks/applicationmock"
+	"github.com/thunder-id/thunderid/tests/mocks/entitymock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
+
+	"gopkg.in/yaml.v3"
 )
 
 // ApplicationExporterTestSuite tests the applicationExporter.
 type ApplicationExporterTestSuite struct {
 	suite.Suite
 	mockService *applicationmock.ApplicationServiceInterfaceMock
+	sharingMock *sharingmock.SharingServiceInterfaceMock
+	entityMock  *entitymock.EntityServiceInterfaceMock
 	exporter    declarativeresource.ResourceExporter
 	logger      *log.Logger
 }
@@ -51,8 +42,15 @@ func TestApplicationExporterTestSuite(t *testing.T) {
 
 func (s *ApplicationExporterTestSuite) SetupTest() {
 	s.mockService = applicationmock.NewApplicationServiceInterfaceMock(s.T())
-	s.exporter = application.NewApplicationExporterForTest(s.mockService)
+	s.sharingMock = sharingmock.NewSharingServiceInterfaceMock(s.T())
+	s.entityMock = entitymock.NewEntityServiceInterfaceMock(s.T())
+	s.exporter = application.NewApplicationExporterForTest(s.mockService, s.entityMock, s.sharingMock)
 	s.logger = log.GetLogger()
+}
+
+// expectNoFlowSecretHeld answers, once, that the application holds no Flow Secret.
+func (s *ApplicationExporterTestSuite) expectNoFlowSecretHeld(appID string) {
+	s.entityMock.EXPECT().GetCredentialsByType(mock.Anything, appID, "flowSecret").Return(nil, nil).Once()
 }
 
 func (s *ApplicationExporterTestSuite) TestNewApplicationExporter() {
@@ -75,7 +73,7 @@ func (s *ApplicationExporterTestSuite) TestGetAllResourceIDs_Success() {
 		},
 	}
 
-	s.mockService.EXPECT().GetApplicationList(mock.Anything).Return(expectedApps, nil)
+	s.mockService.EXPECT().GetApplicationList(mock.Anything, mock.Anything).Return(expectedApps, nil)
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
 
@@ -91,7 +89,7 @@ func (s *ApplicationExporterTestSuite) TestGetAllResourceIDs_Error() {
 		Error: tidcommon.I18nMessage{DefaultValue: "test error"},
 	}
 
-	s.mockService.EXPECT().GetApplicationList(mock.Anything).Return(nil, serviceError)
+	s.mockService.EXPECT().GetApplicationList(mock.Anything, mock.Anything).Return(nil, serviceError)
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
 
@@ -104,7 +102,7 @@ func (s *ApplicationExporterTestSuite) TestGetAllResourceIDs_EmptyList() {
 		Applications: []model.BasicApplicationResponse{},
 	}
 
-	s.mockService.EXPECT().GetApplicationList(mock.Anything).Return(expectedApps, nil)
+	s.mockService.EXPECT().GetApplicationList(mock.Anything, mock.Anything).Return(expectedApps, nil)
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
 
@@ -119,12 +117,49 @@ func (s *ApplicationExporterTestSuite) TestGetResourceByID_Success() {
 	}
 
 	s.mockService.EXPECT().GetApplication(mock.Anything, "app1").Return(expectedApp, nil)
+	s.sharingMock.EXPECT().ExportPolicies(mock.Anything, application.ApplicationSharingType, "app1").
+		Return(nil, nil)
+	s.expectNoFlowSecretHeld("app1")
 
 	resource, name, err := s.exporter.GetResourceByID(context.Background(), "app1")
 
 	assert.Nil(s.T(), err)
 	assert.Equal(s.T(), "Test App", name)
-	assert.Equal(s.T(), expectedApp, resource)
+	assert.NotNil(s.T(), resource)
+}
+
+// An exported application keeps its project, so an import places it in the same project.
+func (s *ApplicationExporterTestSuite) TestGetResourceByID_ExportsProject() {
+	s.mockService.EXPECT().GetApplication(mock.Anything, "app1").Return(
+		&providers.Application{ID: "app1", Name: "Test App", ProjectID: "project-1"}, nil)
+	s.sharingMock.EXPECT().ExportPolicies(mock.Anything, application.ApplicationSharingType, "app1").
+		Return(nil, nil)
+	s.expectNoFlowSecretHeld("app1")
+
+	resource, _, err := s.exporter.GetResourceByID(context.Background(), "app1")
+	s.Require().Nil(err)
+
+	document, marshalErr := yaml.Marshal(resource)
+	s.Require().NoError(marshalErr)
+	assert.Contains(s.T(), string(document), "projectId: project-1")
+}
+
+// A failure to read the policies fails the export rather than writing a document that silently
+// shares with nobody. The failure is answered in this package's own codes, not the framework's.
+func (s *ApplicationExporterTestSuite) TestGetResourceByID_SharingFailureFailsTheExport() {
+	serviceError := &tidcommon.ServiceError{Type: tidcommon.ServerErrorType, Code: "SHR-5000"}
+
+	s.mockService.EXPECT().GetApplication(mock.Anything, "app1").
+		Return(&providers.Application{ID: "app1", Name: "Test App"}, nil)
+	s.sharingMock.EXPECT().ExportPolicies(mock.Anything, application.ApplicationSharingType, "app1").
+		Return(nil, serviceError)
+
+	resource, name, err := s.exporter.GetResourceByID(context.Background(), "app1")
+
+	assert.Nil(s.T(), resource)
+	assert.Empty(s.T(), name)
+	s.Require().NotNil(err)
+	assert.Equal(s.T(), tidcommon.InternalServerError.Code, err.Code)
 }
 
 func (s *ApplicationExporterTestSuite) TestGetResourceByID_Error() {
@@ -203,7 +238,7 @@ func (s *ApplicationExporterTestSuite) TestGetResourceRulesForResource_PublicCli
 
 	assert.NotNil(s.T(), rules)
 	assert.Contains(s.T(), rules.Variables, "InboundAuthConfig[].OAuthConfig.ClientID")
-	assert.NotContains(s.T(), rules.Variables, "InboundAuthConfig[].OAuthConfig.ClientSecret")
+	assert.NotContains(s.T(), rules.SecretVariables, "InboundAuthConfig[].OAuthConfig.ClientSecret")
 	assert.Contains(s.T(), rules.ArrayVariables, "InboundAuthConfig[].OAuthConfig.RedirectURIs")
 }
 
@@ -228,8 +263,40 @@ func (s *ApplicationExporterTestSuite) TestGetResourceRulesForResource_Confident
 
 	assert.NotNil(s.T(), rules)
 	assert.Contains(s.T(), rules.Variables, "InboundAuthConfig[].OAuthConfig.ClientID")
-	assert.Contains(s.T(), rules.Variables, "InboundAuthConfig[].OAuthConfig.ClientSecret")
+	assert.Contains(s.T(), rules.SecretVariables, "InboundAuthConfig[].OAuthConfig.ClientSecret")
 	assert.Contains(s.T(), rules.ArrayVariables, "InboundAuthConfig[].OAuthConfig.RedirectURIs")
+}
+
+func (s *ApplicationExporterTestSuite) TestGetResourceRulesForResource_ClientWithoutSecret() {
+	pr, ok := s.exporter.(declarativeresource.PerResourceRuler)
+	assert.True(s.T(), ok, "exporter should implement PerResourceRuler")
+
+	for _, method := range []providers.TokenEndpointAuthMethod{
+		providers.TokenEndpointAuthMethodPrivateKeyJWT,
+		providers.TokenEndpointAuthMethodNone,
+	} {
+		s.Run(string(method), func() {
+			app := &providers.Application{
+				ID:   "app3",
+				Name: "Secretless App",
+				InboundAuthConfig: []providers.InboundAuthConfigWithSecret{
+					{
+						OAuthConfig: &providers.OAuthConfigWithSecret{
+							ClientID:                "client-id-3",
+							TokenEndpointAuthMethod: method,
+						},
+					},
+				},
+			}
+
+			rules := pr.GetResourceRulesForResource(app)
+
+			assert.NotNil(s.T(), rules)
+			assert.Contains(s.T(), rules.Variables, "InboundAuthConfig[].OAuthConfig.ClientID")
+			assert.NotContains(s.T(), rules.SecretVariables, "InboundAuthConfig[].OAuthConfig.ClientSecret")
+			assert.Contains(s.T(), rules.ArrayVariables, "InboundAuthConfig[].OAuthConfig.RedirectURIs")
+		})
+	}
 }
 
 func (s *ApplicationExporterTestSuite) TestGetResourceRulesForResource_NonApplicationType() {
@@ -240,5 +307,5 @@ func (s *ApplicationExporterTestSuite) TestGetResourceRulesForResource_NonApplic
 
 	assert.NotNil(s.T(), rules)
 	assert.Contains(s.T(), rules.Variables, "InboundAuthConfig[].OAuthConfig.ClientID")
-	assert.Contains(s.T(), rules.Variables, "InboundAuthConfig[].OAuthConfig.ClientSecret")
+	assert.Contains(s.T(), rules.SecretVariables, "InboundAuthConfig[].OAuthConfig.ClientSecret")
 }

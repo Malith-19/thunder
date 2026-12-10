@@ -1,26 +1,14 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import {ServerCapabilitiesProvider} from '@thunderid/components';
 import {useConfig} from '@thunderid/contexts';
 import {ThunderIDProvider} from '@thunderid/react';
 import type {ThunderIDProviderProps} from '@thunderid/react';
 import {merge} from '@thunderid/utils';
 import type {JSX, ComponentType} from 'react';
+import withAppTelemetry from './withAppTelemetry';
+import type {AppTelemetryConfig} from './withAppTelemetry';
 
 export default function withConfig<P extends object>(WrappedComponent: ComponentType<P>) {
   return function WithConfig(props: P): JSX.Element {
@@ -41,11 +29,36 @@ export default function withConfig<P extends object>(WrappedComponent: Component
     // configured resource identifier.
     const resourceIdentifier = config.trusted_issuer ? getServerUrl() : getResourceIdentifier();
 
+    // In the trusted-issuer (federated) model `baseUrl` points at the authorization server (IdP),
+    // so the SDK would otherwise send resource-server calls (flow execution, flow metadata, the user
+    // profile, and the management collections) to the IdP instead of the resource server that owns
+    // them. Point those endpoints back at the resource server URL.
+    const resourceServerUrl = config.trusted_issuer ? getServerUrl().replace(/\/+$/, '') : undefined;
+
     // Behavioral defaults derived from app config and runtime heuristics.
     // config.sdk values are deep-merged on top, so operators can override any of these.
     const sdkDefaults: Partial<ThunderIDProviderProps> = {
       discovery: {wellKnown: {enabled: true}},
       ...(resourceIdentifier ? {signInOptions: {resource: resourceIdentifier}} : {}),
+      ...(resourceServerUrl
+        ? {
+            endpoints: {
+              flowExecute: `${resourceServerUrl}/flow/execute`,
+              flowMeta: `${resourceServerUrl}/flow/meta`,
+              usersMe: `${resourceServerUrl}/users/me`,
+              agents: `${resourceServerUrl}/agents`,
+              applications: `${resourceServerUrl}/applications`,
+              users: `${resourceServerUrl}/users`,
+              flows: `${resourceServerUrl}/flows`,
+              userTypes: `${resourceServerUrl}/user-types`,
+            },
+          }
+        : {}),
+      sendIdTokenInLogoutRequest: false,
+      // Revoke the access token at the OP's revocation_endpoint before completing sign out, on top
+      // of the SDK's default RP-Initiated Logout. Best-effort: revocation failures don't block
+      // sign out. Override via config.js: `sdk: {tokenLifecycle: {revokeToken: {revokeOnSignOut: false}}}`.
+      tokenLifecycle: {revokeToken: {revokeOnSignOut: true}},
       // When the trusted issuer is a generic OIDC provider, suppress the SDK's
       // product-specific bootstrap calls that would otherwise 404 / be CORS-blocked
       // at the external authorization server: flow metadata (`{baseUrl}/flow/meta`).
@@ -74,6 +87,17 @@ export default function withConfig<P extends object>(WrappedComponent: Component
 
     const sdkProps = merge({}, sdkDefaults, config.sdk ?? {}) as Partial<ThunderIDProviderProps>;
 
+    // Telemetry is off until config.js sets `sdk.telemetry.endpoint`. The ThunderID API's naming rules
+    // are added to it, and, when sign-in goes through a trusted issuer, the console's own API, which
+    // the SDK would not watch otherwise because its base URL is the issuer.
+    const telemetry: AppTelemetryConfig | undefined = withAppTelemetry(
+      config.sdk?.telemetry as AppTelemetryConfig | undefined,
+      resourceServerUrl ? [resourceServerUrl] : [],
+    );
+    if (telemetry) {
+      Object.assign(sdkProps, {telemetry});
+    }
+
     return (
       <ThunderIDProvider
         baseUrl={getTrustedIssuerUrl() ?? (import.meta.env.VITE_THUNDER_BASE_URL as string)}
@@ -86,7 +110,9 @@ export default function withConfig<P extends object>(WrappedComponent: Component
         scopes={getTrustedIssuerScopes().length > 0 ? getTrustedIssuerScopes() : undefined}
         {...sdkProps}
       >
-        <WrappedComponent {...props} />
+        <ServerCapabilitiesProvider>
+          <WrappedComponent {...props} />
+        </ServerCapabilitiesProvider>
       </ThunderIDProvider>
     );
   };

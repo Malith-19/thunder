@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entitytype
 
@@ -52,17 +37,17 @@ var (
 			DefaultValue: "The entity type with the specified id does not exist",
 		},
 	}
-	// ErrorEntityTypeNameConflict is the error returned when entity type name already exists.
-	ErrorEntityTypeNameConflict = tidcommon.ServiceError{
+	// ErrorEntityTypeHandleConflict is the error returned when entity type handle already exists.
+	ErrorEntityTypeHandleConflict = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
 		Code: "USRS-1003",
 		Error: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.entity_type_name_conflict",
-			DefaultValue: "Entity type name conflict",
+			Key:          "error.entitytypeservice.entity_type_handle_conflict",
+			DefaultValue: "Entity type handle conflict",
 		},
 		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.entity_type_name_conflict_description",
-			DefaultValue: "An entity type with the same name already exists",
+			Key:          "error.entitytypeservice.entity_type_handle_conflict_description",
+			DefaultValue: "An entity type with the same handle already exists",
 		},
 	}
 	// ErrorInvalidEntityTypeRequest is the error returned when entity type request is invalid.
@@ -104,19 +89,6 @@ var (
 			DefaultValue: "The offset parameter must be a non-negative integer",
 		},
 	}
-	// ErrorUserValidationFailed is the error returned when user attributes do not conform to the schema.
-	ErrorUserValidationFailed = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "USRS-1007",
-		Error: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.user_validation_failed",
-			DefaultValue: "User validation failed",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.user_validation_failed_description",
-			DefaultValue: "User attributes do not conform to the required schema",
-		},
-	}
 	// ErrorCannotModifyDeclarativeResource is the error returned when trying to modify a declarative resource.
 	ErrorCannotModifyDeclarativeResource = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
@@ -128,22 +100,6 @@ var (
 		ErrorDescription: tidcommon.I18nMessage{
 			Key:          "error.entitytypeservice.cannot_modify_declarative_resource_description",
 			DefaultValue: "The user type is declarative and cannot be modified or deleted",
-		},
-	}
-	// ErrorResultLimitExceededInCompositeMode is the error returned when
-	// the result limit is exceeded in composite mode.
-	ErrorResultLimitExceededInCompositeMode = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "USRS-1009",
-		Error: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.result_limit_exceeded",
-			DefaultValue: "Result limit exceeded",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key: "error.entitytypeservice.result_limit_exceeded_description",
-			DefaultValue: "The combined result set from both file-based and database " +
-				"stores exceeds the maximum limit. Please refine your query to return " +
-				"fewer results.",
 		},
 	}
 	// ErrorInvalidDisplayAttribute is the error returned when the display attribute
@@ -172,7 +128,7 @@ var (
 		},
 		ErrorDescription: tidcommon.I18nMessage{
 			Key:          "error.entitytypeservice.non_displayable_attribute_type_description",
-			DefaultValue: "Display attribute must reference a string or number type",
+			DefaultValue: "Display attribute must reference a string, email, mobile, or number type",
 		},
 	}
 	// ErrorCredentialDisplayAttribute is the error returned when the display attribute
@@ -190,40 +146,129 @@ var (
 		},
 	}
 
-	// ErrorAgentTypeOnlyDefaultAllowed is returned when a non-`default` agent type is created or renamed.
-	// Agent types are restricted to a single bootstrap-provisioned `default` schema.
-	ErrorAgentTypeOnlyDefaultAllowed = tidcommon.ServiceError{
+	// ErrorInvalidEntityTypeHandle is returned when the entity type handle has an invalid format.
+	ErrorInvalidEntityTypeHandle = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
-		Code: "USRS-1014",
+		Code: "USRS-1016",
 		Error: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.agent_type_only_default_allowed",
-			DefaultValue: "Only the default agent type is allowed",
+			Key:          "error.entitytypeservice.invalid_entity_type_handle",
+			DefaultValue: "Invalid entity type handle",
 		},
 		ErrorDescription: tidcommon.I18nMessage{
-			Key: "error.entitytypeservice.agent_type_only_default_allowed_description",
-			DefaultValue: "Agent types are restricted to a single 'default' schema; " +
-				"create or rename to other names is not permitted",
+			Key: "error.entitytypeservice.invalid_entity_type_handle_description",
+			DefaultValue: "The handle must contain only lowercase letters, numbers, hyphens and underscores, " +
+				"and must start and end with a letter or a number",
 		},
 	}
 
-	// ErrorAgentTypeCannotDelete is returned when an attempt is made to delete an agent type.
-	// The default agent type cannot be removed; agent creation depends on it.
-	ErrorAgentTypeCannotDelete = tidcommon.ServiceError{
+	// ErrorEntityTypeHandleUpdateNotAllowed is returned when an update attempts to change the handle.
+	ErrorEntityTypeHandleUpdateNotAllowed = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
-		Code: "USRS-1015",
+		Code: "USRS-1017",
 		Error: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.agent_type_cannot_delete",
-			DefaultValue: "Agent type cannot be deleted",
+			Key:          "error.entitytypeservice.entity_type_handle_update_not_allowed",
+			DefaultValue: "Entity type handle cannot be changed",
 		},
 		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.agent_type_cannot_delete_description",
-			DefaultValue: "The default agent type cannot be deleted. Edit the schema instead",
+			Key:          "error.entitytypeservice.entity_type_handle_update_not_allowed_description",
+			DefaultValue: "The handle of an entity type cannot be changed once it is created",
+		},
+	}
+
+	// ErrorInvalidPrimaryContactAttribute is returned when a primary contact mapping
+	// does not reference a top-level attribute in the schema.
+	ErrorInvalidPrimaryContactAttribute = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USRS-1018",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.invalid_primary_contact_attribute",
+			DefaultValue: "Invalid primary contact attribute",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.invalid_primary_contact_attribute_description",
+			DefaultValue: "Primary email and mobile must reference a top-level attribute defined in the schema",
+		},
+	}
+
+	// ErrorPrimaryContactTypeMismatch is returned when a primary contact mapping
+	// references an attribute of a different type.
+	ErrorPrimaryContactTypeMismatch = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USRS-1019",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.primary_contact_type_mismatch",
+			DefaultValue: "Primary contact type mismatch",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.entitytypeservice.primary_contact_type_mismatch_description",
+			DefaultValue: "Primary email must reference an email attribute and " +
+				"primary mobile must reference a mobile attribute",
+		},
+	}
+
+	// ErrorPrimaryContactNotSupported is returned when primary contact mappings are set on an agent type.
+	ErrorPrimaryContactNotSupported = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USRS-1020",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.primary_contact_not_supported",
+			DefaultValue: "Primary contact not supported",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.primary_contact_not_supported_description",
+			DefaultValue: "Primary email and mobile mappings are supported only for user types",
+		},
+	}
+
+	// ErrorAgentTypeAlreadyExistsInOU is returned when an agent type is created in, or moved to, an
+	// organization unit that already has an agent type.
+	ErrorAgentTypeAlreadyExistsInOU = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USRS-1021",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.agent_type_already_exists_in_ou",
+			DefaultValue: "Organization unit already has an agent type",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.entitytypeservice.agent_type_already_exists_in_ou_description",
+			DefaultValue: "An organization unit can have only one agent type. " +
+				"Choose an organization unit that has no agent type",
+		},
+	}
+
+	// ErrorAgentTypeInUse is returned when an agent type is deleted while agents are of that type, or while
+	// applications, agents or flows list it among their allowed agent types.
+	ErrorAgentTypeInUse = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USRS-1022",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.agent_type_in_use",
+			DefaultValue: "Agent type is in use",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.entitytypeservice.agent_type_in_use_description",
+			DefaultValue: "Delete or change the agents of this type, and remove the type from applications', " +
+				"agents' and flows' allowed agent types, first",
+		},
+	}
+	// ErrorManagedEntityType is returned when attempting to change a type a control plane deployed. Only a
+	// deploy from the control plane changes or removes it.
+	ErrorManagedEntityType = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "USRS-1023",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.cannot_modify_managed_resource",
+			DefaultValue: "Cannot modify a type deployed by the control plane",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.entitytypeservice.cannot_modify_managed_resource_description",
+			DefaultValue: "The type was deployed by the control plane and can only be changed there",
 		},
 	}
 )
 
 // Per-category ServiceError constants — used as the actual returned errors.
-// ErrorEntityTypeNotFound / ErrorEntityTypeNameConflict / ErrorInvalidEntityTypeRequest
+// ErrorEntityTypeNotFound / ErrorEntityTypeHandleConflict / ErrorInvalidEntityTypeRequest
 // are kept above solely for their .Code value (cross-package comparisons).
 var (
 	ErrorUserTypeNotFound = tidcommon.ServiceError{
@@ -250,28 +295,28 @@ var (
 			DefaultValue: "The agent type with the specified id does not exist",
 		},
 	}
-	ErrorUserTypeNameConflict = tidcommon.ServiceError{
+	ErrorUserTypeHandleConflict = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
 		Code: "USRS-1003",
 		Error: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.user_type_name_conflict",
-			DefaultValue: "User type name conflict",
+			Key:          "error.entitytypeservice.user_type_handle_conflict",
+			DefaultValue: "User type handle conflict",
 		},
 		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.user_type_name_conflict_description",
-			DefaultValue: "A user type with the same name already exists",
+			Key:          "error.entitytypeservice.user_type_handle_conflict_description",
+			DefaultValue: "A user type with the same handle already exists",
 		},
 	}
-	ErrorAgentTypeNameConflict = tidcommon.ServiceError{
+	ErrorAgentTypeHandleConflict = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
 		Code: "USRS-1003",
 		Error: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.agent_type_name_conflict",
-			DefaultValue: "Agent type name conflict",
+			Key:          "error.entitytypeservice.agent_type_handle_conflict",
+			DefaultValue: "Agent type handle conflict",
 		},
 		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.entitytypeservice.agent_type_name_conflict_description",
-			DefaultValue: "An agent type with the same name already exists",
+			Key:          "error.entitytypeservice.agent_type_handle_conflict_description",
+			DefaultValue: "An agent type with the same handle already exists",
 		},
 	}
 	ErrorInvalidUserTypeRequest = tidcommon.ServiceError{
@@ -308,12 +353,12 @@ func entityTypeNotFoundErr(category TypeCategory) *tidcommon.ServiceError {
 	return &ErrorUserTypeNotFound
 }
 
-// entityTypeNameConflictErr returns the category-specific name-conflict ServiceError.
-func entityTypeNameConflictErr(category TypeCategory) *tidcommon.ServiceError {
+// entityTypeHandleConflictErr returns the category-specific handle-conflict ServiceError.
+func entityTypeHandleConflictErr(category TypeCategory) *tidcommon.ServiceError {
 	if category == TypeCategoryAgent {
-		return &ErrorAgentTypeNameConflict
+		return &ErrorAgentTypeHandleConflict
 	}
-	return &ErrorUserTypeNameConflict
+	return &ErrorUserTypeHandleConflict
 }
 
 // invalidEntityTypeRequestErr returns the category-specific invalid-request ServiceError,
@@ -336,7 +381,7 @@ var (
 	// ErrEntityTypeNotFound is returned when an entity type is not found in the system.
 	ErrEntityTypeNotFound = errors.New("entity type not found")
 
-	// ErrEntityTypeAlreadyExists is returned when an entity type with the same name already exists.
+	// ErrEntityTypeAlreadyExists is returned when an entity type with the same handle already exists.
 	ErrEntityTypeAlreadyExists = errors.New("user type already exists")
 
 	// ErrInvalidSchemaDefinition is returned when the schema definition is invalid.
@@ -344,4 +389,18 @@ var (
 
 	// errResultLimitExceededInCompositeMode is returned when the result limit is exceeded in composite mode.
 	errResultLimitExceededInCompositeMode = errors.New("result limit exceeded in composite mode")
+
+	// errNilEventBus is returned when the service is initialized without the event bus it audits on.
+	errNilEventBus = errors.New("the entity type service needs an event bus")
+
+	// errAgentTypeExistsInOU is returned when a write would leave an organization unit with more than one
+	// agent type.
+	errAgentTypeExistsInOU = errors.New("organization unit already has an agent type")
 )
+
+// errEntityTypeNotFoundNoop is returned by deleteEntityType when the entity type to delete does not
+// exist. DeleteEntityType turns it into a success, so it never reaches a caller.
+var errEntityTypeNotFoundNoop = &tidcommon.ServiceError{
+	Type: tidcommon.ClientErrorType,
+	Code: ErrorEntityTypeNotFound.Code,
+}

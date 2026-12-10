@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package actorprovider
 
@@ -22,9 +7,13 @@ import (
 	"context"
 	"encoding/json"
 
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
+
+// clientPropertyType is the inbound-client property holding the application type.
+const clientPropertyType = "type"
 
 // BuildApplication assembles the runtime application view read from engineCtx.Application.
 // Entity-agnostic: works for any actor with an inbound-client row.
@@ -39,7 +28,7 @@ func BuildApplication(
 		return nil, &ErrorActorNotFound
 	}
 
-	entity, entityErr := provider.GetActor(actorID)
+	entity, entityErr := provider.GetActor(ctx, actorID)
 	if entityErr != nil && entityErr.Code != ErrorEntityNotFound.Code {
 		return nil, &tidcommon.InternalServerError
 	}
@@ -56,17 +45,26 @@ func assembleApplication(
 		InboundAuthProfile: providers.InboundAuthProfile{
 			AuthFlowID:            client.AuthFlowID,
 			SignOutFlowID:         client.SignOutFlowID,
+			ThemeID:               client.ThemeID,
 			Assertion:             client.Assertion,
 			LoginConsent:          client.LoginConsent,
 			AllowedUserTypes:      client.AllowedUserTypes,
+			AllowedAgentTypes:     client.AllowedAgentTypes,
+			SubjectAttribute:      client.SubjectAttribute,
 			PasskeyAllowedOrigins: client.PasskeyAllowedOrigins,
 		},
 	}
 
-	entityAttrs := readEntitySystemAttributes(entity)
-	if name, ok := entityAttrs["name"].(string); ok {
-		app.Name = name
+	if entity != nil {
+		app.EntityCategory = entity.Category
+		app.OUID = entity.OUID
 	}
+	if appType, ok := client.Properties[clientPropertyType].(string); ok {
+		app.Type = appType
+	}
+
+	entityAttrs := readEntitySystemAttributes(entity)
+	app.Name = entityDisplayName(entity, entityAttrs)
 	if metadata, ok := client.Properties["metadata"].(map[string]interface{}); ok {
 		app.Metadata = metadata
 	}
@@ -93,16 +91,14 @@ func BuildApplicationMetadata(
 	if entity != nil && len(entity.SystemAttributes) > 0 {
 		var attrs map[string]interface{}
 		if err := json.Unmarshal(entity.SystemAttributes, &attrs); err == nil && attrs != nil {
-			if name, ok := attrs["name"].(string); ok {
-				meta.Name = name
-			}
 			if desc, ok := attrs["description"].(string); ok {
 				meta.Description = desc
 			}
 		}
 	}
+	meta.Name = entityDisplayName(entity, readEntitySystemAttributes(entity))
 	if props != nil {
-		if v, ok := props["logo_url"].(string); ok {
+		if v, ok := props[serverconst.LogoURLPropertyName].(string); ok {
 			meta.LogoURL = v
 		}
 		if v, ok := props["url"].(string); ok {
@@ -128,4 +124,15 @@ func readEntitySystemAttributes(entity *providers.Entity) map[string]interface{}
 		return map[string]interface{}{}
 	}
 	return attrs
+}
+
+// entityDisplayName returns the entity's display name. An agent's is the display value the actor
+// provider resolved from its type's display attribute; every other category keeps its name in the
+// system attributes passed in.
+func entityDisplayName(entity *providers.Entity, sysAttrs map[string]interface{}) string {
+	if entity != nil && entity.Category == providers.EntityCategoryAgent {
+		return entity.Display
+	}
+	name, _ := sysAttrs["name"].(string)
+	return name
 }

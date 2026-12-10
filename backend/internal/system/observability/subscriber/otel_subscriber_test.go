@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package subscriber
 
@@ -130,6 +115,33 @@ func (suite *OTelSubscriberTestSuite) TestInitialize_WithDefaultCategories() {
 
 	assert.NoError(suite.T(), err, "Initialize() should not return error")
 	_ = sub.Close()
+}
+
+func (suite *OTelSubscriberTestSuite) TestInitialize_DerivesServiceNameFromProductName() {
+	runtimeCfg := &config.GetServerRuntime().Config
+	runtimeCfg.Server.ProductName = "Acme Identity"
+	cfg := &runtimeCfg.Observability.Output.OpenTelemetry
+	cfg.Enabled = true
+	cfg.ExporterType = exporterTypeStdout
+	cfg.ServiceName = ""
+
+	sub := NewOTelSubscriber()
+	err := sub.Initialize()
+	assert.NoError(suite.T(), err)
+
+	_, span := sub.tracerProvider.Tracer("test").Start(context.Background(), "test")
+	defer span.End()
+	serviceName, _ := span.(sdktrace.ReadOnlySpan).Resource().Set().Value(attribute.Key("service.name"))
+	assert.Equal(suite.T(), "acme-identity-iam", serviceName.AsString())
+
+	_ = sub.Close()
+}
+
+func (suite *OTelSubscriberTestSuite) TestDefaultServiceName() {
+	assert.Equal(suite.T(), "thunderid-iam", defaultServiceName("ThunderID"))
+	assert.Equal(suite.T(), "acme-identity-iam", defaultServiceName("Acme Identity"))
+	assert.Equal(suite.T(), "東京-iam", defaultServiceName("東京"))
+	assert.Equal(suite.T(), "iam", defaultServiceName("!!!"))
 }
 
 func (suite *OTelSubscriberTestSuite) TestGetID() {
@@ -266,12 +278,13 @@ func (suite *OTelSubscriberTestSuite) TestOnEvent_WithSpanRecorder() {
 	}
 
 	testEvent := &providers.Event{
-		TraceID:   "trace-123",
-		EventID:   "event-123",
-		Type:      "test.event",
-		Timestamp: time.Now(),
-		Component: "TestComponent",
-		Status:    providers.StatusSuccess,
+		TraceID:          "trace-123",
+		EventID:          "event-123",
+		Type:             "test.event",
+		Timestamp:        time.Now(),
+		Component:        "TestComponent",
+		Status:           providers.StatusSuccess,
+		ServerIdentifier: "org-1:development",
 		Data: map[string]interface{}{
 			"test_key": "test_value",
 		},
@@ -294,16 +307,21 @@ func (suite *OTelSubscriberTestSuite) TestOnEvent_WithSpanRecorder() {
 		// Verify span attributes include both metadata and event data
 		attrs := span.Attributes()
 		expectedAttrs := map[string]bool{
-			"event.id":     false,
-			"trace.id":     false,
-			"component":    false,
-			"event.status": false,
-			"test_key":     false, // Event data should now be in tags
+			"event.id":          false,
+			"trace.id":          false,
+			"component":         false,
+			"event.status":      false,
+			"server.identifier": false,
+			"test_key":          false, // Event data should now be in tags
 		}
 
 		for _, attr := range attrs {
 			if _, exists := expectedAttrs[string(attr.Key)]; exists {
 				expectedAttrs[string(attr.Key)] = true
+			}
+			if string(attr.Key) == "server.identifier" {
+				assert.Equal(suite.T(), testEvent.ServerIdentifier, attr.Value.AsString(),
+					"Span attribute 'server.identifier' should carry the event's server identifier")
 			}
 			// Verify test_key value
 			if string(attr.Key) == "test_key" {

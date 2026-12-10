@@ -1,20 +1,7 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
+
+import type {AttributeDisplay} from '@thunderid/utils';
 
 /**
  * Schema property definitions for the agent type schema editor.
@@ -24,13 +11,15 @@ interface BasePropertyDefinition {
   required?: boolean;
   unique?: boolean;
   displayName?: string;
+  /** How a top-level attribute is ordered and whether it is hidden when an agent is created. */
+  display?: AttributeDisplay;
 }
 
 /**
  * String property definition.
  */
 export interface StringPropertyDefinition extends BasePropertyDefinition {
-  type: 'string';
+  type: 'string' | 'email' | 'mobile';
   credential?: boolean;
   enum?: string[];
   regex?: string;
@@ -64,7 +53,7 @@ export interface ObjectPropertyDefinition extends BasePropertyDefinition {
  */
 export type ArrayItemDefinition =
   | {
-      type: 'string' | 'number' | 'boolean';
+      type: 'string' | 'email' | 'mobile' | 'number' | 'boolean';
       enum?: string[];
     }
   | {
@@ -98,7 +87,7 @@ export type AgentTypeDefinition = Record<string, PropertyDefinition>;
 /**
  * Property type union for form inputs.
  */
-export type PropertyType = 'string' | 'number' | 'boolean' | 'array' | 'object';
+export type PropertyType = 'email' | 'mobile' | 'string' | 'number' | 'boolean' | 'array' | 'object';
 
 /**
  * UI property type including `enum` as a separate option (maps to string with enum values).
@@ -118,6 +107,8 @@ export interface SchemaPropertyInput {
   credential: boolean;
   enum: string[];
   regex: string;
+  /** Whether the optional attribute is hidden when an agent is created. */
+  hiddenOnCreate?: boolean;
   /** Preserved array item definition for round-trip fidelity. */
   items?: ArrayItemDefinition;
   /** Preserved nested object properties for round-trip fidelity. */

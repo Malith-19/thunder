@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entity
 
@@ -34,8 +19,20 @@ const (
 	// SystemAttributesColumn represents the SYSTEM_ATTRIBUTES column name in the database.
 	SystemAttributesColumn = "SYSTEM_ATTRIBUTES"
 
+	// entityCountByCategoryBaseQuery counts the entities of a category; the builders add their conditions.
+	entityCountByCategoryBaseQuery = `SELECT COUNT(*) as total FROM "ENTITY" WHERE CATEGORY = $1`
+
 	// MaxIndexedAttributesCount is the maximum number of indexed attributes allowed.
 	MaxIndexedAttributesCount = 20
+
+	// maxIndexedValuesPerAttribute is the maximum number of values an entity may index under one
+	// attribute name. It keeps a full identifier insert within the database bind parameter limits.
+	maxIndexedValuesPerAttribute = 100
+
+	// identifierSourceSystem marks an ENTITY_IDENTIFIER row derived from system attributes.
+	identifierSourceSystem = "system"
+	// identifierSourceAttribute marks an ENTITY_IDENTIFIER row derived from schema attributes.
+	identifierSourceAttribute = "attribute"
 )
 
 var (
@@ -47,34 +44,42 @@ var (
 	// QueryGetEntityList is the query to get a list of entities by category.
 	QueryGetEntityList = model.DBQuery{
 		ID: "ASQ-ENTITY_MGT-02",
-		Query: `SELECT ID, OU_ID, CATEGORY, TYPE, STATE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY" ` +
+		Query: `SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY" ` +
 			`WHERE CATEGORY = $4 AND DEPLOYMENT_ID = $3 ORDER BY ID LIMIT $1 OFFSET $2`,
 	}
 	// QuerySearchEntityList is the query to search entities across all categories.
 	QuerySearchEntityList = model.DBQuery{
 		ID: "ASQ-ENTITY_MGT-03",
-		Query: `SELECT ID, OU_ID, CATEGORY, TYPE, STATE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY" ` +
+		Query: `SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY" ` +
 			`WHERE DEPLOYMENT_ID = $3 ORDER BY ID LIMIT $1 OFFSET $2`,
 	}
 	// QueryCreateEntity is the query to create a new entity.
 	QueryCreateEntity = model.DBQuery{
 		ID: "ASQ-ENTITY_MGT-04",
 		Query: `INSERT INTO "ENTITY" ` +
-			`(ID, DEPLOYMENT_ID, CATEGORY, TYPE, STATE, OU_ID, ` +
+			`(ID, DEPLOYMENT_ID, CATEGORY, TYPE, OU_ID, PROJECT_ID, ` +
 			`ATTRIBUTES, SYSTEM_ATTRIBUTES, CREDENTIALS, SYSTEM_CREDENTIALS, CREATED_AT, UPDATED_AT) ` +
 			`VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 	}
 	// QueryGetEntityByID is the query to get an entity by ID.
 	QueryGetEntityByID = model.DBQuery{
 		ID: "ASQ-ENTITY_MGT-05",
-		Query: `SELECT ID, OU_ID, CATEGORY, TYPE, STATE, ATTRIBUTES, SYSTEM_ATTRIBUTES ` +
+		Query: `SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES ` +
 			`FROM "ENTITY" WHERE ID = $1 AND DEPLOYMENT_ID = $2`,
 	}
-	// QueryUpdateEntity is the query to fully update an entity including system attributes.
+	// QueryUpdateEntity is the query to fully update an entity including system attributes. It does
+	// not write lifecycle state, which lives in ENTITY_RUNTIME_DATA. An update without a project keeps
+	// the stored one; UpdateOwnership is what changes or clears it.
 	QueryUpdateEntity = model.DBQuery{
 		ID: "ASQ-ENTITY_MGT-06",
-		Query: `UPDATE "ENTITY" SET OU_ID = $2, TYPE = $3, STATE = $4, ATTRIBUTES = $5, SYSTEM_ATTRIBUTES = $6, ` +
-			`UPDATED_AT = $7 WHERE ID = $1 AND DEPLOYMENT_ID = $8`,
+		Query: `UPDATE "ENTITY" SET OU_ID = $2, PROJECT_ID = COALESCE($3, PROJECT_ID), TYPE = $4, ` +
+			`ATTRIBUTES = $5, SYSTEM_ATTRIBUTES = $6, UPDATED_AT = $7 WHERE ID = $1 AND DEPLOYMENT_ID = $8`,
+	}
+	// QueryUpdateOwnership is the query to update only the organization unit and project of an entity.
+	QueryUpdateOwnership = model.DBQuery{
+		ID: "ASQ-ENTITY_MGT-41",
+		Query: `UPDATE "ENTITY" SET OU_ID = $2, PROJECT_ID = $3, UPDATED_AT = $4 ` +
+			`WHERE ID = $1 AND DEPLOYMENT_ID = $5`,
 	}
 	// QueryUpdateAttributes is the query to update only the schema attributes of an entity.
 	QueryUpdateAttributes = model.DBQuery{
@@ -101,10 +106,15 @@ var (
 		ID:    "ASQ-ENTITY_MGT-11",
 		Query: `DELETE FROM "ENTITY" WHERE ID = $1 AND DEPLOYMENT_ID = $2`,
 	}
+	// QueryFindProjectEntity is the query to find one entity, of any category, in a project.
+	QueryFindProjectEntity = model.DBQuery{
+		ID:    "ASQ-ENTITY_MGT-40",
+		Query: `SELECT ID FROM "ENTITY" WHERE PROJECT_ID = $1 AND DEPLOYMENT_ID = $2 LIMIT 1`,
+	}
 	// QueryGetEntityWithCredentials is the query to get an entity with all credential columns.
 	QueryGetEntityWithCredentials = model.DBQuery{
 		ID: "ASQ-ENTITY_MGT-12",
-		Query: `SELECT ID, OU_ID, CATEGORY, TYPE, STATE, ATTRIBUTES, ` +
+		Query: `SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, ` +
 			`SYSTEM_ATTRIBUTES, CREDENTIALS, SYSTEM_CREDENTIALS ` +
 			`FROM "ENTITY" WHERE ID = $1 AND DEPLOYMENT_ID = $2`,
 	}
@@ -132,15 +142,22 @@ var (
 		ID:    "ASQ-ENTITY_MGT-17",
 		Query: `DELETE FROM "ENTITY_IDENTIFIER" WHERE ENTITY_ID = $1 AND DEPLOYMENT_ID = $2`,
 	}
-	// QueryDeleteAttributeIdentifiersByEntity is the query to delete only attribute-sourced identifiers for an entity.
-	QueryDeleteAttributeIdentifiersByEntity = model.DBQuery{
-		ID:    "ASQ-ENTITY_MGT-18",
-		Query: `DELETE FROM "ENTITY_IDENTIFIER" WHERE ENTITY_ID = $1 AND DEPLOYMENT_ID = $2 AND SOURCE = 'attribute'`,
+	// QueryResolveIdentifier resolves entities by an exact identifier name, value, and source.
+	QueryResolveIdentifier = model.DBQuery{
+		ID: "ASQ-ENTITY_MGT-30",
+		Query: `SELECT ENTITY_ID AS id FROM "ENTITY_IDENTIFIER" ` +
+			`WHERE NAME = $1 AND VALUE = $2 AND SOURCE = $3 AND DEPLOYMENT_ID = $4`,
 	}
-	// QueryDeleteSystemIdentifiersByEntity is the query to delete only system-sourced identifiers for an entity.
-	QueryDeleteSystemIdentifiersByEntity = model.DBQuery{
-		ID:    "ASQ-ENTITY_MGT-19",
-		Query: `DELETE FROM "ENTITY_IDENTIFIER" WHERE ENTITY_ID = $1 AND DEPLOYMENT_ID = $2 AND SOURCE = 'system'`,
+	// QueryLockEntity takes the entity's write lock for the rest of the transaction with a no-op write.
+	QueryLockEntity = model.DBQuery{
+		ID:    "ASQ-ENTITY_MGT-31",
+		Query: `UPDATE "ENTITY" SET UPDATED_AT = UPDATED_AT WHERE ID = $1 AND DEPLOYMENT_ID = $2`,
+	}
+	// queryGetEntityListByType lists up to a limit of the entities of a category that are of the given type.
+	queryGetEntityListByType = model.DBQuery{
+		ID: "ASQ-ENTITY_MGT-36",
+		Query: `SELECT ID, OU_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY" ` +
+			`WHERE CATEGORY = $1 AND TYPE = $2 AND DEPLOYMENT_ID = $3 ORDER BY ID LIMIT $4`,
 	}
 )
 
@@ -185,14 +202,16 @@ func appendOUIDsINClause(
 
 // buildEntityCountQueryByOUIDs constructs a count query scoped to a list of organization unit IDs.
 func buildEntityCountQueryByOUIDs(
-	category string, ouIDs []string, filters map[string]interface{}, deploymentID string,
+	category string, ouIDs []string, filters map[string]interface{}, indexedAttrs map[string]bool,
+	deploymentID string,
 ) (model.DBQuery, []interface{}, error) {
 	queryID := "ASQ-ENTITY_MGT-20"
-	baseQuery := `SELECT COUNT(*) as total FROM "ENTITY" WHERE CATEGORY = $1`
+	baseQuery := entityCountByCategoryBaseQuery
 	args := []interface{}{category}
 
 	if len(filters) > 0 {
-		fq, filterArgs, err := buildFilterQueryWithOffset(queryID, baseQuery, filters, len(args))
+		fq, filterArgs, err := buildFilterQueryWithOffset(
+			queryID, baseQuery, filters, indexedAttrs, len(args))
 		if err != nil {
 			return model.DBQuery{}, nil, err
 		}
@@ -216,16 +235,18 @@ func buildEntityCountQueryByOUIDs(
 
 // buildEntityListQueryByOUIDs constructs a paginated list query scoped to a list of organization unit IDs.
 func buildEntityListQueryByOUIDs(
-	category string, ouIDs []string, filters map[string]interface{}, limit, offset int, deploymentID string,
+	category string, ouIDs []string, filters map[string]interface{}, indexedAttrs map[string]bool,
+	limit, offset int, deploymentID string,
 ) (model.DBQuery, []interface{}, error) {
 	queryID := "ASQ-ENTITY_MGT-21"
-	baseQuery := `SELECT ID, OU_ID, CATEGORY, TYPE, STATE, ATTRIBUTES, SYSTEM_ATTRIBUTES ` +
+	baseQuery := `SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES ` +
 		`FROM "ENTITY" WHERE CATEGORY = $1`
 	args := []interface{}{category}
 	var query model.DBQuery
 
 	if len(filters) > 0 {
-		fq, filterArgs, err := buildFilterQueryWithOffset(queryID, baseQuery, filters, len(args))
+		fq, filterArgs, err := buildFilterQueryWithOffset(
+			queryID, baseQuery, filters, indexedAttrs, len(args))
 		if err != nil {
 			return model.DBQuery{}, nil, err
 		}
@@ -244,23 +265,107 @@ func buildEntityListQueryByOUIDs(
 		query, args = utils.AppendDeploymentIDToFilterQuery(query, args, deploymentID)
 	}
 
-	postgresQuery, err := buildPaginatedQuery(query.PostgresQuery, len(args), "$")
+	return paginateQuery(query, args, limit, offset)
+}
+
+// buildEntityCountQueryBySystemAttributes constructs a query to count the entities a system attribute
+// query selects.
+func buildEntityCountQueryBySystemAttributes(
+	category string, sysQuery SystemAttributeQuery, indexedAttrs map[string]bool, deploymentID string,
+) (model.DBQuery, []interface{}, error) {
+	query, args, err := buildSystemAttributeConditions(
+		"ASQ-ENTITY_MGT-32", entityCountByCategoryBaseQuery, category, sysQuery, indexedAttrs)
 	if err != nil {
 		return model.DBQuery{}, nil, err
 	}
+	query, args = utils.AppendDeploymentIDToFilterQuery(query, args, deploymentID)
+	return query, args, nil
+}
 
-	sqliteQuery, err := buildPaginatedQuery(query.SQLiteQuery, len(args), "?")
+// buildEntityListQueryBySystemAttributes constructs a paginated query to list the entities a system
+// attribute query selects.
+func buildEntityListQueryBySystemAttributes(
+	category string, sysQuery SystemAttributeQuery, indexedAttrs map[string]bool,
+	limit, offset int, deploymentID string,
+) (model.DBQuery, []interface{}, error) {
+	baseQuery := `SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES ` +
+		`FROM "ENTITY" WHERE CATEGORY = $1`
+	query, args, err := buildSystemAttributeConditions(
+		"ASQ-ENTITY_MGT-33", baseQuery, category, sysQuery, indexedAttrs)
 	if err != nil {
 		return model.DBQuery{}, nil, err
 	}
+	query, args = utils.AppendDeploymentIDToFilterQuery(query, args, deploymentID)
+	return paginateQuery(query, args, limit, offset)
+}
 
-	args = append(args, limit, offset)
-	return model.DBQuery{
-		ID:            queryID,
-		Query:         postgresQuery,
-		PostgresQuery: postgresQuery,
-		SQLiteQuery:   sqliteQuery,
-	}, args, nil
+// buildEntityCountQueryBySystemAttributesAndOUIDs constructs a query to count the entities a system
+// attribute query selects within the given organization units.
+func buildEntityCountQueryBySystemAttributesAndOUIDs(
+	category string, sysQuery SystemAttributeQuery, ouIDs []string, indexedAttrs map[string]bool,
+	deploymentID string,
+) (model.DBQuery, []interface{}, error) {
+	query, args, err := buildSystemAttributeConditions(
+		"ASQ-ENTITY_MGT-34", entityCountByCategoryBaseQuery, category, sysQuery, indexedAttrs)
+	if err != nil {
+		return model.DBQuery{}, nil, err
+	}
+	query, args = appendOUIDsINClause(query, args, ouIDs)
+	query, args = utils.AppendDeploymentIDToFilterQuery(query, args, deploymentID)
+	return query, args, nil
+}
+
+// buildEntityListQueryBySystemAttributesAndOUIDs constructs a paginated query to list the entities a
+// system attribute query selects within the given organization units.
+func buildEntityListQueryBySystemAttributesAndOUIDs(
+	category string, sysQuery SystemAttributeQuery, ouIDs []string, indexedAttrs map[string]bool,
+	limit, offset int, deploymentID string,
+) (model.DBQuery, []interface{}, error) {
+	baseQuery := `SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES ` +
+		`FROM "ENTITY" WHERE CATEGORY = $1`
+	query, args, err := buildSystemAttributeConditions(
+		"ASQ-ENTITY_MGT-35", baseQuery, category, sysQuery, indexedAttrs)
+	if err != nil {
+		return model.DBQuery{}, nil, err
+	}
+	query, args = appendOUIDsINClause(query, args, ouIDs)
+	query, args = utils.AppendDeploymentIDToFilterQuery(query, args, deploymentID)
+	return paginateQuery(query, args, limit, offset)
+}
+
+// buildSystemAttributeConditions appends the conditions of a system attribute query to a base query
+// that selects a category. The system attribute keys are validated and written in as literals, so the
+// expression indexes on them apply.
+func buildSystemAttributeConditions(
+	queryID, baseQuery, category string, sysQuery SystemAttributeQuery, indexedAttrs map[string]bool,
+) (model.DBQuery, []interface{}, error) {
+	if len(sysQuery.SystemAttributes) == 0 {
+		return model.DBQuery{}, nil, fmt.Errorf("at least one system attribute filter is required")
+	}
+
+	args := []interface{}{category}
+	query, filterArgs, err := buildFilterQueryWithOffset(
+		queryID, baseQuery, sysQuery.Attributes, indexedAttrs, len(args))
+	if err != nil {
+		return model.DBQuery{}, nil, err
+	}
+	args = append(args, filterArgs...)
+
+	keys := make([]string, 0, len(sysQuery.SystemAttributes))
+	for key := range sysQuery.SystemAttributes {
+		if err := utils.ValidateKey(key); err != nil {
+			return model.DBQuery{}, nil, fmt.Errorf("invalid system attribute filter key: %w", err)
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		query.PostgresQuery += utils.BuildPostgresJSONCondition(SystemAttributesColumn, key, len(args)+1)
+		query.SQLiteQuery += utils.BuildSQLiteJSONCondition(SystemAttributesColumn, key)
+		args = append(args, sysQuery.SystemAttributes[key])
+	}
+	query.Query = query.PostgresQuery
+	return query, args, nil
 }
 
 // buildIdentifyQuery constructs a query to identify an entity based on the provided filters.
@@ -396,9 +501,10 @@ func buildBulkEntityExistsQueryInOUs(
 
 // buildEntityListQuery constructs a query to get entities with optional filtering.
 func buildEntityListQuery(
-	category string, filters map[string]interface{}, limit, offset int, deploymentID string,
+	category string, filters map[string]interface{}, indexedAttrs map[string]bool,
+	limit, offset int, deploymentID string,
 ) (model.DBQuery, []interface{}, error) {
-	baseQuery := `SELECT ID, OU_ID, CATEGORY, TYPE, STATE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY"`
+	baseQuery := `SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY"`
 	queryID := "ASQ-ENTITY_MGT-25"
 
 	if len(filters) > 0 {
@@ -411,30 +517,15 @@ func buildEntityListQuery(
 			baseWithCategory = baseQuery + " WHERE 1=1"
 			args = []interface{}{}
 		}
-		fq, fArgs, err := buildFilterQueryWithOffset(queryID, baseWithCategory, filters, len(args))
+		fq, fArgs, err := buildFilterQueryWithOffset(
+			queryID, baseWithCategory, filters, indexedAttrs, len(args))
 		if err != nil {
 			return model.DBQuery{}, nil, err
 		}
 		args = append(args, fArgs...)
 		fq, args = utils.AppendDeploymentIDToFilterQuery(fq, args, deploymentID)
 
-		postgresQuery, err := buildPaginatedQuery(fq.PostgresQuery, len(args), "$")
-		if err != nil {
-			return model.DBQuery{}, nil, err
-		}
-
-		sqliteQuery, err := buildPaginatedQuery(fq.SQLiteQuery, len(args), "?")
-		if err != nil {
-			return model.DBQuery{}, nil, err
-		}
-
-		args = append(args, limit, offset)
-		return model.DBQuery{
-			ID:            queryID,
-			Query:         postgresQuery,
-			PostgresQuery: postgresQuery,
-			SQLiteQuery:   sqliteQuery,
-		}, args, nil
+		return paginateQuery(fq, args, limit, offset)
 	}
 
 	if category == "" {
@@ -447,7 +538,7 @@ func buildEntityListQuery(
 
 // buildEntityCountQuery constructs a query to count entities with optional filtering.
 func buildEntityCountQuery(
-	category string, filters map[string]interface{}, deploymentID string,
+	category string, filters map[string]interface{}, indexedAttrs map[string]bool, deploymentID string,
 ) (model.DBQuery, []interface{}, error) {
 	baseQuery := `SELECT COUNT(*) as total FROM "ENTITY"`
 	queryID := "ASQ-ENTITY_MGT-26"
@@ -455,7 +546,8 @@ func buildEntityCountQuery(
 	if len(filters) > 0 {
 		baseWithCategory := baseQuery + " WHERE CATEGORY = $1"
 		args := []interface{}{category}
-		fq, fArgs, err := buildFilterQueryWithOffset(queryID, baseWithCategory, filters, len(args))
+		fq, fArgs, err := buildFilterQueryWithOffset(
+			queryID, baseWithCategory, filters, indexedAttrs, len(args))
 		if err != nil {
 			return model.DBQuery{}, nil, err
 		}
@@ -605,11 +697,93 @@ func buildIdentifyQueryHybrid(
 	return query, args, nil
 }
 
+// buildEntityCountQueryByProject constructs a query to count the entities of a category in a project,
+// narrowed to the given organization units when ouIDs is not nil.
+func buildEntityCountQueryByProject(category, projectID string, ouIDs []string,
+	deploymentID string) (model.DBQuery, []interface{}) {
+	return buildProjectQuery("ASQ-ENTITY_MGT-36", `SELECT COUNT(*) as total FROM "ENTITY"`,
+		category, projectID, ouIDs, deploymentID)
+}
+
+// buildEntityListQueryByProject constructs a paginated query to list the entities of a category in a
+// project, narrowed to the given organization units when ouIDs is not nil.
+func buildEntityListQueryByProject(category, projectID string, ouIDs []string, limit, offset int,
+	deploymentID string) (model.DBQuery, []interface{}, error) {
+	query, args := buildProjectQuery("ASQ-ENTITY_MGT-37",
+		`SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY"`,
+		category, projectID, ouIDs, deploymentID)
+	return paginateQuery(query, args, limit, offset)
+}
+
+// buildProjectQuery adds the category and project conditions to a query, the organization unit
+// condition when ouIDs is not nil, and the deployment condition.
+func buildProjectQuery(queryID, baseQuery, category, projectID string, ouIDs []string,
+	deploymentID string) (model.DBQuery, []interface{}) {
+	query := model.DBQuery{
+		ID:            queryID,
+		Query:         baseQuery + ` WHERE CATEGORY = $1 AND PROJECT_ID = $2`,
+		PostgresQuery: baseQuery + ` WHERE CATEGORY = $1 AND PROJECT_ID = $2`,
+		SQLiteQuery:   baseQuery + ` WHERE CATEGORY = ? AND PROJECT_ID = ?`,
+	}
+	args := []interface{}{category, projectID}
+	if ouIDs != nil {
+		query, args = appendOUIDsINClause(query, args, ouIDs)
+	}
+	return utils.AppendDeploymentIDToFilterQuery(query, args, deploymentID)
+}
+
+// buildEntityCountQueryOutsideProjects constructs a query to count the entities of a category that
+// belong to no project.
+func buildEntityCountQueryOutsideProjects(category string, filters map[string]interface{},
+	indexedAttrs map[string]bool, deploymentID string) (model.DBQuery, []interface{}, error) {
+	return buildOutsideProjectsQuery("ASQ-ENTITY_MGT-42", `SELECT COUNT(*) as total FROM "ENTITY"`,
+		category, filters, indexedAttrs, deploymentID)
+}
+
+// buildEntityListQueryOutsideProjects constructs a paginated query to list the entities of a category
+// that belong to no project.
+func buildEntityListQueryOutsideProjects(category string, filters map[string]interface{},
+	indexedAttrs map[string]bool, limit, offset int, deploymentID string) (model.DBQuery, []interface{}, error) {
+	query, args, err := buildOutsideProjectsQuery("ASQ-ENTITY_MGT-43",
+		`SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES FROM "ENTITY"`,
+		category, filters, indexedAttrs, deploymentID)
+	if err != nil {
+		return model.DBQuery{}, nil, err
+	}
+	return paginateQuery(query, args, limit, offset)
+}
+
+// buildOutsideProjectsQuery adds the category condition, the condition that the entity belongs to no
+// project, the filter conditions, and the deployment condition to a query.
+func buildOutsideProjectsQuery(queryID, baseQuery, category string,
+	filters map[string]interface{}, indexedAttrs map[string]bool,
+	deploymentID string) (model.DBQuery, []interface{}, error) {
+	baseWithConditions := baseQuery + ` WHERE CATEGORY = $1 AND PROJECT_ID IS NULL`
+	args := []interface{}{category}
+	query := model.DBQuery{
+		ID:            queryID,
+		Query:         baseWithConditions,
+		PostgresQuery: baseWithConditions,
+		SQLiteQuery:   strings.Replace(baseWithConditions, "$1", "?", 1),
+	}
+	if len(filters) > 0 {
+		fq, filterArgs, err := buildFilterQueryWithOffset(
+			queryID, baseWithConditions, filters, indexedAttrs, len(args))
+		if err != nil {
+			return model.DBQuery{}, nil, err
+		}
+		query = fq
+		args = append(args, filterArgs...)
+	}
+	query, args = utils.AppendDeploymentIDToFilterQuery(query, args, deploymentID)
+	return query, args, nil
+}
+
 // buildGetEntitiesByIDsQuery constructs a query to fetch entities by a list of IDs.
 func buildGetEntitiesByIDsQuery(entityIDs []string, deploymentID string) (model.DBQuery, []interface{}, error) {
 	return buildEntityINClauseQuery(
 		"ASQ-ENTITY_MGT-29",
-		`SELECT ID, OU_ID, CATEGORY, TYPE, STATE, ATTRIBUTES, SYSTEM_ATTRIBUTES `+
+		`SELECT ID, OU_ID, PROJECT_ID, CATEGORY, TYPE, ATTRIBUTES, SYSTEM_ATTRIBUTES `+
 			`FROM "ENTITY" WHERE ID IN (%s) AND DEPLOYMENT_ID = %s`,
 		entityIDs, deploymentID,
 	)
@@ -634,6 +808,26 @@ func buildDualColumnConditions(tablePrefix, key string, paramIndex int) (pgCond,
 	return
 }
 
+// paginateQuery adds the ORDER BY, LIMIT and OFFSET clauses to the PostgreSQL and SQLite forms of a
+// query, and appends limit and offset to its arguments.
+func paginateQuery(query model.DBQuery, args []interface{}, limit, offset int) (
+	model.DBQuery, []interface{}, error) {
+	postgresQuery, err := buildPaginatedQuery(query.PostgresQuery, len(args), "$")
+	if err != nil {
+		return model.DBQuery{}, nil, err
+	}
+	sqliteQuery, err := buildPaginatedQuery(query.SQLiteQuery, len(args), "?")
+	if err != nil {
+		return model.DBQuery{}, nil, err
+	}
+	return model.DBQuery{
+		ID:            query.ID,
+		Query:         postgresQuery,
+		PostgresQuery: postgresQuery,
+		SQLiteQuery:   sqliteQuery,
+	}, append(args, limit, offset), nil
+}
+
 // buildPaginatedQuery constructs a paginated query string with ORDER BY, LIMIT, and OFFSET clauses.
 func buildPaginatedQuery(baseQuery string, paramCount int, placeholder string) (string, error) {
 	switch placeholder {
@@ -649,10 +843,17 @@ func buildPaginatedQuery(baseQuery string, paramCount int, placeholder string) (
 	return "", fmt.Errorf("unsupported placeholder: %s", placeholder)
 }
 
+// identifierExistsCondition matches an entity holding an indexed schema attribute value. The key is
+// validated before it is formatted in, and the value placeholder is supplied per dialect.
+const identifierExistsCondition = `EXISTS (SELECT 1 FROM "ENTITY_IDENTIFIER" ei ` +
+	`WHERE ei.ENTITY_ID = "ENTITY".ID AND ei.DEPLOYMENT_ID = "ENTITY".DEPLOYMENT_ID ` +
+	`AND ei.SOURCE = 'attribute' AND ei.NAME = '%s' AND ei.VALUE = %s)`
+
 // buildFilterQueryWithOffset constructs a filter query where parameter numbering starts at the given offset.
 // This is used when the base query already has parameters (e.g., CATEGORY = $1).
 func buildFilterQueryWithOffset(
-	queryID string, baseQuery string, filters map[string]interface{}, paramOffset int,
+	queryID string, baseQuery string, filters map[string]interface{}, indexedAttrs map[string]bool,
+	paramOffset int,
 ) (model.DBQuery, []interface{}, error) {
 	columnName := AttributesColumn
 
@@ -670,10 +871,25 @@ func buildFilterQueryWithOffset(
 	postgresQuery := baseQuery
 	sqliteQuery := strings.Replace(baseQuery, "$1", "?", 1)
 
-	for i, key := range keys {
-		postgresQuery += utils.BuildPostgresJSONCondition(columnName, key, paramOffset+i+1)
-		sqliteQuery += utils.BuildSQLiteJSONCondition(columnName, key)
-		args = append(args, filters[key])
+	for _, key := range keys {
+		if !indexedAttrs[key] {
+			postgresQuery += utils.BuildPostgresJSONCondition(columnName, key, paramOffset+len(args)+1)
+			sqliteQuery += utils.BuildSQLiteJSONCondition(columnName, key)
+			args = append(args, filters[key])
+			continue
+		}
+
+		// An indexed attribute has one identifier row per list item, so the identifier table matches
+		// a value inside a list, which the JSON comparison of the whole value cannot. The JSON
+		// comparison stays for entities written before the attribute was indexed.
+		pgJSON := strings.TrimPrefix(
+			utils.BuildPostgresJSONCondition(columnName, key, paramOffset+len(args)+1), " AND ")
+		sqJSON := strings.TrimPrefix(utils.BuildSQLiteJSONCondition(columnName, key), " AND ")
+		pgExists := fmt.Sprintf(identifierExistsCondition, key, fmt.Sprintf("$%d", paramOffset+len(args)+2))
+		sqExists := fmt.Sprintf(identifierExistsCondition, key, "?")
+		postgresQuery += fmt.Sprintf(" AND (%s OR %s)", pgJSON, pgExists)
+		sqliteQuery += fmt.Sprintf(" AND (%s OR %s)", sqJSON, sqExists)
+		args = append(args, filters[key], fmt.Sprintf("%v", filters[key]))
 	}
 
 	resultQuery := model.DBQuery{

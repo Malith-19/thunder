@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package connection exposes the /connections API: a thin HTTP layer in front of the
 // existing identity-provider (and, later, notification-sender) services. It owns no
@@ -24,6 +9,8 @@ package connection
 
 import (
 	ncommon "github.com/thunder-id/thunderid/internal/notification/common"
+	"github.com/thunder-id/thunderid/internal/system/outboundauth"
+	"github.com/thunder-id/thunderid/internal/system/outboundauth/smtpauth"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
@@ -37,7 +24,7 @@ type idpBackedVendor struct {
 // idpBackedVendors is the set of connection types backed by the identity-provider service.
 // The generic "oidc" connection covers custom OIDC providers;
 // "oauth" covers OAuth 2.0 providers that don't implement OIDC discovery and have no id_token,
-// relying on userInfoEndpoint instead.
+// taking user attributes from the provider's own profile API instead.
 var idpBackedVendors = []idpBackedVendor{
 	{name: "google", idpType: providers.IDPTypeGoogle},
 	{name: "github", idpType: providers.IDPTypeGitHub},
@@ -46,21 +33,53 @@ var idpBackedVendors = []idpBackedVendor{
 }
 
 // smsGatewayVendorName is the connection vendor name for the generic HTTP SMS gateway. The
-// stored message provider stays MessageProviderTypeCustom; this name is presentation-only,
+// stored message provider stays NotificationProviderTypeCustom; this name is presentation-only,
 // surfaced in the /connections/{vendor} path and the flat-list type.
 const smsGatewayVendorName = "sms-gateway"
 
 // smsBackedVendor maps a connection path segment to an underlying message provider.
 type smsBackedVendor struct {
 	name     string
-	provider ncommon.MessageProviderType
+	provider ncommon.NotificationProviderType
 }
 
 // smsBackedVendors is the set of connection types backed by the notification-sender service.
 var smsBackedVendors = []smsBackedVendor{
-	{name: "twilio", provider: ncommon.MessageProviderTypeTwilio},
-	{name: "vonage", provider: ncommon.MessageProviderTypeVonage},
-	{name: smsGatewayVendorName, provider: ncommon.MessageProviderTypeCustom},
+	{name: "twilio", provider: ncommon.NotificationProviderTypeTwilio},
+	{name: "vonage", provider: ncommon.NotificationProviderTypeVonage},
+	{name: smsGatewayVendorName, provider: ncommon.NotificationProviderTypeCustom},
+}
+
+// authZENPDPVendorName is the connection vendor name for an AuthZEN policy decision point.
+const authZENPDPVendorName = "authzen-pdp"
+
+// httpVendorName is the connection vendor name for an HTTP endpoint connection.
+const httpVendorName = "http"
+
+// emailSMTPVendorName is the connection vendor name for email delivered over SMTP. The channel
+// is part of the name because the protocol alone does not identify the contract: a carrier
+// email-to-SMS gateway would speak the same SMTP to a different channel. The stored email
+// provider stays NotificationProviderTypeSMTP; this name is presentation-only, surfaced in the
+// /connections/{vendor} path and the flat-list type.
+const emailSMTPVendorName = "email-smtp"
+
+// emailBackedVendor maps a connection path segment to an underlying email provider.
+// credentialTargetKeys names the transport properties that identify where an outbound
+// authentication credential is presented; changing any of them on update requires the
+// credential to be supplied again rather than carried over.
+type emailBackedVendor struct {
+	name                 string
+	provider             ncommon.NotificationProviderType
+	authTypes            []outboundauth.Type
+	credentialTargetKeys []string
+}
+
+// emailBackedVendors is the set of email connection types backed by the notification-sender
+// service.
+var emailBackedVendors = []emailBackedVendor{
+	{name: emailSMTPVendorName, provider: ncommon.NotificationProviderTypeSMTP,
+		authTypes:            smtpauth.SupportedTypes(),
+		credentialTargetKeys: []string{ncommon.SMTPPropKeyHost, ncommon.SMTPPropKeyPort}},
 }
 
 // connectionCategory is the functional category of a connection instance, used as the
@@ -70,13 +89,17 @@ type connectionCategory string
 const (
 	categoryIdentityProvider connectionCategory = "identity-provider"
 	categorySMSProvider      connectionCategory = "sms-provider"
+	categoryAuthorizationPDP connectionCategory = "authorization-pdp"
+	categoryEmailProvider    connectionCategory = "email-provider"
+	categoryHTTP             connectionCategory = "http"
 )
 
 // parseConnectionCategory validates the raw category query value. Empty means "no filter";
 // any other unrecognized value returns false.
 func parseConnectionCategory(raw string) (connectionCategory, bool) {
 	switch connectionCategory(raw) {
-	case "", categoryIdentityProvider, categorySMSProvider:
+	case "", categoryIdentityProvider, categorySMSProvider, categoryAuthorizationPDP, categoryEmailProvider,
+		categoryHTTP:
 		return connectionCategory(raw), true
 	default:
 		return "", false
@@ -90,8 +113,11 @@ type connectionInstance struct {
 	Name         string               `json:"name"`
 	Description  string               `json:"description,omitempty"`
 	Type         string               `json:"type"`
+	OUID         string               `json:"ouId,omitempty"`
 	Categories   []connectionCategory `json:"categories"`
 	IDJagEnabled *bool                `json:"idJagEnabled,omitempty"`
+	// IsOwnedByOU says whether the listed organization unit owns the connection rather than being shared it.
+	IsOwnedByOU *bool `json:"isOwnedByOU,omitempty"`
 }
 
 // connectionListResponse is the paginated payload for GET /connections (the flat instance list).
@@ -110,4 +136,25 @@ type connectionInstanceSummary struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	OUID        string `json:"ouId,omitempty"`
+	// IsOwnedByOU says whether the listed organization unit owns the connection rather than being shared it.
+	IsOwnedByOU *bool `json:"isOwnedByOU,omitempty"`
+}
+
+// connectionOwnership is the part of a connection's detail payload that says whether the organization unit reading
+// the connection owns it rather than being shared it. Only a read sets it.
+type connectionOwnership struct {
+	IsOwnedByOU *bool `json:"isOwnedByOU,omitempty"`
+}
+
+// setOwnedByOU records whether the organization unit reading the connection owns it.
+func (o *connectionOwnership) setOwnedByOU(owned bool) {
+	o.IsOwnedByOU = new(owned)
+}
+
+// ownedByOUSetter is a pointer to a connection's detail payload, which records whether the organization unit
+// reading the connection owns it.
+type ownedByOUSetter[Resp any] interface {
+	*Resp
+	setOwnedByOU(owned bool)
 }

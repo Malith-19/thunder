@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package common
 
@@ -25,12 +10,29 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
-const testServerURL = "https://localhost:8095"
+var testServerURL = testutils.TestServerURL
+
+// MockHTTPBaseURL stands in for a suite's mock HTTP server in the HTTP request nodes of a flow
+// definition. UseMockHTTPServer replaces it with the server's URL.
+const MockHTTPBaseURL = "http://mock-http-server"
+
+// UseMockHTTPServer points the HTTP request nodes of a flow definition at the suite's mock HTTP server.
+func UseMockHTTPServer(flow testutils.Flow, server *testutils.MockHTTPServer) {
+	nodes, _ := flow.Nodes.([]map[string]interface{})
+	for _, node := range nodes {
+		properties, _ := node["properties"].(map[string]interface{})
+		if url, ok := properties["url"].(string); ok {
+			properties["url"] = strings.Replace(url, MockHTTPBaseURL, server.GetURL(), 1)
+		}
+	}
+}
 
 // InitiateAuthenticationFlow initiates the authentication flow
 func InitiateAuthenticationFlow(appID string, verbose bool, inputs map[string]string, action string) (
@@ -50,12 +52,27 @@ func InitiateRecoveryFlow(appID string, verbose bool, inputs map[string]string, 
 	return initiateFlow(appID, "RECOVERY", verbose, inputs, action)
 }
 
+// InitiateFlowWithHandle initiates a flow of a given type for an application, with the handle field
+// set on the request.
+func InitiateFlowWithHandle(appID, flowType, handle string, inputs map[string]string) (*FlowStep, error) {
+	return initiateFlowWithHandle(appID, flowType, handle, false, inputs, "")
+}
+
 // initiateFlow is a generic helper to initiate a flow of a given type
 func initiateFlow(appID, flowType string, verbose bool, inputs map[string]string, action string) (
 	*FlowStep, error) {
+	return initiateFlowWithHandle(appID, flowType, "", verbose, inputs, action)
+}
+
+// initiateFlowWithHandle is initiateFlow with the handle field set on the request when it is not empty.
+func initiateFlowWithHandle(appID, flowType, handle string, verbose bool, inputs map[string]string,
+	action string) (*FlowStep, error) {
 	flowReqBody := map[string]interface{}{
 		"applicationId": appID,
 		"flowType":      flowType,
+	}
+	if handle != "" {
+		flowReqBody["handle"] = handle
 	}
 	if verbose {
 		flowReqBody["verbose"] = true
@@ -160,8 +177,17 @@ func ResumeFlow(flowID string) (*FlowStep, error) {
 // CompleteFlow completes the flow with given inputs, action and challenge token
 func CompleteFlow(executionId string, inputs map[string]string, action string, challengeToken string) (
 	*FlowStep, error) {
+	flowStep, _, err := CompleteFlowWithRawResponse(executionId, inputs, action, challengeToken)
+	return flowStep, err
+}
+
+// CompleteFlowWithRawResponse completes a flow step like CompleteFlow and also returns the raw response
+// body, for tests that must check everything the client received and not only the fields FlowStep
+// models.
+func CompleteFlowWithRawResponse(executionID string, inputs map[string]string, action string,
+	challengeToken string) (*FlowStep, string, error) {
 	flowReqBody := map[string]interface{}{
-		"executionId":    executionId,
+		"executionId":    executionID,
 		"challengeToken": challengeToken,
 	}
 	if len(inputs) > 0 {
@@ -173,12 +199,12 @@ func CompleteFlow(executionId string, inputs map[string]string, action string, c
 
 	reqBody, err := json.Marshal(flowReqBody)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request body: %w", err)
+		return nil, "", fmt.Errorf("failed to marshal request body: %w", err)
 	}
 
 	req, err := http.NewRequest("POST", testServerURL+"/flow/execute", bytes.NewReader(reqBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create flow request: %w", err)
+		return nil, "", fmt.Errorf("failed to create flow request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -188,22 +214,64 @@ func CompleteFlow(executionId string, inputs map[string]string, action string, c
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send flow request: %w", err)
+		return nil, "", fmt.Errorf("failed to send flow request: %w", err)
 	}
 	defer resp.Body.Close()
 
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to read response body: %w", err)
+	}
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(bodyBytes))
+		return nil, string(bodyBytes), fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
 	var flowStep FlowStep
-	err = json.NewDecoder(resp.Body).Decode(&flowStep)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse response body: %w", err)
+	if err := json.Unmarshal(bodyBytes, &flowStep); err != nil {
+		return nil, string(bodyBytes), fmt.Errorf("failed to parse response body: %w", err)
 	}
 
-	return &flowStep, nil
+	return &flowStep, string(bodyBytes), nil
+}
+
+// ExecuteAdministrationFlow starts an administration flow, optionally as the admin.
+func ExecuteAdministrationFlow(flowID string, inputs map[string]string, authenticated bool) (
+	*FlowExecutionResult, error) {
+	token := ""
+	if authenticated {
+		var err error
+		token, err = testutils.GetAccessToken()
+		if err != nil {
+			return nil, fmt.Errorf("failed to obtain admin access token: %w", err)
+		}
+	}
+	return ExecuteFlowWithToken(token, map[string]interface{}{"flowId": flowID, "inputs": inputs})
+}
+
+// ExecuteFlowWithToken posts one flow execution request as the caller the bearer token names, or with
+// no token when it is empty.
+func ExecuteFlowWithToken(token string, request map[string]interface{}) (*FlowExecutionResult, error) {
+	status, body, err := testutils.ExecuteFlowRaw(nil, token, request)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send flow request: %w", err)
+	}
+
+	result := &FlowExecutionResult{StatusCode: status, Body: body}
+	if status == http.StatusOK {
+		var flowStep FlowStep
+		if err := json.Unmarshal(body, &flowStep); err != nil {
+			return nil, fmt.Errorf("failed to parse response body %s: %w", string(body), err)
+		}
+		result.Step = &flowStep
+		return result, nil
+	}
+
+	var errorResponse ErrorResponse
+	if err := json.Unmarshal(body, &errorResponse); err != nil {
+		return nil, fmt.Errorf("failed to parse error response body %s: %w", string(body), err)
+	}
+	result.Error = &errorResponse
+	return result, nil
 }
 
 // CompleteAuthFlowWithError completes the authentication flow and expects an error response
@@ -335,7 +403,12 @@ func UpdateAppConfig(appID, authFlowID, registrationFlowID string) error {
 // CreateNotificationSender creates a custom SMS sender with a specified URL and name via
 // /connections/sms-gateway.
 func CreateNotificationSender(senderURL, senderName string) (string, error) {
+	ouID, err := testutils.DefaultConnectionOUID()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve the connection organization unit: %w", err)
+	}
 	senderRequest := map[string]interface{}{
+		"ouId":        ouID,
 		"name":        senderName,
 		"description": "Custom SMS sender for integration tests",
 		"url":         senderURL,
@@ -521,4 +594,14 @@ func ExtractMagicLinkToken(e *testutils.EmailMessage) string {
 		return ""
 	}
 	return match[1]
+}
+
+// AwaitEmail waits for the mock SMTP server to receive an email and returns it, failing the test after five seconds.
+func AwaitEmail(r *require.Assertions, smtp *testutils.MockSMTPServer) *testutils.EmailMessage {
+	var email *testutils.EmailMessage
+	r.Eventually(func() bool {
+		email = smtp.GetLastEmail()
+		return email != nil
+	}, 5*time.Second, 100*time.Millisecond, "Expected an email to be sent")
+	return email
 }

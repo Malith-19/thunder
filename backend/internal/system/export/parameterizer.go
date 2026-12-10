@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package export
 
@@ -22,14 +7,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/valueref"
+	"github.com/thunder-id/thunderid/internal/system/varname"
 )
 
 type templatingRules struct {
@@ -43,6 +33,7 @@ type templatingRules struct {
 type resourceRules struct {
 	Variables             []string `yaml:"Variables,omitempty"`
 	ArrayVariables        []string `yaml:"ArrayVariables,omitempty"`
+	SecretVariables       []string `yaml:"SecretVariables,omitempty"`
 	DynamicPropertyFields []string `yaml:"DynamicPropertyFields,omitempty"`
 }
 
@@ -51,27 +42,158 @@ const (
 	yamlTagInline    = "inline"
 )
 
+const (
+	// yamlFormatTag is the struct tag that controls how a field's value is written in the exported YAML.
+	yamlFormatTag = "yamlfmt"
+	// yamlFormatQuoted writes the field's scalar value double-quoted, so a value such as an inline JWKS
+	// is read back as a string rather than as a mapping.
+	yamlFormatQuoted = "quoted"
+	// yamlFormatKeepEmpty writes the field's value as {} when it is a mapping with no keys, for a field
+	// whose presence alone carries meaning: a bare key reads back as null, and a pointer it fills as nil.
+	yamlFormatKeepEmpty = "keepempty"
+)
+
+// PlaceholderStyle decides what an exported document carries where a value was.
+type PlaceholderStyle int
+
+const (
+	// TemplatePlaceholders writes a Go template placeholder and reports the values alongside, for a
+	// deployment that holds its own configuration. This is what a data plane exports.
+	TemplatePlaceholders PlaceholderStyle = iota
+	// ValueReferences writes a reference naming where the value is held, and reports no values. This
+	// is what a control plane exports: it authors configuration but does not hold what the
+	// configuration refers to, so there is nothing for it to put beside the document.
+	ValueReferences
+)
+
 // Parameterizer handles the templating logic
 type parameterizer struct {
 	rules templatingRules
+	// style decides whether a placeholder is a template or a reference. It is set once, per plane.
+	style PlaceholderStyle
+	// resourceType qualifies the variable names emitted for the resource being parameterized. It is
+	// set per call on a copy rather than on the shared instance, so concurrent exports of different
+	// resource types cannot read each other's value.
+	resourceType string
+	// resourceID is the ID of the resource being parameterized, which every variable name it emits is
+	// qualified by. It is set per call on the same copy as resourceType.
+	resourceID string
+	// secrets collects the variable names this call emitted for a credential. It lives on the
+	// per-call copy for the same reason resourceType does.
+	secrets map[string]bool
 }
 
 // newParameterizer creates a new Parameterizer instance with the given templating rules
-func newParameterizer(rules templatingRules) *parameterizer {
-	return &parameterizer{rules: rules}
+func newParameterizer(rules templatingRules, style PlaceholderStyle) *parameterizer {
+	return &parameterizer{rules: rules, style: style, secrets: map[string]bool{}}
+}
+
+// errCredentialHeldAsVariable is returned when a value designated a credential refers to an
+// ordinary variable. A variable is returned by a read and a secret never is, so exporting it as it
+// stands would point a credential at the collection a read reaches. Rewriting the prefix instead
+// would name a secret that was never stored, so the export refuses rather than guess.
+var errCredentialHeldAsVariable = errors.New("a credential refers to a variable rather than a secret")
+
+// errResourceHasNoID is returned when a resource whose export names values has no ID to name them by.
+var errResourceHasNoID = errors.New("a resource without an ID cannot have its values named")
+
+// namesValues reports whether rules ask for any value to be named.
+func namesValues(rules *declarativeresource.ResourceRules) bool {
+	return rules != nil && (len(rules.Variables) > 0 || len(rules.ArrayVariables) > 0 ||
+		len(rules.SecretVariables) > 0 || len(rules.DynamicPropertyFields) > 0)
+}
+
+// keepsStoredReference reports whether a stored value is a reference that must be written out as
+// it stands.
+//
+// A reference names where the value actually went. Deriving a new one from the resource as it is now
+// would rewrite that name whenever anything it is derived from has changed since, a rename most
+// obviously, and the document would then name a value the data plane has never held.
+//
+// It applies only in reference style. A template placeholder is regenerated every export by design,
+// and its value travels in the .env beside it.
+//
+// It judges one value, not a path: a path through a list reaches one value per element, and each
+// element keeps its own reference or is replaced on its own.
+//
+// Only a well-formed reference is kept. A credential that merely begins with a prefix is a value, so
+// it is replaced like any other rather than written out in the document.
+func (p *parameterizer) keepsStoredReference(stored string) bool {
+	return p.style == ValueReferences && valueref.IsWellFormedReference(stored)
+}
+
+// storedReference returns the reference a dynamic property already holds, or "" when it holds none.
+//
+// Reading the value decrypts a secret, and only a reference-style export keeps a stored reference,
+// so the value is read for that export alone.
+func (p *parameterizer) storedReference(propValue reflect.Value) string {
+	if p.style != ValueReferences {
+		return ""
+	}
+	if current := storedPropertyValue(propValue); p.keepsStoredReference(current) {
+		return current
+	}
+	return ""
+}
+
+// storedCredentialName checks a credential's stored reference before it is kept, and returns the name
+// the credential is held under.
+func (p *parameterizer) storedCredentialName(field, stored string) (string, error) {
+	if !valueref.IsSecretReference(stored) {
+		return "", fmt.Errorf("%w: %s %s holds %q", errCredentialHeldAsVariable, p.resourceType, field, stored)
+	}
+	return valueref.ReferencedName(stored), nil
+}
+
+// placeholderFor returns what stands in the document where the named value was.
+func (p *parameterizer) placeholderFor(varName string, isSecret bool) string {
+	if p.style != ValueReferences {
+		return fmt.Sprintf("{{.%s}}", varName)
+	}
+	if isSecret {
+		return valueref.SecretReference(varName)
+	}
+	return valueref.VariableReference(varName)
+}
+
+// forResource returns a copy bound to the given resource type and ID, leaving the shared instance
+// untouched.
+func (p *parameterizer) forResource(resourceType, resourceID string) *parameterizer {
+	clone := *p
+	clone.resourceType = resourceType
+	clone.resourceID = resourceID
+	clone.secrets = map[string]bool{}
+	return &clone
+}
+
+// markAsCredential records that a variable name holds a credential.
+func (p *parameterizer) markAsCredential(name string) {
+	p.secrets[name] = true
 }
 
 // ToParameterizedYAML converts an object directly to parameterized YAML.
-// It returns the template string and a map of variable names to their original values.
+//
+// It returns the template string, a map of variable names to their original values, and the subset
+// of those names whose value is a credential. The third is what lets a caller put a credential
+// where a read cannot return it: the values map alone cannot be told apart, and the isSecret marker
+// the template carries is only readable by parsing the text back.
 func (p *parameterizer) ToParameterizedYAML(ctx context.Context, obj interface{},
-	resourceType string, resourceName string,
-	rules *declarativeresource.ResourceRules) (string, map[string]string, error) {
+	resourceType, resourceID string,
+	rules *declarativeresource.ResourceRules) (string, map[string]string, map[string]bool, error) {
+	// A name without the resource's ID is not its own, and two resources could share it.
+	if resourceID == "" && namesValues(rules) {
+		return "", nil, nil, errResourceHasNoID
+	}
+	// Every variable name this call emits is qualified by the resource type and ID.
+	p = p.forResource(resourceType, resourceID)
+
 	// Convert imported type to local type for compatibility
 	var localRules *resourceRules
 	if rules != nil {
 		localRules = &resourceRules{
 			Variables:             rules.Variables,
 			ArrayVariables:        rules.ArrayVariables,
+			SecretVariables:       rules.SecretVariables,
 			DynamicPropertyFields: rules.DynamicPropertyFields,
 		}
 	}
@@ -79,8 +201,8 @@ func (p *parameterizer) ToParameterizedYAML(ctx context.Context, obj interface{}
 	// Convert object to yaml.Node directly to preserve field order and handle omitempty
 	// Pass rules so fields in parameterization rules bypass omitempty
 	var node yaml.Node
-	if err := p.structToNodeIgnoringOmitempty(obj, &node, localRules, "", resourceName); err != nil {
-		return "", nil, fmt.Errorf("failed to convert object to node: %w", err)
+	if err := p.structToNodeIgnoringOmitempty(obj, &node, localRules, ""); err != nil {
+		return "", nil, nil, fmt.Errorf("failed to convert object to node: %w", err)
 	}
 
 	if localRules == nil {
@@ -89,13 +211,13 @@ func (p *parameterizer) ToParameterizedYAML(ctx context.Context, obj interface{}
 		encoder := yaml.NewEncoder(&buf)
 		encoder.SetIndent(2)
 		if err := encoder.Encode(&node); err != nil {
-			return "", nil, fmt.Errorf("failed to marshal data: %w", err)
+			return "", nil, nil, fmt.Errorf("failed to marshal data: %w", err)
 		}
 		err := encoder.Close()
 		if err != nil {
-			return "", nil, fmt.Errorf("failed to close encoder: %w", err)
+			return "", nil, nil, fmt.Errorf("failed to close encoder: %w", err)
 		}
-		return buf.String(), nil, nil
+		return buf.String(), nil, nil, nil
 	}
 
 	// Convert struct field paths to YAML field paths
@@ -104,30 +226,166 @@ func (p *parameterizer) ToParameterizedYAML(ctx context.Context, obj interface{}
 	// Capture original values before parameterization replaces them.
 	// Dynamic property values must be extracted from the original struct here because
 	// structToNodeIgnoringOmitempty already baked template placeholders into their nodes.
-	variableValues := p.extractValuesFromNode(&node, rulesWithYAMLPaths, resourceName)
-	for k, v := range p.extractDynamicPropertyValues(obj, localRules, resourceName) {
-		variableValues[k] = v
+	variableValues := p.extractValuesFromNode(&node, rulesWithYAMLPaths)
+	// A dynamic property's value is read only for the .env a template-style export carries. Reading
+	// it decrypts a secret, and a reference-style export writes no value beside the document.
+	if p.style == TemplatePlaceholders {
+		for k, v := range p.extractDynamicPropertyValues(obj, localRules) {
+			variableValues[k] = v
+		}
 	}
 
 	// Apply parameterization to the node tree
-	if err := p.parameterizeNode(&node, rulesWithYAMLPaths, resourceName); err != nil {
-		return "", nil, err
+	if err := p.parameterizeNode(&node, rulesWithYAMLPaths); err != nil {
+		return "", nil, nil, err
 	}
 
 	// Marshal back to YAML with preserved indentation
 	// Use custom renderer to handle template syntax properly
 	var buf bytes.Buffer
 	if err := p.renderNode(&buf, &node, 0); err != nil {
-		return "", nil, fmt.Errorf("failed to render parameterized YAML: %w", err)
+		return "", nil, nil, fmt.Errorf("failed to render parameterized YAML: %w", err)
 	}
 
-	return buf.String(), variableValues, nil
+	return buf.String(), variableValues, p.secrets, nil
+}
+
+// PlaceholderValues returns the values an export of the object would refer to by name, split into
+// ordinary variables and credentials, each keyed by the name the export writes for it.
+//
+// The values are read the way a template-style export reads them, whatever this instance's style,
+// because only that style reads them at all: a reference-style export writes no value beside the
+// document. The names are the same in either style, so they are the ones a reference names.
+//
+// A list is reported as the JSON list of its items, which is what the reference a reference-style
+// export writes for it expands from on import. A list is never a credential.
+//
+// Three kinds of value are left out, as no reference would find them:
+//   - an empty one, a list with no items included, which there is nothing to keep for and which the
+//     export leaves as it is;
+//   - one that is already a well-formed reference, which the export keeps as it stands rather than
+//     naming it again, so storing it would put a reference where its value belongs;
+//   - a list holding a reference among its items, which the export keeps item by item rather than
+//     referring to, so nothing is stored under the list's name and the reference is not copied into
+//     a store that holds values.
+func (p *parameterizer) PlaceholderValues(ctx context.Context, obj interface{},
+	resourceType, resourceID string,
+	rules *declarativeresource.ResourceRules) (map[string]string, map[string]string, error) {
+	variables, secrets := map[string]string{}, map[string]string{}
+	if rules == nil {
+		return variables, secrets, nil
+	}
+
+	reader := *p
+	reader.style = TemplatePlaceholders
+	_, values, credentials, err := reader.ToParameterizedYAML(ctx, obj, resourceType, resourceID, rules)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// A list is named from its YAML path, as every value is when it is read.
+	named := p.forResource(resourceType, resourceID)
+	yamlPaths := named.convertStructPathsToYAMLPaths(ctx, obj, &resourceRules{ArrayVariables: rules.ArrayVariables})
+	lists := make(map[string]bool, len(yamlPaths.ArrayVariables))
+	for _, path := range yamlPaths.ArrayVariables {
+		lists[named.pathToVariableName(path)] = true
+	}
+	for name, value := range values {
+		if lists[name] {
+			if items, ok := listItems(value); ok && len(items) > 0 && !holdsReference(items) {
+				variables[name] = value
+			}
+			continue
+		}
+		if value == "" || valueref.IsWellFormedReference(value) {
+			continue
+		}
+		if credentials[name] {
+			secrets[name] = value
+		} else {
+			variables[name] = value
+		}
+	}
+
+	for name, value := range named.mappedCredentials(obj, rules) {
+		if value != "" && !valueref.IsWellFormedReference(value) {
+			secrets[name] = value
+		}
+	}
+	return variables, secrets, nil
+}
+
+// listItems reads a list's value, the JSON list of its items, and reports false for anything else.
+func listItems(value string) ([]string, bool) {
+	var items []string
+	if err := json.Unmarshal([]byte(value), &items); err != nil {
+		return nil, false
+	}
+	return items, true
+}
+
+// holdsReference reports whether a list holds a reference among its items.
+func holdsReference(items []string) bool {
+	for _, item := range items {
+		if valueref.IsWellFormedReference(item) {
+			return true
+		}
+	}
+	return false
+}
+
+// mappedCredentials reads the string entries of a map named as a dynamic property field, each under
+// the name generatePropertyVarName gives its key.
+//
+// The parameterizer walks only a slice of properties, which carries IsSecret on each element. A user's
+// or an agent's credentials are a map instead, so its exporter writes their placeholders itself, naming
+// each the way generatePropertyVarName would, and the parameterizer never sees a value to report. Every
+// string entry is taken as a credential, since credentials are the only string-valued maps held under a
+// dynamic property field. A map whose values are not strings, such as a presentation definition's list
+// of allowed values per claim, holds no value a single name can stand for and is skipped.
+func (p *parameterizer) mappedCredentials(
+	obj interface{}, rules *declarativeresource.ResourceRules,
+) map[string]string {
+	values := map[string]string{}
+	v := reflect.ValueOf(obj)
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return values
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return values
+	}
+
+	for _, fieldPath := range rules.DynamicPropertyFields {
+		field, found := p.findFieldByNameCaseInsensitive(v.Type(), fieldPath)
+		if !found {
+			continue
+		}
+		fieldVal := v.FieldByName(field.Name)
+		if fieldVal.Kind() != reflect.Map || fieldVal.Type().Key().Kind() != reflect.String {
+			continue
+		}
+		iter := fieldVal.MapRange()
+		for iter.Next() {
+			entry := iter.Value()
+			if entry.Kind() == reflect.Interface {
+				entry = entry.Elem()
+			}
+			if entry.Kind() != reflect.String {
+				continue
+			}
+			values[p.generatePropertyVarName(iter.Key().String())] = entry.String()
+		}
+	}
+	return values
 }
 
 // extractValuesFromNode reads the original values of parameterization variables from the node
 // tree before they are replaced with template placeholders.
 func (p *parameterizer) extractValuesFromNode(
-	node *yaml.Node, rules *resourceRules, resourceName string,
+	node *yaml.Node, rules *resourceRules,
 ) map[string]string {
 	values := make(map[string]string)
 	if node.Kind != yaml.DocumentNode || len(node.Content) == 0 {
@@ -136,14 +394,23 @@ func (p *parameterizer) extractValuesFromNode(
 	root := node.Content[0]
 
 	for _, path := range rules.Variables {
-		varName := p.pathToVariableName(resourceName, path)
+		varName := p.pathToVariableName(path)
+		if val := p.getScalarFromNode(root, path); val != "" {
+			values[varName] = val
+		}
+	}
+
+	// A secret variable is read exactly as an ordinary one. Which names are reported as credentials
+	// is decided where each value is written, since a kept reference is reported under its own name.
+	for _, path := range rules.SecretVariables {
+		varName := p.pathToVariableName(path)
 		if val := p.getScalarFromNode(root, path); val != "" {
 			values[varName] = val
 		}
 	}
 
 	for _, path := range rules.ArrayVariables {
-		varName := p.pathToVariableName(resourceName, path)
+		varName := p.pathToVariableName(path)
 		if vals := p.getArrayFromNode(root, path); vals != nil {
 			jsonBytes, err := json.Marshal(vals)
 			if err == nil {
@@ -158,9 +425,9 @@ func (p *parameterizer) extractValuesFromNode(
 // extractDynamicPropertyValues reads actual property values from the original struct before
 // structToNodeIgnoringOmitempty converts them to template placeholders.
 // It navigates each DynamicPropertyFields path, iterates the []cmodels.Property slice found
-// there, and maps generatePropertyVarName(resourceName, propName) → actual value.
+// there, and maps generatePropertyVarName(propName) → actual value.
 func (p *parameterizer) extractDynamicPropertyValues(
-	obj interface{}, rules *resourceRules, resourceName string,
+	obj interface{}, rules *resourceRules,
 ) map[string]string {
 	values := make(map[string]string)
 	if rules == nil || len(rules.DynamicPropertyFields) == 0 {
@@ -168,7 +435,7 @@ func (p *parameterizer) extractDynamicPropertyValues(
 	}
 
 	v := reflect.ValueOf(obj)
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			return values
 		}
@@ -215,7 +482,7 @@ func (p *parameterizer) extractDynamicPropertyValues(
 			}
 			propValue := valueResults[0].String()
 
-			varName := p.generatePropertyVarName(resourceName, propName)
+			varName := p.generatePropertyVarName(propName)
 			values[varName] = propValue
 		}
 	}
@@ -326,10 +593,10 @@ func (p *parameterizer) getArrayFromNode(node *yaml.Node, path string) []string 
 // structToNodeIgnoringOmitempty converts a struct to yaml.Node while preserving field order
 // and respecting omitempty tags (skip empty fields unless they're in parameterization rules)
 func (p *parameterizer) structToNodeIgnoringOmitempty(
-	obj interface{}, node *yaml.Node, rules *resourceRules, currentPath string, resourceName string,
+	obj interface{}, node *yaml.Node, rules *resourceRules, currentPath string,
 ) error {
 	v := reflect.ValueOf(obj)
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			node.Kind = yaml.ScalarNode
 			node.Tag = "!!null"
@@ -384,15 +651,12 @@ func (p *parameterizer) structToNodeIgnoringOmitempty(
 		// Mirror yaml.v3's `yaml:",inline"` semantics: flatten the embedded struct's fields
 		// into the current mapping rather than nesting them under an empty key.
 		if isInline {
-			err := p.appendInlineStructFields(mappingNode, fieldValue, rules, currentPath, resourceName)
+			err := p.appendInlineStructFields(mappingNode, fieldValue, rules, currentPath)
 			if err != nil {
 				return err
 			}
 			continue
 		}
-
-		// Check for forced quoting via yamlfmt tag
-		forceQuoted := field.Tag.Get("yamlfmt") == "quoted"
 
 		// Build the current field path (using struct field names)
 		fieldPath := field.Name
@@ -413,15 +677,12 @@ func (p *parameterizer) structToNodeIgnoringOmitempty(
 		}
 
 		// Create value node
-		valueNode, err := p.fieldToNode(fieldValue, rules, fieldPath, resourceName)
+		valueNode, err := p.fieldToNode(fieldValue, rules, fieldPath)
 		if err != nil {
 			return err
 		}
 
-		// Apply forced quoting if requested
-		if forceQuoted && valueNode.Kind == yaml.ScalarNode {
-			valueNode.Style = yaml.DoubleQuotedStyle
-		}
+		applyYAMLFormat(field, valueNode)
 
 		// Add key-value pair to mapping
 		mappingNode.Content = append(mappingNode.Content, keyNode, valueNode)
@@ -435,10 +696,10 @@ func (p *parameterizer) structToNodeIgnoringOmitempty(
 // given mapping node, honoring per-field omitempty / rules / yamlfmt as the regular walkers do.
 func (p *parameterizer) appendInlineStructFields(
 	mapping *yaml.Node, fieldValue reflect.Value,
-	rules *resourceRules, currentPath, resourceName string,
+	rules *resourceRules, currentPath string,
 ) error {
 	v := fieldValue
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
 			return nil
 		}
@@ -477,7 +738,7 @@ func (p *parameterizer) appendInlineStructFields(
 		}
 
 		if isInline {
-			if err := p.appendInlineStructFields(mapping, innerValue, rules, currentPath, resourceName); err != nil {
+			if err := p.appendInlineStructFields(mapping, innerValue, rules, currentPath); err != nil {
 				return err
 			}
 			continue
@@ -488,13 +749,11 @@ func (p *parameterizer) appendInlineStructFields(
 		}
 
 		keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: yamlFieldName}
-		valueNode, err := p.fieldToNode(innerValue, rules, nestedPath, resourceName)
+		valueNode, err := p.fieldToNode(innerValue, rules, nestedPath)
 		if err != nil {
 			return err
 		}
-		if field.Tag.Get("yamlfmt") == "quoted" && valueNode.Kind == yaml.ScalarNode {
-			valueNode.Style = yaml.DoubleQuotedStyle
-		}
+		applyYAMLFormat(field, valueNode)
 		mapping.Content = append(mapping.Content, keyNode, valueNode)
 	}
 	return nil
@@ -513,7 +772,7 @@ func (p *parameterizer) isEmptyValue(v reflect.Value) bool {
 		return v.Uint() == 0
 	case reflect.Float32, reflect.Float64:
 		return v.Float() == 0
-	case reflect.Interface, reflect.Ptr:
+	case reflect.Interface, reflect.Pointer:
 		return v.IsNil()
 	}
 	return false
@@ -532,6 +791,14 @@ func (p *parameterizer) isFieldInRules(rules *resourceRules, fieldPath string) b
 	for _, varPath := range rules.Variables {
 		// Strip [] slice notation before comparing: rules use "Foo[].Bar" but traversal
 		// produces "Foo.Bar" (index not tracked in path).
+		normalizedVarPath := strings.ToLower(strings.ReplaceAll(varPath, "[]", ""))
+		if normalizedVarPath == normalizedPath {
+			return true
+		}
+	}
+
+	// Check SecretVariables, which are parameterized the same way
+	for _, varPath := range rules.SecretVariables {
 		normalizedVarPath := strings.ToLower(strings.ReplaceAll(varPath, "[]", ""))
 		if normalizedVarPath == normalizedPath {
 			return true
@@ -598,7 +865,7 @@ func (p *parameterizer) isFieldDynamicProperty(rules *resourceRules, fieldPath s
 }
 
 // propertyToYAMLNode converts a Property interface to a YAML node
-func (p *parameterizer) propertyToYAMLNode(propValue reflect.Value, resourceName string) *yaml.Node {
+func (p *parameterizer) propertyToYAMLNode(propValue reflect.Value) (*yaml.Node, error) {
 	node := &yaml.Node{Kind: yaml.MappingNode}
 
 	// Property has methods: GetName(), GetValue(), IsSecret()
@@ -607,11 +874,11 @@ func (p *parameterizer) propertyToYAMLNode(propValue reflect.Value, resourceName
 	// Get the name
 	nameMethod := propValue.MethodByName("GetName")
 	if !nameMethod.IsValid() {
-		return node
+		return node, nil
 	}
 	nameResults := nameMethod.Call(nil)
 	if len(nameResults) == 0 {
-		return node
+		return node, nil
 	}
 	propName := nameResults[0].String()
 
@@ -626,7 +893,33 @@ func (p *parameterizer) propertyToYAMLNode(propValue reflect.Value, resourceName
 	}
 
 	// Generate template variable name
-	propValueStr := fmt.Sprintf("{{.%s}}", p.generatePropertyVarName(resourceName, propName))
+	propVarName := p.generatePropertyVarName(propName)
+	propValueStr := p.placeholderFor(propVarName, isSecret)
+	credentialName := ""
+	if isSecret {
+		credentialName = propVarName
+	}
+
+	// A property already holding a reference keeps it, for the same reason a named field does: it
+	// names where the value went, and a derived name need not still agree with it. The reference
+	// also decides on its own whether this is a credential and under what name, so that a rename
+	// does not report one under a name nothing holds.
+	if current := p.storedReference(propValue); current != "" {
+		propValueStr = current
+		credentialName = ""
+		if isSecret {
+			name, err := p.storedCredentialName(propName, current)
+			if err != nil {
+				return nil, err
+			}
+			credentialName = name
+		} else if valueref.IsSecretReference(current) {
+			credentialName = valueref.ReferencedName(current)
+		}
+	}
+	if credentialName != "" {
+		p.markAsCredential(credentialName)
+	}
 
 	// Build the YAML node: {name: "...", value: "...", isSecret: true/false}
 	// Add name
@@ -649,21 +942,12 @@ func (p *parameterizer) propertyToYAMLNode(propValue reflect.Value, resourceName
 		)
 	}
 
-	return node
+	return node, nil
 }
 
 // generatePropertyVarName generates a context-aware variable name for a property
-// e.g., "Export Test IDP" + "client_id" -> "EXPORT_TEST_IDP_CLIENT_ID"
-func (p *parameterizer) generatePropertyVarName(resourceName, propertyName string) string {
-	// Convert resource name: replace spaces with underscores and convert to snake_case
-	resourcePrefix := strings.ReplaceAll(resourceName, " ", "_")
-	resourcePrefix = p.toSnakeCase(resourcePrefix)
-
-	// Convert property name to snake_case
-	propName := p.toSnakeCase(propertyName)
-
-	// Combine them
-	return resourcePrefix + "_" + propName
+func (p *parameterizer) generatePropertyVarName(propertyName string) string {
+	return varname.DeriveVariableName(p.resourceType, p.resourceID, propertyName)
 }
 
 // handleInterfaceValue handles interface{} types by JSON-encoding them.
@@ -699,9 +983,24 @@ func (p *parameterizer) handleInterfaceValue(v reflect.Value) *yaml.Node {
 	}
 }
 
+// applyYAMLFormat double-quotes a scalar value node when its field is tagged yamlfmt:"quoted", and
+// marks an empty mapping to be written as {} when its field is tagged yamlfmt:"keepempty".
+func applyYAMLFormat(field reflect.StructField, valueNode *yaml.Node) {
+	switch field.Tag.Get(yamlFormatTag) {
+	case yamlFormatQuoted:
+		if valueNode.Kind == yaml.ScalarNode {
+			valueNode.Style = yaml.DoubleQuotedStyle
+		}
+	case yamlFormatKeepEmpty:
+		if valueNode.Kind == yaml.MappingNode && len(valueNode.Content) == 0 {
+			valueNode.Style = yaml.FlowStyle
+		}
+	}
+}
+
 // handleStructNode converts a struct reflect.Value to a YAML mapping node.
 func (p *parameterizer) handleStructNode(
-	v reflect.Value, rules *resourceRules, currentPath string, resourceName string) (*yaml.Node, error) {
+	v reflect.Value, rules *resourceRules, currentPath string) (*yaml.Node, error) {
 	node := &yaml.Node{Kind: yaml.MappingNode}
 	t := v.Type()
 
@@ -732,7 +1031,7 @@ func (p *parameterizer) handleStructNode(
 		fieldValue := v.Field(i)
 
 		if isInline {
-			if err := p.appendInlineStructFields(node, fieldValue, rules, currentPath, resourceName); err != nil {
+			if err := p.appendInlineStructFields(node, fieldValue, rules, currentPath); err != nil {
 				return nil, err
 			}
 			continue
@@ -754,10 +1053,11 @@ func (p *parameterizer) handleStructNode(
 			Tag:   "!!str",
 			Value: yamlFieldName,
 		}
-		valueNode, err := p.fieldToNode(fieldValue, rules, nestedFieldPath, resourceName)
+		valueNode, err := p.fieldToNode(fieldValue, rules, nestedFieldPath)
 		if err != nil {
 			return nil, err
 		}
+		applyYAMLFormat(field, valueNode)
 		node.Content = append(node.Content, keyNode, valueNode)
 	}
 	return node, nil
@@ -765,7 +1065,7 @@ func (p *parameterizer) handleStructNode(
 
 // handleSliceOrArrayNode converts a slice or array reflect.Value to a YAML node.
 func (p *parameterizer) handleSliceOrArrayNode(
-	v reflect.Value, rules *resourceRules, currentPath string, resourceName string) (*yaml.Node, error) {
+	v reflect.Value, rules *resourceRules, currentPath string) (*yaml.Node, error) {
 	// Check if this is json.RawMessage ([]byte) and handle it specially
 	if v.Type() == reflect.TypeOf(json.RawMessage{}) {
 		return p.handleJSONRawMessage(v)
@@ -781,7 +1081,10 @@ func (p *parameterizer) handleSliceOrArrayNode(
 			if propValue.CanAddr() {
 				propValue = propValue.Addr()
 			}
-			propNode := p.propertyToYAMLNode(propValue, resourceName)
+			propNode, err := p.propertyToYAMLNode(propValue)
+			if err != nil {
+				return nil, err
+			}
 			node.Content = append(node.Content, propNode)
 		}
 		return node, nil
@@ -790,7 +1093,7 @@ func (p *parameterizer) handleSliceOrArrayNode(
 	// Convert regular slices/arrays
 	node := &yaml.Node{Kind: yaml.SequenceNode}
 	for i := 0; i < v.Len(); i++ {
-		itemNode, err := p.fieldToNode(v.Index(i), rules, currentPath, resourceName)
+		itemNode, err := p.fieldToNode(v.Index(i), rules, currentPath)
 		if err != nil {
 			return nil, err
 		}
@@ -825,18 +1128,24 @@ func (p *parameterizer) handleJSONRawMessage(v reflect.Value) (*yaml.Node, error
 	}, nil
 }
 
-// handleMapNode converts a map reflect.Value to a YAML mapping node.
+// handleMapNode converts a map reflect.Value to a YAML mapping node. Keys are emitted in sorted
+// order: Go randomizes map iteration, which would otherwise make a re-export of unchanged data
+// produce a different document and churn GitOps diffs.
 func (p *parameterizer) handleMapNode(
-	v reflect.Value, rules *resourceRules, currentPath string, resourceName string) (*yaml.Node, error) {
+	v reflect.Value, rules *resourceRules, currentPath string) (*yaml.Node, error) {
+	keys := v.MapKeys()
+	sort.Slice(keys, func(i, j int) bool {
+		return fmt.Sprintf("%v", keys[i].Interface()) < fmt.Sprintf("%v", keys[j].Interface())
+	})
+
 	node := &yaml.Node{Kind: yaml.MappingNode}
-	iter := v.MapRange()
-	for iter.Next() {
+	for _, key := range keys {
 		keyNode := &yaml.Node{
 			Kind:  yaml.ScalarNode,
 			Tag:   "!!str",
-			Value: fmt.Sprintf("%v", iter.Key().Interface()),
+			Value: fmt.Sprintf("%v", key.Interface()),
 		}
-		valueNode, err := p.fieldToNode(iter.Value(), rules, currentPath, resourceName)
+		valueNode, err := p.fieldToNode(v.MapIndex(key), rules, currentPath)
 		if err != nil {
 			return nil, err
 		}
@@ -847,9 +1156,9 @@ func (p *parameterizer) handleMapNode(
 
 // fieldToNode converts a reflect.Value to yaml.Node
 func (p *parameterizer) fieldToNode(
-	v reflect.Value, rules *resourceRules, currentPath string, resourceName string) (*yaml.Node, error) {
+	v reflect.Value, rules *resourceRules, currentPath string) (*yaml.Node, error) {
 	// Handle nil pointers
-	if v.Kind() == reflect.Ptr && v.IsNil() {
+	if v.Kind() == reflect.Pointer && v.IsNil() {
 		return &yaml.Node{
 			Kind:  yaml.ScalarNode,
 			Tag:   "!!null",
@@ -858,7 +1167,7 @@ func (p *parameterizer) fieldToNode(
 	}
 
 	// Dereference pointers
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 
@@ -869,13 +1178,13 @@ func (p *parameterizer) fieldToNode(
 
 	switch v.Kind() {
 	case reflect.Struct:
-		return p.handleStructNode(v, rules, currentPath, resourceName)
+		return p.handleStructNode(v, rules, currentPath)
 
 	case reflect.Slice, reflect.Array:
-		return p.handleSliceOrArrayNode(v, rules, currentPath, resourceName)
+		return p.handleSliceOrArrayNode(v, rules, currentPath)
 
 	case reflect.Map:
-		return p.handleMapNode(v, rules, currentPath, resourceName)
+		return p.handleMapNode(v, rules, currentPath)
 
 	case reflect.String:
 		return &yaml.Node{
@@ -929,7 +1238,7 @@ func (p *parameterizer) structToMapIgnoringOmitempty(obj interface{}) (map[strin
 	result := make(map[string]interface{})
 
 	v := reflect.ValueOf(obj)
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 
@@ -970,12 +1279,12 @@ func (p *parameterizer) structToMapIgnoringOmitempty(obj interface{}) (map[strin
 // handling nested structs, maps, slices, and pointers
 func (p *parameterizer) convertFieldToInterface(v reflect.Value) interface{} {
 	// Handle nil pointers
-	if v.Kind() == reflect.Ptr && v.IsNil() {
+	if v.Kind() == reflect.Pointer && v.IsNil() {
 		return nil
 	}
 
 	// Dereference pointers
-	if v.Kind() == reflect.Ptr {
+	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
 
@@ -1034,12 +1343,13 @@ func (p *parameterizer) convertStructPathsToYAMLPaths(
 	logger := log.GetLogger().With(log.String("component", "Parameterizer"))
 
 	converted := &resourceRules{
-		Variables:      make([]string, len(rules.Variables)),
-		ArrayVariables: make([]string, len(rules.ArrayVariables)),
+		Variables:       make([]string, len(rules.Variables)),
+		ArrayVariables:  make([]string, len(rules.ArrayVariables)),
+		SecretVariables: make([]string, len(rules.SecretVariables)),
 	}
 
 	objType := reflect.TypeOf(obj)
-	if objType.Kind() == reflect.Ptr {
+	if objType.Kind() == reflect.Pointer {
 		objType = objType.Elem()
 	}
 
@@ -1048,6 +1358,14 @@ func (p *parameterizer) convertStructPathsToYAMLPaths(
 		converted.Variables[i] = yamlPath
 		// Debug log to help troubleshoot path resolution
 		logger.Debug(ctx, "Converted variable path",
+			log.String("original", path),
+			log.String("yaml", yamlPath))
+	}
+
+	for i, path := range rules.SecretVariables {
+		yamlPath := p.convertPathToYAMLPath(objType, path)
+		converted.SecretVariables[i] = yamlPath
+		logger.Debug(ctx, "Converted secret variable path",
 			log.String("original", path),
 			log.String("yaml", yamlPath))
 	}
@@ -1072,7 +1390,7 @@ func (p *parameterizer) convertPathToYAMLPath(objType reflect.Type, path string)
 
 	currentType := objType
 	for _, part := range parts {
-		if currentType.Kind() == reflect.Ptr {
+		if currentType.Kind() == reflect.Pointer {
 			currentType = currentType.Elem()
 		}
 
@@ -1129,7 +1447,7 @@ func (p *parameterizer) convertPathToYAMLPath(objType reflect.Type, path string)
 }
 
 // parameterizeNode applies templating rules to yaml.Node tree
-func (p *parameterizer) parameterizeNode(node *yaml.Node, rules *resourceRules, resourceName string) error {
+func (p *parameterizer) parameterizeNode(node *yaml.Node, rules *resourceRules) error {
 	if node.Kind != yaml.DocumentNode || len(node.Content) == 0 {
 		return nil
 	}
@@ -1138,15 +1456,49 @@ func (p *parameterizer) parameterizeNode(node *yaml.Node, rules *resourceRules, 
 
 	// Process simple variables
 	for _, path := range rules.Variables {
-		varName := p.pathToVariableName(resourceName, path)
-		if err := p.replaceNodeValue(root, path, fmt.Sprintf("{{.%s}}", varName)); err != nil {
+		placeholder := p.placeholderFor(p.pathToVariableName(path), false)
+		if err := p.forEachValue(root, path, func(value *yaml.Node) error {
+			if !p.keepsStoredReference(value.Value) {
+				setPlaceholder(value, placeholder)
+			} else if valueref.IsSecretReference(value.Value) {
+				// A kept reference into the secret collection names a credential wherever it sits.
+				p.markAsCredential(valueref.ReferencedName(value.Value))
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
 	}
 
-	// Process array variables
+	// Secret variables are replaced the same way. What makes one a secret is how it is written and
+	// reported, not whether it is replaced: leaving it out would leave the credential in the clear.
+	for _, path := range rules.SecretVariables {
+		varName := p.pathToVariableName(path)
+		placeholder := p.placeholderFor(varName, true)
+		if err := p.forEachValue(root, path, func(value *yaml.Node) error {
+			if !p.keepsStoredReference(value.Value) {
+				setPlaceholder(value, placeholder)
+				p.markAsCredential(varName)
+				return nil
+			}
+			name, err := p.storedCredentialName(path, value.Value)
+			if err != nil {
+				return err
+			}
+			p.markAsCredential(name)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	// Process array variables.
+	//
+	// In reference style a list becomes a list of one reference, which the importing deployment
+	// expands into the items its variable holds. Nothing here is a credential: what is parameterized
+	// as an array is an address list.
 	for _, path := range rules.ArrayVariables {
-		varName := p.pathToVariableName(resourceName, path)
+		varName := p.pathToVariableName(path)
 		if err := p.replaceArrayNode(root, path, varName); err != nil {
 			return err
 		}
@@ -1155,116 +1507,89 @@ func (p *parameterizer) parameterizeNode(node *yaml.Node, rules *resourceRules, 
 	return nil
 }
 
-// pathToVariableName converts path to uppercase variable name with app name prefix
-// e.g., "My App", "InboundAuthConfig.oauth.RedirectURIs" -> "MY_APP_REDIRECT_URIS"
-func (p *parameterizer) pathToVariableName(appName, path string) string {
+// referToList replaces a list's items with one reference to the variable holding them. A list that
+// already holds a reference, a variable's or a secret's, keeps its items as they are, literal ones
+// beside the reference included, so a resource written from an import exports what it read and an
+// import keeps the literal items beside the ones the reference resolves to. That is the test
+// PlaceholderValues makes too, so a list it leaves out is never one this rewrites into a reference to
+// a variable no gateway is given. An empty list is left empty: there is nothing for
+// a gateway to hold in its place, and referring to it would ask every gateway for a value that is
+// nothing, such as the redirect URIs of a client that signs no user in.
+func (p *parameterizer) referToList(list *yaml.Node, varName string) {
+	if len(list.Content) == 0 {
+		return
+	}
+	for _, item := range list.Content {
+		if valueref.IsWellFormedReference(item.Value) {
+			return
+		}
+	}
+	list.Content = []*yaml.Node{{Kind: yaml.ScalarNode, Tag: "!!str", Value: valueref.VariableReference(varName)}}
+}
+
+// pathToVariableName names the value a field path reaches, from the last segment of the path.
+func (p *parameterizer) pathToVariableName(path string) string {
 	parts := strings.Split(path, ".")
 	lastPart := parts[len(parts)-1]
-
-	// Convert appName: replace spaces with underscores, convert camelCase to snake_case, then uppercase
-	appPrefix := strings.ReplaceAll(appName, " ", "_")
-	appPrefix = p.toSnakeCase(appPrefix)
-
-	// Convert field name from camelCase/PascalCase to snake_case
-	fieldName := p.toSnakeCase(lastPart)
-
-	// Prepend app prefix to field name
-	return appPrefix + "_" + fieldName
+	return varname.DeriveVariableName(p.resourceType, p.resourceID, lastPart)
 }
 
-// toSnakeCase converts camelCase/PascalCase to UPPER_SNAKE_CASE
-func (p *parameterizer) toSnakeCase(s string) string {
-	var result strings.Builder
-	runes := []rune(s)
-
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-
-		// Add underscore before uppercase letter if:
-		// 1. Not at the beginning (i > 0)
-		// 2. Previous character is lowercase (not underscore or uppercase) OR
-		// 3. Next character exists and is lowercase (handles acronyms like "ClientID" -> "CLIENT_ID")
-		if i > 0 && r >= 'A' && r <= 'Z' {
-			prev := runes[i-1]
-			// Check if previous char is lowercase (skip if it's underscore or uppercase)
-			if prev >= 'a' && prev <= 'z' {
-				result.WriteRune('_')
-			} else if prev != '_' && i+1 < len(runes) {
-				// Previous is uppercase (but not underscore), check next
-				next := runes[i+1]
-				if next >= 'a' && next <= 'z' {
-					result.WriteRune('_')
-				}
-			}
-		}
-
-		result.WriteRune(r)
-	}
-
-	return strings.ToUpper(result.String())
-}
-
-// replaceNodeValue finds and replaces a scalar value in the node tree
-// Handles array notation (e.g., "field[]" means iterate all array elements)
-func (p *parameterizer) replaceNodeValue(node *yaml.Node, path string, replacement string) error {
+// forEachValue calls visit with every value node the path reaches. A segment ending in "[]"
+// descends into each element of that list, so one path can reach one value per element. A path
+// that does not exist reaches nothing.
+func (p *parameterizer) forEachValue(node *yaml.Node, path string, visit func(*yaml.Node) error) error {
 	parts := strings.Split(path, ".")
 	current := node
 
 	for i, part := range parts {
-		// Check if this part indicates array access
 		isArrayAccess := strings.HasSuffix(part, "[]")
-		fieldName := part
-		if isArrayAccess {
-			fieldName = strings.TrimSuffix(part, "[]")
-		}
+		fieldName := strings.TrimSuffix(part, "[]")
 
 		if current.Kind != yaml.MappingNode {
-			return nil // Path doesn't exist
+			return nil
 		}
 
 		found := false
 		for j := 0; j < len(current.Content); j += 2 {
-			keyNode := current.Content[j]
+			if current.Content[j].Value != fieldName {
+				continue
+			}
 			valueNode := current.Content[j+1]
-
-			if keyNode.Value == fieldName {
-				if isArrayAccess {
-					// Handle array access - need to iterate through array elements
-					if valueNode.Kind == yaml.SequenceNode {
-						// Process each element in the sequence
-						for _, elemNode := range valueNode.Content {
-							if i == len(parts)-1 {
-								// This shouldn't happen for array access without further path
-								return nil
-							}
-							// Continue with remaining path on each element
-							remainingPath := strings.Join(parts[i+1:], ".")
-							if err := p.replaceNodeValue(elemNode, remainingPath, replacement); err != nil {
-								return err
-							}
-						}
-						return nil
-					}
-				} else if i == len(parts)-1 {
-					// Replace the value
-					valueNode.Kind = yaml.ScalarNode
-					valueNode.Tag = "!!str"
-					valueNode.Value = replacement
-					valueNode.Style = yaml.LiteralStyle
+			if isArrayAccess {
+				// A list is only descended into; one named as the final segment is not a value.
+				if valueNode.Kind != yaml.SequenceNode || i == len(parts)-1 {
 					return nil
 				}
-				current = valueNode
-				found = true
-				break
+				remainingPath := strings.Join(parts[i+1:], ".")
+				for _, elemNode := range valueNode.Content {
+					if err := p.forEachValue(elemNode, remainingPath, visit); err != nil {
+						return err
+					}
+				}
+				return nil
 			}
+			if i == len(parts)-1 {
+				return visit(valueNode)
+			}
+			current = valueNode
+			found = true
+			break
 		}
 
 		if !found {
-			return nil // Path doesn't exist
+			return nil
 		}
 	}
 
 	return nil
+}
+
+// setPlaceholder replaces a value node with the placeholder standing in for it.
+func setPlaceholder(value *yaml.Node, placeholder string) {
+	value.Kind = yaml.ScalarNode
+	value.Tag = "!!str"
+	value.Value = placeholder
+	value.Style = yaml.LiteralStyle
 }
 
 // replaceArrayNode finds and replaces an array with template range syntax
@@ -1309,6 +1634,10 @@ func (p *parameterizer) replaceArrayNode(node *yaml.Node, path string, varName s
 						return nil
 					}
 				} else if i == len(parts)-1 {
+					if valueNode.Kind == yaml.SequenceNode && p.style == ValueReferences {
+						p.referToList(valueNode, varName)
+						return nil
+					}
 					// Replace array with template range syntax
 					if valueNode.Kind == yaml.SequenceNode {
 						// Create a new sequence node with template content
@@ -1411,6 +1740,8 @@ func (p *parameterizer) renderMappingValue(buf *bytes.Buffer, valueNode *yaml.No
 		if err := p.renderNode(buf, valueNode, indent+2); err != nil {
 			return err
 		}
+	} else if isKeptEmptyMapping(valueNode) {
+		buf.WriteString(" {}\n")
 	} else if valueNode.Kind == yaml.MappingNode {
 		// Nested mapping
 		buf.WriteString("\n")
@@ -1420,7 +1751,7 @@ func (p *parameterizer) renderMappingValue(buf *bytes.Buffer, valueNode *yaml.No
 	} else {
 		// Regular scalar value
 		buf.WriteString(" ")
-		buf.WriteString(valueNode.Value)
+		buf.WriteString(scalarText(valueNode))
 		buf.WriteString("\n")
 	}
 	return nil
@@ -1454,13 +1785,15 @@ func (p *parameterizer) renderSequenceItemMapping(buf *bytes.Buffer, item *yaml.
 				buf.WriteString(strings.ReplaceAll(val, `'`, `''`))
 				buf.WriteString(`'`)
 			} else {
-				buf.WriteString(val)
+				buf.WriteString(scalarText(valueNode))
 			}
 			buf.WriteString("\n")
 		} else if p.isTemplateSequence(valueNode) {
 			// Template sequence
 			buf.WriteString("\n")
 			p.renderTemplateSequence(buf, valueNode, indent+4)
+		} else if isKeptEmptyMapping(valueNode) {
+			buf.WriteString(" {}\n")
 		} else {
 			// Regular sequence, nested mapping, or other
 			buf.WriteString("\n")
@@ -1470,6 +1803,12 @@ func (p *parameterizer) renderSequenceItemMapping(buf *bytes.Buffer, item *yaml.
 		}
 	}
 	return nil
+}
+
+// isKeptEmptyMapping reports whether a node is a mapping with no keys that its field, tagged
+// yamlfmt:"keepempty", asks to be written as {}. Any other empty mapping is written as a bare key.
+func isKeptEmptyMapping(node *yaml.Node) bool {
+	return node.Kind == yaml.MappingNode && len(node.Content) == 0 && node.Style == yaml.FlowStyle
 }
 
 // renderMappingNode renders a mapping node (key-value pairs)
@@ -1504,7 +1843,7 @@ func (p *parameterizer) renderSequenceNode(buf *bytes.Buffer, node *yaml.Node, i
 			}
 		} else {
 			// Scalar value
-			buf.WriteString(item.Value)
+			buf.WriteString(scalarText(item))
 			buf.WriteString("\n")
 		}
 	}
@@ -1530,4 +1869,70 @@ func (p *parameterizer) renderNode(buf *bytes.Buffer, node *yaml.Node, indent in
 		buf.WriteString(node.Value)
 	}
 	return nil
+}
+
+// scalarText returns a scalar as it is written after its key or dash: as it is, unless its field is
+// tagged yamlfmt:"quoted" or plain YAML could not read it back whole, a lone ":", a value holding
+// ": " or one holding " #" for instance, in which case it is double-quoted. A value that reads back
+// whole is left as it is, whatever it reads as, and so is a JSON string literal, since some are
+// written as YAML on purpose, such as a user's JSON-encoded attributes.
+func scalarText(node *yaml.Node) string {
+	if node.Style == yaml.DoubleQuotedStyle {
+		return strconv.Quote(node.Value)
+	}
+	if node.Tag != "!!str" || node.Value == "" || templateVariablePattern.MatchString(node.Value) {
+		return node.Value
+	}
+	var read yaml.Node
+	if err := yaml.Unmarshal([]byte("value: "+node.Value), &read); err == nil && len(read.Content) == 1 &&
+		len(read.Content[0].Content) == 2 {
+		// The text is compared as the parser keeps it, so what it dropped as a comment shows up
+		// whatever the rest reads as: "true # archived" reads as true and would lose its tail. A
+		// value that reads as a mapping or a list is written as YAML on purpose and kept, unless the
+		// parser dropped a comment from it: "[draft] # pending" reads as a list and loses its tail
+		// just the same. A JSON string literal, which a user's attributes hold, reads as the same
+		// string and is kept too.
+		value := read.Content[0].Content[1]
+		if hasComment(&read) {
+			return strconv.Quote(node.Value)
+		}
+		if value.Kind != yaml.ScalarNode || value.Value == node.Value || isJSONString(node.Value) {
+			return node.Value
+		}
+	}
+	return strconv.Quote(node.Value)
+}
+
+// hasComment says whether the parser kept a comment anywhere in a node, which is text it dropped from
+// the values.
+func hasComment(node *yaml.Node) bool {
+	if node.HeadComment != "" || node.LineComment != "" || node.FootComment != "" {
+		return true
+	}
+	for _, child := range node.Content {
+		if hasComment(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// isJSONString says whether a value is a JSON string literal, quotes included.
+func isJSONString(value string) bool {
+	var text string
+	return strings.HasPrefix(value, `"`) && json.Unmarshal([]byte(value), &text) == nil
+}
+
+// storedPropertyValue reads a dynamic property's stored value, empty when it cannot be read.
+func storedPropertyValue(propValue reflect.Value) string {
+	method := propValue.MethodByName("GetValue")
+	if !method.IsValid() {
+		return ""
+	}
+	results := method.Call(nil)
+	if len(results) == 0 {
+		return ""
+	}
+	value, _ := results[0].Interface().(string)
+	return value
 }

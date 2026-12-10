@@ -1,24 +1,11 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package notification
 
 import (
+	"errors"
+
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 )
 
@@ -154,19 +141,6 @@ var (
 			DefaultValue: "The provided recipient is invalid",
 		},
 	}
-	// ErrorInvalidChannel is the error returned when an invalid channel is provided.
-	ErrorInvalidChannel = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "MNS-1011",
-		Error: tidcommon.I18nMessage{
-			Key:          "error.notificationservice.invalid_channel",
-			DefaultValue: "Invalid channel",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.notificationservice.invalid_channel_description",
-			DefaultValue: "The provided channel is invalid",
-		},
-	}
 	// ErrorUnsupportedChannel is the error returned when an unsupported channel is provided.
 	ErrorUnsupportedChannel = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
@@ -206,20 +180,6 @@ var (
 			DefaultValue: "The provided session token is invalid, malformed, or expired",
 		},
 	}
-	// ErrorClientErrorWhileRetrievingMessageClient is the error returned when a client error occurs
-	// while retrieving the message client.
-	ErrorClientErrorWhileRetrievingMessageClient = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "MNS-1015",
-		Error: tidcommon.I18nMessage{
-			Key:          "error.notificationservice.error_while_retrieving_message_client",
-			DefaultValue: "Error while retrieving message client",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.notificationservice.error_while_retrieving_message_client_description",
-			DefaultValue: "An error occurred while retrieving the message client",
-		},
-	}
 	// ErrorSenderHasBlockingDependencies is returned when a notification sender cannot be deleted
 	// because other resources depend on it in a way that forbids deletion (e.g. flows that reference it).
 	ErrorSenderHasBlockingDependencies = tidcommon.ServiceError{
@@ -235,4 +195,72 @@ var (
 				"Remove or reassign them first.",
 		},
 	}
+	// ErrorEmailSenderNotSpecified is the error returned when an email is dispatched without
+	// naming a provider. Email providers are managed as connections and selected per flow node;
+	// there is no deployment-wide default.
+	ErrorEmailSenderNotSpecified = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "MNS-1017",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.notificationservice.email_sender_not_specified",
+			DefaultValue: "Email provider not specified",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.notificationservice.email_sender_not_specified_description",
+			DefaultValue: "An email provider must be selected. Create an email provider connection " +
+				"and select it on the flow node.",
+		},
+	}
+	// ErrorInvalidSenderOU is the error returned when the organization unit given for a notification sender does not
+	// exist.
+	ErrorInvalidSenderOU = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "MNS-1018",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.notificationservice.invalid_sender_ou",
+			DefaultValue: "Invalid organization unit",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.notificationservice.invalid_sender_ou_description",
+			DefaultValue: "The organization unit given for the notification sender does not exist",
+		},
+	}
+	// ErrorSenderOUUpdateNotAllowed is the error returned when attempting to change the organization unit of a
+	// notification sender.
+	ErrorSenderOUUpdateNotAllowed = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "MNS-1019",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.notificationservice.sender_ou_update_not_allowed",
+			DefaultValue: "Organization unit update not allowed",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.notificationservice.sender_ou_update_not_allowed_description",
+			DefaultValue: "The organization unit of a notification sender cannot be changed",
+		},
+	}
+	// ErrorSenderOURequired is the error returned when a notification sender is created without an organization unit.
+	ErrorSenderOURequired = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "MNS-1020",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.notificationservice.sender_ou_required",
+			DefaultValue: "Organization unit required",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.notificationservice.sender_ou_required_description",
+			DefaultValue: "A notification sender needs an organization unit. Give its ouId in the request",
+		},
+	}
 )
+
+// errNilEventBus is returned when the notification services are initialized without the event bus the
+// sender management service audits on.
+var errNilEventBus = errors.New("the notification sender management service needs an event bus")
+
+// errSenderNotFoundNoop is returned by deleteSender when the sender does not exist. DeleteSender turns it
+// into a success, so it never reaches a caller.
+var errSenderNotFoundNoop = &tidcommon.ServiceError{
+	Type: tidcommon.ClientErrorType,
+	Code: ErrorSenderNotFound.Code,
+}

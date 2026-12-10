@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package event provides event models and types for the observability system.
 package event
@@ -51,6 +36,10 @@ const (
 	// CategoryFlows groups all flow orchestration events for tracing end-to-end flows.
 	CategoryFlows EventCategory = "observability.flows"
 
+	// CategoryAdministration groups administrative changes: identity lifecycle operations and
+	// server-config writes.
+	CategoryAdministration EventCategory = "observability.administration"
+
 	// CategoryAll is a special category that matches all events.
 	// Subscribers to this category receive all events regardless of type.
 	CategoryAll EventCategory = "observability.all"
@@ -76,7 +65,33 @@ var eventTypeToCategory = map[providers.EventType]EventCategory{
 	EventTypeTokenIssued:                    CategoryAuthentication,
 	EventTypeTokenIssuanceFailed:            CategoryAuthentication,
 	EventTypeTokenRevoked:                   CategoryAuthentication,
+	EventTypeTokenRevocationFailed:          CategoryAuthentication,
 	EventTypeRuntimePersistentDBUnavailable: CategoryAuthentication,
+	EventTypeBackchannelLogoutDelivered:     CategoryAuthentication,
+	EventTypeBackchannelLogoutFailed:        CategoryAuthentication,
+	EventTypeIdentityLocked:                 CategoryAuthentication,
+	EventTypeIdentitySelfUnlocked:           CategoryAuthentication,
+	EventTypeIdentitySelfUnlockFailed:       CategoryAuthentication,
+
+	// Administration events
+	EventTypeIdentitySuspended:          CategoryAdministration,
+	EventTypeIdentitySuspensionFailed:   CategoryAdministration,
+	EventTypeIdentityUnsuspended:        CategoryAdministration,
+	EventTypeIdentityUnsuspensionFailed: CategoryAdministration,
+	EventTypeIdentityUnlocked:           CategoryAdministration,
+	EventTypeIdentityUnlockFailed:       CategoryAdministration,
+	EventTypeServerConfigUpdated:        CategoryAdministration,
+	EventTypeServerConfigUpdateFailed:   CategoryAdministration,
+	EventTypeAgentLifespanSet:           CategoryAdministration,
+	EventTypeAgentLifespanExtended:      CategoryAdministration,
+	EventTypeAgentLifespanReduced:       CategoryAdministration,
+	EventTypeAgentReactivated:           CategoryAdministration,
+	EventTypeAgentLifespanUpdateFailed:  CategoryAdministration,
+
+	EventTypeAttributeVerificationRequested:   CategoryAdministration,
+	EventTypeAttributeVerificationVerified:    CategoryAdministration,
+	EventTypeAttributeVerificationRefused:     CategoryAdministration,
+	EventTypeAttributeVerificationInvalidated: CategoryAdministration,
 
 	// Flow events
 	EventTypeFlowStarted:                CategoryFlows,
@@ -86,6 +101,7 @@ var eventTypeToCategory = map[providers.EventType]EventCategory{
 	EventTypeFlowUserInputRequired:      CategoryFlows,
 	EventTypeFlowCompleted:              CategoryFlows,
 	EventTypeFlowFailed:                 CategoryFlows,
+	EventTypeExtensionCall:              CategoryFlows,
 }
 
 // GetCategory returns the category for a given event type.
@@ -105,6 +121,7 @@ func GetAllCategories() []EventCategory {
 		CategoryAuthentication,
 		CategoryAuthorization,
 		CategoryFlows,
+		CategoryAdministration,
 	}
 }
 

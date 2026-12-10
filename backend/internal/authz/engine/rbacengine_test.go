@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package engine
 
@@ -44,7 +29,11 @@ func TestRBACEngineTestSuite(t *testing.T) {
 
 func (suite *RBACEngineTestSuite) SetupTest() {
 	suite.mockRoleService = rolemock.NewRoleServiceInterfaceMock(suite.T())
-	suite.engine = NewRBACEngine(suite.mockRoleService)
+	suite.engine = newRBACEngine(suite.mockRoleService)
+	// A refusal asks what the subject holds beneath the permission. Most cases hold nothing there,
+	// so the default answer is nothing and a case that cares overrides it.
+	suite.mockRoleService.On("ExpandHeldDescendants", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 }
 
 func (suite *RBACEngineTestSuite) TestEvaluateAccessSuccess() {
@@ -55,7 +44,7 @@ func (suite *RBACEngineTestSuite) TestEvaluateAccessSuccess() {
 	}
 
 	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
-		[]string{"group1"}, "", []string{"document:read"}).
+		[]string{"group1"}, mock.Anything, "", "", []string{"document:read"}).
 		Return([]string{"document:read"}, nil)
 
 	result, err := suite.engine.EvaluateAccess(context.Background(), request)
@@ -73,7 +62,7 @@ func (suite *RBACEngineTestSuite) TestEvaluateAccessDenied() {
 	}
 
 	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
-		[]string{"group1"}, "", []string{"document:delete"}).
+		[]string{"group1"}, mock.Anything, "", "", []string{"document:delete"}).
 		Return([]string{}, nil)
 
 	result, err := suite.engine.EvaluateAccess(context.Background(), request)
@@ -100,7 +89,7 @@ func (suite *RBACEngineTestSuite) TestEvaluateAccessBatchPreservesOrder() {
 	}
 
 	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
-		[]string{"group1"}, "", []string{"document:read", "document:delete"}).
+		[]string{"group1"}, mock.Anything, "", "", []string{"document:read", "document:delete"}).
 		Return([]string{"document:read"}, nil)
 
 	result, err := suite.engine.EvaluateAccessBatch(context.Background(), request)
@@ -130,10 +119,10 @@ func (suite *RBACEngineTestSuite) TestEvaluateAccessBatchScopesByResourceServerI
 	}
 
 	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
-		[]string{"group1"}, "booking-api", []string{"read"}).
+		[]string{"group1"}, mock.Anything, "", "booking-api", []string{"read"}).
 		Return([]string{"read"}, nil)
 	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
-		[]string{"group1"}, "invoice-api", []string{"read"}).
+		[]string{"group1"}, mock.Anything, "", "invoice-api", []string{"read"}).
 		Return([]string{}, nil)
 
 	result, err := suite.engine.EvaluateAccessBatch(context.Background(), request)
@@ -146,6 +135,56 @@ func (suite *RBACEngineTestSuite) TestEvaluateAccessBatchScopesByResourceServerI
 	suite.mockRoleService.AssertNumberOfCalls(suite.T(), "GetAuthorizedPermissionsByResourceServer", 2)
 }
 
+// An evaluation naming an organization unit counts only the subject's role assignments made there,
+// and is evaluated apart from the same subject's evaluation naming none.
+func (suite *RBACEngineTestSuite) TestEvaluateAccessBatchPassesTheAssignmentOU() {
+	request := AccessEvaluationsRequest{Evaluations: []AccessEvaluationRequest{
+		{
+			Subject:        Subject{ID: testUserID1},
+			ResourceServer: ResourceServer{ID: "rs"},
+			Permission:     Permission{Name: "read"},
+			OUID:           "ou-owner",
+		},
+		{
+			Subject:        Subject{ID: testUserID1},
+			ResourceServer: ResourceServer{ID: "rs"},
+			Permission:     Permission{Name: "read"},
+		},
+	}}
+
+	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
+		mock.Anything, mock.Anything, "ou-owner", "rs", []string{"read"}).Return([]string{}, nil).Once()
+	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
+		mock.Anything, mock.Anything, "", "rs", []string{"read"}).Return([]string{"read"}, nil).Once()
+
+	result, err := suite.engine.EvaluateAccessBatch(context.Background(), request)
+
+	suite.Require().Nil(err)
+	suite.False(result.Evaluations[0].Decision)
+	suite.True(result.Evaluations[1].Decision)
+}
+
+// Alternatives for a refused parent come from the same unit's assignments as the refusal did.
+func (suite *RBACEngineTestSuite) TestEvaluateAccessPassesTheAssignmentOUToHeldDescendants() {
+	suite.mockRoleService.ExpectedCalls = nil
+	request := AccessEvaluationRequest{
+		Subject:        Subject{ID: testUserID1},
+		ResourceServer: ResourceServer{ID: "rs"},
+		Permission:     Permission{Name: "reservations"},
+		OUID:           "ou-owner",
+	}
+	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
+		mock.Anything, mock.Anything, "ou-owner", "rs", []string{"reservations"}).Return([]string{}, nil).Once()
+	suite.mockRoleService.On("ExpandHeldDescendants", mock.Anything, testUserID1,
+		mock.Anything, mock.Anything, "ou-owner", "rs", []string{"reservations"}).Return(nil, nil).Once()
+
+	result, err := suite.engine.EvaluateAccess(context.Background(), request)
+
+	suite.Require().Nil(err)
+	suite.False(result.Decision)
+	suite.Empty(result.GrantedInstead)
+}
+
 func (suite *RBACEngineTestSuite) TestEvaluateAccessUsesActionNameAsPermission() {
 	request := AccessEvaluationRequest{
 		Subject:        Subject{ID: testUserID1},
@@ -154,7 +193,7 @@ func (suite *RBACEngineTestSuite) TestEvaluateAccessUsesActionNameAsPermission()
 	}
 
 	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
-		[]string(nil), "", []string{"document:read"}).
+		[]string(nil), mock.Anything, "", "", []string{"document:read"}).
 		Return([]string{"document:read"}, nil)
 
 	result, err := suite.engine.EvaluateAccess(context.Background(), request)
@@ -191,7 +230,7 @@ func (suite *RBACEngineTestSuite) TestEvaluateAccessRoleServiceError() {
 	}
 
 	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
-		[]string{"group1"}, "", []string{"document:read"}).
+		[]string{"group1"}, mock.Anything, "", "", []string{"document:read"}).
 		Return([]string(nil), roleServiceError)
 
 	result, err := suite.engine.EvaluateAccess(context.Background(), request)
@@ -199,4 +238,57 @@ func (suite *RBACEngineTestSuite) TestEvaluateAccessRoleServiceError() {
 	suite.Nil(result)
 	suite.NotNil(err)
 	suite.Contains(err.Error(), "role service error")
+}
+
+// A request for a resource the subject does not hold is still refused, but reports the permissions
+// it does hold beneath that resource, for the callers that mint a scope set from the answer.
+func (suite *RBACEngineTestSuite) TestEvaluateAccessReportsHeldDescendantsOfARefusedPermission() {
+	suite.mockRoleService.ExpectedCalls = nil
+
+	request := AccessEvaluationRequest{
+		Subject:        Subject{ID: testUserID1},
+		ResourceServer: ResourceServer{},
+		Permission:     Permission{Name: "reservations"},
+	}
+
+	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
+		mock.Anything, mock.Anything, "", "", []string{"reservations"}).
+		Return([]string{}, nil)
+	suite.mockRoleService.On("ExpandHeldDescendants", mock.Anything, testUserID1,
+		mock.Anything, mock.Anything, "", "", []string{"reservations"}).
+		Return(map[string][]string{
+			"reservations": {"reservations:create", "reservations:view"},
+		}, nil)
+
+	result, err := suite.engine.EvaluateAccess(context.Background(), request)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	// Holding what is beneath a resource is not holding the resource, so the decision stands.
+	suite.False(result.Decision)
+	suite.Equal([]string{"reservations:create", "reservations:view"}, result.GrantedInstead)
+	// The engine names them in its own vocabulary; mapping them onto the public contract is the
+	// authorization service's job, not the engine's.
+	suite.Nil(result.Context)
+}
+
+// Nothing held beneath a refused permission leaves the refusal exactly as it was.
+func (suite *RBACEngineTestSuite) TestEvaluateAccessLeavesARefusalAloneWhenNothingIsHeldBeneathIt() {
+	request := AccessEvaluationRequest{
+		Subject:        Subject{ID: testUserID1},
+		ResourceServer: ResourceServer{},
+		Permission:     Permission{Name: "reservations"},
+	}
+
+	suite.mockRoleService.On("GetAuthorizedPermissionsByResourceServer", mock.Anything, testUserID1,
+		mock.Anything, mock.Anything, "", "", []string{"reservations"}).
+		Return([]string{}, nil)
+
+	result, err := suite.engine.EvaluateAccess(context.Background(), request)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.False(result.Decision)
+	suite.Nil(result.GrantedInstead)
+	suite.Nil(result.Context)
 }

@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import {waitFor, renderHook} from '@thunderid/test-utils';
@@ -95,6 +80,58 @@ describe('useGetOrganizationUnits', () => {
         }),
       );
     });
+  });
+
+  it("lists only a project's organization units when a project is given", async () => {
+    mockHttpRequest.mockResolvedValue({data: mockOrganizationUnitList});
+
+    renderHook(() => useGetOrganizationUnits({projectId: 'project-1'}));
+
+    await waitFor(() => {
+      expect(mockHttpRequest).toHaveBeenCalledWith(
+        expect.objectContaining({url: expect.stringContaining('projectId=project-1'), method: 'GET'}),
+      );
+    });
+  });
+
+  it('lists where a project resource can be placed when placement is asked for', async () => {
+    mockHttpRequest.mockResolvedValue({data: mockOrganizationUnitList});
+
+    renderHook(() => useGetOrganizationUnits({projectId: 'project-1', placement: true}));
+
+    await waitFor(() => {
+      expect(mockHttpRequest).toHaveBeenCalledWith(
+        expect.objectContaining({url: expect.stringContaining('projectId=project-1&placement=true'), method: 'GET'}),
+      );
+    });
+  });
+
+  it('keeps only the placements within an organization unit when asked to', async () => {
+    mockHttpRequest.mockResolvedValue({data: mockOrganizationUnitList});
+
+    renderHook(() => useGetOrganizationUnits({projectId: 'project-1', placement: true, within: 'ou-type'}));
+
+    await waitFor(() => {
+      expect(mockHttpRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          url: expect.stringContaining('projectId=project-1&placement=true&within=ou-type'),
+          method: 'GET',
+        }),
+      );
+    });
+  });
+
+  it('lists every root organization unit without a project', async () => {
+    mockHttpRequest.mockResolvedValue({data: mockOrganizationUnitList});
+
+    renderHook(() => useGetOrganizationUnits());
+
+    await waitFor(() => {
+      expect(mockHttpRequest).toHaveBeenCalled();
+    });
+    expect(mockHttpRequest).not.toHaveBeenCalledWith(
+      expect.objectContaining({url: expect.stringContaining('projectId')}),
+    );
   });
 
   it('should fetch organization units with offset parameter', async () => {

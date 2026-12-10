@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package inboundclient
 
@@ -22,11 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	inboundmodel "github.com/thunder-id/thunderid/internal/inboundclient/model"
-	"github.com/thunder-id/thunderid/internal/system/config"
 	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
 	"github.com/thunder-id/thunderid/internal/system/utils"
@@ -39,6 +25,8 @@ type inboundClientJSONBlob struct {
 	Assertion             *inboundmodel.AssertionConfig    `json:"assertion,omitempty"`
 	LoginConsent          *inboundmodel.LoginConsentConfig `json:"loginConsent,omitempty"`
 	AllowedUserTypes      []string                         `json:"allowedUserTypes,omitempty"`
+	AllowedAgentTypes     []string                         `json:"allowedAgentTypes,omitempty"`
+	SubjectAttribute      map[string]string                `json:"subjectAttribute,omitempty"`
 	PasskeyAllowedOrigins []string                         `json:"passkeyAllowedOrigins,omitempty"`
 	Attestation           *providers.AttestationConfig     `json:"attestation,omitempty"`
 	Properties            map[string]interface{}           `json:"properties,omitempty"`
@@ -70,8 +58,7 @@ type inboundClientStoreInterface interface {
 
 // store implements inboundClientStoreInterface using the configured config database.
 type store struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
 }
 
 // getDBProvider is a package-level indirection to allow test override.
@@ -90,14 +77,15 @@ func newStore() (inboundClientStoreInterface, providers.Transactioner, error) {
 		return nil, nil, err
 	}
 
-	deploymentID := config.GetServerRuntime().Config.Server.Identifier
+	// Table verification runs at start-up, outside any request, so this resolves to the configured
+	// identifier.
+	deploymentID := deployment.Resolve(context.Background())
 	if _, err := client.QueryContext(context.Background(), queryGetInboundClientCount, deploymentID); err != nil {
 		return nil, nil, fmt.Errorf("failed to verify inbound client table: %w", err)
 	}
 
 	return &store{
-		dbProvider:   dbProvider,
-		deploymentID: deploymentID,
+		dbProvider: dbProvider,
 	}, transactioner, nil
 }
 
@@ -107,25 +95,30 @@ func marshalInboundClient(c inboundmodel.InboundClient) (
 	propertiesBytes interface{},
 	isRegistrationEnabledStr string,
 	isRecoveryEnabledStr string,
-	recoveryFlowID, signOutFlowID, registrationFlowID, themeID, layoutID interface{},
+	deviceGrantFlowID, recoveryFlowID, signOutFlowID, registrationFlowID, themeID, layoutID interface{},
 	err error,
 ) {
 	blob := inboundClientJSONBlob{
 		Assertion:             c.Assertion,
 		LoginConsent:          c.LoginConsent,
 		AllowedUserTypes:      c.AllowedUserTypes,
+		AllowedAgentTypes:     c.AllowedAgentTypes,
+		SubjectAttribute:      c.SubjectAttribute,
 		PasskeyAllowedOrigins: c.PasskeyAllowedOrigins,
 		Attestation:           c.Attestation,
 		Properties:            c.Properties,
 	}
 	propertiesBytes, err = marshalNullableJSON(blob)
 	if err != nil {
-		return nil, "", "", nil, nil, nil, nil, nil, fmt.Errorf("failed to marshal properties: %w", err)
+		return nil, "", "", nil, nil, nil, nil, nil, nil, fmt.Errorf("failed to marshal properties: %w", err)
 	}
 
 	isRegistrationEnabledStr = utils.BoolToNumString(c.IsRegistrationFlowEnabled)
 	isRecoveryEnabledStr = utils.BoolToNumString(c.IsRecoveryFlowEnabled)
 
+	if c.DeviceGrantFlowID != "" {
+		deviceGrantFlowID = c.DeviceGrantFlowID
+	}
 	if c.RecoveryFlowID != "" {
 		recoveryFlowID = c.RecoveryFlowID
 	}
@@ -143,7 +136,13 @@ func marshalInboundClient(c inboundmodel.InboundClient) (
 	}
 
 	return propertiesBytes, isRegistrationEnabledStr, isRecoveryEnabledStr,
-		recoveryFlowID, signOutFlowID, registrationFlowID, themeID, layoutID, nil
+		deviceGrantFlowID, recoveryFlowID, signOutFlowID, registrationFlowID, themeID, layoutID, nil
+}
+
+// scope returns the deployment id this request acts for, falling back to the configured
+// identifier for a context that never passed through the edge.
+func (st *store) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // CreateInboundClient creates a new inbound client entry.
@@ -153,16 +152,17 @@ func (st *store) CreateInboundClient(ctx context.Context, client inboundmodel.In
 		return fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	propsBytes, isRegEnabledStr, isRecoveryEnabledStr, recoveryFlowID,
-		signOutFlowID, registrationFlowID, themeID, layoutID, marshalErr := marshalInboundClient(client)
+	propsBytes, isRegEnabledStr, isRecoveryEnabledStr, deviceGrantFlowID, recoveryFlowID,
+		signOutFlowID, registrationFlowID, themeID, layoutID, marshalErr :=
+		marshalInboundClient(client)
 	if marshalErr != nil {
 		return marshalErr
 	}
 
 	_, err = dbClient.ExecuteContext(ctx, queryCreateInboundClient,
-		client.ID, client.AuthFlowID, registrationFlowID, isRegEnabledStr,
+		client.ID, client.AuthFlowID, deviceGrantFlowID, registrationFlowID, isRegEnabledStr,
 		recoveryFlowID, isRecoveryEnabledStr, signOutFlowID,
-		themeID, layoutID, propsBytes, st.deploymentID)
+		themeID, layoutID, propsBytes, st.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to insert inbound client: %w", err)
 	}
@@ -183,7 +183,7 @@ func (st *store) CreateOAuthProfile(ctx context.Context, entityID string,
 		return err
 	}
 
-	_, err = dbClient.ExecuteContext(ctx, queryCreateOAuthProfile, entityID, profileJSON, st.deploymentID)
+	_, err = dbClient.ExecuteContext(ctx, queryCreateOAuthProfile, entityID, profileJSON, st.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to insert OAuth profile: %w", err)
 	}
@@ -197,7 +197,7 @@ func (st *store) GetInboundClientByEntityID(ctx context.Context, entityID string
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryGetInboundClientByEntityID, entityID, st.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryGetInboundClientByEntityID, entityID, st.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -214,7 +214,7 @@ func (st *store) GetOAuthProfileByEntityID(ctx context.Context, entityID string)
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryGetOAuthProfileByEntityID, entityID, st.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryGetOAuthProfileByEntityID, entityID, st.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -231,7 +231,7 @@ func (st *store) GetInboundClientList(ctx context.Context, limit int) ([]provide
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryGetInboundClientList, st.deploymentID, limit)
+	results, err := dbClient.QueryContext(ctx, queryGetInboundClientList, st.scope(ctx), limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -252,7 +252,7 @@ func (st *store) GetInboundClientList(ctx context.Context, limit int) ([]provide
 // cannot reference a resource type it has no column for.
 func (st *store) GetEntityIDsByReference(
 	ctx context.Context, refType, refID string, limit, offset int) ([]string, int, error) {
-	countQuery, listQuery, filterArgs, ok := referenceQueries(refType, refID, st.deploymentID)
+	countQuery, listQuery, filterArgs, ok := referenceQueries(refType, refID, st.scope(ctx))
 	if !ok {
 		return []string{}, 0, nil
 	}
@@ -303,7 +303,10 @@ func referenceQueries(refType, refID, deploymentID string) (
 			[]interface{}{refID, deploymentID}, true
 	case resourcedependency.ResourceTypeFlow:
 		return queryGetEntityIDsByFlowIDCount, queryGetEntityIDsByFlowID,
-			[]interface{}{refID, refID, refID, refID, deploymentID}, true
+			[]interface{}{refID, refID, refID, refID, refID, deploymentID}, true
+	case resourcedependency.ResourceTypeAgentType:
+		return queryGetEntityIDsByAllowedAgentTypeCount, queryGetEntityIDsByAllowedAgentType,
+			[]interface{}{refID, deploymentID}, true
 	default:
 		return dbmodel.DBQuery{}, dbmodel.DBQuery{}, nil, false
 	}
@@ -318,8 +321,10 @@ func clientReferences(c *inboundmodel.InboundClient, refType, refID string) bool
 	case resourcedependency.ResourceTypeLayout:
 		return c.LayoutID == refID
 	case resourcedependency.ResourceTypeFlow:
-		return c.AuthFlowID == refID || c.RegistrationFlowID == refID || c.RecoveryFlowID == refID ||
-			c.SignOutFlowID == refID
+		return c.AuthFlowID == refID || c.DeviceGrantFlowID == refID || c.RegistrationFlowID == refID ||
+			c.RecoveryFlowID == refID || c.SignOutFlowID == refID
+	case resourcedependency.ResourceTypeAgentType:
+		return slices.Contains(c.AllowedAgentTypes, refID)
 	default:
 		return false
 	}
@@ -332,7 +337,7 @@ func (st *store) GetTotalInboundClientCount(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryGetInboundClientCount, st.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryGetInboundClientCount, st.scope(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -353,16 +358,17 @@ func (st *store) UpdateInboundClient(ctx context.Context, client inboundmodel.In
 		return fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	propsBytes, isRegEnabledStr, isRecoveryEnabledStr, recoveryFlowID,
-		signOutFlowID, registrationFlowID, themeID, layoutID, marshalErr := marshalInboundClient(client)
+	propsBytes, isRegEnabledStr, isRecoveryEnabledStr, deviceGrantFlowID, recoveryFlowID,
+		signOutFlowID, registrationFlowID, themeID, layoutID, marshalErr :=
+		marshalInboundClient(client)
 	if marshalErr != nil {
 		return marshalErr
 	}
 
 	rowsAffected, err := dbClient.ExecuteContext(ctx, queryUpdateInboundClientByEntityID,
-		client.ID, client.AuthFlowID, registrationFlowID, isRegEnabledStr,
+		client.ID, client.AuthFlowID, deviceGrantFlowID, registrationFlowID, isRegEnabledStr,
 		recoveryFlowID, isRecoveryEnabledStr, signOutFlowID,
-		themeID, layoutID, propsBytes, st.deploymentID)
+		themeID, layoutID, propsBytes, st.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to update inbound client: %w", err)
 	}
@@ -387,7 +393,7 @@ func (st *store) UpdateOAuthProfile(ctx context.Context, entityID string,
 	}
 
 	rowsAffected, err := dbClient.ExecuteContext(ctx, queryUpdateOAuthProfileByEntityID,
-		entityID, profileJSON, st.deploymentID)
+		entityID, profileJSON, st.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to update OAuth profile: %w", err)
 	}
@@ -417,7 +423,7 @@ func (st *store) DeleteInboundClient(ctx context.Context, entityID string) error
 		return fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	_, err = dbClient.ExecuteContext(ctx, queryDeleteInboundClientByEntityID, entityID, st.deploymentID)
+	_, err = dbClient.ExecuteContext(ctx, queryDeleteInboundClientByEntityID, entityID, st.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to delete inbound client: %w", err)
 	}
@@ -431,7 +437,7 @@ func (st *store) DeleteOAuthProfile(ctx context.Context, entityID string) error 
 		return fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	_, err = dbClient.ExecuteContext(ctx, queryDeleteOAuthProfileByEntityID, entityID, st.deploymentID)
+	_, err = dbClient.ExecuteContext(ctx, queryDeleteOAuthProfileByEntityID, entityID, st.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to delete OAuth profile: %w", err)
 	}
@@ -445,7 +451,7 @@ func (st *store) InboundClientExists(ctx context.Context, entityID string) (bool
 		return false, fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryCheckInboundClientExistsByEntityID, entityID, st.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryCheckInboundClientExistsByEntityID, entityID, st.scope(ctx))
 	if err != nil {
 		return false, fmt.Errorf("failed to execute existence check query: %w", err)
 	}
@@ -468,6 +474,7 @@ func buildInboundClientFromRow(ctx context.Context, row map[string]interface{}) 
 	}
 
 	authFlowID := parseStringColumn(row, "auth_flow_id")
+	deviceGrantFlowID := parseStringColumn(row, "device_grant_flow_id")
 	regFlowID := parseStringColumn(row, "registration_flow_id")
 	recoveryFlowID := parseStringColumn(row, "recovery_flow_id")
 	signOutFlowID := parseStringColumn(row, "signout_flow_id")
@@ -487,6 +494,7 @@ func buildInboundClientFromRow(ctx context.Context, row map[string]interface{}) 
 	client := &inboundmodel.InboundClient{
 		ID:                        entityID,
 		AuthFlowID:                authFlowID,
+		DeviceGrantFlowID:         deviceGrantFlowID,
 		RegistrationFlowID:        regFlowID,
 		IsRegistrationFlowEnabled: isRegistrationFlowEnabled,
 		RecoveryFlowID:            recoveryFlowID,
@@ -504,6 +512,8 @@ func buildInboundClientFromRow(ctx context.Context, row map[string]interface{}) 
 			client.Assertion = blob.Assertion
 			client.LoginConsent = blob.LoginConsent
 			client.AllowedUserTypes = blob.AllowedUserTypes
+			client.AllowedAgentTypes = blob.AllowedAgentTypes
+			client.SubjectAttribute = blob.SubjectAttribute
 			client.PasskeyAllowedOrigins = blob.PasskeyAllowedOrigins
 			client.Attestation = blob.Attestation
 			client.Properties = blob.Properties

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package context
 
@@ -255,4 +240,121 @@ func (s *ContextTestSuite) TestGenerateUUID_MultipleGenerations() {
 		}
 		seen[uuid] = true
 	}
+}
+
+func (s *ContextTestSuite) TestGetCSPNonce_WithNilContext() {
+	s.Equal("", GetCSPNonce(nil)) //nolint:staticcheck // Testing nil context handling
+}
+
+func (s *ContextTestSuite) TestGetCSPNonce_WithEmptyContext() {
+	s.Equal("", GetCSPNonce(context.Background()))
+}
+
+func (s *ContextTestSuite) TestGetCSPNonce_WithExistingNonce() {
+	ctx := WithCSPNonce(context.Background(), "abc123")
+	s.Equal("abc123", GetCSPNonce(ctx))
+}
+
+func (s *ContextTestSuite) TestGetCSPNonce_WithWrongType() {
+	ctx := context.WithValue(context.Background(), CSPNonceKey, 12345)
+	s.Equal("", GetCSPNonce(ctx))
+}
+
+func (s *ContextTestSuite) TestWithCSPNonce_NilContext() {
+	ctx := WithCSPNonce(nil, "abc123") //nolint:staticcheck // Testing nil context handling
+	s.Equal("abc123", GetCSPNonce(ctx))
+}
+
+// The accessing organization unit is the one a request is made on behalf of, which is not the
+// caller's own. Admission and claim resolution both read it from here, so a round trip through the
+// context is what holds them to the same answer.
+func (s *ContextTestSuite) TestAccessingOUIDRoundTrips() {
+	ctx := WithAccessingOUID(context.Background(), "customer-a")
+
+	s.Equal("customer-a", GetAccessingOUID(ctx))
+}
+
+// A request acting for an organization unit carries a memo for the rest of the request, and one that names none
+// carries no memo.
+func (s *ContextTestSuite) TestAccessingOUMemo() {
+	ctx := WithAccessingOUID(context.Background(), "customer-a")
+	memo := GetAccessingOUMemo(ctx)
+	s.Require().NotNil(memo)
+	memo.Store("key", true)
+
+	derived := context.WithValue(ctx, contextKey("other"), "value")
+	value, ok := GetAccessingOUMemo(derived).Load("key")
+	s.True(ok, "a context derived from the request's shares its memo")
+	s.Equal(true, value)
+
+	s.Nil(GetAccessingOUMemo(context.Background()))
+	s.Nil(GetAccessingOUMemo(nil)) //nolint:staticcheck // Testing nil context handling
+}
+
+// A request that names no organization unit reads back empty rather than failing, because the bare
+// token endpoint shares one handler with the prefixed one and passes through untouched.
+func (s *ContextTestSuite) TestGetAccessingOUIDWithoutOne() {
+	s.Empty(GetAccessingOUID(context.Background()))
+	s.Empty(GetAccessingOUID(nil)) //nolint:staticcheck // Testing nil context handling
+}
+
+// Recording an empty id is not the same as recording nothing, but it reads back the same way, so a
+// caller cannot tell the two apart and no path has to special-case it.
+func (s *ContextTestSuite) TestAccessingOUIDAcceptsAnEmptyValue() {
+	s.Empty(GetAccessingOUID(WithAccessingOUID(context.Background(), "")))
+}
+
+// A nil context is replaced rather than panicked on, so a caller that builds one from scratch does
+// not have to start with Background itself.
+func (s *ContextTestSuite) TestWithAccessingOUIDHandlesANilContext() {
+	ctx := WithAccessingOUID(nil, "customer-a") //nolint:staticcheck // Testing nil context handling
+
+	s.Require().NotNil(ctx)
+	s.Equal("customer-a", GetAccessingOUID(ctx))
+}
+
+// The last write wins, which is what lets a nested call narrow the organization unit it acts for.
+func (s *ContextTestSuite) TestAccessingOUIDIsOverwritten() {
+	ctx := WithAccessingOUID(WithAccessingOUID(context.Background(), "customer-a"), "customer-b")
+
+	s.Equal("customer-b", GetAccessingOUID(ctx))
+}
+
+func (s *ContextTestSuite) TestClientRoundTrips() {
+	address, userAgent := GetClient(WithClient(context.Background(), "192.0.2.10", "audit-test/1.0"))
+
+	s.Equal("192.0.2.10", address)
+	s.Equal("audit-test/1.0", userAgent)
+}
+
+func (s *ContextTestSuite) TestGetClientWithoutOne() {
+	address, userAgent := GetClient(context.Background())
+	s.Empty(address)
+	s.Empty(userAgent)
+}
+
+func (s *ContextTestSuite) TestGetClientWithWrongType() {
+	ctx := context.WithValue(context.WithValue(context.Background(), ClientAddressKey, 1), ClientUserAgentKey, 2)
+
+	address, userAgent := GetClient(ctx)
+	s.Empty(address)
+	s.Empty(userAgent)
+}
+
+func (s *ContextTestSuite) TestRequestMetadataRoundTrips() {
+	md := RequestMetadata{ClientIP: "203.0.113.10", UserAgent: "Mozilla/5.0"}
+
+	s.Equal(md, GetRequestMetadata(WithRequestMetadata(context.Background(), md)))
+}
+
+func (s *ContextTestSuite) TestGetRequestMetadataWithoutOne() {
+	s.Equal(RequestMetadata{}, GetRequestMetadata(context.Background()))
+	s.Equal(RequestMetadata{}, GetRequestMetadata(nil)) //nolint:staticcheck // Testing nil context handling
+}
+
+func (s *ContextTestSuite) TestWithRequestMetadataHandlesANilContext() {
+	md := RequestMetadata{ClientIP: "203.0.113.10"}
+	ctx := WithRequestMetadata(nil, md) //nolint:staticcheck // Testing nil context handling
+
+	s.Equal(md, GetRequestMetadata(ctx))
 }

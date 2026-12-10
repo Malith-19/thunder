@@ -1,31 +1,17 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -34,6 +20,9 @@ import (
 	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 const testDeploymentID = "test-deployment-id"
@@ -50,11 +39,11 @@ func TestOrganizationUnitStoreTestSuite(t *testing.T) {
 }
 
 func (suite *OrganizationUnitStoreTestSuite) SetupTest() {
+	loadRuntimeForScope()
 	suite.providerMock = providermock.NewDBProviderInterfaceMock(suite.T())
 	suite.dbClientMock = providermock.NewDBClientInterfaceMock(suite.T())
 	suite.store = &organizationUnitStore{
-		dbProvider:   suite.providerMock,
-		deploymentID: testDeploymentID,
+		dbProvider: suite.providerMock,
 	}
 }
 
@@ -564,6 +553,126 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitChil
 	})
 }
 
+func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitChildrenCountInProject() {
+	suite.Run("success", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("QueryContext", mock.Anything, queryGetOrganizationUnitChildrenCountInProject,
+			"parent", "project-1", testDeploymentID).Return([]map[string]interface{}{{"total": int64(3)}}, nil).Once()
+
+		count, err := suite.store.GetOrganizationUnitChildrenCountInProject(context.Background(), "parent", "project-1")
+
+		suite.Require().NoError(err)
+		suite.Equal(3, count)
+	})
+
+	suite.Run("no rows", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("QueryContext", mock.Anything, mock.Anything, "parent", "project-1", testDeploymentID).
+			Return([]map[string]interface{}{}, nil).Once()
+
+		count, err := suite.store.GetOrganizationUnitChildrenCountInProject(context.Background(), "parent", "project-1")
+
+		suite.Require().NoError(err)
+		suite.Zero(count)
+	})
+
+	for name, tc := range map[string]struct {
+		setup   func()
+		wantErr string
+	}{
+		"db client error": {
+			setup: func() {
+				suite.providerMock.On("GetEntityDBClient").Return(nil, errors.New("db err")).Once()
+			},
+			wantErr: "failed to get database client",
+		},
+		"query error": {
+			setup: func() {
+				suite.expectDBClient()
+				suite.dbClientMock.On("QueryContext", mock.Anything, mock.Anything, "parent", "project-1",
+					testDeploymentID).Return(nil, errors.New("query err")).Once()
+			},
+			wantErr: "failed to execute count query",
+		},
+		"unexpected total": {
+			setup: func() {
+				suite.expectDBClient()
+				suite.dbClientMock.On("QueryContext", mock.Anything, mock.Anything, "parent", "project-1",
+					testDeploymentID).Return([]map[string]interface{}{{"total": "3"}}, nil).Once()
+			},
+			wantErr: "unexpected type for total",
+		},
+	} {
+		suite.Run(name, func() {
+			suite.SetupTest()
+			tc.setup()
+
+			_, err := suite.store.GetOrganizationUnitChildrenCountInProject(context.Background(), "parent", "project-1")
+
+			suite.ErrorContains(err, tc.wantErr)
+		})
+	}
+}
+
+func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitChildrenListInProject() {
+	parent := "parent"
+	suite.Run("success", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("QueryContext", mock.Anything, queryGetOrganizationUnitChildrenListInProject,
+			parent, "project-1", 5, 10, testDeploymentID).Return([]map[string]interface{}{
+			makeOUResultRow("child1", "child1", "Child 1", "", &parent),
+		}, nil).Once()
+
+		children, err := suite.store.GetOrganizationUnitChildrenListInProject(
+			context.Background(), parent, "project-1", 5, 10)
+
+		suite.Require().NoError(err)
+		suite.Len(children, 1)
+		suite.Equal(parent, *children[0].Parent)
+	})
+
+	for name, tc := range map[string]struct {
+		setup   func()
+		wantErr string
+	}{
+		"db client error": {
+			setup: func() {
+				suite.providerMock.On("GetEntityDBClient").Return(nil, errors.New("db err")).Once()
+			},
+			wantErr: "failed to get database client",
+		},
+		"query error": {
+			setup: func() {
+				suite.expectDBClient()
+				suite.dbClientMock.On("QueryContext", mock.Anything, mock.Anything, parent, "project-1", 5, 10,
+					testDeploymentID).Return(nil, errors.New("query err")).Once()
+			},
+			wantErr: "failed to execute query",
+		},
+		"builder error": {
+			setup: func() {
+				suite.expectDBClient()
+				suite.dbClientMock.On("QueryContext", mock.Anything, mock.Anything, parent, "project-1", 5, 10,
+					testDeploymentID).Return([]map[string]interface{}{{"ou_id": 1}}, nil).Once()
+			},
+			wantErr: "failed to build organization unit basic",
+		},
+	} {
+		suite.Run(name, func() {
+			suite.SetupTest()
+			tc.setup()
+
+			_, err := suite.store.GetOrganizationUnitChildrenListInProject(
+				context.Background(), parent, "project-1", 5, 10)
+
+			suite.ErrorContains(err, tc.wantErr)
+		})
+	}
+}
+
 func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitChildrenList() {
 	tests := []struct {
 		name    string
@@ -571,7 +680,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitChil
 		limit   int
 		offset  int
 		setup   func(parent string, limit, offset int)
-		assert  func(children []providers.OrganizationUnitBasic)
+		assert  func(children []OrganizationUnitBasic)
 		wantErr string
 	}{
 		{
@@ -591,7 +700,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitChil
 					}, nil).
 					Once()
 			},
-			assert: func(children []providers.OrganizationUnitBasic) {
+			assert: func(children []OrganizationUnitBasic) {
 				suite.Len(children, 2)
 				suite.Equal("child1", children[0].ID)
 			},
@@ -693,15 +802,15 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitChil
 func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit() {
 	tests := []struct {
 		name    string
-		ou      providers.OrganizationUnit
-		setup   func(ou providers.OrganizationUnit)
+		ou      OrganizationUnit
+		setup   func(ou OrganizationUnit)
 		wantErr string
 	}{
 		{
 			name: "success",
-			ou: func() providers.OrganizationUnit {
+			ou: func() OrganizationUnit {
 				parent := "parent1"
-				return providers.OrganizationUnit{
+				return OrganizationUnit{
 					ID:          "ou1",
 					Parent:      &parent,
 					Handle:      "root",
@@ -709,7 +818,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit(
 					Description: "desc",
 				}
 			}(),
-			setup: func(ou providers.OrganizationUnit) {
+			setup: func(ou OrganizationUnit) {
 				suite.expectDBClient()
 				suite.dbClientMock.
 					On(
@@ -725,6 +834,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit(
 							`"policy_uri":"","recovery_flow_id":"","registration_flow_id":"",`+
 							`"signout_flow_id":"","theme_id":"","tos_uri":"","user_onboarding_flow_id":""}`,
 						mock.Anything,
+						nil,
 						testDeploymentID,
 					).
 					Return(int64(1), nil).
@@ -733,9 +843,9 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit(
 		},
 		{
 			name: "success with design fields",
-			ou: func() providers.OrganizationUnit {
+			ou: func() OrganizationUnit {
 				parent := "parent1"
-				return providers.OrganizationUnit{
+				return OrganizationUnit{
 					ID:                        "ou1",
 					Parent:                    &parent,
 					Handle:                    "root",
@@ -752,7 +862,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit(
 					LogoURL:                   "https://example.com/logo.png",
 				}
 			}(),
-			setup: func(ou providers.OrganizationUnit) {
+			setup: func(ou OrganizationUnit) {
 				suite.expectDBClient()
 				suite.dbClientMock.
 					On(
@@ -771,6 +881,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit(
 							`"signout_flow_id":"signout-flow-123","theme_id":"theme-123",`+
 							`"tos_uri":"","user_onboarding_flow_id":""}`,
 						mock.Anything,
+						nil,
 						testDeploymentID,
 					).
 					Return(int64(1), nil).
@@ -779,8 +890,8 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit(
 		},
 		{
 			name: "execute error",
-			ou:   providers.OrganizationUnit{ID: "ou1"},
-			setup: func(ou providers.OrganizationUnit) {
+			ou:   OrganizationUnit{ID: "ou1"},
+			setup: func(ou OrganizationUnit) {
 				suite.expectDBClient()
 				suite.dbClientMock.
 					On(
@@ -796,6 +907,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit(
 							`"policy_uri":"","recovery_flow_id":"","registration_flow_id":"",`+
 							`"signout_flow_id":"","theme_id":"","tos_uri":"","user_onboarding_flow_id":""}`,
 						mock.Anything,
+						nil,
 						testDeploymentID,
 					).
 					Return(int64(0), errors.New("update failed")).
@@ -805,8 +917,8 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnit(
 		},
 		{
 			name: "db client error",
-			ou:   providers.OrganizationUnit{ID: "ou1"},
-			setup: func(ou providers.OrganizationUnit) {
+			ou:   OrganizationUnit{ID: "ou1"},
+			setup: func(ou OrganizationUnit) {
 				suite.providerMock.
 					On("GetEntityDBClient").
 					Return(nil, errors.New("db err")).
@@ -999,7 +1111,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitByPa
 		name          string
 		path          []string
 		setup         func(path []string)
-		assert        func(ou providers.OrganizationUnit)
+		assert        func(ou OrganizationUnit)
 		wantErr       error
 		wantErrString string
 		after         func()
@@ -1027,7 +1139,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitByPa
 					}, nil).
 					Once()
 			},
-			assert: func(ou providers.OrganizationUnit) {
+			assert: func(ou OrganizationUnit) {
 				suite.Equal("child-id", ou.ID)
 				suite.NotNil(ou.Parent)
 				suite.Equal("root-id", *ou.Parent)
@@ -1148,7 +1260,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnit() {
 		name          string
 		id            string
 		setup         func(id string)
-		assert        func(ou providers.OrganizationUnit)
+		assert        func(ou OrganizationUnit)
 		wantErr       error
 		wantErrString string
 	}{
@@ -1165,7 +1277,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnit() {
 					Return([]map[string]interface{}{row}, nil).
 					Once()
 			},
-			assert: func(ou providers.OrganizationUnit) {
+			assert: func(ou OrganizationUnit) {
 				suite.Equal("ou1", ou.ID)
 				suite.NotNil(ou.Parent)
 				suite.Equal(testParentID, *ou.Parent)
@@ -1254,7 +1366,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitByHa
 		handle        string
 		parent        *string
 		setup         func(handle string, parent *string)
-		assert        func(ou providers.OrganizationUnit)
+		assert        func(ou OrganizationUnit)
 		wantErr       error
 		wantErrString string
 	}{
@@ -1271,7 +1383,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitByHa
 					Return([]map[string]interface{}{row}, nil).
 					Once()
 			},
-			assert: func(ou providers.OrganizationUnit) {
+			assert: func(ou OrganizationUnit) {
 				suite.Equal("ou1", ou.ID)
 				suite.Equal("root", ou.Handle)
 				suite.Nil(ou.Parent)
@@ -1290,7 +1402,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitByHa
 					Return([]map[string]interface{}{row}, nil).
 					Once()
 			},
-			assert: func(ou providers.OrganizationUnit) {
+			assert: func(ou OrganizationUnit) {
 				suite.Equal("ou2", ou.ID)
 				suite.Equal("child", ou.Handle)
 			},
@@ -1378,19 +1490,19 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitByHa
 func (suite *OrganizationUnitStoreTestSuite) TestOUStore_CreateOrganizationUnit() {
 	tests := []struct {
 		name    string
-		ou      providers.OrganizationUnit
-		setup   func(ou providers.OrganizationUnit)
+		ou      OrganizationUnit
+		setup   func(ou OrganizationUnit)
 		wantErr string
 	}{
 		{
 			name: "success",
-			ou: providers.OrganizationUnit{
+			ou: OrganizationUnit{
 				ID:          "ou1",
 				Handle:      "root",
 				Name:        "Root",
 				Description: "desc",
 			},
-			setup: func(ou providers.OrganizationUnit) {
+			setup: func(ou OrganizationUnit) {
 				suite.expectDBClient()
 				suite.dbClientMock.
 					On(
@@ -1405,9 +1517,10 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_CreateOrganizationUnit(
 							`"is_registration_flow_enabled":false,"layout_id":"","logo_url":"",`+
 							`"policy_uri":"","recovery_flow_id":"","registration_flow_id":"",`+
 							`"signout_flow_id":"","theme_id":"","tos_uri":"","user_onboarding_flow_id":""}`,
+						mock.Anything,
+						mock.Anything,
+						nil,
 						testDeploymentID,
-						mock.Anything,
-						mock.Anything,
 					).
 					Return(int64(1), nil).
 					Once()
@@ -1415,7 +1528,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_CreateOrganizationUnit(
 		},
 		{
 			name: "success with design fields",
-			ou: providers.OrganizationUnit{
+			ou: OrganizationUnit{
 				ID:                        "ou1",
 				Handle:                    "root",
 				Name:                      "Root",
@@ -1430,7 +1543,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_CreateOrganizationUnit(
 				SignOutFlowID:             "signout-flow-123",
 				LogoURL:                   "https://example.com/logo.png",
 			},
-			setup: func(ou providers.OrganizationUnit) {
+			setup: func(ou OrganizationUnit) {
 				suite.expectDBClient()
 				suite.dbClientMock.
 					On(
@@ -1448,9 +1561,10 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_CreateOrganizationUnit(
 							`"registration_flow_id":"registration-flow-123",`+
 							`"signout_flow_id":"signout-flow-123","theme_id":"theme-123",`+
 							`"tos_uri":"","user_onboarding_flow_id":""}`,
+						mock.Anything,
+						mock.Anything,
+						nil,
 						testDeploymentID,
-						mock.Anything,
-						mock.Anything,
 					).
 					Return(int64(1), nil).
 					Once()
@@ -1458,13 +1572,13 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_CreateOrganizationUnit(
 		},
 		{
 			name: "execute error",
-			ou: providers.OrganizationUnit{
+			ou: OrganizationUnit{
 				ID:          "ou-err",
 				Handle:      "root",
 				Name:        "Root",
 				Description: "desc",
 			},
-			setup: func(ou providers.OrganizationUnit) {
+			setup: func(ou OrganizationUnit) {
 				suite.expectDBClient()
 				suite.dbClientMock.
 					On(
@@ -1479,9 +1593,10 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_CreateOrganizationUnit(
 							`"is_registration_flow_enabled":false,"layout_id":"","logo_url":"",`+
 							`"policy_uri":"","recovery_flow_id":"","registration_flow_id":"",`+
 							`"signout_flow_id":"","theme_id":"","tos_uri":"","user_onboarding_flow_id":""}`,
+						mock.Anything,
+						mock.Anything,
+						nil,
 						testDeploymentID,
-						mock.Anything,
-						mock.Anything,
 					).
 					Return(int64(0), errors.New("insert failed")).
 					Once()
@@ -1490,8 +1605,8 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_CreateOrganizationUnit(
 		},
 		{
 			name: "db client error",
-			ou:   providers.OrganizationUnit{ID: "ou1"},
-			setup: func(ou providers.OrganizationUnit) {
+			ou:   OrganizationUnit{ID: "ou1"},
+			setup: func(ou OrganizationUnit) {
 				suite.providerMock.
 					On("GetEntityDBClient").
 					Return(nil, errors.New("db init failed")).
@@ -1528,7 +1643,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitList
 		limit         int
 		offset        int
 		setup         func(limit, offset int)
-		assert        func(ous []providers.OrganizationUnitBasic)
+		assert        func(ous []OrganizationUnitBasic)
 		wantErrString string
 	}{
 		{
@@ -1549,7 +1664,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitList
 					Return(rows, nil).
 					Once()
 			},
-			assert: func(ous []providers.OrganizationUnitBasic) {
+			assert: func(ous []OrganizationUnitBasic) {
 				suite.Len(ous, 2)
 				suite.Equal("root", ous[0].ID)
 				suite.Equal("https://example.com/root-logo.png", ous[0].LogoURL)
@@ -1759,7 +1874,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitsByI
 		name          string
 		ids           []string
 		setup         func(ids []string)
-		assert        func(ous []providers.OrganizationUnitBasic)
+		assert        func(ous []OrganizationUnitBasic)
 		wantErrString string
 	}{
 		{
@@ -1779,7 +1894,7 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitsByI
 					Return(rows, nil).
 					Once()
 			},
-			assert: func(ous []providers.OrganizationUnitBasic) {
+			assert: func(ous []OrganizationUnitBasic) {
 				suite.Len(ous, 2)
 				suite.Equal("ou1", ous[0].ID)
 				suite.Equal("https://example.com/ou1-logo.png", ous[0].LogoURL)
@@ -1788,9 +1903,33 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_GetOrganizationUnitsByI
 			},
 		},
 		{
+			name: "returns the parent of a child and none for a root",
+			ids:  []string{"child", "root"},
+			setup: func(ids []string) {
+				suite.expectDBClient()
+				parent := testCoverageParentOUID
+				rows := []map[string]interface{}{
+					makeOUResultRow("child", "child", "Child", "", &parent),
+					makeOUResultRow("root", "root", "Root", "", nil),
+				}
+				suite.dbClientMock.
+					On(
+						"QueryContext", mock.Anything,
+						mock.AnythingOfType("model.DBQuery"), mock.Anything, mock.Anything, mock.Anything).
+					Return(rows, nil).
+					Once()
+			},
+			assert: func(ous []OrganizationUnitBasic) {
+				suite.Require().Len(ous, 2)
+				suite.Require().NotNil(ous[0].Parent)
+				suite.Equal(testCoverageParentOUID, *ous[0].Parent)
+				suite.Nil(ous[1].Parent)
+			},
+		},
+		{
 			name: "empty ids",
 			ids:  []string{},
-			assert: func(ous []providers.OrganizationUnitBasic) {
+			assert: func(ous []OrganizationUnitBasic) {
 				suite.Len(ous, 0)
 			},
 		},
@@ -1874,6 +2013,8 @@ func (suite *OrganizationUnitStoreTestSuite) TestOUStore_buildGetOrganizationUni
 		query := buildGetOrganizationUnitsByIDsQuery(ids)
 
 		suite.Require().Equal("OUQ-OU_MGT-21", query.ID)
+		suite.Require().Contains(query.PostgresQuery, "PARENT_ID")
+		suite.Require().Contains(query.SQLiteQuery, "PARENT_ID")
 		suite.Require().Contains(query.PostgresQuery, "METADATA")
 		suite.Require().Contains(query.PostgresQuery, "$1, $2, $3")
 		suite.Require().Contains(query.PostgresQuery, "DEPLOYMENT_ID = $4")
@@ -2252,6 +2393,22 @@ func TestBuildOUFilterGroup(t *testing.T) {
 			wantError: `unsupported operator "co"`,
 		},
 		{
+			name:     "starts with builds an escaped prefix LIKE",
+			g:        sg("name", tidcommon.OperatorSw, "Eng"),
+			startIdx: 2,
+			wantCond: ` AND LOWER(NAME) LIKE LOWER($2) ESCAPE '\'`,
+			wantArgs: []interface{}{"Eng%"},
+		},
+		{
+			// % and _ are LIKE wildcards, so an operand carrying either must be escaped or it
+			// would match more than the caller asked for.
+			name:     "starts with escapes wildcards in the operand",
+			g:        sg("name", tidcommon.OperatorSw, "100%_x"),
+			startIdx: 2,
+			wantCond: ` AND LOWER(NAME) LIKE LOWER($2) ESCAPE '\'`,
+			wantArgs: []interface{}{`100\%\_x%`},
+		},
+		{
 			name:     "nil group returns empty cond and nil args",
 			g:        nil,
 			startIdx: 2,
@@ -2352,7 +2509,7 @@ func TestBuildRootOUListQuery(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "OUQ-OU_MGT-02", q.ID)
 		require.Contains(t, q.Query, "PARENT_ID IS NULL AND DEPLOYMENT_ID = $3")
-		require.Contains(t, q.Query, "ORDER BY NAME LIMIT $1 OFFSET $2")
+		require.Contains(t, q.Query, "ORDER BY NAME, OU_ID LIMIT $1 OFFSET $2")
 		require.Empty(t, args)
 	})
 
@@ -2417,7 +2574,7 @@ func TestBuildChildrenOUListQuery(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "OUQ-OU_MGT-11", q.ID)
 		require.Contains(t, q.Query, "PARENT_ID = $1 AND DEPLOYMENT_ID = $4")
-		require.Contains(t, q.Query, "ORDER BY NAME LIMIT $2 OFFSET $3")
+		require.Contains(t, q.Query, "ORDER BY NAME, OU_ID LIMIT $2 OFFSET $3")
 		require.Empty(t, args)
 	})
 
@@ -2447,4 +2604,158 @@ func TestBuildChildrenOUListQuery(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "unsupported operator")
 	})
+}
+
+// loadRuntimeForScope loads a server runtime naming the deployment these tests assert on. The store
+// resolves its deployment from the runtime rather than holding one, and other suites in this package
+// reset the runtime, so it is loaded per test rather than once for the package.
+func loadRuntimeForScope() {
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: testDeploymentID},
+	})
+}
+
+// The project listing counts and lists the top organization units of a project, filtered when asked.
+func (suite *OrganizationUnitStoreTestSuite) TestOUStore_ProjectListing() {
+	nameFilter := &tidcommon.FilterGroup{Clauses: []tidcommon.FilterClause{
+		{Expr: tidcommon.FilterExpression{Attribute: "name", Operator: tidcommon.OperatorEq, Value: "Shop"}},
+	}}
+
+	suite.Run("counts the project's top organization units", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("QueryContext", mock.Anything, mock.MatchedBy(func(q dbmodel.DBQuery) bool {
+			// DEPLOYMENT_ID is the last parameter, after the filter's.
+			return q.ID == "OUQ-OU_MGT-22" && strings.Contains(q.Query, projectTopOUCondition) &&
+				strings.HasSuffix(q.Query, "AND OU.DEPLOYMENT_ID = $3")
+		}), "project-1", "Shop", testDeploymentID).Return([]map[string]interface{}{{"total": int64(2)}}, nil).Once()
+
+		count, err := suite.store.GetOrganizationUnitListCountByProject(context.Background(), "project-1", nameFilter)
+
+		suite.Require().NoError(err)
+		suite.Equal(2, count)
+	})
+
+	suite.Run("fails on an unexpected count", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("QueryContext", mock.Anything, mock.Anything, "project-1", testDeploymentID).
+			Return([]map[string]interface{}{{"total": "two"}}, nil).Once()
+
+		_, err := suite.store.GetOrganizationUnitListCountByProject(context.Background(), "project-1", nil)
+
+		suite.Require().Error(err)
+	})
+
+	suite.Run("fails when the count query fails", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("QueryContext", mock.Anything, mock.Anything, "project-1", testDeploymentID).
+			Return(nil, errors.New("boom")).Once()
+
+		_, err := suite.store.GetOrganizationUnitListCountByProject(context.Background(), "project-1", nil)
+
+		suite.Require().Error(err)
+	})
+
+	suite.Run("lists the project's top organization units with their project", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("QueryContext", mock.Anything, mock.MatchedBy(func(q dbmodel.DBQuery) bool {
+			return q.ID == "OUQ-OU_MGT-23"
+		}), 10, 0, "project-1", testDeploymentID).Return([]map[string]interface{}{{
+			"ou_id": "ou-1", "project_id": "project-1", "handle": "shop", "name": "Shop",
+			"created_at": "2026-01-01 00:00:00", "updated_at": "2026-01-01 00:00:00",
+		}}, nil).Once()
+
+		ous, err := suite.store.GetOrganizationUnitListByProject(context.Background(), "project-1", 10, 0, nil)
+
+		suite.Require().NoError(err)
+		suite.Require().Len(ous, 1)
+		suite.Equal("project-1", ous[0].ProjectID)
+		suite.Nil(ous[0].Parent)
+	})
+
+	suite.Run("fails when the list query fails", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("QueryContext", mock.Anything, mock.Anything, 10, 0, "project-1", testDeploymentID).
+			Return(nil, errors.New("boom")).Once()
+
+		_, err := suite.store.GetOrganizationUnitListByProject(context.Background(), "project-1", 10, 0, nil)
+
+		suite.Require().Error(err)
+	})
+
+	suite.Run("refuses an unknown filter attribute", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		unknown := &tidcommon.FilterGroup{Clauses: []tidcommon.FilterClause{
+			{Expr: tidcommon.FilterExpression{Attribute: "unknown", Operator: tidcommon.OperatorEq, Value: "x"}},
+		}}
+
+		_, countErr := suite.store.GetOrganizationUnitListCountByProject(context.Background(), "project-1", unknown)
+		_, listErr := suite.store.GetOrganizationUnitListByProject(context.Background(), "project-1", 10, 0, unknown)
+
+		suite.Require().Error(countErr)
+		suite.Require().Error(listErr)
+	})
+}
+
+// A move to another project updates a page of organization units per statement, with DEPLOYMENT_ID last.
+func (suite *OrganizationUnitStoreTestSuite) TestOUStore_UpdateOrganizationUnitsProject() {
+	updatedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ids := make([]string, updateProjectPageSize+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("ou-%d", i)
+	}
+
+	suite.Run("moves every page", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		firstPage := make([]any, 0, updateProjectPageSize+3)
+		firstPage = append(firstPage, "project-1", updatedAt)
+		for _, id := range ids[:updateProjectPageSize] {
+			firstPage = append(firstPage, id)
+		}
+		firstPage = append(firstPage, testDeploymentID)
+		suite.dbClientMock.On("ExecuteContext", append([]any{mock.Anything,
+			buildUpdateOrganizationUnitsProjectQuery(ids[:updateProjectPageSize])}, firstPage...)...).
+			Return(int64(updateProjectPageSize), nil).Once()
+		suite.dbClientMock.On("ExecuteContext", mock.Anything,
+			buildUpdateOrganizationUnitsProjectQuery(ids[updateProjectPageSize:]), "project-1", updatedAt,
+			ids[updateProjectPageSize], testDeploymentID).Return(int64(1), nil).Once()
+
+		suite.Require().NoError(suite.store.UpdateOrganizationUnitsProject(context.Background(), ids, "project-1",
+			updatedAt))
+	})
+
+	suite.Run("fails when the statement fails", func() {
+		suite.SetupTest()
+		suite.expectDBClient()
+		suite.dbClientMock.On("ExecuteContext", mock.Anything, mock.Anything, "project-1", updatedAt, "ou-0",
+			testDeploymentID).Return(int64(0), errors.New("boom")).Once()
+
+		suite.Require().Error(suite.store.UpdateOrganizationUnitsProject(context.Background(), []string{"ou-0"},
+			"project-1", updatedAt))
+	})
+
+	suite.Run("fails without a database client", func() {
+		suite.SetupTest()
+		suite.providerMock.On("GetEntityDBClient").Return(nil, errors.New("boom"))
+
+		suite.Require().Error(suite.store.UpdateOrganizationUnitsProject(context.Background(), []string{"ou-0"},
+			"project-1", updatedAt))
+	})
+}
+
+func TestBuildUpdateOrganizationUnitsProjectQuery(t *testing.T) {
+	query := buildUpdateOrganizationUnitsProjectQuery([]string{"ou-1", "ou-2"})
+
+	require.Equal(t, "OUQ-OU_MGT-24", query.ID)
+	require.Equal(t, `UPDATE "ORGANIZATION_UNIT" SET PROJECT_ID = $1, UPDATED_AT = $2 `+
+		`WHERE OU_ID IN ($3, $4) AND DEPLOYMENT_ID = $5`, query.PostgresQuery)
+	require.Equal(t, `UPDATE "ORGANIZATION_UNIT" SET PROJECT_ID = ?, UPDATED_AT = ? `+
+		`WHERE OU_ID IN (?, ?) AND DEPLOYMENT_ID = ?`, query.SQLiteQuery)
 }

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -24,11 +9,11 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
-
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
+	"github.com/thunder-id/thunderid/internal/system/config"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/declarative_resource/entity"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -61,7 +46,7 @@ func (s *DeclarativeResourceTestSuite) TestGetParameterizerType() {
 }
 
 func (s *DeclarativeResourceTestSuite) TestGetResourceByID() {
-	ou := providers.OrganizationUnit{
+	ou := OrganizationUnit{
 		ID:          "test-ou-1",
 		Handle:      "test",
 		Name:        "Test OU",
@@ -77,13 +62,13 @@ func (s *DeclarativeResourceTestSuite) TestGetResourceByID() {
 	assert.Equal(s.T(), "Test OU", name)
 	assert.NotNil(s.T(), resource)
 
-	retrievedOU, ok := resource.(*providers.OrganizationUnit)
+	retrievedOU, ok := resource.(*OrganizationUnit)
 	assert.True(s.T(), ok)
 	assert.Equal(s.T(), "test-ou-1", retrievedOU.ID)
 }
 
 func (s *DeclarativeResourceTestSuite) TestValidateResource() {
-	ou := &providers.OrganizationUnit{
+	ou := &OrganizationUnit{
 		ID:     "test-ou-1",
 		Handle: "test",
 		Name:   "Test OU",
@@ -143,25 +128,64 @@ description: Root organization unit
 func (s *DeclarativeResourceTestSuite) TestValidateOUWrapper() {
 	fbStore, _ := newFileBasedStore()
 	store := fbStore.(*fileBasedStore)
-	ou := &providers.OrganizationUnit{
+	ou := &OrganizationUnit{
 		ID:     "test-ou-1",
 		Handle: "test",
 		Name:   "Test OU",
 	}
 
-	err := validateOUWrapper(ou, store, nil)
+	err := validateOUWrapper(ou, store, nil, false)
 	assert.NoError(s.T(), err)
+}
+
+// Where projects are served, a declared organization unit names its project, except the system one, which
+// names none.
+func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperProject() {
+	config.ResetServerRuntime()
+	cfg := &config.Config{}
+	cfg.Server.SystemOUID = testSystemOUID
+	s.Require().NoError(config.InitializeServerRuntime("/tmp/test", cfg))
+	defer config.ResetServerRuntime()
+
+	for name, tc := range map[string]struct {
+		ou             OrganizationUnit
+		requireProject bool
+		wantErr        string
+	}{
+		"in a project":             {ou: OrganizationUnit{ID: "ou-1", ProjectID: "project-1"}, requireProject: true},
+		"without a project":        {ou: OrganizationUnit{ID: "ou-1"}, requireProject: true, wantErr: "projectId"},
+		"without projects served":  {ou: OrganizationUnit{ID: "ou-1"}},
+		"system without a project": {ou: OrganizationUnit{ID: testSystemOUID}, requireProject: true},
+		"system in a project": {
+			ou: OrganizationUnit{ID: testSystemOUID, ProjectID: "project-1"}, wantErr: "system",
+		},
+	} {
+		s.Run(name, func() {
+			fbStore, _ := newFileBasedStore()
+			ou := tc.ou
+			ou.Handle = "test"
+			ou.Name = "Test OU"
+
+			err := validateOUWrapper(&ou, fbStore.(*fileBasedStore), nil, tc.requireProject)
+
+			if tc.wantErr == "" {
+				s.NoError(err)
+				return
+			}
+			s.ErrorContains(err, tc.wantErr)
+		})
+	}
 }
 
 func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperMissingID() {
 	fbStore, _ := newFileBasedStore()
 	store := fbStore.(*fileBasedStore)
-	ou := &providers.OrganizationUnit{
+	ou := &OrganizationUnit{
 		Handle: "test",
 		Name:   "Test OU",
 	}
 
-	err := validateOUWrapper(ou, store, nil)
+	err := validateOUWrapper(ou, store, nil, false)
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "ID is required")
 }
@@ -169,12 +193,12 @@ func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperMissingID() {
 func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperMissingName() {
 	fbStore, _ := newFileBasedStore()
 	store := fbStore.(*fileBasedStore)
-	ou := &providers.OrganizationUnit{
+	ou := &OrganizationUnit{
 		ID:     "test-ou-1",
 		Handle: "test",
 	}
 
-	err := validateOUWrapper(ou, store, nil)
+	err := validateOUWrapper(ou, store, nil, false)
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "name is required")
 }
@@ -182,12 +206,12 @@ func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperMissingName() {
 func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperMissingHandle() {
 	fbStore, _ := newFileBasedStore()
 	store := fbStore.(*fileBasedStore)
-	ou := &providers.OrganizationUnit{
+	ou := &OrganizationUnit{
 		ID:   "test-ou-1",
 		Name: "Test OU",
 	}
 
-	err := validateOUWrapper(ou, store, nil)
+	err := validateOUWrapper(ou, store, nil, false)
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "handle is required")
 }
@@ -197,7 +221,7 @@ func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperDuplicateID() {
 	store := fbStore.(*fileBasedStore)
 
 	// First OU - should succeed
-	ou1 := &providers.OrganizationUnit{
+	ou1 := &OrganizationUnit{
 		ID:     "test-ou-duplicate",
 		Handle: "test1",
 		Name:   "Test OU 1",
@@ -207,13 +231,13 @@ func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperDuplicateID() {
 	assert.NoError(s.T(), err)
 
 	// Second OU with same ID - should fail validation
-	ou2 := &providers.OrganizationUnit{
+	ou2 := &OrganizationUnit{
 		ID:     "test-ou-duplicate",
 		Handle: "test2",
 		Name:   "Test OU 2",
 	}
 
-	err = validateOUWrapper(ou2, store, nil)
+	err = validateOUWrapper(ou2, store, nil, false)
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "duplicate organization unit ID")
 	assert.Contains(s.T(), err.Error(), "test-ou-duplicate")
@@ -231,13 +255,13 @@ func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperDuplicateIDInDBStore
 		Once()
 
 	// Try to add an OU with an ID that exists in DB
-	ou := &providers.OrganizationUnit{
+	ou := &OrganizationUnit{
 		ID:     "test-ou-db-duplicate",
 		Handle: "test",
 		Name:   "Test OU",
 	}
 
-	err := validateOUWrapper(ou, fileStore, dbStore)
+	err := validateOUWrapper(ou, fileStore, dbStore, false)
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "duplicate organization unit ID")
 	assert.Contains(s.T(), err.Error(), "test-ou-db-duplicate")
@@ -257,13 +281,13 @@ func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperNoDuplicateInComposi
 		Once()
 
 	// Valid OU that doesn't exist in either store
-	ou := &providers.OrganizationUnit{
+	ou := &OrganizationUnit{
 		ID:     "test-ou-new",
 		Handle: "test",
 		Name:   "Test OU",
 	}
 
-	err := validateOUWrapper(ou, fileStore, dbStore)
+	err := validateOUWrapper(ou, fileStore, dbStore, false)
 	assert.NoError(s.T(), err)
 
 	dbStore.AssertExpectations(s.T())
@@ -280,13 +304,13 @@ func (s *DeclarativeResourceTestSuite) TestValidateOUWrapperErrorInDBStore() {
 		Once()
 
 	// Try to add an OU when DB check fails
-	ou := &providers.OrganizationUnit{
+	ou := &OrganizationUnit{
 		ID:     "test-ou-db-error",
 		Handle: "test",
 		Name:   "Test OU",
 	}
 
-	err := validateOUWrapper(ou, fileStore, dbStore)
+	err := validateOUWrapper(ou, fileStore, dbStore, false)
 	assert.Error(s.T(), err)
 	assert.Contains(s.T(), err.Error(), "failed to check organization unit existence")
 	assert.Contains(s.T(), err.Error(), "database connection failed")
@@ -305,8 +329,8 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_NoOUs() {
 	// Test with empty result
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
@@ -316,12 +340,12 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_NoOUs() {
 
 func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_RootOUsOnly() {
 	// Test with only root OUs (no children)
-	rootOU1 := providers.OrganizationUnitBasic{
+	rootOU1 := OrganizationUnitBasic{
 		ID:     "root-1",
 		Handle: "root1",
 		Name:   "Root 1",
 	}
-	rootOU2 := providers.OrganizationUnitBasic{
+	rootOU2 := OrganizationUnitBasic{
 		ID:     "root-2",
 		Handle: "root2",
 		Name:   "Root 2",
@@ -329,8 +353,8 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_RootOUsOnly() {
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{rootOU1, rootOU2},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{rootOU1, rootOU2},
 		}, (*tidcommon.ServiceError)(nil))
 
 	// Mock IsOrganizationUnitDeclarative to indicate these are mutable OUs
@@ -340,14 +364,14 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_RootOUsOnly() {
 	// Mock GetOrganizationUnitChildren to return empty lists for both roots
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "root-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "root-2", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
@@ -359,17 +383,17 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_RootOUsOnly() {
 
 func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_WithChildren() {
 	// Test with nested OUs
-	rootOU := providers.OrganizationUnitBasic{
+	rootOU := OrganizationUnitBasic{
 		ID:     "root-1",
 		Handle: "root",
 		Name:   "Root OU",
 	}
-	childOU := providers.OrganizationUnitBasic{
+	childOU := OrganizationUnitBasic{
 		ID:     "child-1",
 		Handle: "child",
 		Name:   "Child OU",
 	}
-	grandchildOU := providers.OrganizationUnitBasic{
+	grandchildOU := OrganizationUnitBasic{
 		ID:     "grandchild-1",
 		Handle: "grandchild",
 		Name:   "Grandchild OU",
@@ -377,8 +401,8 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_WithChildren() {
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{rootOU},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{rootOU},
 		}, (*tidcommon.ServiceError)(nil))
 
 	// Mock IsOrganizationUnitDeclarative to indicate these are mutable OUs
@@ -387,24 +411,24 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_WithChildren() {
 	// Mock children at each level
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "root-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{childOU},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{childOU},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "child-1").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "child-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{grandchildOU},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{grandchildOU},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "grandchild-1").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "grandchild-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
@@ -417,22 +441,22 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_WithChildren() {
 
 func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_MultipleRootsWithChildren() {
 	// Test with multiple root OUs each having children
-	rootOU1 := providers.OrganizationUnitBasic{
+	rootOU1 := OrganizationUnitBasic{
 		ID:     "root-1",
 		Handle: "root1",
 		Name:   "Root 1",
 	}
-	rootOU2 := providers.OrganizationUnitBasic{
+	rootOU2 := OrganizationUnitBasic{
 		ID:     "root-2",
 		Handle: "root2",
 		Name:   "Root 2",
 	}
-	child1 := providers.OrganizationUnitBasic{
+	child1 := OrganizationUnitBasic{
 		ID:     "child-1",
 		Handle: "child1",
 		Name:   "Child 1",
 	}
-	child2 := providers.OrganizationUnitBasic{
+	child2 := OrganizationUnitBasic{
 		ID:     "child-2",
 		Handle: "child2",
 		Name:   "Child 2",
@@ -440,8 +464,8 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_MultipleRootsWithCh
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{rootOU1, rootOU2},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{rootOU1, rootOU2},
 		}, (*tidcommon.ServiceError)(nil))
 
 	// Mock IsOrganizationUnitDeclarative to indicate these are mutable OUs
@@ -450,39 +474,67 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_MultipleRootsWithCh
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "root-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{child1},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{child1},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "child-1").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "child-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "root-2", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{child2},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{child2},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "child-2").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "child-2", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
+		}, (*tidcommon.ServiceError)(nil))
+
+	// The same OUs export in the same order every time, each parent before its children.
+	for i := 0; i < 20; i++ {
+		ids, err := s.exporter.GetAllResourceIDs(context.Background())
+		assert.Nil(s.T(), err)
+		assert.Equal(s.T(), []string{"root-1", "child-1", "root-2", "child-2"}, ids)
+	}
+}
+
+func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ListsAnOUFoundTwiceOnce() {
+	// The list can hold an OU that is also found beneath another; it is exported once, where the
+	// list first names it.
+	root := OrganizationUnitBasic{ID: "root-1", Handle: "root1", Name: "Root 1"}
+	child := OrganizationUnitBasic{ID: "child-1", Handle: "child1", Name: "Child 1"}
+
+	s.mockService.EXPECT().
+		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{root, child},
+		}, (*tidcommon.ServiceError)(nil))
+	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "root-1").Return(false)
+	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "child-1").Return(false)
+	s.mockService.EXPECT().
+		GetOrganizationUnitChildren(mock.Anything, "root-1", 100, 0, mock.Anything).
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{child},
+		}, (*tidcommon.ServiceError)(nil))
+	s.mockService.EXPECT().
+		GetOrganizationUnitChildren(mock.Anything, "child-1", 100, 0, mock.Anything).
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
 	assert.Nil(s.T(), err)
-	assert.Len(s.T(), ids, 4)
-	assert.Contains(s.T(), ids, "root-1")
-	assert.Contains(s.T(), ids, "root-2")
-	assert.Contains(s.T(), ids, "child-1")
-	assert.Contains(s.T(), ids, "child-2")
+	assert.Equal(s.T(), []string{"root-1", "child-1"}, ids)
 }
 
 func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingList() {
@@ -490,7 +542,7 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingList() 
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
 		Return(
-			(*providers.OrganizationUnitListResponse)(nil),
+			(*OrganizationUnitListResponse)(nil),
 			&tidcommon.InternalServerError,
 		)
 
@@ -502,7 +554,7 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingList() 
 
 func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingChildren() {
 	// Test error handling when getting children fails
-	rootOU := providers.OrganizationUnitBasic{
+	rootOU := OrganizationUnitBasic{
 		ID:     "root-1",
 		Handle: "root",
 		Name:   "Root OU",
@@ -510,8 +562,8 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingChildre
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{rootOU},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{rootOU},
 		}, (*tidcommon.ServiceError)(nil))
 
 	// Mock IsOrganizationUnitDeclarative to indicate this is a mutable OU
@@ -520,7 +572,7 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingChildre
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "root-1", 100, 0, mock.Anything).
 		Return(
-			(*providers.OrganizationUnitListResponse)(nil),
+			(*OrganizationUnitListResponse)(nil),
 			&tidcommon.InternalServerError,
 		)
 
@@ -531,16 +583,16 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingChildre
 
 func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_DeepNesting() {
 	// Test with deeply nested hierarchy (5 levels)
-	level1 := providers.OrganizationUnitBasic{ID: "level-1", Handle: "l1", Name: "Level 1"}
-	level2 := providers.OrganizationUnitBasic{ID: "level-2", Handle: "l2", Name: "Level 2"}
-	level3 := providers.OrganizationUnitBasic{ID: "level-3", Handle: "l3", Name: "Level 3"}
-	level4 := providers.OrganizationUnitBasic{ID: "level-4", Handle: "l4", Name: "Level 4"}
-	level5 := providers.OrganizationUnitBasic{ID: "level-5", Handle: "l5", Name: "Level 5"}
+	level1 := OrganizationUnitBasic{ID: "level-1", Handle: "l1", Name: "Level 1"}
+	level2 := OrganizationUnitBasic{ID: "level-2", Handle: "l2", Name: "Level 2"}
+	level3 := OrganizationUnitBasic{ID: "level-3", Handle: "l3", Name: "Level 3"}
+	level4 := OrganizationUnitBasic{ID: "level-4", Handle: "l4", Name: "Level 4"}
+	level5 := OrganizationUnitBasic{ID: "level-5", Handle: "l5", Name: "Level 5"}
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{level1},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{level1},
 		}, (*tidcommon.ServiceError)(nil))
 
 	// Mock IsOrganizationUnitDeclarative for all levels
@@ -548,40 +600,40 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_DeepNesting() {
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "level-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{level2},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{level2},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "level-2").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "level-2", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{level3},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{level3},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "level-3").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "level-3", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{level4},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{level4},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "level-4").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "level-4", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{level5},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{level5},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "level-5").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "level-5", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
@@ -594,22 +646,22 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_DeepNesting() {
 
 func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_MultipleChildrenPerLevel() {
 	// Test with multiple children at same level
-	rootOU := providers.OrganizationUnitBasic{
+	rootOU := OrganizationUnitBasic{
 		ID:     "root-1",
 		Handle: "root",
 		Name:   "Root OU",
 	}
-	child1 := providers.OrganizationUnitBasic{
+	child1 := OrganizationUnitBasic{
 		ID:     "child-1",
 		Handle: "child1",
 		Name:   "Child 1",
 	}
-	child2 := providers.OrganizationUnitBasic{
+	child2 := OrganizationUnitBasic{
 		ID:     "child-2",
 		Handle: "child2",
 		Name:   "Child 2",
 	}
-	child3 := providers.OrganizationUnitBasic{
+	child3 := OrganizationUnitBasic{
 		ID:     "child-3",
 		Handle: "child3",
 		Name:   "Child 3",
@@ -617,8 +669,8 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_MultipleChildrenPer
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{rootOU},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{rootOU},
 		}, (*tidcommon.ServiceError)(nil))
 
 	// Mock IsOrganizationUnitDeclarative for root
@@ -626,8 +678,8 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_MultipleChildrenPer
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "root-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{child1, child2, child3},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{child1, child2, child3},
 		}, (*tidcommon.ServiceError)(nil))
 
 	// Mock IsOrganizationUnitDeclarative for all children
@@ -638,20 +690,20 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_MultipleChildrenPer
 	// Each child has no children
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "child-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "child-2", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "child-3", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{},
 		}, (*tidcommon.ServiceError)(nil))
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
@@ -664,12 +716,12 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_MultipleChildrenPer
 }
 
 func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingGrandchildren() {
-	rootOU := providers.OrganizationUnitBasic{
+	rootOU := OrganizationUnitBasic{
 		ID:     "root-1",
 		Handle: "root",
 		Name:   "Root OU",
 	}
-	childOU := providers.OrganizationUnitBasic{
+	childOU := OrganizationUnitBasic{
 		ID:     "child-1",
 		Handle: "child",
 		Name:   "Child OU",
@@ -677,16 +729,16 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingGrandch
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitList(mock.Anything, 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{rootOU},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{rootOU},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "root-1").Return(false)
 
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "root-1", 100, 0, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
-			OrganizationUnits: []providers.OrganizationUnitBasic{childOU},
+		Return(&OrganizationUnitListResponse{
+			OrganizationUnits: []OrganizationUnitBasic{childOU},
 		}, (*tidcommon.ServiceError)(nil))
 
 	s.mockService.EXPECT().IsOrganizationUnitDeclarative(mock.Anything, "child-1").Return(false)
@@ -694,11 +746,75 @@ func (s *DeclarativeResourceTestSuite) TestGetAllResourceIDs_ErrorGettingGrandch
 	s.mockService.EXPECT().
 		GetOrganizationUnitChildren(mock.Anything, "child-1", 100, 0, mock.Anything).
 		Return(
-			(*providers.OrganizationUnitListResponse)(nil),
+			(*OrganizationUnitListResponse)(nil),
 			&tidcommon.InternalServerError,
 		)
 
 	ids, err := s.exporter.GetAllResourceIDs(context.Background())
 	assert.NotNil(s.T(), err)
 	assert.Nil(s.T(), ids)
+}
+
+// Where projects are served, a declared organization unit in a project has its parent in the same project or is
+// placed under the system organization unit, wherever that parent is declared or stored.
+func (s *DeclarativeResourceTestSuite) TestValidateDeclaredOUPlacement() {
+	config.ResetServerRuntime()
+	cfg := &config.Config{}
+	cfg.Server.SystemOUID = testSystemOUID
+	s.Require().NoError(config.InitializeServerRuntime("/tmp/test", cfg))
+	defer config.ResetServerRuntime()
+	defer func() { _ = entity.GetInstance().Clear() }()
+
+	parentOf := func(id string) *string { return &id }
+	for name, tc := range map[string]struct {
+		child   OrganizationUnit
+		dbOU    *OrganizationUnit
+		wantErr bool
+	}{
+		"parent in the same project": {
+			child: OrganizationUnit{ID: "child", ProjectID: "project-1", Parent: parentOf("root")},
+		},
+		"parent is the system organization unit": {
+			child: OrganizationUnit{ID: "child", ProjectID: "project-1", Parent: parentOf(testSystemOUID)},
+		},
+		"parent in another project": {
+			child:   OrganizationUnit{ID: "child", ProjectID: "project-2", Parent: parentOf("root")},
+			wantErr: true,
+		},
+		"parent stored in another project": {
+			child:   OrganizationUnit{ID: "child", ProjectID: "project-1", Parent: parentOf("db-root")},
+			dbOU:    &OrganizationUnit{ID: "db-root", ProjectID: "project-2"},
+			wantErr: true,
+		},
+		"parent that exists nowhere": {
+			child: OrganizationUnit{ID: "child", ProjectID: "project-1", Parent: parentOf("missing")},
+		},
+	} {
+		s.Run(name, func() {
+			_ = entity.GetInstance().Clear()
+			fbStore, _ := newFileBasedStore()
+			store := fbStore.(*fileBasedStore)
+			for _, ou := range []OrganizationUnit{
+				{ID: testSystemOUID, Handle: "system", Name: "System"},
+				{ID: "root", Handle: "root", Name: "Root", ProjectID: "project-1"},
+				tc.child,
+			} {
+				s.Require().NoError(store.CreateOrganizationUnit(context.Background(), ou))
+			}
+			dbStore := newOrganizationUnitStoreInterfaceMock(s.T())
+			if tc.dbOU != nil {
+				dbStore.On("GetOrganizationUnit", mock.Anything, tc.dbOU.ID).Return(*tc.dbOU, nil).Maybe()
+			}
+			dbStore.On("GetOrganizationUnit", mock.Anything, mock.Anything).
+				Return(OrganizationUnit{}, ErrOrganizationUnitNotFound).Maybe()
+
+			err := validateDeclaredOUPlacement(store, dbStore)
+
+			if tc.wantErr {
+				s.ErrorContains(err, "another project")
+				return
+			}
+			s.NoError(err)
+		})
+	}
 }

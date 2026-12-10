@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package flowexec provides the FlowExecService interface and its implementation.
 package flowexec
@@ -23,7 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
+	"math"
+	"strconv"
+	"time"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
@@ -35,20 +22,25 @@ import (
 	"github.com/thunder-id/thunderid/internal/flow/core"
 	"github.com/thunder-id/thunderid/internal/flow/graphbuilder"
 	"github.com/thunder-id/thunderid/internal/flow/session"
+	oauth2const "github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	sysContext "github.com/thunder-id/thunderid/internal/system/context"
 	"github.com/thunder-id/thunderid/internal/system/cryptolib"
-	kmprovider "github.com/thunder-id/thunderid/internal/system/kmprovider/common"
+	"github.com/thunder-id/thunderid/internal/system/jose/jwt"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/observability/event"
+	"github.com/thunder-id/thunderid/internal/system/security"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
-// serverConfigProvider is the narrow subset of serverconfig.ServerConfigService consumed by flowexec
-// for reading the "flow" section (per-type default handles and expiries). Defined locally so flowexec
-// does not import the serverconfig package.
-type serverConfigProvider interface {
-	GetMergedConfig(ctx context.Context, name string) (any, *tidcommon.ServiceError)
+// flowVisibilityProvider tells whether an organization unit owns a flow or was shared it.
+type flowVisibilityProvider interface {
+	IsFlowVisible(ctx context.Context, flowID, ouID string) (bool, *tidcommon.ServiceError)
+}
+
+// sessionLifetime says how long an SSO session started now lasts. The session service implements it.
+type sessionLifetime interface {
+	AbsoluteTimeout(ctx context.Context) time.Duration
 }
 
 // flowExecService is the implementation of FlowExecServiceInterface
@@ -58,45 +50,80 @@ type flowExecService struct {
 	graphBuilder        graphbuilder.GraphBuilderInterface
 	flowStore           flowStoreInterface
 	actorProvider       providers.ActorProvider
+	ouProvider          providers.OrganizationUnitProvider
 	observabilitySvc    providers.ObservabilityProvider
 	transactioner       providers.Transactioner
-	cryptoSvc           kmprovider.RuntimeCryptoProvider
+	cryptoSvc           providers.RuntimeCryptoProvider
 	attestationVerifier providers.AttestationProvider
-	serverConfigSvc     serverConfigProvider
+	jwtService          jwt.JWTServiceInterface
+	serverConfigSvc     flowconfig.ServerConfigReader
+	governance          providers.IdentityGovernanceProvider
+	flowVisibility      flowVisibilityProvider
+	permissionProvider  providers.PermissionProvider
 	cfg                 flowconfig.Config
+	// sessions says how long a handle returned in the response body stays usable. It is nil where
+	// the deployment keeps no SSO sessions.
+	sessions sessionLifetime
 }
 
 // newFlowExecService creates a new instance of flowExecService with the provided dependencies.
 func newFlowExecService(flowProvider providers.FlowProvider,
 	flowStore flowStoreInterface, flowEngine flowEngineInterface,
 	actorProvider providers.ActorProvider,
+	ouProvider providers.OrganizationUnitProvider,
 	observabilitySvc providers.ObservabilityProvider,
 	transactioner providers.Transactioner,
-	cryptoSvc kmprovider.RuntimeCryptoProvider,
+	cryptoSvc providers.RuntimeCryptoProvider,
 	attestationVerifier providers.AttestationProvider,
 	graphBuilder graphbuilder.GraphBuilderInterface,
-	serverConfigSvc serverConfigProvider,
-	cfg flowconfig.Config) FlowExecServiceInterface {
+	jwtService jwt.JWTServiceInterface,
+	serverConfigSvc flowconfig.ServerConfigReader,
+	governance providers.IdentityGovernanceProvider,
+	flowVisibility flowVisibilityProvider,
+	permissionProvider providers.PermissionProvider,
+	cfg flowconfig.Config,
+	sessions sessionLifetime) FlowExecServiceInterface {
 	return &flowExecService{
 		flowProvider:        flowProvider,
 		flowStore:           flowStore,
 		flowEngine:          flowEngine,
 		actorProvider:       actorProvider,
+		ouProvider:          ouProvider,
 		observabilitySvc:    observabilitySvc,
 		transactioner:       transactioner,
 		cryptoSvc:           cryptoSvc,
 		attestationVerifier: attestationVerifier,
 		graphBuilder:        graphBuilder,
+		jwtService:          jwtService,
 		serverConfigSvc:     serverConfigSvc,
+		governance:          governance,
+		flowVisibility:      flowVisibility,
+		permissionProvider:  permissionProvider,
 		cfg:                 cfg,
+		sessions:            sessions,
 	}
 }
 
 // Execute executes a flow with the given data
 func (s *flowExecService) Execute(ctx context.Context,
-	appID, executionID, flowType string, verbose bool,
-	action string, inputs map[string]string, challengeToken, flowSecret, attestationToken string) (
+	appID, executionID, flowType, handle string, verbose bool,
+	action string, inputs map[string]string, challengeToken, flowSecret, attestationToken string,
+	sessionData []SessionData) (*FlowStep, *tidcommon.ServiceError) {
+	return s.execute(ctx, "", appID, executionID, flowType, handle, verbose, action, inputs,
+		challengeToken, flowSecret, attestationToken, sessionData)
+}
+
+// ExecuteByID starts or continues an administrator-selected flow by its immutable flow ID.
+func (s *flowExecService) ExecuteByID(ctx context.Context, flowID, executionID string, verbose bool,
+	action string, inputs map[string]string, challengeToken string, sessionData []SessionData) (
 	*FlowStep, *tidcommon.ServiceError) {
+	return s.execute(ctx, flowID, "", executionID, "", "", verbose, action, inputs, challengeToken, "", "",
+		sessionData)
+}
+
+func (s *flowExecService) execute(ctx context.Context, flowID, appID, executionID, flowType, handle string,
+	verbose bool, action string, inputs map[string]string, challengeToken, flowSecret, attestationToken string,
+	sessionData []SessionData) (*FlowStep, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "FlowExecService"))
 
 	// Get trace ID from context
@@ -106,13 +133,19 @@ func (s *flowExecService) Execute(ctx context.Context,
 	var loadErr *tidcommon.ServiceError
 
 	if isNewFlow(executionID) {
-		engineCtx, loadErr = s.loadNewContext(ctx, appID, flowType, verbose, action, inputs,
+		engineCtx, loadErr = s.loadNewContext(ctx, flowID, appID, flowType, handle, verbose, action, inputs,
 			flowSecret, attestationToken, logger)
 		if loadErr != nil {
-			logger.Error(ctx, "Failed to load new flow context",
-				log.String("appID", appID),
-				log.String("flowType", flowType),
-				log.String("error", loadErr.Error.DefaultValue))
+			// A refused organization unit is caller input any anonymous caller can send, not a failure.
+			if loadErr.Code == ErrorInvalidOrganizationUnit.Code {
+				logger.Debug(ctx, "Refused to start a flow for the requested organization unit",
+					log.String("appID", appID))
+			} else {
+				logger.Error(ctx, "Failed to load new flow context",
+					log.String("appID", appID),
+					log.String("flowType", flowType),
+					log.String("error", loadErr.Error.DefaultValue))
+			}
 
 			if s.observabilitySvc.IsEnabled() {
 				evt := event.NewEvent(
@@ -123,6 +156,8 @@ func (s *flowExecService) Execute(ctx context.Context,
 					WithStatus(providers.StatusFailure).
 					WithData(event.DataKey.EntityID, appID).
 					WithData(event.DataKey.FlowType, flowType).
+					// The flow never started, so there is no execution id to correlate on.
+					WithData(event.DataKey.CorrelationID, traceID).
 					WithData(event.DataKey.Error, processServiceErrorForEventPublish(loadErr))
 
 				s.observabilitySvc.PublishEvent(ctx, evt)
@@ -138,13 +173,28 @@ func (s *flowExecService) Execute(ctx context.Context,
 			return nil, loadErr
 		}
 		setChallengeTokenInCtx(engineCtx, challengeToken)
+
+		// Continuation re-checks the caller on every step, not only the one that started the flow. New flows
+		// are checked inside loadNewContext, as soon as the flow type is known.
+		authorityCtx, svcErr := s.continuationAuthority(ctx, engineCtx, logger)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+		engineCtx.Context = authorityCtx
+	}
+
+	// Checked after the context loads, so a flow started before the application was suspended is
+	// refused too. A flow that loads no application is not checked.
+	if svcErr := s.refuseHeldApplication(ctx, engineCtx.Application.ID, logger); svcErr != nil {
+		return nil, svcErr
 	}
 
 	// Set trace ID to engine context (request context is already set during context loading)
 	engineCtx.TraceID = traceID
 
-	// Resolve the inbound SSO handle for this flow from the request-scoped transport inputs.
-	applyInboundSSO(engineCtx, ctx)
+	// Resolve the inbound SSO handle for this flow from the request body or the request-scoped
+	// transport inputs.
+	applyInboundSSO(engineCtx, ctx, sessionData)
 
 	flowStep, flowErr := s.flowEngine.Execute(engineCtx)
 
@@ -156,7 +206,47 @@ func (s *flowExecService) Execute(ctx context.Context,
 				return nil, &tidcommon.InternalServerError
 			}
 		}
+		// An engine failure is reported as a 4xx/5xx, which has no flow response to carry the error
+		// assertion, so return a bare step alongside the error for the handler to serialize.
+		errorType := common.FlowErrorTypeServer
+		if flowErr.Type == tidcommon.ClientErrorType {
+			errorType = common.FlowErrorTypeClient
+		}
+		if assertion := s.buildErrorAssertion(ctx, engineCtx, errorType,
+			flowErr.ErrorDescription.String(), logger); assertion != "" {
+			return &FlowStep{ErrorAssertion: assertion,
+				Data: FlowData{AdditionalData: flowErrorCallbackData(engineCtx)}}, flowErr
+		}
 		return nil, flowErr
+	}
+
+	// Return the SSO session this step started or ended in the response body too.
+	s.applyOutboundSSO(ctx, &flowStep)
+
+	// Surface the OAuth callback type (grant type) from runtime data onto the terminal response so the
+	// Gate/SDK routes the completion or failure to the correct callback handler (e.g. CIBA).
+	// TODO: Remove once the OAuth callback handler can determine the grant type without runtime data.
+	if flowStep.Status == providers.FlowStatusComplete || flowStep.Status == providers.FlowStatusError {
+		if callbackType := common.RuntimeDataOrShared(engineCtx.RuntimeData,
+			engineCtx.sharedRuntimeData, common.RuntimeKeyCallbackType); callbackType != "" {
+			if flowStep.Data.AdditionalData == nil {
+				flowStep.Data.AdditionalData = make(map[string]string)
+			}
+			flowStep.Data.AdditionalData[common.DataCallbackType] = callbackType
+			flowStep.Data.AdditionalData[oauth2const.AuthID] = common.RuntimeDataOrShared(
+				engineCtx.RuntimeData, engineCtx.sharedRuntimeData, common.RuntimeKeyAuthorizationRequestID)
+		}
+	}
+
+	// Build a signed error assertion for an in-band flow failure so the OAuth callback can verify and
+	// propagate it to the waiting authorization request.
+	if flowStep.Status == providers.FlowStatusError {
+		description := ""
+		if flowStep.Error != nil {
+			description = flowStep.Error.ErrorDescription.String()
+		}
+		flowStep.ErrorAssertion = s.buildErrorAssertion(ctx, engineCtx,
+			common.FlowErrorTypeEndUser, description, logger)
 	}
 
 	if isComplete(flowStep) {
@@ -181,35 +271,322 @@ func (s *flowExecService) Execute(ctx context.Context,
 				return nil, &tidcommon.InternalServerError
 			}
 		}
+		if flowStep.Status == providers.FlowStatusIncomplete {
+			flowStep.ExpiresAt = engineCtx.expiresAt
+		}
 	}
 
 	return &flowStep, nil
 }
 
-// applyInboundSSO selects the SSO handle carried for this flow from the request-scoped
-// transport inputs and stashes it on the engine context for the SSO-Check node to consume.
-// It is a no-op when no inbound transport is present.
-func applyInboundSSO(engineCtx *EngineContext, ctx context.Context) {
+// flowErrorCallbackData returns the callback metadata needed to report a signed flow failure.
+func flowErrorCallbackData(engineCtx *EngineContext) map[string]string {
+	if engineCtx == nil {
+		return nil
+	}
+
+	callbackType := common.RuntimeDataOrShared(engineCtx.RuntimeData, engineCtx.sharedRuntimeData,
+		common.RuntimeKeyCallbackType)
+	authID := common.RuntimeDataOrShared(engineCtx.RuntimeData, engineCtx.sharedRuntimeData,
+		common.RuntimeKeyAuthorizationRequestID)
+	if callbackType == "" || authID == "" {
+		return nil
+	}
+
+	return map[string]string{
+		common.DataCallbackType: callbackType,
+		oauth2const.AuthID:      authID,
+	}
+}
+
+// buildErrorAssertion signs an assertion binding the flow error type and description to the OAuth
+// authorization request
+func (s *flowExecService) buildErrorAssertion(ctx context.Context, engineCtx *EngineContext,
+	errorType, description string, logger *log.Logger) string {
+	authReqID := common.RuntimeDataOrShared(engineCtx.RuntimeData, engineCtx.sharedRuntimeData,
+		common.RuntimeKeyAuthorizationRequestID)
+	if authReqID == "" {
+		return ""
+	}
+
+	// Bound to the same validity as the success assertion (AuthAssertExecutor), since both are
+	// consumed by the callback within the same request cycle.
+	validityPeriod := int64(0)
+	if engineCtx.Application.Assertion != nil {
+		validityPeriod = engineCtx.Application.Assertion.ValidityPeriod
+	}
+
+	claims := map[string]interface{}{
+		"aud":                              engineCtx.AppID,
+		common.ClaimAuthorizationRequestID: authReqID,
+		common.ClaimFlowErrorType:          errorType,
+		common.ClaimFlowErrorDescription:   description,
+	}
+	token, _, err := s.jwtService.GenerateJWT(ctx, "", "", validityPeriod, claims, jwt.TokenTypeJWT, "")
+	if err != nil {
+		logger.Error(ctx, "Failed to build flow error assertion",
+			log.String("error", err.Error.DefaultValue))
+		return ""
+	}
+	return token
+}
+
+// validateFlowCaller requires a caller who presented a token holding a system permission. It is the floor a
+// flow that acts for its caller checks on every step a caller sends with a token.
+//
+// The check is positive: /flow/execute is a public path, so a request without a valid token reaches the
+// service as a runtime caller, and the API permission table lets any authenticated caller through.
+func (s *flowExecService) validateFlowCaller(ctx context.Context) *tidcommon.ServiceError {
+	if security.IsRuntimeContext(ctx) || security.GetSubject(ctx) == "" {
+		return &ErrorFlowAuthenticationRequired
+	}
+	if !security.HasAnySystemPermission(security.GetPermissions(ctx)) {
+		return &ErrorAdministrationPermissionRequired
+	}
+	return nil
+}
+
+// startAuthority returns the context a new flow of flowType runs with: the server's authority, keeping any
+// subject attached for audit, or the caller's own once the caller clears the floor.
+func (s *flowExecService) startAuthority(ctx context.Context, flowType providers.FlowType) (
+	context.Context, *tidcommon.ServiceError) {
+	if !actsForCaller(flowType) {
+		return security.WithRuntimeContext(ctx), nil
+	}
+	if svcErr := s.validateFlowCaller(ctx); svcErr != nil {
+		return nil, svcErr
+	}
+	return ctx, nil
+}
+
+// continuationAuthority returns the context a continued flow runs with. A flow that records its authority runs
+// as the caller when the caller who started it sends the step with their token. A step sent without a token runs
+// with the recorded authority, as that caller with the permissions they still hold, except in an administration
+// flow, whose every step that caller sends. An invitation flow runs each step with the request's own context.
+func (s *flowExecService) continuationAuthority(ctx context.Context, engineCtx *EngineContext,
+	logger *log.Logger) (context.Context, *tidcommon.ServiceError) {
+	flowType := engineCtx.rootFlowType()
+	if !actsForCaller(flowType) {
+		return security.WithRuntimeContext(ctx), nil
+	}
+	if !recordsAuthority(flowType) {
+		return ctx, nil
+	}
+	authority := engineCtx.authority
+	if authority == nil || authority.Subject == "" {
+		return nil, &ErrorFlowRestartRequired
+	}
+
+	if subject := security.GetSubject(ctx); !security.IsRuntimeContext(ctx) && subject != "" {
+		if subject != authority.Subject {
+			return nil, &ErrorFlowStartedByAnotherCaller
+		}
+		if svcErr := s.validateFlowCaller(ctx); svcErr != nil {
+			return nil, svcErr
+		}
+		return ctx, nil
+	}
+
+	if flowType == providers.FlowTypeAdministration || s.permissionProvider == nil {
+		return nil, &ErrorFlowAuthenticationRequired
+	}
+	current, err := s.permissionProvider.GetEntityPermissions(ctx, authority.Subject)
+	if err != nil {
+		logger.Error(ctx, "Failed to resolve the permissions of the caller who started the flow",
+			log.String(log.LoggerKeyExecutionID, engineCtx.ExecutionID), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+	held := security.HeldPermissions(authority.Permissions, current)
+	if !security.HasAnySystemPermission(held) {
+		return nil, &ErrorAdministrationPermissionRequired
+	}
+	// A suspended caller's tokens are revoked; the authority recorded for them goes the same way.
+	if s.governance != nil {
+		decision, svcErr := s.governance.EvaluateAccess(ctx, authority.Subject, providers.AccessPlaneSession, "")
+		if svcErr != nil {
+			return nil, &tidcommon.InternalServerError
+		}
+		if !decision.Admitted {
+			return nil, &ErrorAdministrationPermissionRequired
+		}
+	}
+	return security.WithRecordedCaller(ctx, authority.Subject, authority.OUID, held), nil
+}
+
+// validateFlowSharedWithCaller requires the organization unit of the caller's token to own the flow or have it
+// shared. Without a way to tell, the flow is refused. A caller holding the root system permission reaches every
+// organization unit, as in the authorization service, so it is not confined to its token's.
+func (s *flowExecService) validateFlowSharedWithCaller(ctx context.Context, flowID string) *tidcommon.ServiceError {
+	if security.HasSystemPermission(security.GetPermissions(ctx)) {
+		return nil
+	}
+	if s.flowVisibility == nil {
+		return &ErrorFlowNotSharedWithOU
+	}
+	visible, svcErr := s.flowVisibility.IsFlowVisible(ctx, flowID, security.GetOUID(ctx))
+	if svcErr != nil && svcErr.Type == tidcommon.ServerErrorType {
+		return svcErr
+	}
+	// A client error, such as the token's OU no longer existing, refuses the flow like one not shared.
+	if svcErr != nil || !visible {
+		return &ErrorFlowNotSharedWithOU
+	}
+	return nil
+}
+
+// validateInvitationCaller requires the caller's token to name the organization unit an invitation flow acts for.
+func validateInvitationCaller(ctx context.Context) *tidcommon.ServiceError {
+	if security.GetOUID(ctx) == "" {
+		return &ErrorInvitationOUMissing
+	}
+	return nil
+}
+
+// validateSelfFlowCaller gates the start of a self flow on a bearer access token this
+// deployment issued, with a subject. A runtime context is not refused: on this public path a user's
+// token arrives as one that still carries its subject.
+func (s *flowExecService) validateSelfFlowCaller(ctx context.Context) *tidcommon.ServiceError {
+	if !security.IsSelfIssued(ctx) || security.GetSubject(ctx) == "" {
+		return tidcommon.CustomServiceError(ErrorFlowAuthenticationRequired, tidcommon.I18nMessage{
+			Key:          "error.flowexecservice.flow_access_token_required_description",
+			DefaultValue: "Starting this flow requires the access token of a signed-in user",
+		})
+	}
+
+	return nil
+}
+
+// applyInboundSSO selects the SSO handle carried for this flow and stashes it on the engine context
+// for the SSO-Check node to consume. A handle the caller sent in the request body wins over the
+// request-scoped transport inputs. It is a no-op when neither carries one.
+func applyInboundSSO(engineCtx *EngineContext, ctx context.Context, sessionData []SessionData) {
 	if engineCtx == nil || engineCtx.Graph == nil {
 		return
+	}
+	// ssoFlowID resolves the flow whose session this execution operates on — the running flow for
+	// login/SSO, or the login flow (SessionFlowID) for a sign-out flow — so the correct per-flow handle
+	// is selected.
+	flowID := ssoFlowID(engineCtx)
+	if len(sessionData) > 0 {
+		flowIdentifier := session.FlowIdentifier(flowID)
+		for _, entry := range sessionData {
+			if entry.FlowIdentifier == flowIdentifier && entry.SessionHandle != "" {
+				engineCtx.SSOHandleIn = entry.SessionHandle
+				return
+			}
+		}
 	}
 	inbound, ok := session.InboundFrom(ctx)
 	if !ok {
 		return
 	}
-	// ssoFlowID resolves the flow whose session this execution operates on — the running flow for
-	// login/SSO, or the login flow (SessionFlowID) for a sign-out flow — so the correct per-flow cookie
-	// is selected.
-	engineCtx.SSOHandleIn = inbound.HandleFor(ssoFlowID(engineCtx))
+	engineCtx.SSOHandleIn = inbound.HandleFor(flowID)
 }
 
-// initContext initializes a new flow context with the given details.
-func (s *flowExecService) loadNewContext(ctx context.Context, appID, flowTypeStr string, verbose bool,
-	action string, inputs map[string]string, flowSecret, attestationToken string, logger *log.Logger) (
-	*EngineContext, *tidcommon.ServiceError) {
-	flowType, err := validateFlowType(flowTypeStr)
-	if err != nil {
-		return nil, err
+// applyOutboundSSO adds the SSO session this step started, reused or ended to the step, keyed by flow
+// identifier, for the response body to return to a caller that holds its handles itself.
+func (s *flowExecService) applyOutboundSSO(ctx context.Context, flowStep *FlowStep) {
+	if flowStep.SSOHandleOut != "" && flowStep.SSOFlowID != "" {
+		flowStep.SessionData = []IssuedSessionData{{
+			SessionData: SessionData{
+				FlowIdentifier: session.FlowIdentifier(flowStep.SSOFlowID),
+				SessionHandle:  flowStep.SSOHandleOut,
+			},
+			ExpiresIn: s.handleExpiresIn(flowStep.SSOHandleExpiresAt, time.Now(), ssoHandleTTL(ctx, s.sessions)),
+		}}
+	}
+	if flowStep.SSOClearFlowID != "" {
+		flowStep.ClearedSessions = []string{session.FlowIdentifier(flowStep.SSOClearFlowID)}
+	}
+}
+
+// handleExpiresIn returns the seconds from now a returned handle stays usable: the time its session has left
+// when known, never more than the handle lifetime ttl. Rounded up, so a session started in this request
+// reports the whole lifetime.
+func (s *flowExecService) handleExpiresIn(expiresAt, now time.Time, ttl time.Duration) int64 {
+	remaining := ttl
+	if !expiresAt.IsZero() {
+		remaining = min(max(expiresAt.Sub(now), 0), ttl)
+	}
+	return int64(math.Ceil(remaining.Seconds()))
+}
+
+// loadNewContext initializes a new flow context with the given details.
+func (s *flowExecService) loadNewContext(ctx context.Context, flowID, appID, flowTypeStr, handle string,
+	verbose bool, action string, inputs map[string]string, flowSecret, attestationToken string,
+	logger *log.Logger) (*EngineContext, *tidcommon.ServiceError) {
+	var flowType providers.FlowType
+	var resolvedFlow *providers.CompleteFlowDefinition
+	if flowID == "" {
+		var err *tidcommon.ServiceError
+		flowType, err = validateFlowType(flowTypeStr)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// Initiating by flow ID requires a caller who clears the floor, checked before the flow is resolved.
+		// Checking the flow type first would let a caller on this public path distinguish a missing flow from
+		// an existing one, and one flow type from another, purely from the error it gets back.
+		if svcErr := s.validateFlowCaller(ctx); svcErr != nil {
+			return nil, svcErr
+		}
+		// The flow is resolved as the server, since what authorizes it depends on its type.
+		flow, svcErr := s.flowProvider.GetFlow(security.WithRuntimeContext(ctx), flowID)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+		// Only administration and invitation flows start by ID: the entry point must not become a
+		// way to start an authentication, registration, recovery or sign-out flow directly, bypassing
+		// the application binding and initiation guards those types require. Both start in the unit the
+		// caller's token names, which must own the flow or have been shared it; an administration flow is
+		// also gated below.
+		switch flow.FlowType {
+		case providers.FlowTypeAdministration:
+			if svcErr := s.validateFlowSharedWithCaller(ctx, flow.ID); svcErr != nil {
+				return nil, svcErr
+			}
+		case providers.FlowTypeInvitation:
+			if svcErr := validateInvitationCaller(ctx); svcErr != nil {
+				return nil, svcErr
+			}
+			if svcErr := s.validateFlowSharedWithCaller(ctx, flow.ID); svcErr != nil {
+				return nil, svcErr
+			}
+		default:
+			return nil, &ErrorFlowIDExecutionNotPermitted
+		}
+		flowType = flow.FlowType
+		resolvedFlow = flow
+	}
+
+	// Decided before any further resolution so a caller who does not clear the floor cannot drive
+	// application lookups or context creation.
+	ctx, svcErr := s.startAuthority(ctx, flowType)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+
+	// A self flow is named by its handle, runs for no application and binds the caller. An
+	// administrator-initiated flow is named the same way and binds the user the administrator names.
+	var boundSubject string
+	switch flowType {
+	case providers.FlowTypeSelf:
+		resolvedFlow, boundSubject, svcErr = s.resolveSelfFlow(ctx, handle)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+
+		flowID, appID = resolvedFlow.ID, ""
+	case providers.FlowTypeAdminInitiated:
+		resolvedFlow, svcErr = s.resolveFlowByHandle(ctx, handle, flowType)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+		if svcErr := s.validateFlowSharedWithCaller(ctx, resolvedFlow.ID); svcErr != nil {
+			return nil, svcErr
+		}
+
+		flowID, appID, boundSubject = resolvedFlow.ID, "", inputs[adminInitiatedSubjectInput]
 	}
 
 	if svcErr := s.checkDirectFlowInitiationAllowed(
@@ -217,24 +594,76 @@ func (s *flowExecService) loadNewContext(ctx context.Context, appID, flowTypeStr
 		return nil, svcErr
 	}
 
-	engineCtx, err := s.initContext(ctx, appID, flowType, verbose, logger)
+	engineCtx, err := s.initContext(ctx, flowID, appID, flowType, resolvedFlow, nil, verbose, logger)
 	if err != nil {
 		return nil, err
 	}
+	engineCtx.boundSubject = boundSubject
 
 	prepareContext(engineCtx, action, inputs)
+	if maxAge, ok := requestedMaxAge(ctx); ok && flowType == providers.FlowTypeAuthentication {
+		// The same key the authorize endpoint sets for max_age, so a session older than this is not reused.
+		engineCtx.mergeRuntimeData(map[string]string{common.RuntimeKeyMaxAge: strconv.FormatInt(maxAge, 10)})
+	}
+	if flowType == providers.FlowTypeInvitation {
+		// The flow acts for the caller's own unit and remembers who started it; an input cannot change either.
+		engineCtx.RuntimeData[common.RuntimeKeyOUID] = security.GetOUID(ctx)
+		engineCtx.RuntimeData[common.RuntimeKeyInviter] = security.GetSubject(ctx)
+	}
 	return engineCtx, nil
+}
+
+// resolveSelfFlow checks the caller before the handle is resolved, so an unauthenticated caller
+// cannot learn which handles exist, and returns the self flow the handle names and the caller
+// it runs for.
+func (s *flowExecService) resolveSelfFlow(ctx context.Context, handle string) (
+	*providers.CompleteFlowDefinition, string, *tidcommon.ServiceError) {
+	if svcErr := s.validateSelfFlowCaller(ctx); svcErr != nil {
+		return nil, "", svcErr
+	}
+
+	flow, svcErr := s.resolveFlowByHandle(ctx, handle, providers.FlowTypeSelf)
+	if svcErr != nil {
+		return nil, "", svcErr
+	}
+
+	return flow, security.GetSubject(ctx), nil
+}
+
+// resolveFlowByHandle returns the flow of the type that the handle names. The caller is checked before.
+func (s *flowExecService) resolveFlowByHandle(ctx context.Context, handle string, flowType providers.FlowType) (
+	*providers.CompleteFlowDefinition, *tidcommon.ServiceError) {
+	if handle == "" {
+		return nil, &ErrorFlowHandleRequired
+	}
+
+	flow, svcErr := s.flowProvider.GetFlowByHandle(security.WithRuntimeContext(ctx), handle, flowType)
+	if svcErr != nil {
+		// A provider's client error means no flow of the type has the handle.
+		if svcErr.Type == tidcommon.ClientErrorType {
+			return nil, &ErrorFlowHandleNotFound
+		}
+
+		return nil, svcErr
+	}
+
+	return flow, nil
 }
 
 // checkDirectFlowInitiationAllowed governs which applications may initiate an authentication or
 // sign-out flow directly over HTTP, based on how the application is classified:
-//   - RedirectOnly — the application signs users in through a redirect-based protocol component
+//   - NotPermitted — the application signs users in through a redirect-based protocol component
 //     (currently OAuth 2.0 authorization_code apps) and must have its flows initiated by that
-//     component, not via a direct HTTP call.
-//   - FlowSecret — a backend / server-side application (including embedded apps with no protocol
-//     profile) that must authenticate at flow initiation by presenting its Flow Secret.
+//     component, or it has no use for a direct flow (browser and m2m apps, and OAuth clients without
+//     the token-exchange grant, which cannot redeem a flow assertion).
+//   - FlowSecret — a backend / server-side application with the token-exchange grant (including
+//     embedded apps with no protocol profile) that must authenticate at flow initiation by
+//     presenting its Flow Secret.
 //   - Attestation — a mobile application that authenticates at flow initiation by presenting a valid
 //     platform attestation (e.g. a Google Play Integrity token) proving its binary identity.
+//   - DevMode — a mobile application with attestation dev mode enabled, which may initiate a flow
+//     without presenting an attestation. Disabled by default; intended for testing and trying out
+//     sample/development mobile clients.
 //
 // Sign-out is guarded like authentication so a native caller must prove its identity before ending a
 // session; a redirect-based app is pushed to the RP-initiated /oauth2/logout endpoint instead. Other
@@ -282,6 +711,8 @@ func (s *flowExecService) checkDirectFlowInitiationAllowed(ctx context.Context, 
 		return nil
 	case flowInitiationAttestation:
 		return s.verifyAttestation(ctx, attestationCfg, attestationToken)
+	case flowInitiationDevMode:
+		return nil
 	default:
 		logger.Error(ctx, "Unknown flow initiation mode for application",
 			log.String("appID", appID))
@@ -325,13 +756,18 @@ func (s *flowExecService) resolveFlowInitiationMode(
 		// M2M apps get tokens directly; browser apps are public redirect clients. Neither runs flows.
 		return flowInitiationNotPermitted, nil, nil
 	case appmodel.ApplicationTypeMobile:
-		// Mobile apps authenticate with platform attestation, which must be configured first.
+		// Dev mode lets a mobile app initiate flows without a platform attestation, for testing or
+		// trying out sample/development clients. Disabled by default.
+		if client.Attestation != nil && client.Attestation.DevMode {
+			return flowInitiationDevMode, nil, nil
+		}
+		// Otherwise, mobile apps authenticate with platform attestation, which must be configured first.
 		if client.Attestation == nil || (client.Attestation.Android == nil && client.Attestation.Apple == nil) {
 			return 0, nil, &ErrorAttestationNotConfigured
 		}
 		return flowInitiationAttestation, client.Attestation, nil
 	default:
-		// Full-stack and custom apps may be embedded or redirect-based; derive from the OAuth profile.
+		// Full-stack, custom, and mcp apps may be embedded or redirect-based; derive from the OAuth profile.
 		return s.resolveFlowInitiationModeFromProfile(ctx, appID)
 	}
 }
@@ -351,26 +787,25 @@ func (s *flowExecService) resolveFlowInitiationModeFromProfile(
 		return flowInitiationFlowSecret, nil, nil
 	}
 
-	// Redirect (authorization_code) apps initiate through the OAuth component; M2M apps get tokens
-	// directly. Neither may initiate a flow directly.
-	if slices.Contains(profile.GrantTypes, string(providers.GrantTypeAuthorizationCode)) ||
-		isClientCredentialsOnly(profile.GrantTypes) {
+	// Redirect (authorization_code) apps initiate through the OAuth component, and apps without the
+	// token-exchange grant cannot redeem a flow assertion. Neither may initiate a flow directly.
+	if !appmodel.IsFlowNativeGrantSet(profile.GrantTypes) {
 		return flowInitiationNotPermitted, nil, nil
 	}
 	return flowInitiationFlowSecret, nil, nil
 }
 
-// isClientCredentialsOnly reports whether client_credentials is the only configured grant type.
-func isClientCredentialsOnly(grantTypes []string) bool {
-	return len(grantTypes) == 1 && grantTypes[0] == string(providers.GrantTypeClientCredentials)
-}
-
 // initContext initializes a new flow context with the given details.
-func (s *flowExecService) initContext(ctx context.Context, appID string, flowType providers.FlowType,
-	verbose bool, logger *log.Logger) (*EngineContext, *tidcommon.ServiceError) {
-	graphID, svcErr := s.getFlowGraph(ctx, appID, flowType, logger)
-	if svcErr != nil {
-		return nil, svcErr
+func (s *flowExecService) initContext(ctx context.Context, requestedFlowID, appID string, flowType providers.FlowType,
+	resolvedFlow *providers.CompleteFlowDefinition, runtimeData map[string]string, verbose bool,
+	logger *log.Logger) (*EngineContext, *tidcommon.ServiceError) {
+	graphID := requestedFlowID
+	if graphID == "" {
+		var svcErr *tidcommon.ServiceError
+		graphID, svcErr = s.getFlowGraph(ctx, appID, flowType, logger)
+		if svcErr != nil {
+			return nil, svcErr
+		}
 	}
 
 	engineCtx := EngineContext{}
@@ -381,7 +816,11 @@ func (s *flowExecService) initContext(ctx context.Context, appID string, flowTyp
 	}
 	engineCtx.ExecutionID = executionID
 
-	flow, svcErr := s.flowProvider.GetFlow(ctx, graphID)
+	flow := resolvedFlow
+	var svcErr *tidcommon.ServiceError
+	if flow == nil {
+		flow, svcErr = s.flowProvider.GetFlow(security.WithRuntimeContext(ctx), graphID)
+	}
 	if svcErr != nil {
 		// The configured flow may have been deleted while still referenced by the
 		// application. For authentication flows, fall back to the default flow instead
@@ -395,6 +834,10 @@ func (s *flowExecService) initContext(ctx context.Context, appID string, flowTyp
 
 	engineCtx.FlowType = flow.FlowType
 	engineCtx.SSOFlowVersion = flow.ActiveVersion
+	if recordsAuthority(flow.FlowType) {
+		engineCtx.authority = &flowAuthority{Subject: security.GetSubject(ctx), OUID: security.GetOUID(ctx),
+			Permissions: security.GetPermissions(ctx)}
+	}
 	graph, svcErr := s.graphBuilder.GetGraph(ctx, flow)
 	if svcErr != nil {
 		logger.Error(ctx, "Error retrieving graph from graph builder",
@@ -405,13 +848,85 @@ func (s *flowExecService) initContext(ctx context.Context, appID string, flowTyp
 	engineCtx.Context = ctx
 	engineCtx.AppID = appID
 	engineCtx.Verbose = verbose
+	engineCtx.RuntimeData = runtimeData
 
 	// Set application context if required
 	if err := s.setApplicationToContext(&engineCtx, logger); err != nil {
 		return nil, err
 	}
 
+	if err := s.boundSignIn(ctx, &engineCtx, logger); err != nil {
+		return nil, err
+	}
+
 	return &engineCtx, nil
+}
+
+// boundSignIn applies the sign-in boundary to authentication and device grant flows. A named unit
+// fixes the sign-in to that unit, and an unshared application fixes it to its own.
+func (s *flowExecService) boundSignIn(ctx context.Context, engineCtx *EngineContext,
+	logger *log.Logger) *tidcommon.ServiceError {
+	if engineCtx.FlowType != providers.FlowTypeAuthentication && engineCtx.FlowType != providers.FlowTypeDeviceGrant {
+		return nil
+	}
+	engineCtx.SignInBounded = true
+
+	ouID := sysContext.GetAccessingOUID(ctx)
+	if ouID != "" {
+		accessible, svcErr := s.ouProvider.IsEligibleOU(signInBoundaryContext(engineCtx), ouID)
+		if svcErr != nil && svcErr.Type != tidcommon.ClientErrorType {
+			logger.Error(ctx, "Failed to resolve application access for an organization unit",
+				log.String("appID", engineCtx.AppID), log.String("errorCode", svcErr.Code))
+			return &tidcommon.InternalServerError
+		}
+		// An organization unit that does not exist comes back as a client error, and is refused like one
+		// the application is not shared with so the answer does not reveal which.
+		if svcErr != nil || !accessible {
+			logger.Debug(ctx, "Application is not accessible from the requested organization unit",
+				log.String("appID", engineCtx.AppID), log.String("ouID", ouID))
+			return &ErrorInvalidOrganizationUnit
+		}
+	} else {
+		var svcErr *tidcommon.ServiceError
+		if ouID, svcErr = unsharedAppOUID(s.ouProvider, engineCtx, logger); svcErr != nil {
+			return svcErr
+		}
+	}
+
+	if ouID != "" {
+		engineCtx.mergeRuntimeData(map[string]string{common.RuntimeKeyOUID: ouID, common.RuntimeKeyOUFixed: "true"})
+	}
+	return nil
+}
+
+// unsharedAppOUID returns the application's own organization unit when the application is not shared, or "".
+func unsharedAppOUID(ouProvider providers.OrganizationUnitProvider, engineCtx *EngineContext,
+	logger *log.Logger) (string, *tidcommon.ServiceError) {
+	shared, svcErr := ouProvider.IsApplicationShared(signInBoundaryContext(engineCtx))
+	if svcErr != nil {
+		logger.Error(engineCtx.Context, "Failed to resolve whether the application is shared",
+			log.String("appID", engineCtx.AppID), log.String("errorCode", svcErr.Code))
+		return "", &tidcommon.InternalServerError
+	}
+	if shared {
+		return "", nil
+	}
+	return engineCtx.Application.OUID, nil
+}
+
+// signInBoundary returns the sign-in boundary of a bounded flow: its application, its ouId and its signed-in subject.
+func signInBoundary(engineCtx *EngineContext) authnprovidercm.SignInBoundary {
+	subject, _ := authenticatedSubject(engineCtx.AuthUser)
+	return authnprovidercm.SignInBoundary{
+		OUID:          engineCtx.RuntimeData[common.RuntimeKeyOUID],
+		ApplicationID: engineCtx.AppID,
+		EntityID:      subject,
+	}
+}
+
+// signInBoundaryContext returns the flow's request context carrying its sign-in boundary.
+func signInBoundaryContext(engineCtx *EngineContext) context.Context {
+	return authnprovidercm.WithSignInBoundary(engineCtx.Context, signInBoundary(engineCtx))
 }
 
 // fallbackToDefaultFlow attempts to recover from a failure to retrieve the configured flow.
@@ -431,7 +946,8 @@ func (s *flowExecService) fallbackToDefaultFlow(ctx context.Context, graphID str
 	logger.Warn(ctx, "Configured authentication flow not found; falling back to default flow",
 		log.String("graphID", graphID), log.String("defaultFlowHandle", handle))
 
-	flow, svcErr := s.flowProvider.GetFlowByHandle(ctx, handle, providers.FlowTypeAuthentication)
+	flow, svcErr := s.flowProvider.GetFlowByHandle(security.WithRuntimeContext(ctx), handle,
+		providers.FlowTypeAuthentication)
 	if svcErr != nil {
 		logger.Error(ctx, "Failed to retrieve default authentication flow",
 			log.String("defaultFlowHandle", handle), log.String("error", svcErr.Error.DefaultValue))
@@ -448,8 +964,30 @@ func (s *flowExecService) loadPrevContext(ctx context.Context, executionID, acti
 		return nil, err
 	}
 
-	prepareContext(engineCtx, action, inputs)
+	prepareContext(engineCtx, action, engineCtx.onlyRequestedInputs(inputs))
 	return engineCtx, nil
+}
+
+// GetExecutionPosition returns the flow a paused execution runs and the node it is paused at.
+func (s *flowExecService) GetExecutionPosition(ctx context.Context, executionID string) (
+	string, string, *tidcommon.ServiceError) {
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "FlowExecService"))
+
+	dbModel, svcErr := s.getFlowContext(ctx, executionID, logger)
+	if svcErr != nil {
+		return "", "", svcErr
+	}
+	var content flowContextContent
+	if err := json.Unmarshal([]byte(dbModel.Context), &content); err != nil {
+		logger.Error(ctx, "Failed to read the position of a flow context",
+			log.String(log.LoggerKeyExecutionID, executionID), log.Error(err))
+		return "", "", &tidcommon.InternalServerError
+	}
+	nodeID := ""
+	if content.CurrentNodeID != nil {
+		nodeID = *content.CurrentNodeID
+	}
+	return content.GraphID, nodeID, nil
 }
 
 // loadContextFromStore retrieves the flow context from the store based on the given details.
@@ -471,7 +1009,8 @@ func (s *flowExecService) loadContextFromStore(ctx context.Context, executionID 
 		return nil, &tidcommon.InternalServerError
 	}
 
-	flow, svcErr := s.flowProvider.GetFlow(ctx, graphID)
+	// The flow was authorized when the execution started, so it is reloaded as the server.
+	flow, svcErr := s.flowProvider.GetFlow(security.WithRuntimeContext(ctx), graphID)
 	if svcErr != nil {
 		logger.Error(ctx, "Error retrieving flow graph from flow provider",
 			log.String("graphID", graphID), log.String("error", svcErr.Error.DefaultValue))
@@ -486,7 +1025,7 @@ func (s *flowExecService) loadContextFromStore(ctx context.Context, executionID 
 	}
 
 	graphResolver := graphResolverFunc(func(rctx context.Context, flowID string) (core.GraphInterface, error) {
-		f, svcErr := s.flowProvider.GetFlow(rctx, flowID)
+		f, svcErr := s.flowProvider.GetFlow(security.WithRuntimeContext(rctx), flowID)
 		if svcErr != nil {
 			return nil, fmt.Errorf("failed to get flow %s: %s", flowID, svcErr.Error.DefaultValue)
 		}
@@ -519,7 +1058,12 @@ func (s *flowExecService) loadContextFromStore(ctx context.Context, executionID 
 func (s *flowExecService) setApplicationToContext(engineCtx *EngineContext,
 	logger *log.Logger) *tidcommon.ServiceError {
 	// Skip application loading for app-independent flows
-	if engineCtx.FlowType == providers.FlowTypeUserOnboarding {
+	if engineCtx.FlowType == providers.FlowTypeUserOnboarding ||
+		engineCtx.FlowType == providers.FlowTypeSelf ||
+		engineCtx.FlowType == providers.FlowTypeAdminInitiated ||
+		engineCtx.FlowType == providers.FlowTypeAdministration ||
+		engineCtx.FlowType == providers.FlowTypeInvitation ||
+		engineCtx.FlowType == providers.FlowTypeSystem {
 		return nil
 	}
 
@@ -533,6 +1077,20 @@ func (s *flowExecService) setApplicationToContext(engineCtx *EngineContext,
 		return svcErr
 	}
 	engineCtx.Application = *app
+
+	// An agent's client rules may limit the subject it accepts. Resolved for every flow type, so the
+	// constraint holds when an authentication flow is entered through a CALL in the same request.
+	if app.EntityCategory == providers.EntityCategoryAgent {
+		client, svcErr := s.actorProvider.GetOAuthClientByID(engineCtx.Context, engineCtx.AppID)
+		if svcErr != nil {
+			logger.Error(engineCtx.Context, "Failed to resolve the agent's client rules",
+				log.String("appID", engineCtx.AppID), log.String("errorCode", svcErr.Code))
+			return &tidcommon.InternalServerError
+		}
+		if client != nil {
+			engineCtx.RequiredSubjectID = client.Rules.RequiredSubjectID
+		}
+	}
 
 	// A sign-out flow runs a different flow than the one that owns the SSO session. Carry the login
 	// (auth) flow id so the session is resolved, and its cookie cleared, under that flow rather than
@@ -602,6 +1160,7 @@ func (s *flowExecService) storeContext(ctx context.Context, engineCtx *EngineCon
 	if expirySeconds <= 0 {
 		expirySeconds = s.getFlowExpirySeconds(ctx, engineCtx.FlowType)
 	}
+	engineCtx.expiresAt = time.Now().Add(time.Duration(expirySeconds) * time.Second)
 
 	encryptedEngineCtx, err := s.encryptEngineContext(ctx, engineCtx)
 	if err != nil {
@@ -628,8 +1187,8 @@ func (s *flowExecService) encryptEngineContext(ctx context.Context, engineCtx *E
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize engine context: %w", err)
 	}
-	params := cryptolib.AlgorithmParams{Algorithm: cryptolib.AlgorithmAESGCM}
-	ciphertext, _, err := s.cryptoSvc.Encrypt(ctx, nil, params, []byte(serialized.Context))
+	ciphertext, _, err := s.cryptoSvc.Encrypt(ctx, nil, string(cryptolib.AlgorithmAESGCM),
+		nil, []byte(serialized.Context))
 	if err != nil {
 		return nil, fmt.Errorf("failed to encrypt context: %w", err)
 	}
@@ -694,6 +1253,13 @@ func (s *flowExecService) getFlowGraph(ctx context.Context, appID string, flowTy
 		return client.SignOutFlowID, nil
 	}
 
+	if flowType == providers.FlowTypeDeviceGrant {
+		if client.DeviceGrantFlowID == "" {
+			return "", &ErrorDeviceGrantFlowDisabled
+		}
+		return client.DeviceGrantFlowID, nil
+	}
+
 	// Default to authentication flow ID
 	if client.AuthFlowID == "" {
 		logger.Error(ctx, "Authentication flow is not configured for the entity",
@@ -708,11 +1274,29 @@ func (s *flowExecService) getFlowGraph(ctx context.Context, appID string, flowTy
 func validateFlowType(flowTypeStr string) (providers.FlowType, *tidcommon.ServiceError) {
 	switch providers.FlowType(flowTypeStr) {
 	case providers.FlowTypeAuthentication, providers.FlowTypeRegistration, providers.FlowTypeUserOnboarding,
-		providers.FlowTypeRecovery, providers.FlowTypeSignOut:
+		providers.FlowTypeSelf, providers.FlowTypeAdminInitiated, providers.FlowTypeRecovery,
+		providers.FlowTypeSignOut, providers.FlowTypeAdministration, providers.FlowTypeDeviceGrant:
 		return providers.FlowType(flowTypeStr), nil
 	default:
 		return "", &ErrorInvalidFlowType
 	}
+}
+
+// validateInitiatedFlowType validates the type of a flow initiated for an application. A self flow
+// acts on the caller of the execute path, and an administrator-initiated flow is started only by an
+// administrator on that path, so no application initiates either.
+func (s *flowExecService) validateInitiatedFlowType(flowTypeStr string) (
+	providers.FlowType, *tidcommon.ServiceError) {
+	flowType, err := validateFlowType(flowTypeStr)
+	if err != nil {
+		return "", err
+	}
+
+	if flowType == providers.FlowTypeSelf || flowType == providers.FlowTypeAdminInitiated {
+		return "", &ErrorInvalidFlowType
+	}
+
+	return flowType, nil
 }
 
 // isNewFlow checks if the flow is a new flow based on the provided input.
@@ -731,7 +1315,7 @@ func (s *flowExecService) getSystemFlowGraph(ctx context.Context, flowType provi
 
 	handle := s.resolveDefaultFlowHandle(ctx, flowType)
 
-	flow, err := s.flowProvider.GetFlowByHandle(ctx, handle, flowType)
+	flow, err := s.flowProvider.GetFlowByHandle(security.WithRuntimeContext(ctx), handle, flowType)
 	if err != nil {
 		logger.Error(ctx, "Failed to get system flow by handle",
 			log.String("handle", handle), log.String("flowType", string(flowType)))
@@ -745,12 +1329,25 @@ func isComplete(step FlowStep) bool {
 	return step.Status == providers.FlowStatusComplete
 }
 
-// prepareContext prepares the flow context by merging any data.
-func prepareContext(ctx *EngineContext, action string, inputs map[string]string) {
-	// Append any inputs present to the context
-	if len(inputs) > 0 {
-		ctx.UserInputs = sysutils.MergeStringMaps(ctx.UserInputs, inputs)
+// withoutConstantInputs returns the submitted inputs without the ones the flow holds constant.
+func withoutConstantInputs(graph core.GraphInterface, inputs map[string]string) map[string]string {
+	if graph == nil || len(inputs) == 0 {
+		return inputs
 	}
+
+	accepted := make(map[string]string, len(inputs))
+	for identifier, value := range inputs {
+		if !graph.IsConstantInput(identifier) {
+			accepted[identifier] = value
+		}
+	}
+	return accepted
+}
+
+// prepareContext prepares the flow context by merging any data. Inputs the flow holds constant are left
+// out, so no way of starting or continuing a flow can set one.
+func prepareContext(ctx *EngineContext, action string, inputs map[string]string) {
+	ctx.mergeInputs(withoutConstantInputs(ctx.Graph, inputs))
 
 	if ctx.UserInputs == nil {
 		ctx.UserInputs = make(map[string]string)
@@ -790,9 +1387,16 @@ func (s *flowExecService) InitiateFlow(ctx context.Context,
 	}
 
 	// Validate flow type
-	flowType, err := validateFlowType(initContext.FlowType)
+	flowType, err := s.validateInitiatedFlowType(initContext.FlowType)
 	if err != nil {
 		return "", err
+	}
+
+	// Today's callers (authorization, CIBA, sign-out) only ever initiate their own flow types, but the
+	// authority is decided here too so this entry point can never become a way around it.
+	ctx, svcErr := s.startAuthority(ctx, flowType)
+	if svcErr != nil {
+		return "", svcErr
 	}
 
 	// Application ID is required for all flows except Invite Registration
@@ -802,17 +1406,26 @@ func (s *flowExecService) InitiateFlow(ctx context.Context,
 
 	// Initialize the engine context
 	// This uses verbose true to ensure step layouts are returned during execution
-	engineCtx, err := s.initContext(ctx, initContext.ApplicationID, flowType, true, logger)
+	engineCtx, err := s.initContext(ctx, "", initContext.ApplicationID, flowType, nil,
+		initContext.RuntimeData, true, logger)
 	if err != nil {
-		logger.Error(ctx, "Failed to initialize flow context",
-			log.String("appID", initContext.ApplicationID),
-			log.String("flowType", initContext.FlowType),
-			log.String("error", err.Error.DefaultValue))
+		// A refused organization unit is caller input any anonymous caller can send, not a failure.
+		if err.Code == ErrorInvalidOrganizationUnit.Code {
+			logger.Debug(ctx, "Refused to start a flow for the requested organization unit",
+				log.String("appID", initContext.ApplicationID))
+		} else {
+			logger.Error(ctx, "Failed to initialize flow context",
+				log.String("appID", initContext.ApplicationID),
+				log.String("flowType", initContext.FlowType),
+				log.String("error", err.Error.DefaultValue))
+		}
 		return "", err
 	}
 
-	// Replace the RuntimeData with initContext RuntimeData
-	engineCtx.RuntimeData = initContext.RuntimeData
+	if svcErr := s.refuseHeldApplication(ctx, engineCtx.Application.ID, logger); svcErr != nil {
+		return "", svcErr
+	}
+
 	engineCtx.SetInitiatorRequest(initContext.InitiatorRequest)
 
 	// Store the context without executing the flow
@@ -835,7 +1448,7 @@ func (s *flowExecService) InitiateFlow(ctx context.Context,
 //
 // InitialInputs are placed directly into UserInputs before execution so executor nodes that
 // read from ctx.UserInputs (e.g. the identifying executor) can resolve data without requiring
-// an interactive input step from the user.
+// an interactive input step from the user. An input the flow holds constant is left out.
 func (s *flowExecService) InitiateAndExecute(ctx context.Context,
 	initContext *FlowInitContext) (*FlowStep, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "FlowExecService"))
@@ -844,16 +1457,23 @@ func (s *flowExecService) InitiateAndExecute(ctx context.Context,
 		return nil, &ErrorInvalidFlowInitContext
 	}
 
-	flowType, err := validateFlowType(initContext.FlowType)
+	flowType, err := s.validateInitiatedFlowType(initContext.FlowType)
 	if err != nil {
 		return nil, err
+	}
+
+	// See InitiateFlow: decided here so no initiation entry point bypasses it.
+	ctx, svcErr := s.startAuthority(ctx, flowType)
+	if svcErr != nil {
+		return nil, svcErr
 	}
 
 	if flowType != providers.FlowTypeUserOnboarding && initContext.ApplicationID == "" {
 		return nil, &ErrorInvalidFlowInitContext
 	}
 
-	engineCtx, err := s.initContext(ctx, initContext.ApplicationID, flowType, true, logger)
+	engineCtx, err := s.initContext(ctx, "", initContext.ApplicationID, flowType, nil,
+		initContext.RuntimeData, true, logger)
 	if err != nil {
 		logger.Error(ctx, "Failed to initialize flow context",
 			log.String("appID", initContext.ApplicationID),
@@ -862,7 +1482,11 @@ func (s *flowExecService) InitiateAndExecute(ctx context.Context,
 		return nil, err
 	}
 
-	engineCtx.RuntimeData = initContext.RuntimeData
+	if svcErr := s.refuseHeldApplication(ctx, engineCtx.Application.ID, logger); svcErr != nil {
+		return nil, svcErr
+	}
+
+	engineCtx.TraceID = sysContext.GetTraceID(ctx)
 	engineCtx.SetInitiatorRequest(initContext.InitiatorRequest)
 	prepareContext(engineCtx, "", initContext.InitialInputs)
 
@@ -881,6 +1505,70 @@ func (s *flowExecService) InitiateAndExecute(ctx context.Context,
 	}
 
 	return &flowStep, nil
+}
+
+// ExecuteSystemFlow runs the system flow sysCtx names to completion, with its inputs as the user
+// inputs and its runtime data as what the steps share, and returns what the steps shared. A step's
+// refusal is returned as it is. The context is never stored, since a system flow cannot pause.
+func (s *flowExecService) ExecuteSystemFlow(ctx context.Context, sysCtx *common.SystemFlowContext) (
+	*common.SystemFlowResult, *tidcommon.ServiceError) {
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "FlowExecService"),
+		log.String("handle", sysCtx.Handle))
+	flow, svcErr := s.flowProvider.GetSystemFlow(ctx, sysCtx.Handle)
+	if svcErr != nil {
+		logger.Error(ctx, "Failed to get the system flow", log.String("error", svcErr.Error.DefaultValue))
+		return nil, &tidcommon.InternalServerError
+	}
+
+	engineCtx, svcErr := s.initContext(security.WithRuntimeContext(ctx), flow.ID, "", providers.FlowTypeSystem, flow,
+		nil, false, logger)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	prepareContext(engineCtx, "", sysCtx.Inputs)
+	for key, value := range sysCtx.RuntimeData {
+		engineCtx.setSharedRuntimeData(key, value)
+	}
+
+	flowStep, svcErr := s.flowEngine.Execute(engineCtx)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	switch flowStep.Status {
+	case providers.FlowStatusComplete:
+		return &common.SystemFlowResult{ExecutionID: engineCtx.ExecutionID,
+			RuntimeData: engineCtx.sharedRuntimeData}, nil
+	case providers.FlowStatusError:
+		if flowStep.Error != nil {
+			return nil, flowStep.Error
+		}
+		logger.Error(ctx, "The system flow failed without a reason",
+			log.String(log.LoggerKeyExecutionID, engineCtx.ExecutionID))
+		return nil, &tidcommon.InternalServerError
+	default:
+		logger.Error(ctx, "The system flow stopped for input",
+			log.String(log.LoggerKeyExecutionID, engineCtx.ExecutionID), log.String("status", string(flowStep.Status)))
+		return nil, &tidcommon.InternalServerError
+	}
+}
+
+// refuseHeldApplication refuses a flow driven by a suspended application, at the application plane.
+func (s *flowExecService) refuseHeldApplication(ctx context.Context, appID string,
+	logger *log.Logger) *tidcommon.ServiceError {
+	if s.governance == nil || appID == "" {
+		return nil
+	}
+
+	decision, svcErr := s.governance.EvaluateAccess(ctx, appID, providers.AccessPlaneApplication, "")
+	if svcErr != nil {
+		// An unreadable authority refuses.
+		return &tidcommon.InternalServerError
+	}
+	if !decision.Admitted {
+		logger.Debug(ctx, "Refused a flow for a held application", log.String("appID", appID))
+		return &ErrorFlowApplicationNotUsable
+	}
+	return nil
 }
 
 // getFlowContext retrieves the flow context from the store and decrypts it if needed.
@@ -903,8 +1591,8 @@ func (s *flowExecService) getFlowContext(ctx context.Context, executionID string
 	}
 
 	if isContextEncrypted(dbModel.Context) {
-		decryptParams := cryptolib.AlgorithmParams{Algorithm: cryptolib.AlgorithmAESGCM}
-		decrypted, decryptErr := s.cryptoSvc.Decrypt(ctx, nil, decryptParams, []byte(dbModel.Context))
+		decrypted, decryptErr := s.cryptoSvc.Decrypt(ctx, nil, string(cryptolib.AlgorithmAESGCM),
+			nil, []byte(dbModel.Context))
 		if decryptErr != nil {
 			logger.Error(ctx, "Failed to decrypt flow context",
 				log.String(log.LoggerKeyExecutionID, executionID), log.Error(decryptErr))
@@ -920,27 +1608,7 @@ func (s *flowExecService) getFlowContext(ctx context.Context, executionID string
 // Returns a zero FlowSectionConfig when the serverconfig service is not wired or the section is
 // absent, letting callers fall back to built-in defaults.
 func (s *flowExecService) getFlowSectionConfig(ctx context.Context) flowconfig.FlowSectionConfig {
-	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "FlowExecService"))
-
-	if s.serverConfigSvc == nil {
-		return flowconfig.FlowSectionConfig{}
-	}
-
-	merged, svcErr := s.serverConfigSvc.GetMergedConfig(ctx, "flow")
-	if svcErr != nil {
-		logger.Error(ctx, "Failed to retrieve merged flow section from serverconfig",
-			log.String("error", svcErr.Error.DefaultValue))
-		return flowconfig.FlowSectionConfig{}
-	}
-
-	cfg, ok := merged.(flowconfig.FlowSectionConfig)
-	if !ok {
-		logger.Error(ctx, "Unexpected type for merged flow server config; using built-in defaults",
-			log.String("type", fmt.Sprintf("%T", merged)))
-		return flowconfig.FlowSectionConfig{}
-	}
-
-	return cfg
+	return flowconfig.ReadFlowSectionConfig(ctx, s.serverConfigSvc)
 }
 
 // getFlowExpirySeconds returns the context TTL for the given flow type.
@@ -952,8 +1620,12 @@ func (s *flowExecService) getFlowExpirySeconds(ctx context.Context, flowType pro
 		return firstPositiveExpiry(cfg.AuthFlow.ExpirySeconds, defaultAuthFlowExpiry)
 	case providers.FlowTypeRegistration:
 		return firstPositiveExpiry(cfg.RegistrationFlow.ExpirySeconds, defaultRegistrationFlowExpiry)
-	case providers.FlowTypeUserOnboarding:
+	case providers.FlowTypeUserOnboarding, providers.FlowTypeInvitation:
 		return firstPositiveExpiry(cfg.UserOnboardingFlow.ExpirySeconds, defaultUserOnboardingFlowExpiry)
+	case providers.FlowTypeSelf:
+		return firstPositiveExpiry(cfg.SelfFlow.ExpirySeconds, defaultSelfFlowExpiry)
+	case providers.FlowTypeAdminInitiated:
+		return firstPositiveExpiry(cfg.AdminInitiatedFlow.ExpirySeconds, defaultAdminInitiatedFlowExpiry)
 	case providers.FlowTypeRecovery:
 		return firstPositiveExpiry(cfg.RecoveryFlow.ExpirySeconds, defaultRecoveryFlowExpiry)
 	case providers.FlowTypeSignOut:

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -24,6 +9,7 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/entityprovider"
 	"github.com/thunder-id/thunderid/internal/entitytype"
+	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/internal/flow/core"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/security"
@@ -31,7 +17,7 @@ import (
 )
 
 // attributeUniquenessValidator checks whether values supplied for unique schema attributes
-// are already held by an existing user.  It is intended to be placed in a flow immediately
+// are already held by an existing entity.  It is intended to be placed in a flow immediately
 // after a prompt node so that conflicts can be reported with the specific attribute name
 // before any creation executor runs.
 type attributeUniquenessValidator struct {
@@ -52,7 +38,11 @@ func newAttributeUniquenessValidator(
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, ExecutorNameAttributeUniquenessValidator))
 	prerequisites := []providers.Input{
 		{
-			Identifier: userTypeKey,
+			Identifier: categoryNameKey,
+			Required:   true,
+		},
+		{
+			Identifier: categoryTypeKey,
 			Required:   true,
 		},
 	}
@@ -67,8 +57,8 @@ func newAttributeUniquenessValidator(
 	}
 }
 
-// Execute iterates over the unique attributes defined in the user type and checks whether
-// any value already present in UserInputs belongs to an existing user.
+// Execute iterates over the unique attributes defined in the entity type and checks whether
+// any value already present in UserInputs belongs to an existing entity.
 // Returns ExecUserInputRequired (triggering onIncomplete routing) with the specific attribute
 // named in the structured error when a conflict is detected, or ExecComplete when all values are free.
 func (e *attributeUniquenessValidator) Execute(ctx *providers.NodeContext) (*providers.ExecutorResponse, error) {
@@ -84,22 +74,35 @@ func (e *attributeUniquenessValidator) Execute(ctx *providers.NodeContext) (*pro
 		return execResp, nil
 	}
 
-	userType := ctx.RuntimeData[userTypeKey]
-
-	svcCtx := security.WithRuntimeContext(context.Background())
-	uniqueAttrs, svcErr := e.entityTypeService.GetUniqueAttributes(svcCtx, entitytype.TypeCategoryUser, userType)
-	if svcErr != nil {
-		return nil, fmt.Errorf("failed to retrieve unique attributes from schema for user type %s: %s",
-			userType, svcErr.Error.DefaultValue)
+	categoryName := ctx.RuntimeData[categoryNameKey]
+	entityType := ctx.RuntimeData[categoryTypeKey]
+	if categoryName == "" || entityType == "" {
+		logger.Debug(ctx.Context, "No category or entity type in runtime data, nothing to check uniqueness against")
+		execResp.Status = providers.ExecComplete
+		return execResp, nil
 	}
 
+	category := entitytype.TypeCategory(categoryName)
+	if !category.IsValid() {
+		return nil, fmt.Errorf("invalid category: %s", category)
+	}
+
+	svcCtx := security.WithRuntimeContext(ctx.Context)
+	uniqueAttrs, svcErr := e.entityTypeService.GetUniqueAttributes(svcCtx, category, entityType)
+	if svcErr != nil {
+		return nil, fmt.Errorf("failed to retrieve unique attributes from schema for %s type %s: %s",
+			category, entityType, svcErr.Error.DefaultValue)
+	}
+
+	// Uniqueness is deployment-wide: a holder outside the sign-in boundary must still be found.
+	identifyCtx := security.WithRuntimeContext(context.Background())
 	for _, attr := range uniqueAttrs {
 		value, exists := ctx.UserInputs[attr]
 		if !exists || value == "" {
 			continue
 		}
 
-		userID, svcErr := e.entityProvider.IdentifyEntity(map[string]interface{}{attr: value})
+		userID, svcErr := e.entityProvider.IdentifyEntity(identifyCtx, map[string]interface{}{attr: value})
 		if svcErr != nil {
 			if svcErr.Code == entityprovider.ErrorCodeEntityNotFound {
 				continue
@@ -110,11 +113,42 @@ func (e *attributeUniquenessValidator) Execute(ctx *providers.NodeContext) (*pro
 		if userID != nil {
 			logger.Debug(ctx.Context, "Unique attribute conflict detected", log.String("attribute", attr))
 			execResp.Status = providers.ExecUserInputRequired
-			execResp.Error = errAttributeNotUniqueFor(attr)
+			execResp.Error = errAttributeNotUniqueFor(attr, category)
+			// Ask for the value again: a dynamic prompt only offers inputs that are still missing.
+			delete(ctx.UserInputs, attr)
+			execResp.RuntimeData[attr] = ""
+			execResp.Inputs = []providers.Input{e.reaskInput(svcCtx, category, entityType, attr)}
+			execResp.ForwardedData = map[string]interface{}{common.ForwardedDataKeyInputs: execResp.Inputs}
 			return execResp, nil
 		}
 	}
 
 	execResp.Status = providers.ExecComplete
 	return execResp, nil
+}
+
+// reaskInput builds the input that asks for a conflicting value again. It takes the display name, type
+// and choices from the schema attribute when the schema has it, and is a plain required text input otherwise.
+func (e *attributeUniquenessValidator) reaskInput(ctx context.Context, category entitytype.TypeCategory,
+	entityType, attr string) providers.Input {
+	input := providers.Input{Identifier: attr, Type: providers.InputTypeText, Required: true}
+	attrs, svcErr := e.entityTypeService.GetAttributes(ctx, category, entityType,
+		entitytype.AttributeFilter{AllowNonCredential: true})
+	if svcErr != nil {
+		return input
+	}
+	for _, schemaAttr := range attrs {
+		if schemaAttr.Attribute != attr {
+			continue
+		}
+		input.DisplayName = schemaAttr.DisplayName
+		input.Type = inputTypeForSchemaType(schemaAttr.Type)
+		if len(schemaAttr.Enum) > 0 {
+			input.Type = providers.InputTypeSelect
+			input.Options = schemaAttr.Enum
+			input.Ref = attr
+		}
+		break
+	}
+	return input
 }

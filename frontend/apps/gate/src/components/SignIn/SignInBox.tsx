@@ -1,139 +1,52 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {useDesign, FlowComponentRenderer, AuthCardLayout} from '@thunderid/design';
 import {useTemplateLiteralResolver} from '@thunderid/hooks';
-import {EmbeddedFlowComponentType, SignIn, type EmbeddedFlowComponent} from '@thunderid/react';
-import {EMAIL_REGEX, TemplateLiteralType} from '@thunderid/utils';
-import {Box, Alert, CircularProgress} from '@wso2/oxygen-ui';
-import {useRef, useState} from 'react';
-import type {JSX} from 'react';
+import {SignIn, useThunderID, type EmbeddedFlowComponent} from '@thunderid/react';
+import {TemplateLiteralType} from '@thunderid/utils';
+import {Box, Alert, CircularProgress, Link, Typography} from '@wso2/oxygen-ui';
+import {useEffect, useRef, useState, type JSX} from 'react';
 import {useTranslation} from 'react-i18next';
+import useFlowForm from '../../hooks/useFlowForm';
+import FlowExpired from '../FlowExpired/FlowExpired';
+
+interface ClearInputsOnNewStepProps {
+  components: EmbeddedFlowComponent[];
+  hasFieldErrors: boolean;
+  onNewStep: () => void;
+}
+
+/**
+ * Clears the form when the flow moves to a new step. A response with field errors shows the same step
+ * again, so the values stay for the user to correct.
+ */
+function ClearInputsOnNewStep({components, hasFieldErrors, onNewStep}: ClearInputsOnNewStepProps): null {
+  const hasFieldErrorsRef = useRef(hasFieldErrors);
+
+  // The SDK clears field errors when a submission starts, before the next step arrives, so only a
+  // change of components marks a new step. The ref carries the latest value into that effect.
+  useEffect(() => {
+    hasFieldErrorsRef.current = hasFieldErrors;
+  });
+
+  useEffect(() => {
+    if (!hasFieldErrorsRef.current) {
+      onNewStep();
+    }
+  }, [components, onNewStep]);
+
+  return null;
+}
 
 export default function SignInBox(): JSX.Element {
   const {resolve, resolveAll} = useTemplateLiteralResolver();
   const {t} = useTranslation();
   const {isDesignEnabled} = useDesign();
-
-  const [formInputs, setFormInputs] = useState<Record<string, string>>({});
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [touched, setTouched] = useState<Record<string, boolean>>({});
-  const componentsRef = useRef<EmbeddedFlowComponent[]>([]);
-  const debounceTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
-
-  const collectInputComponents = (components: EmbeddedFlowComponent[]): void => {
-    const fields: EmbeddedFlowComponent[] = [];
-    const walk = (comps: EmbeddedFlowComponent[]) => {
-      comps.forEach((c: EmbeddedFlowComponent) => {
-        if (
-          ((c.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.TextInput ||
-            (c.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.PasswordInput ||
-            (c.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.EmailInput ||
-            (c.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.PhoneInput ||
-            (c.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.OtpInput) &&
-          c.ref &&
-          typeof c.ref === 'string'
-        ) {
-          fields.push(c);
-        }
-        if (c.components && Array.isArray(c.components)) walk(c.components);
-      });
-    };
-    walk(components);
-    componentsRef.current = fields;
-  };
-
-  const validateFieldFormat = (field: string, value: string): void => {
-    const component = componentsRef.current.find((c) => typeof c.ref === 'string' && c.ref === field);
-    if (!component) return;
-
-    let error = '';
-    if (
-      (component.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.EmailInput &&
-      value.trim() &&
-      !EMAIL_REGEX.test(value)
-    ) {
-      error = `${t('validations:field.email.invalid', 'Please enter a valid email address.')}`;
-    }
-
-    setFieldErrors((prev) => ({...prev, [field]: error}));
-    if (error) {
-      setTouched((prev) => ({...prev, [field]: true}));
-    } else {
-      setTouched((prev) => ({...prev, [field]: false}));
-    }
-  };
-
-  const validateForm = (components: EmbeddedFlowComponent[]): boolean => {
-    const errors: Record<string, string> = {};
-    const touchedFields: Record<string, boolean> = {};
-    let isValid = true;
-
-    const check = (comps: EmbeddedFlowComponent[]) => {
-      comps.forEach((component: EmbeddedFlowComponent) => {
-        if (
-          ((component.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.TextInput ||
-            (component.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.PasswordInput ||
-            (component.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.EmailInput ||
-            (component.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.PhoneInput ||
-            (component.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.OtpInput) &&
-          component.ref &&
-          typeof component.ref === 'string' &&
-          typeof component.label === 'string'
-        ) {
-          const value = formInputs[component.ref] ?? '';
-          if (component.required && !value.trim()) {
-            const fieldLabel = t(resolve(component.label)!, component.label);
-            errors[component.ref] =
-              `${t('validations:form.field.required', {defaultValue: '{{field}} is required.', field: fieldLabel})}`;
-            touchedFields[component.ref] = true;
-            isValid = false;
-          } else if (
-            (component.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.EmailInput &&
-            value.trim() &&
-            !EMAIL_REGEX.test(value)
-          ) {
-            errors[component.ref] = `${t('validations:field.email.invalid', 'Please enter a valid email address.')}`;
-            touchedFields[component.ref] = true;
-            isValid = false;
-          }
-        }
-        if (component.components && Array.isArray(component.components)) check(component.components);
-      });
-    };
-    check(components);
-
-    setFieldErrors(errors);
-    setTouched((prev) => ({...prev, ...touchedFields}));
-    return isValid;
-  };
-
-  const updateInput = (field: string, value: string): void => {
-    setFormInputs((prev) => ({...prev, [field]: value}));
-
-    if (debounceTimers.current[field]) {
-      clearTimeout(debounceTimers.current[field]);
-    }
-
-    debounceTimers.current[field] = setTimeout(() => {
-      validateFieldFormat(field, value);
-    }, 600);
-  };
+  const {meta} = useThunderID();
+  const {formInputs, fieldErrors, touched, collectInputComponents, validateForm, updateInput, clearInputs} =
+    useFlowForm(resolve);
+  const [submittedInputs, setSubmittedInputs] = useState<Record<string, string>>({});
 
   return (
     <AuthCardLayout
@@ -148,23 +61,65 @@ export default function SignInBox(): JSX.Element {
       showLogo={!isDesignEnabled}
       logoDisplay={!isDesignEnabled ? {xs: 'flex', md: 'none'} : {display: 'none'}}
     >
-      <SignIn>
-        {({onSubmit, isLoading, components, error, isInitialized, meta: flowMeta, additionalData}) =>
-          (isLoading ?? !isInitialized) ? (
+      <SignIn afterFlowExpiredUrl={meta?.application?.url}>
+        {({
+          onSubmit,
+          isLoading,
+          isFlowExpired,
+          isFlowRestarted,
+          flowExpiryRedirect,
+          components,
+          error,
+          fieldErrors: serverFieldErrors,
+          meta: flowMeta,
+          additionalData,
+        }) =>
+          isFlowExpired ? (
+            <FlowExpired applicationName={flowMeta?.application?.name} redirect={flowExpiryRedirect} />
+          ) : isLoading && !components?.length ? (
             <Box sx={{display: 'flex', justifyContent: 'center', p: 3}}>
               <CircularProgress />
             </Box>
           ) : (
             <>
-              {error && (
-                <Alert severity="error" sx={{mb: 2}}>
-                  {error.message ?? t('signin:errors.signin.failed.description')}
+              {/* Held back while a submission is in flight. An expired consent prompt auto-submits, and
+                  the SDK raises its expiry error against the request already on the wire, which would
+                  otherwise flash an error the user cannot act on. Errors worth showing outlive the
+                  request, since the flow clears them as each submission starts. */}
+              {isFlowRestarted && (
+                <Alert severity="info" sx={{mb: 2}}>
+                  {t('auth:flowExpired.restarted', 'Your session expired, so we started again.')}
                 </Alert>
               )}
+              {error && !isLoading && (
+                <Alert severity="error" sx={{mb: 2}}>
+                  {error.message ??
+                    t(
+                      'signin:errors.signin.failed.description',
+                      'We are sorry, something has gone wrong here. Please try again.',
+                    )}
+                </Alert>
+              )}
+              <ClearInputsOnNewStep
+                components={components}
+                hasFieldErrors={Object.keys(serverFieldErrors).length > 0}
+                onNewStep={clearInputs}
+              />
               {(() => {
                 const renderComponents = components && components.length > 0 ? components : [];
 
                 collectInputComponents(renderComponents);
+
+                // A server error stays on its field until the user changes the value that was refused.
+                const visibleFieldErrors: Record<string, string> = {...fieldErrors};
+                const visibleTouched: Record<string, boolean> = {...touched};
+                Object.entries(serverFieldErrors).forEach(([ref, message]) => {
+                  if ((formInputs[ref] ?? '') === (submittedInputs[ref] ?? '')) {
+                    visibleFieldErrors[ref] = message;
+                    visibleTouched[ref] = true;
+                  }
+                });
+
                 if (renderComponents.length > 0) {
                   return (
                     <Box sx={{display: 'flex', flexDirection: 'column', gap: 2}}>
@@ -174,8 +129,8 @@ export default function SignInBox(): JSX.Element {
                           component={component}
                           index={index}
                           values={formInputs}
-                          touched={touched}
-                          fieldErrors={fieldErrors}
+                          touched={visibleTouched}
+                          fieldErrors={visibleFieldErrors}
                           isLoading={isLoading}
                           additionalData={additionalData}
                           resolve={(template) =>
@@ -196,14 +151,36 @@ export default function SignInBox(): JSX.Element {
                           onInputChange={updateInput}
                           onValidate={validateForm}
                           onSubmit={(action, inputs) => {
-                            void onSubmit({inputs, action: action.id}).finally(() => {
-                              setFormInputs({});
-                              setFieldErrors({});
-                            });
+                            setSubmittedInputs(inputs);
+                            void onSubmit({inputs, action: action.id});
                           }}
                         />
                       ))}
                     </Box>
+                  );
+                }
+
+                // Terminal failure with nothing to render. A spinner here would look like loading,
+                // so offer the way back to the application instead.
+                if (error) {
+                  const applicationUrl = flowMeta?.application?.url;
+                  if (!applicationUrl) {
+                    // No application URL to link back to, so at least tell the user what to do.
+                    return (
+                      <Typography sx={{textAlign: 'center', p: 1}}>
+                        {t(
+                          'signin:errors.signin.returnToApplicationUnavailable',
+                          'Please return to the application and try again.',
+                        )}
+                      </Typography>
+                    );
+                  }
+                  return (
+                    <Typography sx={{textAlign: 'center', p: 1}}>
+                      <Link href={applicationUrl}>
+                        {t('signin:errors.signin.returnToApplication', 'Return to application')}
+                      </Link>
+                    </Typography>
                   );
                 }
 

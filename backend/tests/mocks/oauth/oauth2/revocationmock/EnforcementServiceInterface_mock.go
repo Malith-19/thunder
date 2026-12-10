@@ -8,6 +8,7 @@ import (
 	"context"
 
 	mock "github.com/stretchr/testify/mock"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/revocation"
 )
 
 // NewEnforcementServiceInterfaceMock creates a new instance of EnforcementServiceInterfaceMock. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
@@ -16,10 +17,19 @@ func NewEnforcementServiceInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *EnforcementServiceInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &EnforcementServiceInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -38,16 +48,16 @@ func (_m *EnforcementServiceInterfaceMock) EXPECT() *EnforcementServiceInterface
 }
 
 // EnsureNotRevoked provides a mock function for the type EnforcementServiceInterfaceMock
-func (_mock *EnforcementServiceInterfaceMock) EnsureNotRevoked(ctx context.Context, jti string, tokenFamilyID string) error {
-	ret := _mock.Called(ctx, jti, tokenFamilyID)
+func (_mock *EnforcementServiceInterfaceMock) EnsureNotRevoked(ctx context.Context, identity revocation.RevocationIdentity) error {
+	ret := _mock.Called(ctx, identity)
 
 	if len(ret) == 0 {
 		panic("no return value specified for EnsureNotRevoked")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) error); ok {
-		r0 = returnFunc(ctx, jti, tokenFamilyID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, revocation.RevocationIdentity) error); ok {
+		r0 = returnFunc(ctx, identity)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -61,30 +71,24 @@ type EnforcementServiceInterfaceMock_EnsureNotRevoked_Call struct {
 
 // EnsureNotRevoked is a helper method to define mock.On call
 //   - ctx context.Context
-//   - jti string
-//   - tokenFamilyID string
-func (_e *EnforcementServiceInterfaceMock_Expecter) EnsureNotRevoked(ctx interface{}, jti interface{}, tokenFamilyID interface{}) *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call {
-	return &EnforcementServiceInterfaceMock_EnsureNotRevoked_Call{Call: _e.mock.On("EnsureNotRevoked", ctx, jti, tokenFamilyID)}
+//   - identity revocation.RevocationIdentity
+func (_e *EnforcementServiceInterfaceMock_Expecter) EnsureNotRevoked(ctx any, identity any) *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call {
+	return &EnforcementServiceInterfaceMock_EnsureNotRevoked_Call{Call: _e.mock.On("EnsureNotRevoked", ctx, identity)}
 }
 
-func (_c *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call) Run(run func(ctx context.Context, jti string, tokenFamilyID string)) *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call {
+func (_c *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call) Run(run func(ctx context.Context, identity revocation.RevocationIdentity)) *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
 			arg0 = args[0].(context.Context)
 		}
-		var arg1 string
+		var arg1 revocation.RevocationIdentity
 		if args[1] != nil {
-			arg1 = args[1].(string)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
+			arg1 = args[1].(revocation.RevocationIdentity)
 		}
 		run(
 			arg0,
 			arg1,
-			arg2,
 		)
 	})
 	return _c
@@ -95,7 +99,7 @@ func (_c *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call) Return(err erro
 	return _c
 }
 
-func (_c *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call) RunAndReturn(run func(ctx context.Context, jti string, tokenFamilyID string) error) *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call {
+func (_c *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call) RunAndReturn(run func(ctx context.Context, identity revocation.RevocationIdentity) error) *EnforcementServiceInterfaceMock_EnsureNotRevoked_Call {
 	_c.Call.Return(run)
 	return _c
 }

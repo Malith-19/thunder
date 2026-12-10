@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package jwt
 
@@ -178,6 +163,28 @@ func (suite *JWTUtilsTestSuite) TestDecodeJWT() {
 	}
 }
 
+func (suite *JWTUtilsTestSuite) TestDecodeJWTClaim() {
+	payload := base64.RawURLEncoding.EncodeToString(
+		[]byte(`{"sub":"u","details":[{"amount":9007199254740995,"fee":45.00}]}`))
+	token := "e30." + payload + ".sig"
+
+	claim, ok, err := DecodeJWTClaim(token, "details")
+	suite.Require().NoError(err)
+	suite.True(ok)
+	suite.Equal(`[{"amount":9007199254740995,"fee":45.00}]`, string(claim), "numbers are kept exactly")
+
+	_, ok, err = DecodeJWTClaim(token, "missing")
+	suite.NoError(err)
+	suite.False(ok)
+
+	_, _, err = DecodeJWTClaim("not-a-jwt", "details")
+	suite.Error(err)
+	_, _, err = DecodeJWTClaim("e30.%%%.sig", "details")
+	suite.Error(err)
+	_, _, err = DecodeJWTClaim("e30."+base64.RawURLEncoding.EncodeToString([]byte("[]"))+".sig", "details")
+	suite.Error(err)
+}
+
 func (suite *JWTUtilsTestSuite) TestParseJWTClaims() {
 	claims, err := DecodeJWTPayload(suite.validJWT)
 
@@ -222,4 +229,13 @@ func (suite *JWTUtilsTestSuite) TestParseJWTHeaderInvalid() {
 
 	assert.Error(suite.T(), err)
 	assert.Nil(suite.T(), header)
+}
+
+func (suite *JWTUtilsTestSuite) TestIsAccessTokenType() {
+	suite.True(IsAccessTokenType("at+jwt"))
+	suite.True(IsAccessTokenType("AT+JWT"))
+	suite.True(IsAccessTokenType("application/at+jwt"))
+	suite.False(IsAccessTokenType("JWT"))
+	suite.False(IsAccessTokenType("rt+jwt"))
+	suite.False(IsAccessTokenType(""))
 }

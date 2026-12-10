@@ -22,6 +22,8 @@ import {
 
 Use this guide to add <ProductName /> authentication to a browser-based application using the `@thunderid/browser` SDK. No framework required.
 
+<SdkQuickstartDownload packageId="browser" sample="quickstarts/quickstart-browser" icon={<BrowserLogo size={22} />} promptFlow="redirect-based" />
+
 <TutorialHero>
 
 ## What You Will Learn
@@ -58,17 +60,18 @@ Once it's running, the console is available at [https://localhost:8090/console](
     If you used the default setup, sign in to the Console as `admin` with the password generated during setup and printed to the setup output (unless you supplied your own).
     :::
 
-2. Navigate to **Applications**, and click **Add Application**.
+2. Navigate to **Applications**.
+3. Click **Add application**.
+4. From the **Choose a type** page, select **JavaScript**.
+5. Enter a name (e.g. `My JavaScript App`).
+6. Click **Create**.
+7. Select how you want to sign in users (e.g., email/password, social login, etc.).
+8. Select Theme settings and other options.
+9. In the Configuration step, click on the banner to add Vite's development server URL to the list of **Authorized redirect URIs** & **CORS allowed origins**. The default is `http://localhost:5173` (adjust the port if your dev server uses a different one).
 
-3. Under **Technology**, select **JavaScript**.
-4. Enter a name (e.g. `My JavaScript App`) and create an application. The rest of the settings can stay at their defaults.
-5. Copy the **Client ID** from the **General** tab. You'll need it when configuring the SDK.
-6. Under **General**, add `http://localhost:5173` to the list of **Authorized Redirect URIs**.
-7. The Browser SDK calls the <ProductName /> API directly from the browser, so you need to allow your app's origin:
-    1. In the left navigation, navigate to **Settings**.
-    2. Under the **System** section, open the **CORS** tab.
-    3. Enter `http://localhost:5173` (or the relevant URL for your setup).
-    4. Click **Add Origin**.
+:::note Note
+Copy the **Client ID** from the **General** tab. You'll need it when configuring the SDK.
+:::
 
 ## Create a JavaScript App
 
@@ -92,6 +95,18 @@ Create your new JavaScript app using Vite:
     cd my-js-app
     pnpm install
   </CodeBlock>
+
+  <CodeBlock lang="bash" label="Bun">
+    bun create vite my-js-app --template vanilla
+    cd my-js-app
+    bun install
+  </CodeBlock>
+
+  <CodeBlock lang="bash" label="Deno">
+    deno run -A npm:create-vite@latest my-js-app --template vanilla
+    cd my-js-app
+    deno install
+  </CodeBlock>
 </CodeGroup>
 
 ## Install @thunderid/browser
@@ -113,6 +128,10 @@ Install the <ProductName /> Browser SDK in your project:
 
   <CodeBlock lang="bash" label="Bun">
     bun add @thunderid/browser
+  </CodeBlock>
+
+  <CodeBlock lang="bash" label="Deno">
+    deno add npm:@thunderid/browser
   </CodeBlock>
 </CodeGroup>
 
@@ -234,6 +253,14 @@ Start the development server:
   <CodeBlock lang="bash" label="pnpm">
     pnpm run dev
   </CodeBlock>
+
+  <CodeBlock lang="bash" label="Bun">
+    bun run dev
+  </CodeBlock>
+
+  <CodeBlock lang="bash" label="Deno">
+    deno task dev
+  </CodeBlock>
 </CodeGroup>
 
 Visit your app at [http://localhost:5173](http://localhost:5173)
@@ -248,25 +275,30 @@ You should see the sign-in button. Click it to be redirected to the <ProductName
 
 </Stepper>
 
+## Run the Sample App
+
+The [JavaScript sample](https://github.com/thunder-id/samples/tree/main/quickstarts/quickstart-browser) is a working version of the app this guide builds. To run it instead of building the app yourself:
+
+1. Download the sample from its <SampleReleaseLink sample="quickstarts/quickstart-browser">latest release</SampleReleaseLink> and open its folder.
+2. Create `.env` in the sample's folder with your application's values:
+
+   ```dotenv title=".env"
+   VITE_THUNDERID_BASE_URL=https://localhost:8090
+   VITE_THUNDERID_CLIENT_ID=<your-client-id>
+   ```
+
+3. Install the dependencies and start the app:
+
+   ```bash
+   npm install
+   npm run dev
+   ```
+
+4. Open [http://localhost:5173](http://localhost:5173) and sign in.
+
 ## What's Next
 
-<div style={{display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '1rem', marginTop: '1.5rem'}}>
-
-  <a href="../../../guides/flows/what-are-flows" style={{textDecoration: 'none', color: 'inherit'}}>
-    <div style={{border: '1px solid var(--ifm-color-emphasis-300)', borderRadius: '10px', padding: '1.25rem', cursor: 'pointer'}}>
-      <div style={{fontSize: '1rem', fontWeight: '700', marginBottom: '0.4rem'}}>Upgrade the Sign-In Flow</div>
-      <div style={{fontSize: '0.875rem', color: 'var(--ifm-color-emphasis-700)', marginBottom: '0.75rem'}}>Add MFA, passkeys, or social login to your flow. No app code changes required.</div>
-      <div style={{fontSize: '0.875rem', color: 'var(--ifm-color-primary)', fontWeight: 600}}>Flow Designer →</div>
-    </div>
-  </a>
-
-  <a href="../../../../sdks/browser/overview" style={{textDecoration: 'none', color: 'inherit'}}>
-    <div style={{border: '1px solid var(--ifm-color-emphasis-300)', borderRadius: '10px', padding: '1.25rem', cursor: 'pointer'}}>
-      <div style={{fontSize: '1rem', fontWeight: '700', marginBottom: '0.4rem'}}>Browser SDK Reference</div>
-      <div style={{fontSize: '0.875rem', color: 'var(--ifm-color-emphasis-700)', marginBottom: '0.75rem'}}>Explore the full API reference for the <ProductName /> Browser SDK.</div>
-      <div style={{fontSize: '0.875rem', color: 'var(--ifm-color-primary)', fontWeight: 600}}>API Reference →</div>
-    </div>
-  </a>
-
-
-</div>
+<NextSteps>
+  <NextStepsCard title="Upgrade the Sign-In Flow" href="../../../guides/flows/what-are-flows" description="Add MFA, passkeys, or social login to your flow. No app code changes required." cta="Flow Designer" />
+  <NextStepsCard title="Browser SDK Reference" href="../../../sdks-and-tools/browser/overview" description="Explore the full API reference for the Browser SDK." cta="API Reference" />
+</NextSteps>

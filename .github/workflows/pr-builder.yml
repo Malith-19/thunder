@@ -11,11 +11,16 @@ name: 👷🛠️ PR Builder
 # (added when the PR is ready) turns CI on for that push and every subsequent
 # one. Merge queue runs are always on. Remove this gate (restore unconditional
 # pull_request runs) once queue pressure is resolved.
+# Label events start a new run so adding the label builds and removing it cancels.
+# Any label change restarts the build, so a skipped run never hides a real result.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 # Avoid running multiple PR builders for the same PR on subsequent pushes. GitHub Actions'
 concurrency:
@@ -39,26 +44,45 @@ jobs:
   # nothing expensive starts until these ~20s of checks pass.
   preflight:
     name: 🛡️ Preflight Checks
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') || github.run_attempt > 1)) || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write
     outputs:
+      enabled: ${{ steps.gate.outputs.enabled }}
       docs-changed: ${{ steps.filter.outputs.docs }}
       powershell-changed: ${{ steps.filter.outputs.powershell }}
     steps:
+      # A manual re-run carries the labels of the original event, so the label is
+      # read from the pull request itself.
+      - name: 🏷️ Check Trigger Label
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif gh pr view "$PR_NUMBER" -R "${{ github.repository }}" --json labels -q '.labels[].name' | grep -qx 'trigger-pr-builder'; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The trigger-pr-builder label is not on the pull request. Skipping the build."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # Diff-based steps need a base/head pair from the pull_request or
       # merge_group payload, which a manual dispatch does not carry.
       - name: 🔍 Detect Docs and PowerShell Changes
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3
+        if: ${{ steps.gate.outputs.enabled == 'true' && github.event_name != 'workflow_dispatch' }}
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
@@ -73,12 +97,17 @@ jobs:
               - '**.ps1'
               - '.github/workflows/windows-powershell-validation.yml'
 
+      # This job only audits the lockfile, so it must not cache a pnpm store:
+      # an empty store published here is what every later job restored.
       - name: ⚙️ Set up Node.js and pnpm
+        if: steps.gate.outputs.enabled == 'true'
         uses: ./.github/actions/setup-pnpm
         with:
           node-version: ${{ env.NODE_VERSION }}
+          cache-store: 'false'
 
       - name: 🔍 Run pnpm audit
+        if: steps.gate.outputs.enabled == 'true'
         run: |
           echo "🔍 Running pnpm audit for all workspace dependencies..."
           # CVE ignores are managed via auditConfig.ignoreCves in pnpm-workspace.yaml
@@ -86,8 +115,8 @@ jobs:
           pnpm audit --ignore-registry-errors --audit-level=high
 
       - name: 🔎 Dependency Review
-        if: ${{ github.event_name != 'workflow_dispatch' }}
-        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
+        if: ${{ steps.gate.outputs.enabled == 'true' && github.event_name != 'workflow_dispatch' }}
+        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
         with:
           fail-on-severity: high
           deny-licenses: GPL-3.0-only,GPL-3.0-or-later,AGPL-3.0-only,AGPL-3.0-or-later
@@ -121,12 +150,12 @@ jobs:
   verify-mocks:
     name: 🔍 Verify Mock Files
     needs: [preflight]
-    if: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: ⚙️ Set up Go Environment
         uses: ./.github/actions/setup-go
@@ -158,23 +187,20 @@ jobs:
   lint:
     name: 🧹 Lint Code
     needs: [preflight]
-    if: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # We need to fetch all branches and commits so that Turbo's --affected has a base to compare against.
+          # We need the full history so that Turbo's --affected can diff against the PR or merge-group base commit.
           fetch-depth: 0
 
       - name: ⚙️ Set up Node.js and pnpm
         uses: ./.github/actions/setup-pnpm
         with:
           node-version: ${{ env.NODE_VERSION }}
-
-      - name: 🔄 Fetch main branch for Turbo affected base
-        run: git fetch origin main:main --update-head-ok || true
 
       - name: ⚙️ Set up Go Environment
         uses: ./.github/actions/setup-go
@@ -195,11 +221,16 @@ jobs:
         run: |
           make build_frontend
 
+      # A manual dispatch has no base commit to diff against, so it lints every package.
       - name: 🔍 Run Frontend Linter
         run: |
-          pnpm turbo run lint --affected --filter=!./tests/**
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            pnpm turbo run lint --filter=!./tests/**
+          else
+            pnpm turbo run lint --affected --filter=!./tests/**
+          fi
         env:
-          TURBO_SCM_BASE: main
+          TURBO_SCM_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
 
       - name: 🎨 Check Frontend Formatting
         run: |
@@ -208,7 +239,7 @@ jobs:
   build:
     name: 🛠️ Build Product
     needs: [preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -216,7 +247,7 @@ jobs:
       contents: read
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: ⚙️ Set up Go Environment
         uses: ./.github/actions/setup-go
@@ -225,17 +256,6 @@ jobs:
         uses: ./.github/actions/setup-pnpm
         with:
           node-version: ${{ env.NODE_VERSION }}
-
-      - name: 🗄️ Cache Go Modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        id: cache-go-modules
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-modules-
 
       - name: 📦 Install Backend Dependencies
         run: |
@@ -275,16 +295,40 @@ jobs:
           echo "Built distribution: $DIST_PATH"
 
       - name: 📦 Upload Built Distribution
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: product-distribution
           path: target/dist/*.zip
           if-no-files-found: error
 
+      - name: 🔨 Build Control Plane with Coverage Instrumentation
+        run: |
+          set -e
+          ENABLE_COVERAGE=true ./build.sh build_cp_backend $(go env GOOS) $(go env GOARCH)
+
+      - name: 📦 Upload Control Plane Binary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: control-plane-binary
+          path: target/out/.build/thunderid-cp
+          if-no-files-found: error
+
+      - name: 🔨 Build Quickstart Pack with Coverage Instrumentation
+        run: |
+          set -e
+          ENABLE_COVERAGE=true ./build.sh build_quickstart $(go env GOOS) $(go env GOARCH)
+
+      - name: 📦 Upload Quickstart Pack
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: quickstart-pack
+          path: target/dist/thunderid-[0-9]*.zip
+          if-no-files-found: error
+
   test-backend-unit:
     name: 🧪 Backend Unit Tests
     needs: [preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -292,22 +336,12 @@ jobs:
       contents: read
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: ⚙️ Set up Go Environment
         uses: ./.github/actions/setup-go
-
-      - name: 🗄️ Cache Go Modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-modules-
 
       - name: 📦 Install Backend Dependencies
         run: |
@@ -323,7 +357,7 @@ jobs:
         # Skipped on merge queue commits: Codecov cannot process them, and the
         # codecov-merge-queue-status job stamps the required status instead.
         if: github.event_name != 'merge_group'
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -335,7 +369,7 @@ jobs:
           fail_ci_if_error: false
 
       - name: 📦 Archive Unit Coverage Report
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: unit-coverage-report
           path: backend/coverage_unit.out
@@ -344,8 +378,12 @@ jobs:
   test-frontend-packages:
     name: 🧪 Frontend Packages Tests
     needs: [preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
+    # Checkout, turbo cache and artifact upload need nothing beyond read access; the
+    # artifact action authenticates with its own token rather than the GITHUB_TOKEN.
+    permissions:
+      contents: read
     container:
       image: mcr.microsoft.com/playwright:v1.60.0-noble
       options: --user root
@@ -367,52 +405,32 @@ jobs:
         shell: bash
     timeout-minutes: 30
     steps:
-      - name: 🔧 Install Native-Build Toolchain
-        # Some transitive workspace deps (better-sqlite3) don't ship prebuilt binaries for the
-        # Node version in this image and fall back to `node-gyp rebuild`, which needs make + g++.
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential
-
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: 📦 Enable pnpm via corepack
-        # The Playwright image ships Node with corepack; use it instead of setup-node/setup-pnpm,
-        # both of which are noisy inside containers and add ~15-20s.
-        run: |
-          corepack enable
-          corepack prepare pnpm@11.13.1 --activate
-          pnpm --version
+      - name: 🧪 Build and Test Frontend Packages
+        uses: ./.github/actions/test-frontend-packages
 
-      - name: 📦 Install Frontend Dependencies
-        run: |
-          pnpm install --frozen-lockfile
-
-      - name: 🗂️ Set up Turbo Cache
-        uses: ./.github/actions/setup-turbo-cache
-
-      - name: 🔨 Build Frontend Packages
-        working-directory: frontend
-        run: |
-          pnpm build:packages
-
-      - name: 🧪 Run Tests for Frontend Packages
-        working-directory: frontend
-        run: |
-          pnpm test:packages
+      # Each package writes its own coverage/lcov.info with repo-relative paths, so the
+      # whole set is uploaded under one flag rather than one flag per package.
+      - name: 📤 Upload packages coverage artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: packages-coverage
+          path: frontend/packages/*/coverage/lcov.info
+          if-no-files-found: error
 
   test-frontend-gate-app:
     name: 🧪 Gate App Tests with Coverage
     needs: [preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: ⚙️ Set up Node.js and pnpm
         uses: ./.github/actions/setup-pnpm
@@ -447,7 +465,7 @@ jobs:
           fi
 
       - name: 📦 Upload gate coverage artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gate-coverage
           path: frontend/apps/gate/coverage/lcov.info
@@ -462,7 +480,7 @@ jobs:
   test-frontend-console-app-shards:
     name: 🧪 Console App Tests (shard ${{ matrix.shard }})
     needs: [preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -475,7 +493,7 @@ jobs:
       SHARD_COUNT: 3
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: ⚙️ Set up Node.js and pnpm
         uses: ./.github/actions/setup-pnpm
@@ -512,20 +530,20 @@ jobs:
       # Named without "coverage" so the patch coverage gate, which downloads
       # every "*coverage*" artifact, only ever sees the merged report.
       - name: 📦 Upload console shard LCOV report
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: console-lcov-shard-${{ matrix.shard }}
           path: frontend/apps/console/coverage/lcov.info
           if-no-files-found: error
 
   # Keeps the console suite reporting as one check and one coverage artifact
-  # regardless of how many shards run. Uses always() with an explicit result
+  # regardless of how many shards run. Uses !cancelled() with an explicit result
   # check so a failing shard fails this job too: a skipped required check counts
   # as passing for branch protection, which would let a red shard through.
   test-frontend-console-app:
     name: 🧪 Console App Tests with Coverage
-    needs: [test-frontend-console-app-shards]
-    if: ${{ always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group') }}
+    needs: [preflight, test-frontend-console-app-shards]
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -540,12 +558,12 @@ jobs:
           echo "✅ All console test shards passed"
 
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: 📥 Download console shard LCOV reports
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: console-lcov-shard-*
           path: console-shards
@@ -557,7 +575,7 @@ jobs:
           output-file: frontend/apps/console/coverage/lcov.info
 
       - name: 📦 Upload console coverage artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: console-coverage
           path: frontend/apps/console/coverage/lcov.info
@@ -565,8 +583,8 @@ jobs:
 
   upload-frontend-coverage:
     name: 📊 Upload Frontend Coverage
-    needs: [test-frontend-gate-app, test-frontend-console-app]
-    if: always() && (needs.test-frontend-gate-app.result == 'success' && needs.test-frontend-console-app.result == 'success')
+    needs: [test-frontend-gate-app, test-frontend-console-app, test-frontend-packages]
+    if: ${{ !cancelled() && (needs.test-frontend-gate-app.result == 'success' && needs.test-frontend-console-app.result == 'success' && needs.test-frontend-packages.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -574,23 +592,29 @@ jobs:
       contents: read
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 📥 Download console coverage artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: console-coverage
           path: coverage/console
 
       - name: 📥 Download gate coverage artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: gate-coverage
           path: coverage/gate
 
+      - name: 📥 Download packages coverage artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: packages-coverage
+          path: coverage/packages
+
       - name: 📊 Upload `@thunderid/console` Unit Test Coverage Report to Codecov
         if: github.event_name != 'merge_group'
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -603,7 +627,7 @@ jobs:
 
       - name: 📊 Upload `@thunderid/gate` Unit Test Coverage Report to Codecov
         if: github.event_name != 'merge_group'
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -612,6 +636,21 @@ jobs:
           disable_search: true
           flags: frontend-apps-gate-unit
           name: Frontend Gate App Unit Tests
+          fail_ci_if_error: false
+
+      # One report per package, so search the downloaded tree instead of naming a single
+      # file. Without this every package under frontend/packages/ stays unmeasured, which
+      # is why moving console features into packages silently dropped them from coverage.
+      - name: 📊 Upload Frontend Packages Unit Test Coverage Report to Codecov
+        if: github.event_name != 'merge_group'
+        uses: codecov/codecov-action@v7
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          use_oidc: true
+          directory: coverage/packages
+          flags: frontend-packages-unit
+          name: Frontend Packages Unit Tests
           fail_ci_if_error: false
 
   patch-coverage-gate:
@@ -623,7 +662,7 @@ jobs:
     # without a second copy of them here. The enforcement logic lives in
     # .github/actions/patch-coverage-gate.
     needs: [build, test-backend-unit, test-integration, test-frontend-console-app, test-frontend-gate-app, upload-frontend-coverage]
-    if: ${{ always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.build.result == 'success' && needs.test-backend-unit.result == 'success' && needs.test-integration.result == 'success' && needs.test-frontend-console-app.result == 'success' && needs.test-frontend-gate-app.result == 'success' && needs.upload-frontend-coverage.result == 'success' }}
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.build.result == 'success' && needs.test-backend-unit.result == 'success' && needs.test-integration.result == 'success' && needs.test-frontend-console-app.result == 'success' && needs.test-frontend-gate-app.result == 'success' && needs.upload-frontend-coverage.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -632,7 +671,7 @@ jobs:
       checks: read
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -689,12 +728,12 @@ jobs:
   build_samples:
     name: 🛠️ Build Sample Apps
     needs: [preflight]
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')) || github.event_name == 'merge_group' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: ⚙️ Set up Go Environment
         uses: ./.github/actions/setup-go
@@ -709,15 +748,165 @@ jobs:
           make package_samples OS=$(go env GOOS) ARCH=$(go env GOARCH)
 
       - name: 📦 Upload Built Sample App
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: sample-app-react-sdk
           path: target/dist/sample-app-react-sdk-*.zip
 
+      # Kept separately from sample-app-react-sdk, which other workflows consume by name.
+      # The CLI installs this bundle for `try`, so cli-compatibility serves it with the product.
+      - name: 📦 Upload Wayfinder Sample
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sample-app-wayfinder
+          path: target/dist/sample-app-wayfinder-*.zip
+          if-no-files-found: error
+
+  # Fast gate for the CLI: everything that needs neither the network nor a running server.
+  # Kept out of the `lint` job above because the CLI lints with its own golangci-lint, built
+  # against the toolchain in tools/cli/go.mod: a published prebuilt binary is compiled with an
+  # older Go than the CLI targets and refuses to run at all in that case.
+  cli-lint-unit:
+    name: 🔍 CLI Lint and Unit Tests
+    needs: [preflight]
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ⚙️ Set up Go Environment
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: tools/cli/go.mod
+          cache-dependency-path: tools/cli/go.sum
+
+      - name: 🧹 Lint CLI
+        run: make tools_lint_cli
+
+      - name: 🧪 Run CLI Unit Tests
+        run: make tools_test_cli
+
+  # Lane 1 of the CLI e2e strategy: does a CLI change break the CLI? Drives the npx wrapper
+  # against the currently published release, not the distribution built above: that pairing
+  # is cli-compatibility's job, below. Split from cli-lint-unit so a lint or unit failure
+  # reports without paying for this.
+  cli-e2e:
+    name: 🎭 CLI E2E (${{ matrix.os }})
+    needs: [preflight, cli-lint-unit]
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # global-setup.ts builds the CLI binary that the npx wrapper resolves.
+      - name: ⚙️ Set up Go Environment
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: tools/cli/go.mod
+          cache-dependency-path: tools/cli/go.sum
+
+      - name: ⚙️ Set up Node.js and pnpm
+        uses: ./.github/actions/setup-pnpm
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 📦 Set up CLI E2E Suite
+        uses: ./.github/actions/setup-cli-e2e
+
+      - name: 🔌 Verify Required Ports Are Free
+        uses: ./.github/actions/verify-cli-e2e-ports
+
+      - name: 🎭 Run E2E Tests
+        working-directory: tests/e2e-cli
+        run: pnpm test
+
+      - name: 📄 Upload Playwright Report on Failure
+        if: failure()
+        uses: ./.github/actions/upload-cli-e2e-report
+        with:
+          name: cli-e2e-report-${{ matrix.os }}
+
+  cli-compatibility:
+    name: 🔗 CLI Against This Build
+    needs: [preflight, build, build_samples]
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.preflight.outputs.enabled == 'true') || github.event_name == 'merge_group' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # global-setup builds the CLI from this checkout; the product comes from the artifacts.
+      - name: ⚙️ Set up Go Environment
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: tools/cli/go.mod
+          cache-dependency-path: tools/cli/go.sum
+
+      - name: ⚙️ Set up Node.js and pnpm
+        uses: ./.github/actions/setup-pnpm
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Reusing what build-product and build-samples already produced, rather than building the
+      # distribution a second time.
+      - name: 📥 Download the Built Distribution
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: product-distribution
+          path: target/dist
+
+      - name: 📥 Download the Wayfinder Sample
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sample-app-wayfinder
+          path: target/dist
+
+      - name: 🔍 Show What Will Be Served
+        run: ls -lh target/dist/
+
+      - name: 📦 Set up CLI E2E Suite
+        uses: ./.github/actions/setup-cli-e2e
+
+      # 8899 is the local release server this run serves target/dist through, on top of the
+      # suite's own fixed ports.
+      - name: 🔌 Verify Required Ports Are Free
+        uses: ./.github/actions/verify-cli-e2e-ports
+        with:
+          extra-ports: "8899"
+
+      # E2E_PRODUCT_DIST makes the suite serve target/dist with a generated manifest and point the
+      # CLI at it, so everything it installs was built by this pull request.
+      - name: 🎭 Run the CLI Against This Build
+        working-directory: tests/e2e-cli
+        env:
+          E2E_PRODUCT_DIST: ${{ github.workspace }}/target/dist
+        run: pnpm test
+
+      - name: 📄 Upload Playwright Report on Failure
+        if: failure()
+        uses: ./.github/actions/upload-cli-e2e-report
+        with:
+          name: cli-compatibility-report
+
   test-integration:
     name: 🧪 Integration Tests (${{ matrix.database }})
     needs: [build, build_samples]
-    if: ${{ always() && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -752,21 +941,10 @@ jobs:
           --health-retries 5
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: ⚙️ Set up Go Environment
         uses: ./.github/actions/setup-go
-
-      - name: 🗄️ Cache Go Modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        id: cache-go-modules
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-modules-
 
       - name: 📦 Install Dependencies
         run: |
@@ -789,7 +967,7 @@ jobs:
           coverage-enabled: true
 
       - name: 📦 Archive Integration Coverage Report
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: integration-coverage-${{ matrix.database }}
           path: target/coverage_integration.out
@@ -797,7 +975,7 @@ jobs:
 
       - name: 📊 Upload Integration Test Coverage Report to Codecov
         if: github.event_name != 'merge_group'
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         timeout-minutes: 5
         continue-on-error: true
         with:
@@ -812,7 +990,7 @@ jobs:
       #   run: ./build.sh merge_coverage
 
       # - name: 📊 Upload Combined Coverage Report to Codecov
-      #   uses: codecov/codecov-action@v4
+      #   uses: codecov/codecov-action@v7
       #   with:
       #     token: ${{ secrets.CODECOV_TOKEN }}
       #     files: target/coverage_combined.out
@@ -821,16 +999,158 @@ jobs:
       #     name: Backend-combined Coverage (${{ matrix.database }})
       #     fail_ci_if_error: false
 
+  test-integration-cp:
+    name: 🧪 Integration Tests (control plane)
+    # The Control Plane binary in the distribution the build job packages, with a Data Plane (the
+    # all-in-one server) beside it and the suites in tests/integration/controlplane. Its coverage joins the all-in-one server's in the integration
+    # patch coverage check, which is how code only a Control Plane runs gets measured at all.
+    needs: [build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: ⚙️ Set up Go Environment
+        uses: ./.github/actions/setup-go
+
+      - name: 📦 Install Dependencies
+        run: |
+          cd backend
+          go mod download
+          cd ../tests/integration
+          go mod download
+
+      - name: 📥 Download Built Distribution
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: product-distribution
+          path: target/dist/
+
+      - name: 📥 Download Control Plane Binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: control-plane-binary
+          path: target/out/.build/
+
+      - name: 🧪 Run Control Plane Integration Tests
+        run: |
+          set -e
+          # An artifact does not keep the executable bit.
+          chmod +x target/out/.build/thunderid-cp
+          make test_integration_cp
+
+      - name: 📦 Archive Integration Coverage Report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: integration-coverage-control-plane
+          path: target/coverage_integration.out
+          if-no-files-found: error
+
+  test-integration-pack:
+    name: 🧪 Integration Tests (quickstart pack)
+    # The quickstart pack the build job packages: auth-dp, the Data Plane and the Control Plane, as
+    # shipped. The suites in tests/integration/pack author on the Control Plane and prove the result
+    # on the Data Plane. Each test group runs a pack of its own on its own ports, at the same time as
+    # the others. Its coverage joins the other integration jobs' in the integration patch coverage
+    # check, which is how the sync from the Control Plane to the Data Plane gets measured at all.
+    needs: [build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: ⚙️ Set up Go Environment
+        uses: ./.github/actions/setup-go
+
+      - name: 📦 Install Dependencies
+        run: |
+          cd tests/integration
+          go mod download
+
+      - name: 📥 Download Quickstart Pack
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: quickstart-pack
+          path: target/dist/
+
+      - name: 🧪 Run Quickstart Pack Integration Tests
+        run: |
+          set -e
+          make test_integration_pack
+
+      - name: 📦 Upload Plane Logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: integration-pack-logs
+          path: target/out/.test-pack-logs*/
+          if-no-files-found: ignore
+
+      - name: 📦 Archive Integration Coverage Report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: integration-coverage-pack
+          path: target/coverage_integration.out
+          if-no-files-found: error
+
+  backend-integration-patch-coverage:
+    name: 🛡️ Backend Integration Patch Coverage
+    # Measures only what the integration suite executed. The combined
+    # 🛡️ Patch Coverage Gate pools backend unit, backend integration, and both
+    # frontend reports into one percentage, so a changed backend line covered
+    # only by a unit test satisfies it. This job loads the integration-coverage-*
+    # artifacts, one per database the all-in-one server is tested against, one
+    # for the Control Plane and one for the quickstart pack, and nothing else, which is the whole reason it exists
+    # separately rather than as another threshold on that gate.
+    #
+    # Gated like the other checks: it needs only build and the integration jobs,
+    # so unlike the combined gate it does not wait on the frontend or unit jobs,
+    # and it is skipped when those did not succeed rather than reporting on data
+    # it does not have.
+    needs: [build, test-integration, test-integration-cp, test-integration-pack]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.build.result == 'success' && needs.test-integration.result == 'success' && needs.test-integration-cp.result == 'success' && needs.test-integration-pack.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: 📥 Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The base-to-head diff needs full history; a shallow clone makes the
+          # merge base unreachable and every changed line look new.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 🛡️ Measure Backend Integration Patch Coverage
+        uses: ./.github/actions/backend-integration-patch-coverage
+        with:
+          base-ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || format('origin/{0}', github.base_ref) }}
+          # A merge_group payload carries no pull request labels, so queue runs
+          # apply no tag group. Thresholds still come from the base packages map,
+          # and only then the global default.
+          pr-labels: ${{ github.event_name == 'pull_request' && toJSON(github.event.pull_request.labels.*.name) || '' }}
+
   test-integration-status:
     name: ✅ Integration Tests Status
-    needs: [test-integration]
-    if: ${{ always() && (github.event_name != 'pull_request' || (contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder'))) }}
+    needs: [preflight, test-integration, test-integration-cp, test-integration-pack]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || (needs.preflight.outputs.enabled == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check integration test results
         run: |
-          if [[ "${{ needs.test-integration.result }}" == "failure" || "${{ needs.test-integration.result }}" == "cancelled" ]]; then
+          if [[ "${{ needs.test-integration.result }}" == "failure" || "${{ needs.test-integration.result }}" == "cancelled" ||
+                "${{ needs.test-integration-cp.result }}" == "failure" || "${{ needs.test-integration-cp.result }}" == "cancelled" ||
+                "${{ needs.test-integration-pack.result }}" == "failure" || "${{ needs.test-integration-pack.result }}" == "cancelled" ]]; then
             echo "❌ Integration tests failed or were cancelled"
             exit 1
           fi
@@ -839,7 +1159,7 @@ jobs:
   test-e2e:
     name: 🎭 Playwright E2E Tests
     needs: [build, build_samples]
-    if: ${{ always() && needs.build.result == 'success' && needs.build_samples.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build_samples.result == 'success' }}
     runs-on: ubuntu-latest
     container:
       image: mcr.microsoft.com/playwright:v1.60.0-noble
@@ -855,18 +1175,20 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 30
+    # Provisions and runs against two quickstart packs in sequence (core, then a fresh one for
+    # @wayfinder). Each pack is a Control Plane, the Data Plane it manages and auth-dp; the specs
+    # drive the Data Plane on port 8090.
+    timeout-minutes: 40
     steps:
       - name: 🔧 Install Required OS Utilities
-        # jq/lsof/unzip are used by the bash setup steps below. No toolchain is
-        # needed: the install below is scoped to @thunderid/e2e, so it never
-        # reaches the better-sqlite3 postinstall that would want node-gyp.
+        # jq/lsof/unzip are used by the bash setup steps below. No build toolchain
+        # is needed: no workspace dependency compiles from source.
         run: |
           apt-get update
           apt-get install -y --no-install-recommends jq lsof unzip
 
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -875,43 +1197,89 @@ jobs:
         # both of which are noisy inside containers and add ~15-20s.
         run: |
           corepack enable
-          corepack prepare pnpm@11.13.1 --activate
+          corepack prepare pnpm@12.25.1 --activate
           pnpm --version
 
-      - name: 📥 Download Built Distribution
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: 📥 Download Quickstart Pack
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: product-distribution
+          name: quickstart-pack
           path: target/dist/
 
       - name: 📥 Download Built Sample App
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: sample-app-react-sdk
           path: target/dist/
 
-      - name: 📂 Extract Server to E2E
+      - name: 📂 Extract Quickstart Pack to E2E
         run: |
           mkdir -p tests/e2e/server
-          unzip target/dist/$PRODUCT_NAME_LOWER-*.zip -d tests/e2e/server
+          unzip target/dist/$PRODUCT_NAME_LOWER-[0-9]*.zip -d tests/e2e/server
           cd tests/e2e/server
           # Find the extracted folder (name includes version and arch) and move its contents to the root of tests/e2e/server
-          EXTRACTED_DIR=$(find . -maxdepth 1 -type d -name "$PRODUCT_NAME_LOWER-*" | head -n 1)
+          EXTRACTED_DIR=$(find . -maxdepth 1 -type d -name "$PRODUCT_NAME_LOWER-[0-9]*" | head -n 1)
           if [ -n "$EXTRACTED_DIR" ]; then
             mv "$EXTRACTED_DIR"/* .
             rmdir "$EXTRACTED_DIR"
           fi
           chmod +x setup.sh start.sh
 
-      - name: 🚀 Start the Server
+      - name: 🔑 Resolve Admin Credentials
         env:
-          # Pin the admin credentials so setup.sh seeds a known password instead of
-          # generating a random one. The token step and Playwright below expect admin/admin.
-          ADMIN_USERNAME: admin
-          ADMIN_PASSWORD: admin
+          SECRET_ADMIN_USERNAME: ${{ secrets.PLAYWRIGHT_ADMIN_USERNAME }}
+          VAR_ADMIN_USERNAME: ${{ vars.PLAYWRIGHT_ADMIN_USERNAME }}
+          SECRET_ADMIN_PASSWORD: ${{ secrets.PLAYWRIGHT_ADMIN_PASSWORD }}
         run: |
+          # Resolve a single admin username/password pair (Secret > Variable > defaults.env) once,
+          # up front, and reuse it for the pack's Service Desk Admin (the account the specs sign in
+          # with), token acquisition, and the Playwright run below, instead of each resolving (or
+          # hardcoding) its own copy.
+          DEFAULT_ADMIN_USERNAME=$(grep '^ADMIN_USERNAME=' tests/e2e/defaults.env | cut -d= -f2-)
+          DEFAULT_ADMIN_PASSWORD=$(grep '^ADMIN_PASSWORD=' tests/e2e/defaults.env | cut -d= -f2-)
+          ADMIN_USERNAME="${SECRET_ADMIN_USERNAME:-${VAR_ADMIN_USERNAME:-$DEFAULT_ADMIN_USERNAME}}"
+          ADMIN_PASSWORD="${SECRET_ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
+          echo "::add-mask::$ADMIN_PASSWORD"
+          echo "ADMIN_USERNAME=$ADMIN_USERNAME" >> "$GITHUB_ENV"
+          echo "ADMIN_PASSWORD=$ADMIN_PASSWORD" >> "$GITHUB_ENV"
+          echo "✅ Resolved admin credentials (Secret > Variable > defaults.env)"
+
+      - name: 🔑 Generate Data Plane Management Key
+        run: |
+          # The pack's setup.sh keeps a key already in QUICKSTART_GATEWAY_KEY instead of generating
+          # one, so the Data Plane trusts this key. A Data Plane takes deployment-wide resources
+          # (server configuration among them) only from an import with it, so the imports below and
+          # the specs that change server configuration present it.
+          QUICKSTART_GATEWAY_KEY=$(openssl rand -hex 32)
+          echo "::add-mask::$QUICKSTART_GATEWAY_KEY"
+          echo "QUICKSTART_GATEWAY_KEY=$QUICKSTART_GATEWAY_KEY" >> "$GITHUB_ENV"
+
+      - name: 📋 Load E2E Default Configuration
+        run: |
+          # Loads tests/e2e/defaults.env (the canonical fixed dataset, shared with run-e2e.sh
+          # for local runs) as DEFAULT_* so later steps can fall back to it.
+          while IFS='=' read -r key value; do
+            case "$key" in ''|'#'*) continue ;; esac
+            echo "DEFAULT_${key}=${value}" >> "$GITHUB_ENV"
+          done < tests/e2e/defaults.env
+
+      - name: 🚀 Start the Server
+        run: |
+          # Redirect the backend's Google and GitHub endpoints to the mock servers the social login
+          # specs start, mirroring what run-e2e.sh does locally. Else the specs would use the real
+          # accounts.google.com/github.com.
+          cat >> tests/e2e/server/dp/deployment.yaml <<EOF
+
+          identity_provider:
+            google_base_url: "$DEFAULT_MOCK_GOOGLE_BASE_URL"
+            github_base_url: "$DEFAULT_MOCK_GITHUB_BASE_URL"
+          EOF
+          echo "✅ Pointed identity provider endpoints at the mock servers"
+
           cd tests/e2e/server
-          ./setup.sh
+          # auth-dp's admin only signs into the Control Plane, which the specs do not drive; the
+          # Service Desk Admin is the account that signs into the Data Plane's Admin Console.
+          SERVICE_DESK_USERNAME="$ADMIN_USERNAME" SERVICE_DESK_PASSWORD="$ADMIN_PASSWORD" ./setup.sh
           # In container jobs, GitHub Actions reaps a step's descendant processes when the step's
           # shell exits. `setsid` runs start.sh in a new session detached from the shell so it
           # survives the step boundary and remains up when the Playwright test step runs later.
@@ -938,173 +1306,52 @@ jobs:
           
           echo "Server started successfully!"
       
-      - name: 🔑 Obtain Admin Access Token
-        run: |
-          # The server runs with security enabled, so the management /import and
-          # /applications calls below need an admin token.
-          # Obtain one via OAuth2 authorization code + PKCE through the CONSOLE app,
-          # authenticating the bootstrapped admin user.
-          SERVER_URL="https://localhost:8090"
-          CONSOLE_REDIRECT_URI="https://localhost:8090/console"
-          # Tokens are bound to a single resource server (RFC 8707), so the CONSOLE app targets the
-          # bootstrapped System resource server, mirroring the console runtime config.
-          CONSOLE_RESOURCE="https://localhost:8090/mcp"
-          CODE_VERIFIER=$(openssl rand -hex 32 | cut -c1-43)
-          CODE_CHALLENGE=$(printf '%s' "$CODE_VERIFIER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+      - name: 📦 Import Vanilla Sample Resources
+        uses: ./.github/actions/import-declarative-config
+        with:
+          config-path: samples/apps/vanilla-sample/thunderid-config/basic/thunderid-config.yaml
+          api-key: ${{ env.QUICKSTART_GATEWAY_KEY }}
+          label: Vanilla Sample resources
+          variables-json: |
+            {
+              "SAMPLE_APP_FLOW_SECRET": "sample-app-flow-secret",
+              "SAMPLE_APP_GOOGLE_CLIENT_ID": "test-google-client-id",
+              "SAMPLE_APP_GOOGLE_CLIENT_SECRET": "test-google-client-secret",
+              "SAMPLE_APP_GOOGLE_REDIRECT_URI": "https://localhost:3000/",
+              "SAMPLE_APP_GOOGLE_SCOPES": "openid,email,profile",
+              "SAMPLE_APP_GITHUB_CLIENT_ID": "test-github-client-id",
+              "SAMPLE_APP_GITHUB_CLIENT_SECRET": "test-github-client-secret",
+              "SAMPLE_APP_GITHUB_REDIRECT_URI": "https://localhost:3000/",
+              "SAMPLE_APP_SMS_SENDER_ID": "test-sms-sender-id"
+            }
 
-          curl -sk -o /dev/null -D /tmp/authz_headers.txt -G "$SERVER_URL/oauth2/authorize" \
-            --data-urlencode "client_id=CONSOLE" \
-            --data-urlencode "redirect_uri=$CONSOLE_REDIRECT_URI" \
-            --data-urlencode "scope=system" \
-            --data-urlencode "response_type=code" \
-            --data-urlencode "resource=$CONSOLE_RESOURCE" \
-            --data-urlencode "code_challenge=$CODE_CHALLENGE" \
-            --data-urlencode "code_challenge_method=S256"
+      - name: 📦 Import React SDK Sample Resources
+        uses: ./.github/actions/import-declarative-config
+        with:
+          config-path: samples/apps/react-sdk-sample/thunderid-config/thunderid-config.yaml
+          api-key: ${{ env.QUICKSTART_GATEWAY_KEY }}
+          label: React SDK Sample resources
+          variables-json: |
+            {
+              "REACT_SDK_SAMPLE_CLIENT_ID": "REACT_SDK_SAMPLE",
+              "REACT_SDK_SAMPLE_REDIRECT_URIS": ["http://localhost:3000", "https://localhost:3000"],
+              "REACT_SDK_SAMPLE_POST_LOGOUT_REDIRECT_URIS": ["http://localhost:3000", "https://localhost:3000"]
+            }
 
-          LOCATION=$(grep -i "^location:" /tmp/authz_headers.txt | tr -d '\r' | sed 's/^[Ll]ocation: //')
-          AUTH_ID=$(echo "$LOCATION" | sed 's/.*[?&]authId=\([^&]*\).*/\1/')
-          EXEC_ID=$(echo "$LOCATION" | sed 's/.*[?&]executionId=\([^&]*\).*/\1/')
-          if [ -z "$AUTH_ID" ] || [ -z "$EXEC_ID" ]; then
-            echo "❌ Failed to parse authId/executionId from authorize redirect: $LOCATION"
-            exit 1
-          fi
+      - name: 📦 Import E2E Admin App
+        uses: ./.github/actions/import-declarative-config
+        with:
+          config-path: tests/e2e/thunderid-config.yaml
+          api-key: ${{ env.QUICKSTART_GATEWAY_KEY }}
+          label: E2E admin app
 
-          # The console login flow runs an SSO check before the credentials prompt. This bootstrap is a
-          # fresh, cookie-less login (no SSO session), so the first execute advances the flow past the
-          # SSO check to the credentials prompt and mints a challenge token; the second submits the admin
-          # credentials with that token.
-          PROMPT_RESP=$(curl -sk -X POST "$SERVER_URL/flow/execute" \
-            -H "Content-Type: application/json" \
-            -d "{\"executionId\": \"$EXEC_ID\"}")
-          CHALLENGE_TOKEN=$(echo "$PROMPT_RESP" | jq -r '.challengeToken // empty')
-          FLOW_RESP=$(curl -sk -X POST "$SERVER_URL/flow/execute" \
-            -H "Content-Type: application/json" \
-            -d "{\"executionId\": \"$EXEC_ID\", \"challengeToken\": \"$CHALLENGE_TOKEN\", \"inputs\": {\"username\": \"admin\", \"password\": \"admin\"}, \"action\": \"action_001\"}")
-          ASSERTION=$(echo "$FLOW_RESP" | jq -r '.assertion // empty')
-          if [ -z "$ASSERTION" ]; then
-            echo "❌ Flow execution did not return an assertion: $FLOW_RESP"
-            exit 1
-          fi
+      - name: 📦 Import E2E Sample-App Infrastructure
+        uses: ./.github/actions/import-declarative-config
+        with:
+          config-path: tests/e2e/thunderid-config-sample-apps.yaml
+          api-key: ${{ env.QUICKSTART_GATEWAY_KEY }}
+          label: E2E sample-app infrastructure
 
-          CALLBACK_RESP=$(curl -sk -X POST "$SERVER_URL/oauth2/auth/callback" \
-            -H "Content-Type: application/json" \
-            -d "{\"authId\": \"$AUTH_ID\", \"assertion\": \"$ASSERTION\"}")
-          AUTH_CODE=$(echo "$CALLBACK_RESP" | jq -r '.redirect_uri // empty' | sed 's/.*[?&]code=\([^&]*\).*/\1/')
-          if [ -z "$AUTH_CODE" ]; then
-            echo "❌ Callback did not return an authorization code: $CALLBACK_RESP"
-            exit 1
-          fi
-
-          TOKEN_RESP=$(curl -sk -X POST "$SERVER_URL/oauth2/token" \
-            -H "Content-Type: application/x-www-form-urlencoded" \
-            --data-urlencode "grant_type=authorization_code" \
-            --data-urlencode "code=$AUTH_CODE" \
-            --data-urlencode "redirect_uri=$CONSOLE_REDIRECT_URI" \
-            --data-urlencode "client_id=CONSOLE" \
-            --data-urlencode "code_verifier=$CODE_VERIFIER")
-          ADMIN_TOKEN=$(echo "$TOKEN_RESP" | jq -r '.access_token // empty')
-          if [ -z "$ADMIN_TOKEN" ]; then
-            echo "❌ Failed to obtain admin access token: $TOKEN_RESP"
-            exit 1
-          fi
-          echo "::add-mask::$ADMIN_TOKEN"
-          echo "ADMIN_TOKEN=$ADMIN_TOKEN" >> "$GITHUB_ENV"
-          echo "✅ Obtained admin access token."
-
-      - name: 📦 Import Sample App Resources
-        run: |
-          echo "Importing React Vanilla Sample declarative resources..."
-          YAML_CONTENT=$(cat samples/apps/react-vanilla-sample/thunderid-config/basic/thunderid-config.yaml)
-          HTTP_STATUS=$(curl -k -s -o /tmp/import_response.json -w "%{http_code}" \
-            -X POST https://localhost:8090/import \
-            -H 'Content-Type: application/json' \
-            -H "Authorization: Bearer $ADMIN_TOKEN" \
-            -d "{
-              \"content\": $(echo "$YAML_CONTENT" | jq -Rs .),
-              \"variables\": {
-                \"SAMPLE_APP_CLIENT_ID\": \"sample_app_client\",
-                \"SAMPLE_APP_REDIRECT_URIS\": [\"https://localhost:3000\"],
-                \"SAMPLE_APP_GOOGLE_CLIENT_ID\": \"test-google-client-id\",
-                \"SAMPLE_APP_GOOGLE_CLIENT_SECRET\": \"test-google-client-secret\",
-                \"SAMPLE_APP_GOOGLE_REDIRECT_URI\": \"https://localhost:3000/\",
-                \"SAMPLE_APP_GOOGLE_SCOPES\": \"openid,email,profile\",
-                \"SAMPLE_APP_GITHUB_CLIENT_ID\": \"test-github-client-id\",
-                \"SAMPLE_APP_GITHUB_CLIENT_SECRET\": \"test-github-client-secret\",
-                \"SAMPLE_APP_GITHUB_REDIRECT_URI\": \"https://localhost:3000/\",
-                \"SAMPLE_APP_SMS_SENDER_ID\": \"test-sms-sender-id\"
-              },
-              \"options\": {\"upsert\": true}
-            }")
-          echo "Import HTTP status: $HTTP_STATUS"
-          cat /tmp/import_response.json | jq . || cat /tmp/import_response.json
-          if [ "$HTTP_STATUS" != "200" ]; then
-            echo "❌ Failed to import React Vanilla Sample resources (HTTP $HTTP_STATUS)"
-            exit 1
-          fi
-          echo "✅ React Vanilla Sample resources imported successfully"
-
-          echo "Importing React SDK Sample declarative resources..."
-          YAML_CONTENT=$(cat samples/apps/react-sdk-sample/thunderid-config/thunderid-config.yaml)
-          HTTP_STATUS=$(curl -k -s -o /tmp/import_response.json -w "%{http_code}" \
-            -X POST https://localhost:8090/import \
-            -H 'Content-Type: application/json' \
-            -H "Authorization: Bearer $ADMIN_TOKEN" \
-            -d "{
-              \"content\": $(echo "$YAML_CONTENT" | jq -Rs .),
-              \"variables\": {
-                \"REACT_SDK_SAMPLE_CLIENT_ID\": \"REACT_SDK_SAMPLE\",
-                \"REACT_SDK_SAMPLE_REDIRECT_URIS\": [\"https://localhost:3000\"]
-              },
-              \"options\": {\"upsert\": true}
-            }")
-          echo "Import HTTP status: $HTTP_STATUS"
-          cat /tmp/import_response.json | jq . || cat /tmp/import_response.json
-          if [ "$HTTP_STATUS" != "200" ]; then
-            echo "❌ Failed to import React SDK Sample resources (HTTP $HTTP_STATUS)"
-            exit 1
-          fi
-          echo "✅ React SDK Sample resources imported successfully"
-
-          echo "Importing E2E test infrastructure resources..."
-          YAML_CONTENT=$(cat tests/e2e/thunderid-config.yaml)
-          HTTP_STATUS=$(curl -k -s -o /tmp/import_response.json -w "%{http_code}" \
-            -X POST https://localhost:8090/import \
-            -H 'Content-Type: application/json' \
-            -H "Authorization: Bearer $ADMIN_TOKEN" \
-            -d "{
-              \"content\": $(echo "$YAML_CONTENT" | jq -Rs .),
-              \"options\": {\"upsert\": true}
-            }")
-          echo "Import HTTP status: $HTTP_STATUS"
-          cat /tmp/import_response.json | jq . || cat /tmp/import_response.json
-          if [ "$HTTP_STATUS" != "200" ]; then
-            echo "❌ Failed to import E2E test infrastructure resources (HTTP $HTTP_STATUS)"
-            exit 1
-          fi
-          echo "✅ E2E test infrastructure resources imported successfully"
-
-      - name: 🔍 Extract Sample App ID
-        id: extract-app-id
-        run: |
-          echo "Fetching applications from the server..."
-
-          # Get applications list
-          APPS_RESPONSE=$(curl -s -k -H "Authorization: Bearer $ADMIN_TOKEN" https://localhost:8090/applications)
-
-          # Extract Sample App ID using jq (uses "Sample App" from vanilla sample,
-          # which is unaffected by MFA test setup/teardown)
-          SAMPLE_APP_ID=$(echo "$APPS_RESPONSE" | jq -r '(.applications // [])[] | select(.name == "Sample App") | .id')
-
-          if [ -z "$SAMPLE_APP_ID" ] || [ "$SAMPLE_APP_ID" == "null" ]; then
-            echo "⚠️  Warning: Sample App not found in applications list"
-            echo "Available applications:"
-            echo "$APPS_RESPONSE" | jq -r '(.applications // [])[] | "  - \(.name) (\(.id))"'
-            echo "sample_app_id=" >> $GITHUB_OUTPUT
-          else
-            echo "✓ Sample App ID extracted: $SAMPLE_APP_ID"
-            echo "sample_app_id=$SAMPLE_APP_ID" >> $GITHUB_OUTPUT
-          fi
-      
       - name: 🔄 Restart the Server with Security Enabled
         run: |
           cd tests/e2e/server
@@ -1113,14 +1360,16 @@ jobs:
           # Kill the start.sh wrapper process
           kill $SERVER_PID 2>/dev/null || true
 
-          # Also kill any process still listening on port 8090
-          # (start.sh backgrounds the server binary, so killing start.sh
-          # may leave the server process running as an orphan)
+          # Also kill any process still listening on the pack's ports
+          # (start.sh backgrounds the server binaries, so killing start.sh
+          # may leave them running as orphans)
           sleep 2
-          if lsof -ti tcp:8090 >/dev/null 2>&1; then
-            echo "Port 8090 still in use, killing remaining processes..."
-            kill -9 $(lsof -ti tcp:8090) 2>/dev/null || true
-          fi
+          for port in 8090 8091 8095; do
+            if lsof -ti tcp:$port >/dev/null 2>&1; then
+              echo "Port $port still in use, killing remaining processes..."
+              kill -9 $(lsof -ti tcp:$port) 2>/dev/null || true
+            fi
+          done
 
           # Wait for port to be fully released
           sleep 3
@@ -1185,12 +1434,20 @@ jobs:
           openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
               -keyout server.key \
               -out server.cert \
-              -subj "/O=WSO2/OU=${{ env.PRODUCT_NAME }}/CN=localhost" \
+              -subj "/O=ThunderID/OU=${{ env.PRODUCT_NAME }}/CN=localhost" \
               > /dev/null 2>&1
+
+          # Serve a production build, not the dev server. Since Vite 8.1 the dev server inlines each
+          # pre-bundled dependency's sourcemap (about 22 MB per page load), and over that congested
+          # HTTP/2 connection Node's RST_STREAM(NO_ERROR) can overtake a response's END_STREAM.
+          # Firefox treats that as NS_ERROR_NET_PARTIAL_TRANSFER and the app never mounts.
+          # public/runtime.json is still fetched at runtime, so the build needs no configuration.
+          echo "Building Sample App..."
+          npx vite build
 
           echo "Starting Sample App..."
           # See "Start the Server" step for why setsid is needed inside container jobs.
-          SAMPLE_PID=$(setsid bash -c 'npm run dev > "$GITHUB_WORKSPACE/sample-app.log" 2>&1 < /dev/null & echo $!' | tail -1)
+          SAMPLE_PID=$(setsid bash -c 'npx vite preview --port 3000 --strictPort > "$GITHUB_WORKSPACE/sample-app.log" 2>&1 < /dev/null & echo $!' | tail -1)
           echo "SAMPLE_APP_PID=$SAMPLE_PID" >> $GITHUB_ENV
           disown $SAMPLE_PID 2>/dev/null || true
           
@@ -1219,44 +1476,258 @@ jobs:
       - name: 📦 Install E2E Dependencies
         run: pnpm install --frozen-lockfile --filter @thunderid/e2e
 
-      - name: 🎭 Run Playwright E2E Tests
-        run: pnpm test
+      # Pull requests run the Chromium project only, and the merge queue runs all
+      # three browsers, so nothing reaches main without the full matrix. On a pull
+      # request that is a third of the runs.
+
+      # The Wayfinder specs (tagged @wayfinder) import a config bundle that replaces the
+      # server-wide CORS allowlist and default resource server (full-replace import semantics),
+      # so they must not share a server with anything that depends on either setting; run them
+      # separately, below, against their own freshly provisioned server.
+      - name: 🎭 Run Playwright E2E Tests (core)
+        run: |
+          if [ -n "$PLAYWRIGHT_PROJECT_FILTER" ]; then
+            echo "Running Playwright projects matching '$PLAYWRIGHT_PROJECT_FILTER'"
+            pnpm test --project="$PLAYWRIGHT_PROJECT_FILTER" --grep-invert @wayfinder --pass-with-no-tests
+          else
+            echo "Running every Playwright project"
+            pnpm test --grep-invert @wayfinder --pass-with-no-tests
+          fi
         working-directory: tests/e2e
         env:
-          # Configuration Priority: Secret > Variable > Hardcoded Default
-          BASE_URL: ${{ secrets.PLAYWRIGHT_BASE_URL || vars.PLAYWRIGHT_BASE_URL || 'https://localhost:8090' }}
-          ADMIN_USERNAME: ${{ secrets.PLAYWRIGHT_ADMIN_USERNAME || 'admin' }}
-          ADMIN_PASSWORD: ${{ secrets.PLAYWRIGHT_ADMIN_PASSWORD || 'admin' }}
-          TEST_USER_USERNAME: ${{ secrets.PLAYWRIGHT_TEST_USER_USERNAME || 'testuser' }}
-          TEST_USER_PASSWORD: ${{ secrets.PLAYWRIGHT_TEST_USER_PASSWORD || 'admin' }}
-          PLAYWRIGHT_WORKERS: ${{ vars.PLAYWRIGHT_WORKERS || 6 }}
-          DEBUG_AUTH: ${{ vars.PLAYWRIGHT_DEBUG_AUTH || 'false' }}
+          # setup comes along as the chromium project's dependency. Empty on
+          # merge_group and workflow_dispatch, which run every project.
+          PLAYWRIGHT_PROJECT_FILTER: ${{ github.event_name == 'pull_request' && 'chromium' || '' }}
+          # Configuration Priority: Secret > Variable > tests/e2e/defaults.env (loaded above as DEFAULT_*)
+          # ADMIN_USERNAME/ADMIN_PASSWORD were already resolved once by the "Resolve Admin
+          # Credentials" step above and reused for server bootstrap and token acquisition; reuse
+          # that same pair here instead of resolving it again.
+          BASE_URL: ${{ secrets.PLAYWRIGHT_BASE_URL || vars.PLAYWRIGHT_BASE_URL || env.DEFAULT_BASE_URL }}
+          ADMIN_USERNAME: ${{ env.ADMIN_USERNAME }}
+          ADMIN_PASSWORD: ${{ env.ADMIN_PASSWORD }}
+          TEST_USER_USERNAME: ${{ secrets.PLAYWRIGHT_TEST_USER_USERNAME || vars.PLAYWRIGHT_TEST_USER_USERNAME || env.DEFAULT_TEST_USER_USERNAME }}
+          TEST_USER_PASSWORD: ${{ secrets.PLAYWRIGHT_TEST_USER_PASSWORD || env.DEFAULT_TEST_USER_PASSWORD }}
+          PLAYWRIGHT_WORKERS: ${{ vars.PLAYWRIGHT_WORKERS || env.DEFAULT_PLAYWRIGHT_WORKERS }}
+          DEBUG_AUTH: ${{ vars.PLAYWRIGHT_DEBUG_AUTH || env.DEFAULT_DEBUG_AUTH }}
           # MFA Test Configuration
-          SAMPLE_APP_ID: ${{ steps.extract-app-id.outputs.sample_app_id }}
-          SAMPLE_APP_URL: 'https://localhost:3000'
-          SERVER_URL: 'https://localhost:8090'
-          AUTO_SETUP_MFA: ${{ vars.AUTO_SETUP_MFA || 'true' }}
-          MOCK_SMS_SERVER_PORT: ${{ vars.MOCK_SMS_SERVER_PORT || 8098 }}
-          SAMPLE_APP_USERNAME: ${{ secrets.SAMPLE_APP_USERNAME || 'e2e-test-user' }}
-          SAMPLE_APP_PASSWORD: ${{ secrets.SAMPLE_APP_PASSWORD || 'e2e-test-password' }}
+          SAMPLE_APP_URL: ${{ env.DEFAULT_SAMPLE_APP_URL }}
+          SERVER_URL: ${{ env.DEFAULT_SERVER_URL }}
+          AUTO_SETUP_MFA: ${{ vars.AUTO_SETUP_MFA || env.DEFAULT_AUTO_SETUP_MFA }}
+          MOCK_SMS_SERVER_PORT: ${{ vars.MOCK_SMS_SERVER_PORT || env.DEFAULT_MOCK_SMS_SERVER_PORT }}
+          # Social Login Test Configuration. The specs bind their mock servers to these URLs and
+          # skip entirely when unset, so they must match what "Start the Server" wrote into
+          # deployment.yaml as identity_provider.
+          MOCK_GOOGLE_BASE_URL: ${{ env.DEFAULT_MOCK_GOOGLE_BASE_URL }}
+          MOCK_GITHUB_BASE_URL: ${{ env.DEFAULT_MOCK_GITHUB_BASE_URL }}
+          SAMPLE_APP_USERNAME: ${{ secrets.SAMPLE_APP_USERNAME || vars.SAMPLE_APP_USERNAME || env.DEFAULT_SAMPLE_APP_USERNAME }}
+          SAMPLE_APP_PASSWORD: ${{ secrets.SAMPLE_APP_PASSWORD || env.DEFAULT_SAMPLE_APP_PASSWORD }}
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
           name: playwright-report
           path: tests/e2e/playwright-report/
           retention-days: 30
 
+      - name: 🛑 Stop the Server
+        if: ${{ !cancelled() }}
+        run: |
+          kill $SERVER_PID 2>/dev/null || true
+          sleep 2
+          for port in 8090 8091 8095; do
+            if lsof -ti tcp:$port >/dev/null 2>&1; then
+              kill -9 $(lsof -ti tcp:$port) 2>/dev/null || true
+            fi
+          done
+          sleep 3
+          rm -rf tests/e2e/server
+
+      # A fresh pack for the Wayfinder specs: same zip, re-extracted so the CORS allowlist and
+      # default resource server the previous phase set are gone, and importing only the E2E admin
+      # app and the Wayfinder bundle so there is no `Customer` user type for the bundle's own
+      # `Customer` user type to collide with. Runs regardless of the core phase's result - a
+      # different server, so the core phase's failure tells us nothing about this one (mirrors
+      # run-e2e.sh's run_phase, which does the same for the same reason).
+      - name: 📂 Extract Fresh Quickstart Pack for Wayfinder Tests
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p tests/e2e/server
+          unzip target/dist/$PRODUCT_NAME_LOWER-[0-9]*.zip -d tests/e2e/server
+          cd tests/e2e/server
+          EXTRACTED_DIR=$(find . -maxdepth 1 -type d -name "$PRODUCT_NAME_LOWER-[0-9]*" | head -n 1)
+          if [ -n "$EXTRACTED_DIR" ]; then
+            mv "$EXTRACTED_DIR"/* .
+            rmdir "$EXTRACTED_DIR"
+          fi
+          chmod +x setup.sh start.sh
+
+      - name: 🚀 Start the Server (Wayfinder)
+        if: ${{ !cancelled() }}
+        run: |
+          cd tests/e2e/server
+          SERVICE_DESK_USERNAME="$ADMIN_USERNAME" SERVICE_DESK_PASSWORD="$ADMIN_PASSWORD" ./setup.sh
+          setsid ./start.sh > "$GITHUB_WORKSPACE/server-wayfinder.log" 2>&1 < /dev/null &
+          SERVER_PID=$!
+          echo "SERVER_PID=$SERVER_PID" >> $GITHUB_ENV
+          disown $SERVER_PID 2>/dev/null || true
+          echo "Waiting for server to be ready on https://localhost:8090..."
+          for i in {1..60}; do
+            if curl -s -k https://localhost:8090/health/liveness > /dev/null; then
+              echo "Server is UP!"
+              break
+            fi
+            echo "Still waiting ($i/60)..."
+            sleep 2
+          done
+          if ! curl -s -k https://localhost:8090/health/liveness > /dev/null; then
+            echo "Server failed to start within 2 minutes"
+            exit 1
+          fi
+          echo "Server started successfully!"
+
+      - name: 📦 Import E2E Admin App (Wayfinder)
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/import-declarative-config
+        with:
+          config-path: tests/e2e/thunderid-config.yaml
+          api-key: ${{ env.QUICKSTART_GATEWAY_KEY }}
+          label: E2E admin app
+
+      # The bundle's Sky Pass definition trusts the server's own credential signing certificate,
+      # which each server generates, so it is read here on one line with \n escapes.
+      - name: 🔑 Read the Sky Pass Issuer Certificate
+        if: ${{ !cancelled() }}
+        run: |
+          echo "SKYPASS_ISSUER_CERTIFICATE=$(awk '{printf "%s\\n", $0}' tests/e2e/server/dp/config/certs/ecdsa-signing.cert)" >> $GITHUB_ENV
+
+      - name: 📦 Import Wayfinder Bundle
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/import-declarative-config
+        with:
+          config-path: samples/apps/wayfinder-sample/thunderid-config/redirect/thunderid-config.yaml
+          api-key: ${{ env.QUICKSTART_GATEWAY_KEY }}
+          label: Wayfinder bundle
+          variables-json: |
+            {
+              "WAYFINDER_CLIENT_ID": "WAYFINDER",
+              "AGENT_OWNER_ID": "01900000-0000-7000-8000-0000000000f3",
+              "AGENT_CLIENT_ID": "WAYFINDER-CONCIERGE",
+              "AGENT_CLIENT_SECRET": "wayfinder-agent-secret",
+              "UPGRADE_AGENT_CLIENT_ID": "WAYFINDER-UPGRADE-AGENT",
+              "UPGRADE_AGENT_CLIENT_SECRET": "wayfinder-upgrade-agent-secret",
+              "JOHN_DOE_PASSWORD": "john.doe",
+              "JANE_SMITH_PASSWORD": "jane.smith",
+              "ALEX_CARTER_PASSWORD": "alex.carter",
+              "SMS_SENDER_ID": "sender-id-value",
+              "CIBA_LOGIN_HINT_ATTRIBUTE": "email",
+              "SKYPASS_ISSUER_CERTIFICATE": ${{ toJSON(env.SKYPASS_ISSUER_CERTIFICATE) }}
+            }
+
+      - name: 🚀 Start Wayfinder Sample App
+        if: ${{ !cancelled() }}
+        run: |
+          cd samples/apps/wayfinder-sample/frontend
+          cp .env.example .env
+          npm install
+          setsid npm run dev > "$GITHUB_WORKSPACE/wayfinder-app.log" 2>&1 < /dev/null &
+          disown $! 2>/dev/null || true
+          echo "Waiting for Wayfinder sample app on http://localhost:5173..."
+          for i in {1..60}; do
+            if curl -s http://localhost:5173 > /dev/null; then
+              echo "Wayfinder sample app is up!"
+              break
+            fi
+            sleep 2
+          done
+          if ! curl -s http://localhost:5173 > /dev/null; then
+            echo "❌ Wayfinder sample app failed to start within 2 minutes"
+            echo "--- wayfinder-app.log ---"
+            cat "$GITHUB_WORKSPACE/wayfinder-app.log" || true
+            exit 1
+          fi
+
+      - name: 🗂️ Cache Wayfinder Mock SMTP Server Dependencies
+        if: ${{ !cancelled() }}
+        id: cache-wayfinder-smtp
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: samples/apps/wayfinder-sample/smtp-server/node_modules
+          key: wayfinder-smtp-server-${{ runner.os }}-${{ hashFiles('samples/apps/wayfinder-sample/smtp-server/package.json') }}
+
+      - name: 🚀 Start Wayfinder Mock SMTP Server
+        if: ${{ !cancelled() }}
+        run: |
+          cd samples/apps/wayfinder-sample/smtp-server
+          if [ "${{ steps.cache-wayfinder-smtp.outputs.cache-hit }}" != "true" ]; then
+            npm install
+          fi
+          npm run build
+          setsid node src/index.js > "$GITHUB_WORKSPACE/wayfinder-smtp-server.log" 2>&1 < /dev/null &
+          disown $! 2>/dev/null || true
+          # Defaults (127.0.0.1:2525 SMTP, 127.0.0.1:8788 inbox) match the server distribution's
+          # deployment.yaml email.smtp settings exactly, so no .env or config changes are needed.
+          echo "Waiting for Wayfinder mock SMTP inbox on http://localhost:8788..."
+          for i in {1..60}; do
+            if curl -s http://localhost:8788/health > /dev/null; then
+              echo "Wayfinder mock SMTP inbox is up!"
+              break
+            fi
+            sleep 2
+          done
+          if ! curl -s http://localhost:8788/health > /dev/null; then
+            echo "❌ Wayfinder mock SMTP inbox failed to start within 2 minutes"
+            echo "--- wayfinder-smtp-server.log ---"
+            cat "$GITHUB_WORKSPACE/wayfinder-smtp-server.log" || true
+            exit 1
+          fi
+
+      - name: 🎭 Run Playwright E2E Tests (Wayfinder)
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -n "$PLAYWRIGHT_PROJECT_FILTER" ]; then
+            echo "Running Playwright projects matching '$PLAYWRIGHT_PROJECT_FILTER'"
+            pnpm test --project $PLAYWRIGHT_PROJECT_FILTER --output=test-results-wayfinder --grep @wayfinder --pass-with-no-tests
+          else
+            echo "Running every Playwright project"
+            pnpm test --output=test-results-wayfinder --grep @wayfinder --pass-with-no-tests
+          fi
+        working-directory: tests/e2e
+        env:
+          # wayfinder-bundle.spec.ts and tests/wayfinder/** run through their own dedicated
+          # projects (see playwright.config.ts), not the plain chromium/firefox/webkit ones, so PRs
+          # name the Wayfinder projects explicitly (chromium's tryout project plus the two
+          # browser-agnostic ones) instead of a 'chromium' or '*wayfinder-*' filter - the former
+          # would match none of them, the latter would also pull in firefox/webkit tryout runs.
+          PLAYWRIGHT_PROJECT_FILTER: ${{ github.event_name == 'pull_request' && 'wayfinder-setup chromium-wayfinder-tryout wayfinder-mock-email' || '' }}
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-wayfinder
+          PLAYWRIGHT_JSON_OUTPUT_FILE: test-results-wayfinder/test-results.json
+          PLAYWRIGHT_JUNIT_OUTPUT_FILE: test-results-wayfinder/junit.xml
+          BASE_URL: ${{ secrets.PLAYWRIGHT_BASE_URL || vars.PLAYWRIGHT_BASE_URL || env.DEFAULT_BASE_URL }}
+          ADMIN_USERNAME: ${{ env.ADMIN_USERNAME }}
+          ADMIN_PASSWORD: ${{ env.ADMIN_PASSWORD }}
+          WAYFINDER_APP_URL: http://localhost:5173
+          MANAGEMENT_API_KEY: ${{ env.QUICKSTART_GATEWAY_KEY }}
+          PLAYWRIGHT_WORKERS: ${{ vars.PLAYWRIGHT_WORKERS || env.DEFAULT_PLAYWRIGHT_WORKERS }}
+          DEBUG_AUTH: ${{ vars.PLAYWRIGHT_DEBUG_AUTH || env.DEFAULT_DEBUG_AUTH }}
+          SERVER_URL: ${{ env.DEFAULT_SERVER_URL }}
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: playwright-report-wayfinder
+          path: tests/e2e/playwright-report-wayfinder/
+          retention-days: 30
+
 
   build-docs:
     name: 📚 Build Documentation
     needs: [preflight]
-    if: ${{ needs.preflight.outputs.docs-changed == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.preflight.outputs.docs-changed == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: ⚙️ Set up Node.js and pnpm
         uses: ./.github/actions/setup-pnpm
@@ -1269,15 +1740,16 @@ jobs:
   validate-windows:
     name: 🪟 Validate Windows PowerShell
     needs: preflight
-    if: needs.preflight.outputs.powershell-changed == 'true'
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.preflight.outputs.powershell-changed == 'true' }}
     uses: ./.github/workflows/windows-powershell-validation.yml
 
   cleanup-turbo-cache:
     name: 🗑️ Cleanup Stale Turbo Cache
     runs-on: ubuntu-latest
     # Skip on fork PRs — GITHUB_TOKEN is always read-only there regardless of permissions declared here.
-    if: always() && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'trigger-pr-builder') && (github.event.action != 'labeled' || github.event.label.name == 'trigger-pr-builder')
+    if: always() && github.event.pull_request.head.repo.full_name == github.repository && needs.preflight.outputs.enabled == 'true'
     needs:
+      - preflight
       - build
       - test-frontend-packages
       - test-frontend-gate-app
@@ -1287,13 +1759,29 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: 🗑️ Delete stale Turbo caches
+      - name: 🗑️ Delete superseded Turbo and pnpm store caches
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          CACHE_REF: ${{ github.ref }}
         run: |
-          # Keep the single most-recently-created Turbo cache per OS; delete the rest.
-          gh api "repos/${{ github.repository }}/actions/caches?per_page=100&key=turbo-Linux-" \
-            --jq '.actions_caches | sort_by(.created_at) | reverse | .[1:] | .[].id' \
+          # Both cache families end in "--<run id>-<attempt>", so each run and each
+          # re-run publishes a fresh entry, and the older ones for the same lineage
+          # (the key without that suffix) can never be reached by a restore-key
+          # again. The separator is a
+          # double dash because a hex lockfile hash cannot contain one, so trimming
+          # it can never mangle a key that predates this scheme; those are left
+          # alone and expire on their own.
+          #
+          # Scoped to this run's ref on purpose: GitHub stores caches per branch,
+          # and the previous version of this step matched every ref, so it deleted
+          # other pull requests' warm caches along with this one's stale copies.
+          gh api --paginate \
+            "repos/${{ github.repository }}/actions/caches?per_page=100&ref=${CACHE_REF}" \
+            --jq '.actions_caches[]
+                  | select(.key | test("^(turbo|pnpm-store)-"))
+                  | select(.key | test("--[0-9]+-[0-9]+$"))
+                  | {id, created_at, lineage: (.key | sub("--[0-9]+-[0-9]+$"; ""))}' \
+          | jq -s 'group_by(.lineage)[]
+                   | sort_by(.created_at) | reverse | .[1:] | .[].id' \
           | xargs -r -I{} gh api --method DELETE "repos/${{ github.repository }}/actions/caches/{}"
-

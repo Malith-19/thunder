@@ -1,24 +1,10 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -67,49 +53,43 @@ func (suite *DefaultResourceServerConfigHandlerTestSuite) TestDecodeMalformedJSO
 
 func (suite *DefaultResourceServerConfigHandlerTestSuite) TestValidateUnsetAccepted() {
 	h := NewDefaultResourceServerConfigHandler(NewResourceServiceInterfaceMock(suite.T()))
-	assert.NoError(suite.T(), h.Validate(DefaultResourceServerConfig{}, nil, nil))
+	assert.NoError(suite.T(), h.Validate(context.Background(), DefaultResourceServerConfig{}, nil, nil))
 }
 
 func (suite *DefaultResourceServerConfigHandlerTestSuite) TestValidateKnownIDAccepted() {
 	mockSvc := NewResourceServiceInterfaceMock(suite.T())
 	mockSvc.EXPECT().GetResourceServer(mock.Anything, "rs-1").Return(&providers.ResourceServer{ID: "rs-1"}, nil)
 	h := NewDefaultResourceServerConfigHandler(mockSvc)
-	assert.NoError(suite.T(), h.Validate(DefaultResourceServerConfig{ResourceServerID: "rs-1"}, nil, nil))
+	assert.NoError(suite.T(),
+		h.Validate(context.Background(), DefaultResourceServerConfig{ResourceServerID: "rs-1"}, nil, nil))
 }
 
 func (suite *DefaultResourceServerConfigHandlerTestSuite) TestValidateUnknownIDRejected() {
 	mockSvc := NewResourceServiceInterfaceMock(suite.T())
 	mockSvc.EXPECT().GetResourceServer(mock.Anything, "missing").Return(nil, &ErrorResourceServerNotFound)
 	h := NewDefaultResourceServerConfigHandler(mockSvc)
-	assert.Error(suite.T(), h.Validate(DefaultResourceServerConfig{ResourceServerID: "missing"}, nil, nil))
+	assert.Error(suite.T(),
+		h.Validate(context.Background(), DefaultResourceServerConfig{ResourceServerID: "missing"}, nil, nil))
 }
 
 func (suite *DefaultResourceServerConfigHandlerTestSuite) TestValidateInternalErrorRejected() {
 	mockSvc := NewResourceServiceInterfaceMock(suite.T())
 	mockSvc.EXPECT().GetResourceServer(mock.Anything, "rs-1").Return(nil, &tidcommon.InternalServerError)
 	h := NewDefaultResourceServerConfigHandler(mockSvc)
-	err := h.Validate(DefaultResourceServerConfig{ResourceServerID: "rs-1"}, nil, nil)
+	err := h.Validate(context.Background(), DefaultResourceServerConfig{ResourceServerID: "rs-1"}, nil, nil)
 	assert.ErrorIs(suite.T(), err, errDefaultResourceServerLookupFailed)
 }
 
-func (suite *DefaultResourceServerConfigHandlerTestSuite) TestValidateRejectsWriteWhenDeclarativeSet() {
-	h := NewDefaultResourceServerConfigHandler(NewResourceServiceInterfaceMock(suite.T()))
-	err := h.Validate(
-		DefaultResourceServerConfig{ResourceServerID: "rs-2"},
-		DefaultResourceServerConfig{ResourceServerID: "rs-1"},
-		DefaultResourceServerConfig{},
-	)
-	assert.Error(suite.T(), err)
+// A declarative default locks the section, so the service refuses every write to it.
+func (suite *DefaultResourceServerConfigHandlerTestSuite) TestIsReadOnlyWhenDeclarativeSet() {
+	h := suite.handler()
+	assert.True(suite.T(), h.IsReadOnly(DefaultResourceServerConfig{ResourceServerID: "rs-1"}))
+	assert.False(suite.T(), h.IsReadOnly(DefaultResourceServerConfig{}))
+	assert.False(suite.T(), h.IsReadOnly(nil))
 }
 
-func (suite *DefaultResourceServerConfigHandlerTestSuite) TestValidateRejectsClearWhenDeclarativeSet() {
-	h := NewDefaultResourceServerConfigHandler(NewResourceServiceInterfaceMock(suite.T()))
-	err := h.Validate(
-		DefaultResourceServerConfig{},
-		DefaultResourceServerConfig{ResourceServerID: "rs-1"},
-		DefaultResourceServerConfig{},
-	)
-	assert.Error(suite.T(), err)
+func (suite *DefaultResourceServerConfigHandlerTestSuite) TestDefaultIsNil() {
+	assert.Nil(suite.T(), suite.handler().Default())
 }
 
 func (suite *DefaultResourceServerConfigHandlerTestSuite) TestMergeReadOnlyWins() {

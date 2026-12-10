@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -22,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
@@ -33,12 +19,17 @@ import (
 	"github.com/stretchr/testify/suite"
 	yaml "gopkg.in/yaml.v3"
 
+	flowconfig "github.com/thunder-id/thunderid/internal/flow/config"
+	"github.com/thunder-id/thunderid/tests/mocks/actorprovidermock"
+	"github.com/thunder-id/thunderid/tests/mocks/agentmgtprovidermock"
 	"github.com/thunder-id/thunderid/tests/mocks/authn/githubmock"
 	"github.com/thunder-id/thunderid/tests/mocks/authn/googlemock"
 	"github.com/thunder-id/thunderid/tests/mocks/authn/oauthmock"
 	"github.com/thunder-id/thunderid/tests/mocks/authn/oidcmock"
 	"github.com/thunder-id/thunderid/tests/mocks/entityprovidermock"
 	"github.com/thunder-id/thunderid/tests/mocks/flow/coremock"
+	"github.com/thunder-id/thunderid/tests/mocks/httpmock"
+	"github.com/thunder-id/thunderid/tests/mocks/identitygovernanceprovidermock"
 )
 
 type BuiltInExecutorRegistrationTestSuite struct {
@@ -64,14 +55,23 @@ func (suite *BuiltInExecutorRegistrationTestSuite) mockFlowFactory() *coremock.F
 	return mockFactory
 }
 
+// outboundClients returns a factory that builds the client the extension executor sends through.
+func outboundClients(t *testing.T) *httpmock.OutboundClientFactoryInterfaceMock {
+	clients := httpmock.NewOutboundClientFactoryInterfaceMock(t)
+	clients.EXPECT().NewHTTPClientWithoutRedirects(time.Duration(0)).
+		Return(httpmock.NewHTTPClientInterfaceMock(t)).Maybe()
+	return clients
+}
+
 func (suite *BuiltInExecutorRegistrationTestSuite) depsForBuiltInRegistration() ExecutorDependencies {
 	return ExecutorDependencies{
-		FlowFactory:    suite.mockFlowFactory(),
-		EntityProvider: entityprovidermock.NewEntityProviderInterfaceMock(suite.T()),
-		OAuthSvc:       oauthmock.NewOAuthAuthnServiceInterfaceMock(suite.T()),
-		OIDCSvc:        oidcmock.NewOIDCAuthnServiceInterfaceMock(suite.T()),
-		GithubSvc:      githubmock.NewGithubOAuthAuthnServiceInterfaceMock(suite.T()),
-		GoogleSvc:      googlemock.NewGoogleOIDCAuthnServiceInterfaceMock(suite.T()),
+		FlowFactory:     suite.mockFlowFactory(),
+		EntityProvider:  entityprovidermock.NewEntityProviderInterfaceMock(suite.T()),
+		OAuthSvc:        oauthmock.NewOAuthAuthnServiceInterfaceMock(suite.T()),
+		OIDCSvc:         oidcmock.NewOIDCAuthnServiceInterfaceMock(suite.T()),
+		GithubSvc:       githubmock.NewGithubOAuthAuthnServiceInterfaceMock(suite.T()),
+		GoogleSvc:       googlemock.NewGoogleOIDCAuthnServiceInterfaceMock(suite.T()),
+		OutboundClients: outboundClients(suite.T()),
 	}
 }
 
@@ -95,6 +95,48 @@ func (suite *BuiltInExecutorRegistrationTestSuite) TestRegisterBuiltInExecutor_E
 	}
 }
 
+func (suite *BuiltInExecutorRegistrationTestSuite) TestRegisterBuiltInExecutor_PassesIdentityGovernance() {
+	deps := suite.depsForBuiltInRegistration()
+	governance := identitygovernanceprovidermock.NewIdentityGovernanceProviderMock(suite.T())
+	deps.IdentityGovernance = governance
+	governanceOf := map[string]func(providers.Executor) providers.IdentityGovernanceProvider{
+		ExecutorNameAuthAssert: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*authAssertExecutor).accessGuard.governance
+		},
+		ExecutorNameIdentityGovernance: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*identityGovernanceExecutor).governance
+		},
+		ExecutorNamePreSuspend: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*preSuspendExecutor).governance
+		},
+		ExecutorNameCredentialSetter: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*credentialSetter).accessGuard.governance
+		},
+		ExecutorNameIdentifying: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*identifyingExecutor).accessGuard.governance
+		},
+		ExecutorNameSession: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*sessionExecutor).accessGuard.governance
+		},
+		ExecutorNameOTPExecutor: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*otpExecutor).accessGuard.governance
+		},
+		ExecutorNamePasskeyAuth: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*passkeyAuthExecutor).accessGuard.governance
+		},
+		ExecutorNameMagicLink: func(e providers.Executor) providers.IdentityGovernanceProvider {
+			return e.(*magicLinkExecutor).accessGuard.governance
+		},
+	}
+	for name, governanceOfExecutor := range governanceOf {
+		reg := newExecutorRegistry()
+		require.NoError(suite.T(), registerBuiltInExecutor(reg, newBuiltInExecutorRegistrars(), deps, name))
+		registered, err := reg.GetExecutor(name)
+		require.NoError(suite.T(), err)
+		assert.Same(suite.T(), governance, governanceOfExecutor(registered), name)
+	}
+}
+
 func (suite *BuiltInExecutorRegistrationTestSuite) TestRegisterBuiltInExecutor_RequiresFlowFactory() {
 	reg := newExecutorRegistry()
 	suite.Require().Panics(func() {
@@ -102,6 +144,21 @@ func (suite *BuiltInExecutorRegistrationTestSuite) TestRegisterBuiltInExecutor_R
 			reg, newBuiltInExecutorRegistrars(), ExecutorDependencies{}, ExecutorNameInviteExecutor)
 	})
 	assert.False(suite.T(), reg.IsRegistered(ExecutorNameInviteExecutor))
+}
+
+// Without outbound clients the HTTP request and extension executors fail to register, rather than
+// their first step.
+func (suite *BuiltInExecutorRegistrationTestSuite) TestRegisterBuiltInExecutor_RequiresOutboundClients() {
+	for _, name := range []string{ExecutorNameHTTPRequest, ExecutorNameExtension} {
+		deps := suite.depsForBuiltInRegistration()
+		deps.OutboundClients = nil
+		reg := newExecutorRegistry()
+
+		err := registerBuiltInExecutor(reg, newBuiltInExecutorRegistrars(), deps, name)
+
+		suite.ErrorContains(err, "failed to register built-in executor", name)
+		assert.False(suite.T(), reg.IsRegistered(name), name)
+	}
 }
 
 func (suite *BuiltInExecutorRegistrationTestSuite) TestRegisterBuiltInExecutors_UnknownName() {
@@ -150,9 +207,9 @@ func (suite *BuiltInExecutorRegistrationTestSuite) TestResolveBuiltInExecutorNam
 }
 
 func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_EmptyStringExecutorRejected() {
-	reg, err := Initialize(suite.depsForBuiltInRegistration(), engineconfig.FlowConfig{
+	reg, err := Initialize(suite.depsForBuiltInRegistration(), flowconfig.Config{Flow: engineconfig.FlowConfig{
 		Executors: []string{""},
-	})
+	}})
 	require.Error(suite.T(), err)
 	assert.Nil(suite.T(), reg)
 	assert.Contains(suite.T(), err.Error(), "unknown built-in executor")
@@ -202,7 +259,7 @@ func (suite *BuiltInExecutorRegistrationTestSuite) TestRegisterBuiltInExecutors_
 }
 
 func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_EmptyConfigRegistersAllBuiltIns() {
-	reg, err := Initialize(suite.depsForBuiltInRegistration(), engineconfig.FlowConfig{})
+	reg, err := Initialize(suite.depsForBuiltInRegistration(), flowconfig.Config{})
 	require.NoError(suite.T(), err)
 	require.NotNil(suite.T(), reg)
 
@@ -212,9 +269,9 @@ func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_EmptyConfigReg
 }
 
 func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_SubsetConfig() {
-	reg, err := Initialize(suite.depsForBuiltInRegistration(), engineconfig.FlowConfig{
+	reg, err := Initialize(suite.depsForBuiltInRegistration(), flowconfig.Config{Flow: engineconfig.FlowConfig{
 		Executors: []string{ExecutorNameInviteExecutor},
-	})
+	}})
 	require.NoError(suite.T(), err)
 
 	assert.True(suite.T(), reg.IsRegistered(ExecutorNameInviteExecutor))
@@ -222,12 +279,77 @@ func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_SubsetConfig()
 }
 
 func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_UnknownExecutorReturnsError() {
-	reg, err := Initialize(ExecutorDependencies{}, engineconfig.FlowConfig{
+	reg, err := Initialize(ExecutorDependencies{}, flowconfig.Config{Flow: engineconfig.FlowConfig{
 		Executors: []string{"NotARealExecutor"},
-	})
+	}})
 	require.Error(suite.T(), err)
 	assert.Nil(suite.T(), reg)
 	assert.Contains(suite.T(), err.Error(), "unknown built-in executor")
+}
+
+func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_LeewayAndLifetimeReachThePreSuspendExecutor() {
+	deps := suite.depsForBuiltInRegistration()
+	deps.ArtifactLifetime = func(*providers.OAuthClient) time.Duration { return time.Hour }
+	reg, err := Initialize(deps, flowconfig.Config{
+		Flow:        engineconfig.FlowConfig{Executors: []string{ExecutorNamePreSuspend}},
+		TokenLeeway: 30 * time.Second,
+	})
+	require.NoError(suite.T(), err)
+
+	ex, err := reg.GetExecutor(ExecutorNamePreSuspend)
+	require.NoError(suite.T(), err)
+	preSuspend := ex.(*preSuspendExecutor)
+	assert.Equal(suite.T(), 30*time.Second, preSuspend.cutoffLeeway)
+	require.NotNil(suite.T(), preSuspend.artifactLifetime)
+	assert.Equal(suite.T(), time.Hour, preSuspend.artifactLifetime(&providers.OAuthClient{}))
+}
+
+func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_GateHostnameReachesThePasskeyExecutor() {
+	reg, err := Initialize(suite.depsForBuiltInRegistration(), flowconfig.Config{
+		Flow:         engineconfig.FlowConfig{Executors: []string{ExecutorNamePasskeyAuth}},
+		GateHostname: "signin.example.org",
+	})
+	require.NoError(suite.T(), err)
+
+	ex, err := reg.GetExecutor(ExecutorNamePasskeyAuth)
+	require.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "signin.example.org", ex.(*passkeyAuthExecutor).gateHostname)
+}
+
+func (suite *BuiltInExecutorRegistrationTestSuite) TestInitialize_SessionTrackingReachesTheAuthAssertExecutor() {
+	for _, tracking := range []bool{true, false} {
+		reg, err := Initialize(suite.depsForBuiltInRegistration(), flowconfig.Config{
+			Flow:            engineconfig.FlowConfig{Executors: []string{ExecutorNameAuthAssert}},
+			SessionTracking: tracking,
+		})
+		require.NoError(suite.T(), err)
+
+		ex, err := reg.GetExecutor(ExecutorNameAuthAssert)
+		require.NoError(suite.T(), err)
+		assert.Equal(suite.T(), tracking, ex.(*authAssertExecutor).sessionTracking)
+	}
+}
+
+func (suite *BuiltInExecutorRegistrationTestSuite) TestSetActorProvider_ReachesThePreSuspendExecutor() {
+	reg, err := Initialize(suite.depsForBuiltInRegistration(), flowconfig.Config{
+		Flow: engineconfig.FlowConfig{Executors: []string{ExecutorNamePreSuspend, ExecutorNameInviteExecutor}},
+	})
+	require.NoError(suite.T(), err)
+	actors := actorprovidermock.NewActorProviderMock(suite.T())
+
+	require.NoError(suite.T(), SetActorProvider(reg, actors))
+
+	ex, err := reg.GetExecutor(ExecutorNamePreSuspend)
+	require.NoError(suite.T(), err)
+	assert.Same(suite.T(), actors, ex.(*preSuspendExecutor).actors)
+}
+
+func (suite *BuiltInExecutorRegistrationTestSuite) TestSetActorProvider_RefusesAForeignRegistry() {
+	reg := &nilSkippingRegistry{inner: newExecutorRegistry()}
+
+	err := SetActorProvider(reg, actorprovidermock.NewActorProviderMock(suite.T()))
+
+	require.Error(suite.T(), err)
 }
 
 // nilSkippingRegistry delegates to a real registry but forces nil executors, matching
@@ -261,6 +383,29 @@ func (suite *BuiltInExecutorRegistrationTestSuite) TestRegisterBuiltInExecutor_R
 	assert.False(suite.T(), reg.IsRegistered(ExecutorNamePermissionValidator))
 }
 
+func (suite *BuiltInExecutorRegistrationTestSuite) TestSetAgentMgtProvider_InjectsIntoProvisioningExecutor() {
+	err := registerBuiltInExecutors(suite.registry, suite.depsForBuiltInRegistration(),
+		[]string{ExecutorNameProvisioning})
+	require.NoError(suite.T(), err)
+	provider := agentmgtprovidermock.NewAgentMgtProviderMock(suite.T())
+
+	require.NoError(suite.T(), SetAgentMgtProvider(suite.registry, provider))
+
+	exec, err := suite.registry.GetExecutor(ExecutorNameProvisioning)
+	require.NoError(suite.T(), err)
+	provisioningExec, ok := exec.(*provisioningExecutor)
+	require.True(suite.T(), ok)
+	assert.Same(suite.T(), provider, provisioningExec.agentMgtProvider)
+}
+
+func (suite *BuiltInExecutorRegistrationTestSuite) TestSetAgentMgtProvider_UnsupportedRegistry() {
+	err := SetAgentMgtProvider(NewExecutorRegistryInterfaceMock(suite.T()),
+		agentmgtprovidermock.NewAgentMgtProviderMock(suite.T()))
+
+	require.Error(suite.T(), err)
+	assert.Contains(suite.T(), err.Error(), "does not support agent provider injection")
+}
+
 func (suite *BuiltInExecutorRegistrationTestSuite) TestFlowConfig_ExecutorsYAMLUnmarshal() {
 	const yamlFragment = `
 flow:
@@ -275,7 +420,7 @@ flow:
 	require.NoError(suite.T(), err)
 	assert.Equal(suite.T(), []string{ExecutorNameCredentialsAuth, ExecutorNameInviteExecutor}, cfg.Flow.Executors)
 
-	reg, err := Initialize(suite.depsForBuiltInRegistration(), cfg.Flow)
+	reg, err := Initialize(suite.depsForBuiltInRegistration(), flowconfig.Config{Flow: cfg.Flow})
 	require.NoError(suite.T(), err)
 	assert.True(suite.T(), reg.IsRegistered(ExecutorNameCredentialsAuth))
 	assert.True(suite.T(), reg.IsRegistered(ExecutorNameInviteExecutor))
@@ -293,7 +438,7 @@ func (suite *BuiltInExecutorRegistrationTestSuite) TestDeploymentResource_FlowEx
 	require.NoError(suite.T(), yaml.Unmarshal(data, &cfg))
 	assert.Empty(suite.T(), cfg.Flow.Executors)
 
-	reg, err := Initialize(suite.depsForBuiltInRegistration(), cfg.Flow)
+	reg, err := Initialize(suite.depsForBuiltInRegistration(), flowconfig.Config{Flow: cfg.Flow})
 	require.NoError(suite.T(), err)
 	for _, name := range defaultBuiltInExecutorNames() {
 		assert.True(suite.T(), reg.IsRegistered(name), "executor %q should be registered", name)

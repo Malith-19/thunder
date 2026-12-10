@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package presentation
 
@@ -24,9 +9,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/thunder-id/thunderid/internal/system/config"
 	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
 )
 
 // ErrNotFound is the store-level not-found sentinel.
@@ -38,6 +23,7 @@ type claimsBlob struct {
 	Mandatory []string            `json:"mandatory,omitempty"`
 	Optional  []string            `json:"optional,omitempty"`
 	Values    map[string][]string `json:"values,omitempty"`
+	Subject   string              `json:"subject,omitempty"`
 }
 
 // definitionStoreInterface persists managed presentation definitions in configdb.
@@ -47,22 +33,30 @@ type definitionStoreInterface interface {
 	GetPresentationDefinitionByHandle(ctx context.Context, handle string) (*PresentationDefinitionDTO, error)
 	ListPresentationDefinitions(ctx context.Context) ([]PresentationDefinitionDTO, error)
 	ListPresentationDefinitionSummaries(ctx context.Context) ([]PresentationDefinitionList, error)
+	ListPresentationDefinitionSummariesByOUID(ctx context.Context, ouID string) ([]PresentationDefinitionList, error)
+	ListPresentationDefinitionSummariesByProject(
+		ctx context.Context, projectID string) ([]PresentationDefinitionList, error)
+	CountPresentationDefinitionsByProject(ctx context.Context, projectID string) (int, error)
 	UpdatePresentationDefinition(ctx context.Context, dto PresentationDefinitionDTO) error
 	DeletePresentationDefinition(ctx context.Context, id string) error
 	IsPresentationDefinitionDeclarative(ctx context.Context, id string) (bool, error)
 }
 
 type definitionStore struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
 }
 
 // newDefinitionStore returns a configdb-backed presentation-definition store.
 func newDefinitionStore() definitionStoreInterface {
 	return &definitionStore{
-		dbProvider:   provider.GetDBProvider(),
-		deploymentID: config.GetServerRuntime().Config.Server.Identifier,
+		dbProvider: provider.GetDBProvider(),
 	}
+}
+
+// scope returns the deployment id this request acts for, falling back to the configured
+// identifier for a context that never passed through the edge.
+func (s *definitionStore) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // CreatePresentationDefinition inserts a new presentation definition into the config database.
@@ -81,7 +75,7 @@ func (s *definitionStore) CreatePresentationDefinition(ctx context.Context, dto 
 	}
 	_, err = dbClient.ExecuteContext(ctx, queryCreateDefinition,
 		dto.ID, dto.Handle, dto.OUID, dto.Name, dto.Description, dto.VCT, dto.Format, claimsJSON,
-		nullableBool(dto.EnforceTrustedIssuer), authoritiesJSON, s.deploymentID)
+		authoritiesJSON, nullableString(dto.ProjectID), s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to create presentation definition: %w", err)
 	}
@@ -110,7 +104,7 @@ func (s *definitionStore) getOne(
 	if err != nil {
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
-	results, err := dbClient.QueryContext(ctx, query, identifier, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, query, identifier, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to query presentation definition: %w", err)
 	}
@@ -126,7 +120,7 @@ func (s *definitionStore) ListPresentationDefinitions(ctx context.Context) ([]Pr
 	if err != nil {
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
-	results, err := dbClient.QueryContext(ctx, queryListDefinitions, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryListDefinitions, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to list presentation definitions: %w", err)
 	}
@@ -145,26 +139,49 @@ func (s *definitionStore) ListPresentationDefinitions(ctx context.Context) ([]Pr
 func (s *definitionStore) ListPresentationDefinitionSummaries(
 	ctx context.Context,
 ) ([]PresentationDefinitionList, error) {
+	return s.listSummaries(ctx, queryListDefinitionSummaries, s.scope(ctx))
+}
+
+// ListPresentationDefinitionSummariesByOUID returns summary rows for the presentation definitions an
+// organization unit owns in the config database.
+func (s *definitionStore) ListPresentationDefinitionSummariesByOUID(
+	ctx context.Context, ouID string,
+) ([]PresentationDefinitionList, error) {
+	return s.listSummaries(ctx, queryListDefinitionSummariesByOUID, ouID, s.scope(ctx))
+}
+
+// ListPresentationDefinitionSummariesByProject returns summary rows for the presentation definitions of a
+// project in the config database.
+func (s *definitionStore) ListPresentationDefinitionSummariesByProject(
+	ctx context.Context, projectID string,
+) ([]PresentationDefinitionList, error) {
+	return s.listSummaries(ctx, queryListDefinitionSummariesByProject, projectID, s.scope(ctx))
+}
+
+// CountPresentationDefinitionsByProject returns the number of presentation definitions of a project in the config
+// database.
+func (s *definitionStore) CountPresentationDefinitionsByProject(ctx context.Context, projectID string) (int, error) {
 	dbClient, err := s.dbProvider.GetConfigDBClient()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get database client: %w", err)
+		return 0, fmt.Errorf("failed to get database client: %w", err)
 	}
-	results, err := dbClient.QueryContext(ctx, queryListDefinitionSummaries, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryCountDefinitionsByProject, projectID, s.scope(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("failed to list presentation definition summaries: %w", err)
+		return 0, fmt.Errorf("failed to count the presentation definitions of a project: %w", err)
 	}
-	summaries := make([]PresentationDefinitionList, 0, len(results))
-	for _, row := range results {
-		summaries = append(summaries, PresentationDefinitionList{
-			ID:     columnString(row["id"]),
-			Handle: columnString(row["handle"]),
-			OUID:   columnString(row["ou_id"]),
-			Name:   columnString(row["name"]),
-			VCT:    columnString(row["vct"]),
-			Format: columnString(row["format"]),
-		})
+	if len(results) == 0 {
+		return 0, fmt.Errorf("no result from the count of the presentation definitions of a project")
 	}
-	return summaries, nil
+	switch total := results[0]["total"].(type) {
+	case int64:
+		return int(total), nil
+	case int:
+		return total, nil
+	case float64:
+		return int(total), nil
+	default:
+		return 0, fmt.Errorf("unexpected count type %T", total)
+	}
 }
 
 // UpdatePresentationDefinition persists changes to an existing presentation definition in the config database.
@@ -183,7 +200,7 @@ func (s *definitionStore) UpdatePresentationDefinition(ctx context.Context, dto 
 	}
 	_, err = dbClient.ExecuteContext(ctx, queryUpdateDefinition,
 		dto.ID, dto.Handle, dto.OUID, dto.Name, dto.Description, dto.VCT, dto.Format, claimsJSON,
-		nullableBool(dto.EnforceTrustedIssuer), authoritiesJSON, s.deploymentID)
+		authoritiesJSON, nullableString(dto.ProjectID), s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to update presentation definition: %w", err)
 	}
@@ -196,7 +213,7 @@ func (s *definitionStore) DeletePresentationDefinition(ctx context.Context, id s
 	if err != nil {
 		return fmt.Errorf("failed to get database client: %w", err)
 	}
-	if _, err := dbClient.ExecuteContext(ctx, queryDeleteDefinition, id, s.deploymentID); err != nil {
+	if _, err := dbClient.ExecuteContext(ctx, queryDeleteDefinition, id, s.scope(ctx)); err != nil {
 		return fmt.Errorf("failed to delete presentation definition: %w", err)
 	}
 	return nil
@@ -208,6 +225,33 @@ func (s *definitionStore) IsPresentationDefinitionDeclarative(_ context.Context,
 	return false, nil
 }
 
+// listSummaries runs a summary list query and maps its rows.
+func (s *definitionStore) listSummaries(
+	ctx context.Context, query dbmodel.DBQuery, args ...any,
+) ([]PresentationDefinitionList, error) {
+	dbClient, err := s.dbProvider.GetConfigDBClient()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get database client: %w", err)
+	}
+	results, err := dbClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list presentation definition summaries: %w", err)
+	}
+	summaries := make([]PresentationDefinitionList, 0, len(results))
+	for _, row := range results {
+		summaries = append(summaries, PresentationDefinitionList{
+			ID:        columnString(row["id"]),
+			Handle:    columnString(row["handle"]),
+			OUID:      columnString(row["ou_id"]),
+			ProjectID: columnString(row["project_id"]),
+			Name:      columnString(row["name"]),
+			VCT:       columnString(row["vct"]),
+			Format:    columnString(row["format"]),
+		})
+	}
+	return summaries, nil
+}
+
 // marshalClaims serializes the claim sets to the CLAIMS JSON column.
 func marshalClaims(dto PresentationDefinitionDTO) (string, error) {
 	claimsBytes, err := json.Marshal(claimsBlob{
@@ -215,6 +259,7 @@ func marshalClaims(dto PresentationDefinitionDTO) (string, error) {
 		Mandatory: dto.MandatoryClaims,
 		Optional:  dto.OptionalClaims,
 		Values:    dto.ClaimValues,
+		Subject:   dto.SubjectClaim,
 	})
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal claims: %w", err)
@@ -222,25 +267,25 @@ func marshalClaims(dto PresentationDefinitionDTO) (string, error) {
 	return string(claimsBytes), nil
 }
 
-// marshalTrustedAuthorities serializes the trusted-authority names to a JSON
-// array, returning nil (SQL NULL) when none are configured.
-func marshalTrustedAuthorities(names []string) (interface{}, error) {
-	if len(names) == 0 {
+// marshalTrustedAuthorities serializes the trusted authorities, with their certificates,
+// to a JSON array, returning nil (SQL NULL) when none are configured.
+func marshalTrustedAuthorities(authorities []TrustedAuthority) (interface{}, error) {
+	if len(authorities) == 0 {
 		return nil, nil
 	}
-	b, err := json.Marshal(names)
+	b, err := json.Marshal(authorities)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal trusted authorities: %w", err)
 	}
 	return string(b), nil
 }
 
-// nullableBool maps an optional bool to its SQL value, preserving NULL (inherit).
-func nullableBool(v *bool) interface{} {
-	if v == nil {
+// nullableString stores an empty string as NULL.
+func nullableString(value string) interface{} {
+	if value == "" {
 		return nil
 	}
-	return *v
+	return value
 }
 
 // buildDefinitionDTOFromRow reconstructs a DTO from a result row.
@@ -249,6 +294,7 @@ func buildDefinitionDTOFromRow(row map[string]interface{}) (*PresentationDefinit
 		ID:          columnString(row["id"]),
 		Handle:      columnString(row["handle"]),
 		OUID:        columnString(row["ou_id"]),
+		ProjectID:   columnString(row["project_id"]),
 		Name:        columnString(row["name"]),
 		Description: columnString(row["description"]),
 		VCT:         columnString(row["vct"]),
@@ -263,31 +309,14 @@ func buildDefinitionDTOFromRow(row map[string]interface{}) (*PresentationDefinit
 		dto.MandatoryClaims = cb.Mandatory
 		dto.OptionalClaims = cb.Optional
 		dto.ClaimValues = cb.Values
+		dto.SubjectClaim = cb.Subject
 	}
-	dto.EnforceTrustedIssuer = columnNullableBool(row["enforce_trusted_issuer"])
 	if authoritiesBytes := columnBytes(row["trusted_authorities"]); len(authoritiesBytes) > 0 {
 		if err := json.Unmarshal(authoritiesBytes, &dto.TrustedAuthorities); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal trusted authorities: %w", err)
 		}
 	}
 	return dto, nil
-}
-
-// columnNullableBool coerces a result-row value to an optional bool, tolerating
-// the bool/int64/[]byte representations returned by the supported drivers.
-// NULL (nil) yields a nil pointer (inherit the engine default).
-func columnNullableBool(v interface{}) *bool {
-	switch t := v.(type) {
-	case nil:
-		return nil
-	case bool:
-		return &t
-	case int64:
-		b := t != 0
-		return &b
-	default:
-		return nil
-	}
 }
 
 // columnString coerces a result-row value to a string, tolerating string/[]byte.

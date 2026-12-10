@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package role
 
@@ -24,6 +9,7 @@ import (
 
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/declarative_resource/entity"
+	"github.com/thunder-id/thunderid/internal/system/log"
 
 	"github.com/stretchr/testify/suite"
 )
@@ -40,7 +26,7 @@ func TestRoleFileBasedStoreTestSuite(t *testing.T) {
 
 func (suite *RoleFileBasedStoreTestSuite) SetupTest() {
 	genericStore := declarativeresource.NewGenericFileBasedStoreForTest(entity.KeyTypeRole)
-	suite.store = &fileBasedStore{GenericFileBasedStore: genericStore}
+	suite.store = &fileBasedStore{GenericFileBasedStore: genericStore, logger: log.GetLogger()}
 }
 
 func (suite *RoleFileBasedStoreTestSuite) seedRole(role RoleWithPermissionsAndAssignments) {
@@ -72,6 +58,7 @@ func (suite *RoleFileBasedStoreTestSuite) TestGetRoleListCountAndList() {
 	roleIDs := map[string]bool{}
 	for _, role := range roles {
 		roleIDs[role.ID] = true
+		suite.True(role.IsReadOnly, "a declarative role is read-only")
 	}
 	suite.True(roleIDs["role1"])
 	suite.True(roleIDs["role2"])
@@ -80,6 +67,40 @@ func (suite *RoleFileBasedStoreTestSuite) TestGetRoleListCountAndList() {
 
 	suite.NoError(err)
 	suite.Len(pagedRoles, 1)
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestGetRoleListOutsideProjects() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{ID: "role1", Name: "Admin", OUID: "ou1"})
+	suite.seedRole(RoleWithPermissionsAndAssignments{ID: "role2", Name: "Viewer", OUID: "ou2"})
+	suite.seedRole(RoleWithPermissionsAndAssignments{ID: "role3", Name: "Shop Admin", OUID: "ou1",
+		ProjectID: "proj1"})
+
+	count, err := suite.store.GetRoleListCountOutsideProjects(context.Background())
+	suite.NoError(err)
+	suite.Equal(2, count)
+
+	roles, err := suite.store.GetRoleListOutsideProjects(context.Background(), 10, 0)
+	suite.NoError(err)
+	suite.Len(roles, 2)
+	for _, role := range roles {
+		suite.NotEqual("role3", role.ID)
+		suite.Empty(role.ProjectID)
+		suite.True(role.IsReadOnly, "a declarative role is read-only")
+	}
+
+	paged, err := suite.store.GetRoleListOutsideProjects(context.Background(), 1, 1)
+	suite.NoError(err)
+	suite.Len(paged, 1)
+
+	for _, page := range []struct{ limit, offset int }{{0, 0}, {-1, 0}, {10, 2}, {10, -1}} {
+		roles, err = suite.store.GetRoleListOutsideProjects(context.Background(), page.limit, page.offset)
+		suite.NoError(err)
+		if page.offset < 0 {
+			suite.Len(roles, 2)
+		} else {
+			suite.Empty(roles)
+		}
+	}
 }
 
 func (suite *RoleFileBasedStoreTestSuite) TestGetRoleListCountByOUIDAndListByOUID() {
@@ -112,6 +133,7 @@ func (suite *RoleFileBasedStoreTestSuite) TestGetRoleListCountByOUIDAndListByOUI
 	for _, role := range roles {
 		roleIDs[role.ID] = true
 		suite.Equal("ou1", role.OUID)
+		suite.True(role.IsReadOnly, "a declarative role is read-only")
 	}
 	suite.True(roleIDs["role1"])
 	suite.True(roleIDs["role2"])
@@ -174,12 +196,12 @@ func (suite *RoleFileBasedStoreTestSuite) TestGetRoleAssignmentsAndCount() {
 		},
 	})
 
-	count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1")
+	count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1", "")
 
 	suite.NoError(err)
 	suite.Equal(2, count)
 
-	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", 1, 1)
+	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", "", 1, 1)
 
 	suite.NoError(err)
 	suite.Len(assignments, 1)
@@ -261,7 +283,7 @@ func (suite *RoleFileBasedStoreTestSuite) TestGetAuthorizedPermissions() {
 	perms, err := suite.store.GetAuthorizedPermissionsByResourceServer(
 		context.Background(),
 		"user1",
-		[]string{"group1"}, "",
+		[]string{"group1"}, nil, "", "",
 
 		[]string{"perm2", "perm3"})
 
@@ -369,16 +391,12 @@ func (suite *RoleFileBasedStoreTestSuite) TestCreate_SetsIDFromParameter() {
 	suite.Equal("param-role-id", retrievedRole.ID)
 }
 
-// GetEntityRoleIDs on the file-based store is a deliberate no-op: API-added role
-// assignments are persisted in the DB, never in YAML, so the file store has no record
-// to surface. Composite callers rely on this returning an empty (non-nil) slice so
-// the union of (db, file) sources stays correct.
-func (suite *RoleFileBasedStoreTestSuite) TestGetEntityRoleIDs_AlwaysEmpty() {
+func (suite *RoleFileBasedStoreTestSuite) TestGetEntityRoleIDs_DeclaredAssignments() {
 	suite.seedRole(RoleWithPermissionsAndAssignments{
 		ID: "r1", Name: "R1", OUID: "ou1",
 		Assignments: []RoleAssignment{
 			{ID: "user-x", Type: assigneeTypeEntity},
-			{ID: "group-y", Type: AssigneeTypeGroup},
+			{ID: "group-y", Type: AssigneeTypeGroup, OUID: "ou2"},
 		},
 	})
 
@@ -386,18 +404,372 @@ func (suite *RoleFileBasedStoreTestSuite) TestGetEntityRoleIDs_AlwaysEmpty() {
 		name     string
 		entityID string
 		groupIDs []string
+		ouID     string
+		expected []string
 	}{
-		{"populated entity matches YAML", "user-x", []string{"group-y"}},
-		{"populated entity no match", "user-z", []string{"group-z"}},
-		{"empty entity, populated groups", "", []string{"group-y"}},
-		{"empty both", "", nil},
+		{"direct and group assignment deduplicated", "user-x", []string{"group-y"}, "", []string{"r1"}},
+		{"unassigned subject", "user-z", []string{"group-z"}, "", []string{}},
+		{"group assignment", "", []string{"group-y"}, "ou2", []string{"r1"}},
+		{"owner unit fallback", "user-x", nil, "ou1", []string{"r1"}},
+		{"other unit excluded", "user-x", nil, "ou2", []string{}},
+		{"group in other unit excluded", "", []string{"group-y"}, "ou1", []string{}},
+		{"empty subject", "", nil, "", []string{}},
 	}
 	for _, tc := range cases {
 		suite.Run(tc.name, func() {
-			roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), tc.entityID, tc.groupIDs)
+			roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), tc.entityID, tc.groupIDs, tc.ouID)
 			suite.NoError(err)
-			suite.Empty(roleIDs)
-			suite.NotNil(roleIDs, "must return [] not nil for safe composite union")
+			suite.ElementsMatch(tc.expected, roleIDs)
+		})
+	}
+}
+
+// A subject's declared assignments are made in the role's own organization unit when an assignment names none, and
+// the permissions are reported under the unit each assignment is made in.
+func (suite *RoleFileBasedStoreTestSuite) TestAssignmentOUIDsAndPermissionsByOU() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "r1", Name: "R1", OUID: "ou1",
+		Permissions: []ResourcePermissions{{ResourceServerID: "rs-1", Permissions: []string{"read"}}},
+		Assignments: []RoleAssignment{
+			{ID: "user-x", Type: assigneeTypeEntity},
+			{ID: "group-y", Type: AssigneeTypeGroup, OUID: "ou2"},
+		},
+	})
+
+	ouIDs, err := suite.store.GetEntityRoleAssignmentOUIDs(context.Background(), "user-x", []string{"group-y"})
+	suite.Require().NoError(err)
+	suite.Equal(map[string][]string{"r1": {"ou1", "ou2"}}, ouIDs)
+
+	ouIDs, err = suite.store.GetEntityRoleAssignmentOUIDs(context.Background(), "user-z", nil)
+	suite.Require().NoError(err)
+	suite.Empty(ouIDs)
+
+	byOU, err := suite.store.GetAllPermissionsForAssignees(context.Background(), "user-x", nil)
+	suite.Require().NoError(err)
+	suite.Equal(map[string][]ResourcePermissions{
+		"ou1": {{ResourceServerID: "rs-1", Permissions: []string{"read"}}},
+	}, byOU, "user-x's assignment is made in ou1")
+}
+
+// Declared assignments can't be removed, so the file store reports none as direct.
+func (suite *RoleFileBasedStoreTestSuite) TestGetDirectEntityRoleIDs_IgnoresDeclaredAssignments() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "r1", Name: "R1", OUID: "ou1",
+		Assignments: []RoleAssignment{{ID: "user-x", Type: assigneeTypeEntity}},
+	})
+	suite.Equal([]string{"r1"}, suite.mustEntityRoleIDs("user-x", "ou1"))
+
+	roleIDs, err := suite.store.GetDirectEntityRoleIDs(context.Background(), "user-x", "ou1")
+
+	suite.NoError(err)
+	suite.Empty(roleIDs)
+}
+
+func (suite *RoleFileBasedStoreTestSuite) mustEntityRoleIDs(entityID, ouID string) []string {
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), entityID, nil, ouID)
+	suite.Require().NoError(err)
+	return roleIDs
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestGetEntityRoleIDs_MalformedRole() {
+	suite.Require().NoError(suite.store.GenericFileBasedStore.Create("broken-role", "not a role"))
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), "user1", nil, "")
+	suite.Error(err)
+	suite.Nil(roleIDs)
+}
+
+// A malformed declarative role must fail the enumeration rather than being skipped. This method
+// feeds the grant checks, where an omitted role understates what is conferred.
+func (suite *RoleFileBasedStoreTestSuite) TestGetAllPermissionsForAssignees_MalformedRoleFailsClosed() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID:   "good-role",
+		Name: "Good",
+		OUID: "ou1",
+		Permissions: []ResourcePermissions{
+			{ResourceServerID: "rs1", Permissions: []string{"system:user"}},
+		},
+		Assignments: []RoleAssignment{{ID: "user1", Type: assigneeTypeEntity}},
+	})
+	// Bypass the typed Create so a malformed entry lands in the store.
+	suite.Require().NoError(suite.store.GenericFileBasedStore.Create("broken-role", "not a role"))
+
+	result, err := suite.store.GetAllPermissionsForAssignees(context.Background(), "user1", nil)
+
+	suite.Error(err, "a malformed declarative role must not be silently skipped")
+	suite.Nil(result)
+}
+
+// The happy path must still enumerate permissions when every entry parses.
+func (suite *RoleFileBasedStoreTestSuite) TestGetAllPermissionsForAssignees_EnumeratesWhenAllEntriesParse() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID:   "ok-role",
+		Name: "Ok",
+		OUID: "ou1",
+		Permissions: []ResourcePermissions{
+			{ResourceServerID: "rs1", Permissions: []string{"system:user"}},
+		},
+		Assignments: []RoleAssignment{{ID: "user2", Type: assigneeTypeEntity}},
+	})
+
+	result, err := suite.store.GetAllPermissionsForAssignees(context.Background(), "user2", nil)
+
+	suite.NoError(err)
+	suite.Len(result["ou1"], 1)
+	suite.Equal([]string{"system:user"}, result["ou1"][0].Permissions)
+}
+
+// Declarative role permissions are immutable, so the cascade hooks report nothing and remove
+// nothing rather than attempting to mutate the file store.
+func (suite *RoleFileBasedStoreTestSuite) TestCascadeHooksAreNoOps() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID:   "declarative-role",
+		Name: "Declarative",
+		OUID: "ou1",
+		Permissions: []ResourcePermissions{
+			{ResourceServerID: "rs1", Permissions: []string{"system:user"}},
+		},
+	})
+
+	referenced, err := suite.store.GetReferencedPermissions(context.Background())
+	suite.NoError(err)
+	suite.Empty(referenced)
+
+	deleted, err := suite.store.DeleteRolePermission(context.Background(), "rs1", "system:user")
+	suite.NoError(err)
+	suite.Equal(int64(0), deleted)
+}
+
+// A declared assignment is made in the role's owner, and no other organization unit holds one.
+func (suite *RoleFileBasedStoreTestSuite) TestDeclaredAssignmentsAreMadeInTheOwner() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "role1", Name: "Auditor", OUID: "ou1",
+		Assignments: []RoleAssignment{{ID: "user1", Type: assigneeTypeEntity}, {ID: "grp1", Type: AssigneeTypeGroup}},
+	})
+	ctx := context.Background()
+
+	for _, ouID := range []string{"", "ou1"} {
+		assignments, err := suite.store.GetRoleAssignments(ctx, "role1", ouID, 10, 0)
+		suite.Require().NoError(err)
+		suite.Equal([]RoleAssignment{
+			{ID: "user1", Type: assigneeTypeEntity, OUID: "ou1"},
+			{ID: "grp1", Type: AssigneeTypeGroup, OUID: "ou1"},
+		}, assignments)
+
+		count, err := suite.store.GetRoleAssignmentsCountByType(ctx, "role1", ouID, string(AssigneeTypeGroup))
+		suite.Require().NoError(err)
+		suite.Equal(1, count)
+	}
+
+	assignments, err := suite.store.GetRoleAssignments(ctx, "role1", "ou-child", 10, 0)
+	suite.Require().NoError(err)
+	suite.Empty(assignments)
+	count, err := suite.store.GetRoleAssignmentsCount(ctx, "role1", "ou-child")
+	suite.Require().NoError(err)
+	suite.Zero(count)
+
+	removed, err := suite.store.DeleteAssignmentsInOU(ctx, "role1", "ou-child")
+	suite.NoError(err)
+	suite.Empty(removed)
+	_, err = suite.store.DeleteAssignmentsByRoleID(ctx, "role1")
+	suite.Error(err)
+}
+
+// Resource files declare no mandated assignments.
+func (suite *RoleFileBasedStoreTestSuite) TestListMandatedAssignmentsForRoleIsEmpty() {
+	got, err := suite.store.ListMandatedAssignmentsForRole(context.Background(), "role1", "")
+
+	suite.Require().NoError(err)
+	suite.Empty(got)
+}
+
+// Resource files declare no mandated roles.
+func (suite *RoleFileBasedStoreTestSuite) TestListMandatedRoleUnitsIsEmpty() {
+	got, err := suite.store.ListMandatedRoleUnits(context.Background())
+
+	suite.Require().NoError(err)
+	suite.Empty(got)
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestHasAssigneeAssignments() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "role1", Name: "Auditor", OUID: "ou1",
+		Assignments: []RoleAssignment{
+			{ID: "grp1", Type: AssigneeTypeGroup},
+			{ID: "user1", Type: assigneeTypeEntity, OUID: "ou2"},
+		},
+	})
+	ctx := context.Background()
+
+	found, err := suite.store.HasAssigneeAssignments(ctx, string(AssigneeTypeGroup), "grp1")
+	suite.Require().NoError(err)
+	suite.True(found)
+
+	found, err = suite.store.HasAssigneeAssignments(ctx, string(AssigneeTypeGroup), "grp2")
+	suite.Require().NoError(err)
+	suite.False(found)
+
+	found, err = suite.store.HasAssigneeAssignments(ctx, string(AssigneeTypeGroup), "user1")
+	suite.Require().NoError(err)
+	suite.False(found, "an assignment of another assignee type does not count")
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestGetRolesByIDs() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{ID: "role1", Name: "Auditor", OUID: "ou1"})
+
+	roles, err := suite.store.GetRolesByIDs(context.Background(), []string{"role1", "missing"})
+
+	suite.Require().NoError(err)
+	suite.Equal([]Role{{ID: "role1", Name: "Auditor", OUID: "ou1"}}, roles)
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestGetRolesByPermission() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "role1", Name: "Order Viewer", OUID: "ou1",
+		Permissions: []ResourcePermissions{{ResourceServerID: "rs1", Permissions: []string{"orders:read"}}},
+	})
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "role2", Name: "Order Admin", OUID: "ou1",
+		Permissions: []ResourcePermissions{{ResourceServerID: "rs1", Permissions: []string{"orders:delete"}}},
+	})
+
+	roles, err := suite.store.GetRolesByPermission(context.Background(), "rs1", "orders:read")
+
+	suite.NoError(err)
+	suite.Equal([]Role{{ID: "role1", Name: "Order Viewer", OUID: "ou1", IsReadOnly: true}}, roles,
+		"a declared role is read-only")
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestIsResourceServerUsedInOU() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "role1", Name: "Order Viewer", OUID: "ou1",
+		Permissions: []ResourcePermissions{{ResourceServerID: "rs1", Permissions: []string{"orders:read"}}},
+	})
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "role2", Name: "Empty", OUID: "ou2",
+		Permissions: []ResourcePermissions{{ResourceServerID: "rs1", Permissions: []string{}}},
+	})
+
+	for _, tc := range []struct {
+		name, resourceServerID, ouID string
+		want                         bool
+	}{
+		{name: "a role of the unit holds one", resourceServerID: "rs1", ouID: "ou1", want: true},
+		{name: "another server", resourceServerID: "rs2", ouID: "ou1"},
+		{name: "a role naming the server with no permission", resourceServerID: "rs1", ouID: "ou2"},
+		{name: "a unit with no role", resourceServerID: "rs1", ouID: "ou3"},
+	} {
+		suite.Run(tc.name, func() {
+			used, err := suite.store.IsResourceServerUsedInOU(context.Background(), tc.resourceServerID, tc.ouID)
+
+			suite.NoError(err)
+			suite.Equal(tc.want, used)
+		})
+	}
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestGetRoleListByProject() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{ID: "role1", Name: "Shop Admin", OUID: "ou1", ProjectID: "proj1"})
+	suite.seedRole(RoleWithPermissionsAndAssignments{ID: "role2", Name: "Shop Viewer", OUID: "ou2", ProjectID: "proj1"})
+	suite.seedRole(RoleWithPermissionsAndAssignments{ID: "role3", Name: "Org Admin", OUID: "ou1"})
+	ctx := context.Background()
+
+	count, err := suite.store.GetRoleListCountByProject(ctx, "proj1", "")
+	suite.NoError(err)
+	suite.Equal(2, count)
+
+	roles, err := suite.store.GetRoleListByProject(ctx, "proj1", "", 10, 0)
+	suite.NoError(err)
+	suite.Len(roles, 2)
+	for _, role := range roles {
+		suite.Equal("proj1", role.ProjectID)
+	}
+
+	roles, err = suite.store.GetRoleListByProject(ctx, "proj1", "ou2", 10, 0)
+	suite.NoError(err)
+	suite.Require().Len(roles, 1)
+	suite.Equal("role2", roles[0].ID)
+
+	roles, err = suite.store.GetRoleListByProject(ctx, "proj1", "", 1, 1)
+	suite.NoError(err)
+	suite.Len(roles, 1)
+
+	roles, err = suite.store.GetRoleListByProject(ctx, "proj1", "", 10, 5)
+	suite.NoError(err)
+	suite.Empty(roles)
+
+	role, err := suite.store.GetRole(ctx, "role1")
+	suite.NoError(err)
+	suite.Equal("proj1", role.ProjectID)
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestGetDirectAssignments() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID:   "role1",
+		Name: "Admin",
+		OUID: "ou1",
+		Assignments: []RoleAssignment{
+			{ID: "user1", Type: assigneeTypeEntity},
+			{ID: "group1", Type: AssigneeTypeGroup},
+			{ID: "user2", Type: assigneeTypeEntity, OUID: "ou2"},
+		},
+	})
+
+	assignments, err := suite.store.GetDirectAssignments(context.Background(), "role1", "ou1",
+		[]string{"user1", "user2", "user3"})
+
+	suite.NoError(err)
+	suite.Equal([]RoleAssignment{{ID: "user1", Type: assigneeTypeEntity, OUID: "ou1"}}, assignments)
+
+	assignments, err = suite.store.GetDirectAssignments(context.Background(), "missing", "ou1", []string{"user1"})
+
+	suite.NoError(err)
+	suite.Empty(assignments)
+}
+
+func (suite *RoleFileBasedStoreTestSuite) TestGetHeldPermissionsByResourceServer_DeclaredAndMappedRoles() {
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "assigned-role", OUID: "ou-1",
+		Assignments: []RoleAssignment{
+			{ID: "user-1", Type: assigneeTypeEntity, OUID: "ou-1"},
+			{ID: "group-1", Type: AssigneeTypeGroup, OUID: "ou-2"},
+		},
+		Permissions: []ResourcePermissions{
+			{ResourceServerID: "booking-api", Permissions: []string{"reservations:view", "reservations:view"}},
+			{ResourceServerID: "other-api", Permissions: []string{"other:read"}},
+		},
+	})
+	suite.seedRole(RoleWithPermissionsAndAssignments{
+		ID: "mapped-role", OUID: "ou-1",
+		Permissions: []ResourcePermissions{
+			{ResourceServerID: "booking-api", Permissions: []string{"reservations:create"}},
+		},
+	})
+	tests := []struct {
+		name          string
+		entityID      string
+		groups, roles []string
+		ouID          string
+		expected      []string
+	}{
+		{name: "Direct", entityID: "user-1", ouID: "ou-1", expected: []string{"reservations:view"}},
+		{name: "Group", groups: []string{"group-1"}, ouID: "ou-2", expected: []string{"reservations:view"}},
+		{name: "WrongOU", entityID: "user-1", ouID: "ou-2", expected: []string{}},
+		{name: "MappedWithoutAssignments", roles: []string{"mapped-role"}, ouID: "ou-2",
+			expected: []string{"reservations:create"}},
+		{name: "Combined", entityID: "user-1", groups: []string{"group-1"}, roles: []string{"mapped-role"},
+			expected: []string{"reservations:create", "reservations:view"}},
+		{name: "NoSubject", expected: []string{}},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			permissions, err := suite.store.GetHeldPermissionsByResourceServer(
+				context.Background(), tc.entityID, tc.groups, tc.roles, tc.ouID, "booking-api")
+			suite.NoError(err)
+			if len(tc.expected) == 0 {
+				suite.Empty(permissions)
+			} else {
+				suite.Equal(tc.expected, permissions)
+			}
 		})
 	}
 }

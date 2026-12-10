@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -147,7 +132,8 @@ var (
 	}
 
 	validationTestUserType = testutils.UserType{
-		Name: "input_validation_user",
+		Handle:      "input_validation_user",
+		DisplayName: "Input Validation User",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{"type": "string"},
 			"password": map[string]interface{}{"type": "string", "credential": true},
@@ -155,7 +141,7 @@ var (
 	}
 
 	validationTestUser = testutils.User{
-		Type: validationTestUserType.Name,
+		Type: validationTestUserType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "validuser@example.com",
 			"password": "Validpass1"

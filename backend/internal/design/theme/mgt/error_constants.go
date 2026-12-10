@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package thememgt
 
@@ -165,48 +150,6 @@ var (
 		},
 	}
 
-	// ErrorCannotUpdateDeclarativeTheme is returned when attempting to update a declarative theme.
-	ErrorCannotUpdateDeclarativeTheme = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "THM-1012",
-		Error: tidcommon.I18nMessage{
-			Key:          "theme.error.cannot_update_declarative",
-			DefaultValue: "Cannot update declarative theme",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "theme.error.cannot_update_declarative_description",
-			DefaultValue: "Theme is defined in declarative resources and cannot be modified",
-		},
-	}
-
-	// ErrorCannotDeleteDeclarativeTheme is returned when attempting to delete a declarative theme.
-	ErrorCannotDeleteDeclarativeTheme = tidcommon.ServiceError{
-		Type: tidcommon.ClientErrorType,
-		Code: "THM-1013",
-		Error: tidcommon.I18nMessage{
-			Key:          "theme.error.cannot_delete_declarative",
-			DefaultValue: "Cannot delete declarative theme",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "theme.error.cannot_delete_declarative_description",
-			DefaultValue: "Theme is defined in declarative resources and cannot be deleted",
-		},
-	}
-
-	// ErrorResultLimitExceededInCompositeMode is returned when composite store result count exceeds max limit.
-	ErrorResultLimitExceededInCompositeMode = tidcommon.ServiceError{
-		Type: tidcommon.ServerErrorType,
-		Code: "THM-5001",
-		Error: tidcommon.I18nMessage{
-			Key:          "theme.error.result_limit_exceeded",
-			DefaultValue: "Result limit exceeded",
-		},
-		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "theme.error.result_limit_exceeded_description",
-			DefaultValue: "Total count of themes exceeds maximum allowed limit in composite mode",
-		},
-	}
-
 	// ErrorCannotModifyDeclarativeResource is returned when attempting to modify a declarative theme.
 	ErrorCannotModifyDeclarativeResource = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
@@ -262,7 +205,60 @@ var (
 			DefaultValue: "The theme handle cannot be changed after creation",
 		},
 	}
+
+	// ErrorInvalidProject is returned when a theme names a project that does not exist.
+	ErrorInvalidProject = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "THM-1018",
+		Error: tidcommon.I18nMessage{
+			Key:          "theme.error.invalid_project",
+			DefaultValue: "Invalid project",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "theme.error.invalid_project_description",
+			DefaultValue: "No project exists with the given project ID",
+		},
+	}
+
+	// ErrorProjectRequired is returned when a deployment that serves projects is asked for a theme in none.
+	ErrorProjectRequired = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "THM-1019",
+		Error: tidcommon.I18nMessage{
+			Key:          "theme.error.project_required",
+			DefaultValue: "Project required",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "theme.error.project_required_description",
+			DefaultValue: "Set projectId to the project the theme belongs to",
+		},
+	}
+
+	// ErrorManagedTheme is the error returned when attempting to change a theme a control plane deployed.
+	// Only a deploy from the control plane changes or removes it.
+	ErrorManagedTheme = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "THM-1020",
+		Error: tidcommon.I18nMessage{
+			Key:          "theme.error.cannot_modify_managed",
+			DefaultValue: "Cannot modify a theme deployed by the control plane",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "theme.error.cannot_modify_managed_description",
+			DefaultValue: "The theme was deployed by the control plane and can only be changed there",
+		},
+	}
 )
+
+// errNilEventBus is returned when the service is initialized without the event bus it audits on.
+var errNilEventBus = errors.New("the theme management service needs an event bus")
+
+// errThemeNotFoundNoop is returned by deleteTheme for a theme that does not exist. DeleteTheme turns it
+// into a success, so it never reaches a caller.
+var errThemeNotFoundNoop = &tidcommon.ServiceError{
+	Type: tidcommon.ClientErrorType,
+	Code: ErrorThemeNotFound.Code,
+}
 
 // errCannotUpdateDeclarativeTheme is an internal error for composite store operations.
 var errCannotUpdateDeclarativeTheme = errors.New("cannot update declarative theme")

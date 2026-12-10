@@ -5,6 +5,7 @@
 package serverconfig
 
 import (
+	"context"
 	"encoding/json"
 
 	mock "github.com/stretchr/testify/mock"
@@ -16,10 +17,19 @@ func NewServerConfigHandlerInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *ServerConfigHandlerInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &ServerConfigHandlerInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -72,7 +82,7 @@ type ServerConfigHandlerInterfaceMock_Decode_Call struct {
 
 // Decode is a helper method to define mock.On call
 //   - raw json.RawMessage
-func (_e *ServerConfigHandlerInterfaceMock_Expecter) Decode(raw interface{}) *ServerConfigHandlerInterfaceMock_Decode_Call {
+func (_e *ServerConfigHandlerInterfaceMock_Expecter) Decode(raw any) *ServerConfigHandlerInterfaceMock_Decode_Call {
 	return &ServerConfigHandlerInterfaceMock_Decode_Call{Call: _e.mock.On("Decode", raw)}
 }
 
@@ -89,12 +99,109 @@ func (_c *ServerConfigHandlerInterfaceMock_Decode_Call) Run(run func(raw json.Ra
 	return _c
 }
 
-func (_c *ServerConfigHandlerInterfaceMock_Decode_Call) Return(v any, err error) *ServerConfigHandlerInterfaceMock_Decode_Call {
-	_c.Call.Return(v, err)
+func (_c *ServerConfigHandlerInterfaceMock_Decode_Call) Return(anyMoqParam any, err error) *ServerConfigHandlerInterfaceMock_Decode_Call {
+	_c.Call.Return(anyMoqParam, err)
 	return _c
 }
 
 func (_c *ServerConfigHandlerInterfaceMock_Decode_Call) RunAndReturn(run func(raw json.RawMessage) (any, error)) *ServerConfigHandlerInterfaceMock_Decode_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// Default provides a mock function for the type ServerConfigHandlerInterfaceMock
+func (_mock *ServerConfigHandlerInterfaceMock) Default() any {
+	ret := _mock.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for Default")
+	}
+
+	var r0 any
+	if returnFunc, ok := ret.Get(0).(func() any); ok {
+		r0 = returnFunc()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(any)
+		}
+	}
+	return r0
+}
+
+// ServerConfigHandlerInterfaceMock_Default_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Default'
+type ServerConfigHandlerInterfaceMock_Default_Call struct {
+	*mock.Call
+}
+
+// Default is a helper method to define mock.On call
+func (_e *ServerConfigHandlerInterfaceMock_Expecter) Default() *ServerConfigHandlerInterfaceMock_Default_Call {
+	return &ServerConfigHandlerInterfaceMock_Default_Call{Call: _e.mock.On("Default")}
+}
+
+func (_c *ServerConfigHandlerInterfaceMock_Default_Call) Run(run func()) *ServerConfigHandlerInterfaceMock_Default_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *ServerConfigHandlerInterfaceMock_Default_Call) Return(anyMoqParam any) *ServerConfigHandlerInterfaceMock_Default_Call {
+	_c.Call.Return(anyMoqParam)
+	return _c
+}
+
+func (_c *ServerConfigHandlerInterfaceMock_Default_Call) RunAndReturn(run func() any) *ServerConfigHandlerInterfaceMock_Default_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// IsReadOnly provides a mock function for the type ServerConfigHandlerInterfaceMock
+func (_mock *ServerConfigHandlerInterfaceMock) IsReadOnly(readOnly any) bool {
+	ret := _mock.Called(readOnly)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsReadOnly")
+	}
+
+	var r0 bool
+	if returnFunc, ok := ret.Get(0).(func(any) bool); ok {
+		r0 = returnFunc(readOnly)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	return r0
+}
+
+// ServerConfigHandlerInterfaceMock_IsReadOnly_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsReadOnly'
+type ServerConfigHandlerInterfaceMock_IsReadOnly_Call struct {
+	*mock.Call
+}
+
+// IsReadOnly is a helper method to define mock.On call
+//   - readOnly any
+func (_e *ServerConfigHandlerInterfaceMock_Expecter) IsReadOnly(readOnly any) *ServerConfigHandlerInterfaceMock_IsReadOnly_Call {
+	return &ServerConfigHandlerInterfaceMock_IsReadOnly_Call{Call: _e.mock.On("IsReadOnly", readOnly)}
+}
+
+func (_c *ServerConfigHandlerInterfaceMock_IsReadOnly_Call) Run(run func(readOnly any)) *ServerConfigHandlerInterfaceMock_IsReadOnly_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 any
+		if args[0] != nil {
+			arg0 = args[0].(any)
+		}
+		run(
+			arg0,
+		)
+	})
+	return _c
+}
+
+func (_c *ServerConfigHandlerInterfaceMock_IsReadOnly_Call) Return(b bool) *ServerConfigHandlerInterfaceMock_IsReadOnly_Call {
+	_c.Call.Return(b)
+	return _c
+}
+
+func (_c *ServerConfigHandlerInterfaceMock_IsReadOnly_Call) RunAndReturn(run func(readOnly any) bool) *ServerConfigHandlerInterfaceMock_IsReadOnly_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -126,7 +233,7 @@ type ServerConfigHandlerInterfaceMock_Merge_Call struct {
 // Merge is a helper method to define mock.On call
 //   - readOnly any
 //   - writable any
-func (_e *ServerConfigHandlerInterfaceMock_Expecter) Merge(readOnly interface{}, writable interface{}) *ServerConfigHandlerInterfaceMock_Merge_Call {
+func (_e *ServerConfigHandlerInterfaceMock_Expecter) Merge(readOnly any, writable any) *ServerConfigHandlerInterfaceMock_Merge_Call {
 	return &ServerConfigHandlerInterfaceMock_Merge_Call{Call: _e.mock.On("Merge", readOnly, writable)}
 }
 
@@ -148,8 +255,8 @@ func (_c *ServerConfigHandlerInterfaceMock_Merge_Call) Run(run func(readOnly any
 	return _c
 }
 
-func (_c *ServerConfigHandlerInterfaceMock_Merge_Call) Return(v any) *ServerConfigHandlerInterfaceMock_Merge_Call {
-	_c.Call.Return(v)
+func (_c *ServerConfigHandlerInterfaceMock_Merge_Call) Return(anyMoqParam any) *ServerConfigHandlerInterfaceMock_Merge_Call {
+	_c.Call.Return(anyMoqParam)
 	return _c
 }
 
@@ -159,16 +266,16 @@ func (_c *ServerConfigHandlerInterfaceMock_Merge_Call) RunAndReturn(run func(rea
 }
 
 // Validate provides a mock function for the type ServerConfigHandlerInterfaceMock
-func (_mock *ServerConfigHandlerInterfaceMock) Validate(incoming any, readOnly any, writable any) error {
-	ret := _mock.Called(incoming, readOnly, writable)
+func (_mock *ServerConfigHandlerInterfaceMock) Validate(ctx context.Context, incoming any, readOnly any, writable any) error {
+	ret := _mock.Called(ctx, incoming, readOnly, writable)
 
 	if len(ret) == 0 {
 		panic("no return value specified for Validate")
 	}
 
 	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(any, any, any) error); ok {
-		r0 = returnFunc(incoming, readOnly, writable)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, any, any, any) error); ok {
+		r0 = returnFunc(ctx, incoming, readOnly, writable)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -181,18 +288,19 @@ type ServerConfigHandlerInterfaceMock_Validate_Call struct {
 }
 
 // Validate is a helper method to define mock.On call
+//   - ctx context.Context
 //   - incoming any
 //   - readOnly any
 //   - writable any
-func (_e *ServerConfigHandlerInterfaceMock_Expecter) Validate(incoming interface{}, readOnly interface{}, writable interface{}) *ServerConfigHandlerInterfaceMock_Validate_Call {
-	return &ServerConfigHandlerInterfaceMock_Validate_Call{Call: _e.mock.On("Validate", incoming, readOnly, writable)}
+func (_e *ServerConfigHandlerInterfaceMock_Expecter) Validate(ctx any, incoming any, readOnly any, writable any) *ServerConfigHandlerInterfaceMock_Validate_Call {
+	return &ServerConfigHandlerInterfaceMock_Validate_Call{Call: _e.mock.On("Validate", ctx, incoming, readOnly, writable)}
 }
 
-func (_c *ServerConfigHandlerInterfaceMock_Validate_Call) Run(run func(incoming any, readOnly any, writable any)) *ServerConfigHandlerInterfaceMock_Validate_Call {
+func (_c *ServerConfigHandlerInterfaceMock_Validate_Call) Run(run func(ctx context.Context, incoming any, readOnly any, writable any)) *ServerConfigHandlerInterfaceMock_Validate_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 any
+		var arg0 context.Context
 		if args[0] != nil {
-			arg0 = args[0].(any)
+			arg0 = args[0].(context.Context)
 		}
 		var arg1 any
 		if args[1] != nil {
@@ -202,10 +310,15 @@ func (_c *ServerConfigHandlerInterfaceMock_Validate_Call) Run(run func(incoming 
 		if args[2] != nil {
 			arg2 = args[2].(any)
 		}
+		var arg3 any
+		if args[3] != nil {
+			arg3 = args[3].(any)
+		}
 		run(
 			arg0,
 			arg1,
 			arg2,
+			arg3,
 		)
 	})
 	return _c
@@ -216,7 +329,7 @@ func (_c *ServerConfigHandlerInterfaceMock_Validate_Call) Return(err error) *Ser
 	return _c
 }
 
-func (_c *ServerConfigHandlerInterfaceMock_Validate_Call) RunAndReturn(run func(incoming any, readOnly any, writable any) error) *ServerConfigHandlerInterfaceMock_Validate_Call {
+func (_c *ServerConfigHandlerInterfaceMock_Validate_Call) RunAndReturn(run func(ctx context.Context, incoming any, readOnly any, writable any) error) *ServerConfigHandlerInterfaceMock_Validate_Call {
 	_c.Call.Return(run)
 	return _c
 }

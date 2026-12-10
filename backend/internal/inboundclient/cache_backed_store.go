@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package inboundclient provides the inbound client persistence and service layer.
 package inboundclient
@@ -161,7 +146,7 @@ func (c *cachedBackStore) cacheInboundClient(ctx context.Context, client *inboun
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "InboundClientCachedBackStore"))
 	if err := c.inboundClientCache.Set(ctx, cache.CacheKey{Key: client.ID}, client); err != nil {
 		logger.Error(ctx, "Failed to cache inbound client",
-			log.String("entityID", client.ID), log.Error(err))
+			log.MaskedString(log.LoggerKeyEntityID, client.ID), log.Error(err))
 	}
 }
 
@@ -171,7 +156,8 @@ func (c *cachedBackStore) cacheOAuthProfile(ctx context.Context, entityID string
 	}
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "InboundClientCachedBackStore"))
 	if err := c.oauthProfileCache.Set(ctx, cache.CacheKey{Key: entityID}, profile); err != nil {
-		logger.Error(ctx, "Failed to cache OAuth profile", log.String("entityID", entityID), log.Error(err))
+		logger.Error(ctx, "Failed to cache OAuth profile",
+			log.MaskedString(log.LoggerKeyEntityID, entityID), log.Error(err))
 	}
 }
 
@@ -182,7 +168,7 @@ func (c *cachedBackStore) invalidateInboundClient(ctx context.Context, entityID 
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "InboundClientCachedBackStore"))
 	if err := c.inboundClientCache.Delete(ctx, cache.CacheKey{Key: entityID}); err != nil {
 		logger.Error(ctx, "Failed to invalidate inbound client cache",
-			log.String("entityID", entityID), log.Error(err))
+			log.MaskedString(log.LoggerKeyEntityID, entityID), log.Error(err))
 	}
 }
 
@@ -193,6 +179,6 @@ func (c *cachedBackStore) invalidateOAuthProfile(ctx context.Context, entityID s
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "InboundClientCachedBackStore"))
 	if err := c.oauthProfileCache.Delete(ctx, cache.CacheKey{Key: entityID}); err != nil {
 		logger.Error(ctx, "Failed to invalidate OAuth profile cache",
-			log.String("entityID", entityID), log.Error(err))
+			log.MaskedString(log.LoggerKeyEntityID, entityID), log.Error(err))
 	}
 }

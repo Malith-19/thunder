@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package export provides functionality for exporting various resource configurations.
 package export
@@ -23,16 +8,31 @@ import (
 	"net/http"
 
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
 )
 
 // Initialize initializes the export service and registers its routes.
-func Initialize(mux *http.ServeMux, exporters []declarativeresource.ResourceExporter) ExportServiceInterface {
-	// Create parameterizer instance (no longer needs centralized rules)
-	parameterizerInstance := newParameterizer(templatingRules{})
+//
+// style is the plane's, and is why there are two call sites rather than a configured value: a data
+// plane holds its own configuration and exports it with the values alongside, while a control plane
+// holds only references to values a data plane keeps and has nothing to put beside the document.
+//
+// bus is required: the service publishes the audit event of every export request on it.
+func Initialize(mux *http.ServeMux, exporters []declarativeresource.ResourceExporter,
+	style PlaceholderStyle, bus eventbus.EventBusInterface) (ExportServiceInterface, error) {
+	if bus == nil {
+		return nil, errNilEventBus
+	}
+	parameterizerInstance := newParameterizer(templatingRules{}, style)
+	for _, exporter := range exporters {
+		if writer, ok := exporter.(declarativeresource.ReferenceWriter); ok {
+			writer.WriteValueReferences(style == ValueReferences)
+		}
+	}
 
 	// Create the export service with exporters
-	exportService := newExportService(exporters, parameterizerInstance)
+	exportService := newExportService(exporters, parameterizerInstance, bus)
 
 	// Create the handler
 	exportHandler := newExportHandler(exportService)
@@ -40,7 +40,7 @@ func Initialize(mux *http.ServeMux, exporters []declarativeresource.ResourceExpo
 	// Register routes
 	registerRoutes(mux, exportHandler)
 
-	return exportService
+	return exportService, nil
 }
 
 func registerRoutes(mux *http.ServeMux, exportHandler *exportHandler) {
@@ -55,15 +55,7 @@ func registerRoutes(mux *http.ServeMux, exportHandler *exportHandler) {
 	mux.HandleFunc(middleware.WithCORS("POST /export",
 		exportHandler.HandleExportRequest, opts))
 
-	// ZIP export endpoint - returns application/zip with individual files
-	mux.HandleFunc(middleware.WithCORS("POST /export/zip",
-		exportHandler.HandleExportZipRequest, opts))
-
 	mux.HandleFunc(middleware.WithCORS("OPTIONS /export",
-		func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusNoContent)
-		}, opts))
-	mux.HandleFunc(middleware.WithCORS("OPTIONS /export/zip",
 		func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		}, opts))

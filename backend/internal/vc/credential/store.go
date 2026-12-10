@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package credential
 
@@ -23,9 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/thunder-id/thunderid/internal/system/config"
 	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
 )
 
 // credentialStoreInterface persists managed credential configurations in configdb.
@@ -35,22 +20,30 @@ type credentialStoreInterface interface {
 	GetCredentialConfigurationByHandle(ctx context.Context, handle string) (*CredentialConfigurationDTO, error)
 	ListCredentialConfigurations(ctx context.Context) ([]CredentialConfigurationDTO, error)
 	ListCredentialConfigurationSummaries(ctx context.Context) ([]CredentialConfigurationList, error)
+	ListCredentialConfigurationSummariesByOUID(ctx context.Context, ouID string) ([]CredentialConfigurationList, error)
+	ListCredentialConfigurationSummariesByProject(
+		ctx context.Context, projectID string) ([]CredentialConfigurationList, error)
+	CountCredentialConfigurationsByProject(ctx context.Context, projectID string) (int, error)
 	UpdateCredentialConfiguration(ctx context.Context, dto CredentialConfigurationDTO) error
 	DeleteCredentialConfiguration(ctx context.Context, id string) error
 	IsCredentialConfigurationDeclarative(ctx context.Context, id string) (bool, error)
 }
 
 type credentialStore struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
 }
 
 // newCredentialStore returns a configdb-backed credential-configuration store.
 func newCredentialStore() credentialStoreInterface {
 	return &credentialStore{
-		dbProvider:   provider.GetDBProvider(),
-		deploymentID: config.GetServerRuntime().Config.Server.Identifier,
+		dbProvider: provider.GetDBProvider(),
 	}
+}
+
+// scope returns the deployment id this request acts for, falling back to the configured
+// identifier for a context that never passed through the edge.
+func (s *credentialStore) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // CreateCredentialConfiguration persists a new credential configuration in the database.
@@ -65,7 +58,7 @@ func (s *credentialStore) CreateCredentialConfiguration(ctx context.Context, dto
 	}
 	_, err = dbClient.ExecuteContext(ctx, queryCreateConfiguration,
 		dto.ID, dto.Handle, dto.OUID, dto.Name, dto.Description, dto.Format, dto.VCT, claimsJSON, displayJSON,
-		nullableInt(dto.ValiditySeconds), s.deploymentID)
+		nullableInt(dto.ValiditySeconds), nullableString(dto.ProjectID), s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to create credential configuration: %w", err)
 	}
@@ -94,7 +87,7 @@ func (s *credentialStore) getOne(
 	if err != nil {
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
-	results, err := dbClient.QueryContext(ctx, query, identifier, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, query, identifier, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to query credential configuration: %w", err)
 	}
@@ -110,7 +103,7 @@ func (s *credentialStore) ListCredentialConfigurations(ctx context.Context) ([]C
 	if err != nil {
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
-	results, err := dbClient.QueryContext(ctx, queryListConfigurations, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryListConfigurations, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to list credential configurations: %w", err)
 	}
@@ -129,27 +122,49 @@ func (s *credentialStore) ListCredentialConfigurations(ctx context.Context) ([]C
 func (s *credentialStore) ListCredentialConfigurationSummaries(
 	ctx context.Context,
 ) ([]CredentialConfigurationList, error) {
+	return s.listSummaries(ctx, queryListConfigurationSummaries, s.scope(ctx))
+}
+
+// ListCredentialConfigurationSummariesByOUID returns summary rows for the credential configurations an
+// organization unit owns in the config database.
+func (s *credentialStore) ListCredentialConfigurationSummariesByOUID(
+	ctx context.Context, ouID string,
+) ([]CredentialConfigurationList, error) {
+	return s.listSummaries(ctx, queryListConfigurationSummariesByOUID, ouID, s.scope(ctx))
+}
+
+// ListCredentialConfigurationSummariesByProject returns summary rows for the credential configurations of a
+// project in the config database.
+func (s *credentialStore) ListCredentialConfigurationSummariesByProject(
+	ctx context.Context, projectID string,
+) ([]CredentialConfigurationList, error) {
+	return s.listSummaries(ctx, queryListConfigurationSummariesByProject, projectID, s.scope(ctx))
+}
+
+// CountCredentialConfigurationsByProject returns the number of credential configurations of a project in the config
+// database.
+func (s *credentialStore) CountCredentialConfigurationsByProject(ctx context.Context, projectID string) (int, error) {
 	dbClient, err := s.dbProvider.GetConfigDBClient()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get database client: %w", err)
+		return 0, fmt.Errorf("failed to get database client: %w", err)
 	}
-	results, err := dbClient.QueryContext(ctx, queryListConfigurationSummaries, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryCountConfigurationsByProject, projectID, s.scope(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("failed to list credential configuration summaries: %w", err)
+		return 0, fmt.Errorf("failed to count the credential configurations of a project: %w", err)
 	}
-	summaries := make([]CredentialConfigurationList, 0, len(results))
-	for _, row := range results {
-		summary := CredentialConfigurationList{
-			ID:     columnString(row["id"]),
-			Handle: columnString(row["handle"]),
-			OUID:   columnString(row["ou_id"]),
-			Name:   columnString(row["name"]),
-			Format: columnString(row["format"]),
-			VCT:    columnString(row["vct"]),
-		}
-		summaries = append(summaries, summary)
+	if len(results) == 0 {
+		return 0, fmt.Errorf("no result from the count of the credential configurations of a project")
 	}
-	return summaries, nil
+	switch total := results[0]["total"].(type) {
+	case int64:
+		return int(total), nil
+	case int:
+		return total, nil
+	case float64:
+		return int(total), nil
+	default:
+		return 0, fmt.Errorf("unexpected count type %T", total)
+	}
 }
 
 // UpdateCredentialConfiguration persists changes to an existing credential configuration in the database.
@@ -164,7 +179,7 @@ func (s *credentialStore) UpdateCredentialConfiguration(ctx context.Context, dto
 	}
 	_, err = dbClient.ExecuteContext(ctx, queryUpdateConfiguration,
 		dto.ID, dto.Handle, dto.OUID, dto.Name, dto.Description, dto.Format, dto.VCT, claimsJSON, displayJSON,
-		nullableInt(dto.ValiditySeconds), s.deploymentID)
+		nullableInt(dto.ValiditySeconds), nullableString(dto.ProjectID), s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to update credential configuration: %w", err)
 	}
@@ -177,7 +192,7 @@ func (s *credentialStore) DeleteCredentialConfiguration(ctx context.Context, id 
 	if err != nil {
 		return fmt.Errorf("failed to get database client: %w", err)
 	}
-	if _, err := dbClient.ExecuteContext(ctx, queryDeleteConfiguration, id, s.deploymentID); err != nil {
+	if _, err := dbClient.ExecuteContext(ctx, queryDeleteConfiguration, id, s.scope(ctx)); err != nil {
 		return fmt.Errorf("failed to delete credential configuration: %w", err)
 	}
 	return nil
@@ -187,6 +202,33 @@ func (s *credentialStore) DeleteCredentialConfiguration(ctx context.Context, id 
 // The database store only holds mutable resources, so this always returns false.
 func (s *credentialStore) IsCredentialConfigurationDeclarative(_ context.Context, _ string) (bool, error) {
 	return false, nil
+}
+
+// listSummaries runs a summary list query and maps its rows.
+func (s *credentialStore) listSummaries(
+	ctx context.Context, query dbmodel.DBQuery, args ...any,
+) ([]CredentialConfigurationList, error) {
+	dbClient, err := s.dbProvider.GetConfigDBClient()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get database client: %w", err)
+	}
+	results, err := dbClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list credential configuration summaries: %w", err)
+	}
+	summaries := make([]CredentialConfigurationList, 0, len(results))
+	for _, row := range results {
+		summaries = append(summaries, CredentialConfigurationList{
+			ID:        columnString(row["id"]),
+			Handle:    columnString(row["handle"]),
+			OUID:      columnString(row["ou_id"]),
+			ProjectID: columnString(row["project_id"]),
+			Name:      columnString(row["name"]),
+			Format:    columnString(row["format"]),
+			VCT:       columnString(row["vct"]),
+		})
+	}
+	return summaries, nil
 }
 
 // marshalConfiguration serializes the claims and display to JSON columns.
@@ -208,6 +250,14 @@ func marshalConfiguration(dto CredentialConfigurationDTO) (claims, display inter
 	return claims, display, nil
 }
 
+// nullableString stores an empty string as NULL.
+func nullableString(value string) interface{} {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
 // nullableInt maps an optional int to its SQL value, preserving NULL.
 func nullableInt(v *int) interface{} {
 	if v == nil {
@@ -222,6 +272,7 @@ func buildConfigurationDTOFromRow(row map[string]interface{}) (*CredentialConfig
 		ID:          columnString(row["id"]),
 		Handle:      columnString(row["handle"]),
 		OUID:        columnString(row["ou_id"]),
+		ProjectID:   columnString(row["project_id"]),
 		Name:        columnString(row["name"]),
 		Description: columnString(row["description"]),
 		Format:      columnString(row["format"]),

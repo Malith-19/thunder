@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authn
 
@@ -27,14 +12,14 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/thunder-id/thunderid/tests/integration/testutils"
 	"github.com/stretchr/testify/suite"
+	flowcommon "github.com/thunder-id/thunderid/tests/integration/flow/common"
+	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
 const (
 	oauthAuthStart  = "/auth/oauth/standard/start"
 	oauthAuthFinish = "/auth/oauth/standard/finish"
-	mockOAuthPort   = 8092
 )
 
 var oauthAuthTestOU = testutils.OrganizationUnit{
@@ -45,7 +30,8 @@ var oauthAuthTestOU = testutils.OrganizationUnit{
 }
 
 var oauthEntityType = testutils.UserType{
-	Name: "oauth_user",
+	Handle:      "oauth_user",
+	DisplayName: "Oauth User",
 	Schema: map[string]interface{}{
 		"username": map[string]interface{}{
 			"type": "string",
@@ -53,9 +39,6 @@ var oauthEntityType = testutils.UserType{
 		"password": map[string]interface{}{
 			"type":       "string",
 			"credential": true,
-		},
-		"sub": map[string]interface{}{
-			"type": "string",
 		},
 		"email": map[string]interface{}{
 			"type": "string",
@@ -83,8 +66,9 @@ func TestOAuthAuthTestSuite(t *testing.T) {
 }
 
 func (suite *OAuthAuthTestSuite) SetupSuite() {
-	suite.mockOAuthServer = testutils.NewMockOAuthServer(mockOAuthPort,
-		"test-oauth-client", "test-oauth-secret")
+	var err error
+	suite.mockOAuthServer, err = testutils.NewMockOAuthServer("test-oauth-client", "test-oauth-secret")
+	suite.Require().NoError(err, "Failed to create mock OAuth server")
 
 	suite.mockOAuthServer.AddUser(&testutils.OAuthUserInfo{
 		Sub:     "user123",
@@ -96,9 +80,6 @@ func (suite *OAuthAuthTestSuite) SetupSuite() {
 			"department":   "Engineering",
 		},
 	})
-
-	err := suite.mockOAuthServer.Start()
-	suite.Require().NoError(err, "Failed to start mock OAuth server")
 
 	ouID, err := testutils.CreateOrganizationUnit(oauthAuthTestOU)
 	suite.Require().NoError(err, "Failed to create test organization unit")
@@ -112,7 +93,6 @@ func (suite *OAuthAuthTestSuite) SetupSuite() {
 	userAttributes := map[string]interface{}{
 		"username":   "oauthuser",
 		"password":   "Test@1234",
-		"sub":        "user123", // Must match OAuth user sub
 		"email":      "testuser@example.com",
 		"givenName":  "Test",
 		"familyName": "User",
@@ -122,7 +102,7 @@ func (suite *OAuthAuthTestSuite) SetupSuite() {
 	suite.Require().NoError(err)
 
 	user := testutils.User{
-		Type:       oauthEntityType.Name,
+		Type:       oauthEntityType.Handle,
 		OUID:       suite.ouID,
 		Attributes: json.RawMessage(attributesJSON),
 	}
@@ -172,11 +152,27 @@ func (suite *OAuthAuthTestSuite) SetupSuite() {
 				IsSecret: false,
 			},
 		},
+		// Link on email so SetupSuite can record the link below.
+		AttributeConfiguration: &testutils.AttributeConfiguration{
+			AccountLinking: &testutils.AccountLinking{Attributes: []string{"email"}},
+		},
 	}
 
 	idpID, err := testutils.CreateIDP(idp)
 	suite.Require().NoError(err, "Failed to create OAuth IDP")
 	suite.idpID = idpID
+
+	// Record the link the federated sign-ins below resolve through.
+	err = flowcommon.LinkAccount(flowcommon.LinkRequest{
+		Handle:       "authn-oauth-link",
+		ExecutorName: "OAuthExecutor",
+		IDPID:        idpID,
+		OUID:         suite.ouID,
+		UserType:     oauthEntityType.Handle,
+		Username:     "oauthuser",
+		Password:     "Test@1234",
+	})
+	suite.Require().NoError(err, "Failed to record the federated link for the local user")
 }
 
 func (suite *OAuthAuthTestSuite) TearDownSuite() {

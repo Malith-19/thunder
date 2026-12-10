@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 const THUNDER_BASE_URL =
   import.meta.env.VITE_THUNDER_BASE_URL || "https://localhost:8090";
@@ -30,8 +15,10 @@ async function thunderRequest(path, accessToken, options = {}) {
   const text = await response.text();
   const body = text ? safeJson(text) : null;
   if (!response.ok) {
+    // ThunderID error messages are objects with a defaultValue.
+    const readable = (m) => (m && typeof m === "object" ? m.defaultValue : m);
     const message =
-      (body && (body.description || body.message || body.error)) ||
+      (body && (readable(body.description) || readable(body.message) || body.error)) ||
       `Request failed (${response.status})`;
     const error = new Error(message);
     error.status = response.status;
@@ -60,10 +47,12 @@ export async function updateMyUser(accessToken, attributes) {
   });
 }
 
-export async function updateMyCredentials(accessToken, attributes) {
+// Changes one of the user's own credentials. A credential the user holds needs its current value; one the user
+// does not hold yet is set without it.
+export async function updateMyCredential(accessToken, name, currentValue, newValue) {
   return thunderRequest(`/users/me/update-credentials`, accessToken, {
     method: "POST",
-    body: JSON.stringify({ attributes })
+    body: JSON.stringify({ name, currentValue: currentValue || undefined, newValue })
   });
 }
 

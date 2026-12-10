@@ -1,7 +1,17 @@
+# Project for the Wayfinder sample. A Control Plane requires flows, applications and agents to belong to a
+# project; a Data Plane skips this document. Keep the id and handle identical in both Wayfinder variants.
+resource_type: project
+id: 019e5a00-0000-7000-8000-000000000002
+handle: wayfinder
+displayName: Wayfinder
+description: Project for the Wayfinder sample application
+
+---
 resource_type: user_type
 id: wayfinder-customer-type
 category: user
-name: Customer
+handle: customer
+displayName: Customer
 ouHandle: default
 allowSelfRegistration: true
 systemAttributes:
@@ -47,7 +57,8 @@ schema: {
 resource_type: user_type
 id: wayfinder-staff-type
 category: user
-name: Staff
+handle: staff
+displayName: Staff
 ouHandle: default
 allowSelfRegistration: false
 systemAttributes:
@@ -137,8 +148,24 @@ resources:
         description: Allows the upgrade scheduler agent to execute a pending upgrade via CIBA user token
 
 ---
+resource_type: connection
+id: 0193b0a1-1002-7000-8000-000000000001
+name: Wayfinder Mock SMTP
+ouHandle: default
+description: Mock SMTP server that the Wayfinder sample's email steps send through
+type: email-smtp
+host: 127.0.0.1
+port: 2525
+fromAddress: noreply@thunderid.dev
+tls: none
+authentication:
+  type: none
+
+---
 resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: 0193b0a1-1001-7000-8000-000000000001
+ouHandle: default
 name: Wayfinder Registration Flow
 handle: wayfinder-registration-flow
 flowType: REGISTRATION
@@ -242,6 +269,7 @@ nodes:
     executor:
       name: CredentialsAuthExecutor
     onSuccess: provisioning
+    onFailure: prompt_credentials
   - id: provisioning
     type: TASK_EXECUTION
     properties:
@@ -258,7 +286,7 @@ nodes:
           identifier: password
           type: PASSWORD_INPUT
           required: true
-    onSuccess: registration_complete
+    onSuccess: end
     onIncomplete: prompt_schema_attrs
   - id: prompt_schema_attrs
     type: PROMPT
@@ -284,42 +312,6 @@ nodes:
         action:
           ref: action_schema_attrs
           nextNode: provisioning
-  - id: registration_complete
-    type: PROMPT
-    meta:
-      components:
-        - align: center
-          type: TEXT
-          id: registration_complete_icon
-          label: "✅"
-          variant: HEADING_1
-        - align: center
-          type: TEXT
-          id: registration_complete_heading
-          label: Account Created
-          variant: HEADING_1
-        - align: center
-          type: TEXT
-          id: registration_complete_message
-          label: Your Wayfinder account is ready. Sign in to start exploring.
-          variant: HEADING_6
-        - type: STACK
-          id: registration_complete_link_stack
-          category: BLOCK
-          align: center
-          direction: row
-          justify: center
-          gap: 2
-          items: 1
-          resourceType: ELEMENT
-          components:
-            - type: RICH_TEXT
-              id: registration_complete_link
-              category: DISPLAY
-              resourceType: ELEMENT
-              label: '<h3 class="rich-text-heading-h3"><a href="{{meta(application.url)}}" target="_blank" rel="noopener noreferrer" class="rich-text-link"><span class="rich-text-pre-wrap">Go to Wayfinder</span></a></h3>'
-    message: Registration complete
-    next: end
   - id: call_authentication
     type: CALL
     flow:
@@ -330,7 +322,9 @@ nodes:
 
 ---
 resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: 0193b0a1-1001-7000-8000-000000000002
+ouHandle: default
 name: Wayfinder Password Recovery Flow
 handle: wayfinder-recovery-flow
 flowType: RECOVERY
@@ -407,7 +401,8 @@ nodes:
   - id: send_recovery_email
     type: TASK_EXECUTION
     properties:
-      emailTemplate: PASSWORD_RECOVERY
+      senderId: 0193b0a1-1002-7000-8000-000000000001
+      emailTemplate: password-recovery
     executor:
       name: EmailExecutor
       mode: send
@@ -481,6 +476,13 @@ nodes:
     type: TASK_EXECUTION
     executor:
       name: CredentialSetter
+    onSuccess: release_account_locks
+    onIncomplete: prompt_new_password
+  - id: release_account_locks
+    type: TASK_EXECUTION
+    executor:
+      name: IdentityGovernanceExecutor
+      mode: unlock
     onSuccess: recovery_complete
   - id: recovery_complete
     type: PROMPT
@@ -513,7 +515,59 @@ nodes:
 
 ---
 resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
+id: 0193b0a1-1001-7000-8000-000000000003
+ouHandle: default
+name: Wayfinder Sign Out Flow
+handle: wayfinder-signout-flow
+flowType: SIGNOUT
+nodes:
+  - id: start
+    type: START
+    onSuccess: session_signout
+  - id: session_signout
+    type: TASK_EXECUTION
+    properties:
+      promptOnSignOut: false
+    executor:
+      name: SessionSignOutExecutor
+    onSuccess: end
+    onIncomplete: prompt_confirm
+  - id: prompt_confirm
+    type: PROMPT
+    meta:
+      components:
+        - align: center
+          type: TEXT
+          id: text_signout_title
+          label: Sign out?
+          variant: HEADING_1
+        - align: center
+          type: TEXT
+          id: text_signout_desc
+          label: You'll need to sign in again to continue.
+          variant: HEADING_6
+        - type: BLOCK
+          id: block_signout
+          components:
+            - type: ACTION
+              id: action_confirm
+              label: Sign out
+              variant: PRIMARY
+              eventType: SUBMIT
+    prompts:
+      - action:
+          ref: action_confirm
+          type: CONFIRM
+          nextNode: session_signout
+  - id: end
+    type: END
+
+---
+resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: 0193b0a1-1001-7000-8000-000000000005
+ouHandle: default
 name: Wayfinder Staff Onboarding Flow
 handle: wayfinder-onboarding-flow
 flowType: USER_ONBOARDING
@@ -524,7 +578,7 @@ nodes:
   - id: permission_validator
     type: TASK_EXECUTION
     properties:
-      requiredScopes: ["system"]
+      requiredScopes: ["system", "org"]
     executor:
       name: PermissionValidator
     onSuccess: user_type_resolver
@@ -654,7 +708,8 @@ nodes:
   - id: send_invite_email_support
     type: TASK_EXECUTION
     properties:
-      emailTemplate: USER_INVITE
+      senderId: 0193b0a1-1002-7000-8000-000000000001
+      emailTemplate: user-invite
     executor:
       name: EmailExecutor
       mode: send
@@ -683,11 +738,6 @@ nodes:
     next: invite_verify_support
   - id: invite_verify_support
     type: TASK_EXECUTION
-    inputs:
-      - ref: input_invite_token_s
-        identifier: inviteToken
-        type: HIDDEN
-        required: true
     executor:
       name: InviteExecutor
       mode: verify
@@ -774,7 +824,8 @@ nodes:
   - id: send_invite_email_destinations
     type: TASK_EXECUTION
     properties:
-      emailTemplate: USER_INVITE
+      senderId: 0193b0a1-1002-7000-8000-000000000001
+      emailTemplate: user-invite
     executor:
       name: EmailExecutor
       mode: send
@@ -803,11 +854,6 @@ nodes:
     next: invite_verify_destinations
   - id: invite_verify_destinations
     type: TASK_EXECUTION
-    inputs:
-      - ref: input_invite_token_d
-        identifier: inviteToken
-        type: HIDDEN
-        required: true
     executor:
       name: InviteExecutor
       mode: verify
@@ -873,7 +919,9 @@ nodes:
 
 ---
 resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: 0193b0a1-1001-7000-8000-000000000008
+ouHandle: default
 name: Wayfinder Registration with Auto Sign-In Flow
 handle: wayfinder-registration-autosignin-flow
 flowType: REGISTRATION
@@ -967,6 +1015,7 @@ nodes:
     executor:
       name: CredentialsAuthExecutor
     onSuccess: provisioning
+    onFailure: prompt_credentials
   - id: provisioning
     type: TASK_EXECUTION
     properties:
@@ -1024,14 +1073,24 @@ nodes:
 
 ---
 resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: 0193b0a1-1001-7000-8000-000000000010
+ouHandle: default
 name: Wayfinder App Authentication Flow
 handle: wayfinder-app-auth-flow
 flowType: AUTHENTICATION
 nodes:
   - id: start
     type: START
-    onSuccess: prompt_credentials
+    onSuccess: sso_check
+  - id: sso_check
+    type: TASK_EXECUTION
+    executor:
+      name: SSOCheckExecutor
+    properties:
+      checkpointRef: session
+    onSuccess: session
+    onFailure: prompt_credentials
   - id: prompt_credentials
     type: PROMPT
     meta:
@@ -1098,8 +1157,13 @@ nodes:
     type: TASK_EXECUTION
     executor:
       name: CredentialsAuthExecutor
-    onSuccess: authorization_check
+    onSuccess: session
     onIncomplete: prompt_credentials
+  - id: session
+    type: TASK_EXECUTION
+    executor:
+      name: SessionExecutor
+    onSuccess: authorization_check
   - id: authorization_check
     type: TASK_EXECUTION
     executor:
@@ -1119,12 +1183,13 @@ nodes:
     type: CALL
     flow:
       ref: 0193b0a1-1001-7000-8000-000000000001
-    onSuccess: end
+    onSuccess: authorization_check
   - id: end
     type: END
 
 ---
 resource_type: application
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: wayfinder-app
 name: Wayfinder
 description: Wayfinder Travel sample application
@@ -1135,6 +1200,7 @@ logoUrl: "emoji:✈️"
 authFlowHandle: wayfinder-app-auth-flow
 registrationFlowHandle: wayfinder-registration-flow
 recoveryFlowHandle: wayfinder-recovery-flow
+signOutFlowHandle: wayfinder-signout-flow
 isRegistrationFlowEnabled: true
 isRecoveryFlowEnabled: true
 assertion:
@@ -1146,7 +1212,7 @@ assertion:
     - groups
     - username
 allowedUserTypes:
-  - Customer
+  - customer
 inboundAuthConfig:
   - type: oauth2
     config:
@@ -1190,7 +1256,9 @@ inboundAuthConfig:
 
 ---
 resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: 0193b0a1-1001-7000-8000-000000000006
+ouHandle: default
 name: Default Wayfinder CIBA Email Notification Flow
 handle: wayfinder-ciba-email-flow
 flowType: AUTHENTICATION
@@ -1218,7 +1286,8 @@ nodes:
   - id: send_notification_email
     type: TASK_EXECUTION
     properties:
-      emailTemplate: CIBA_NOTIFICATION
+      senderId: 0193b0a1-1002-7000-8000-000000000001
+      emailTemplate: ciba-notification
     executor:
       name: EmailExecutor
       mode: send
@@ -1362,8 +1431,6 @@ nodes:
           nextNode: consent_check
   - id: auth_assert
     type: TASK_EXECUTION
-    properties:
-      callbackType: "urn:openid:params:grant-type:ciba"
     executor:
       name: AuthAssertExecutor
     onSuccess: auth_success
@@ -1394,7 +1461,9 @@ nodes:
 
 ---
 resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: 0193b0a1-1001-7000-8000-000000000007
+ouHandle: default
 name: Default Wayfinder CIBA SMS Notification Flow
 handle: wayfinder-ciba-sms-flow
 flowType: AUTHENTICATION
@@ -1422,7 +1491,7 @@ nodes:
   - id: send_notification_sms
     type: TASK_EXECUTION
     properties:
-      smsTemplate: CIBA_NOTIFICATION
+      smsTemplate: ciba-notification
       senderId: "{{.SMS_SENDER_ID}}"
     executor:
       name: SMSExecutor
@@ -1567,8 +1636,6 @@ nodes:
           nextNode: consent_check
   - id: auth_assert
     type: TASK_EXECUTION
-    properties:
-      callbackType: "urn:openid:params:grant-type:ciba"
     executor:
       name: AuthAssertExecutor
     onSuccess: auth_success
@@ -1598,7 +1665,9 @@ nodes:
 
 ---
 resource_type: flow
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: 0193b0a1-1001-7000-8000-000000000004
+ouHandle: default
 name: Wayfinder Agent Authentication Flow
 handle: wayfinder-agent-auth-flow
 flowType: AUTHENTICATION
@@ -1734,11 +1803,15 @@ nodes:
 
 ---
 resource_type: agent
+projectId: 019e5a00-0000-7000-8000-000000000002
 id: wayfinder-concierge
-name: WAYFINDER-CONCIERGE
+owner:
+  id: "{{.AGENT_OWNER_ID}}"
 description: Wayfinder Concierge AI agent for the Wayfinder Travel sample
 ouHandle: default
 type: default
+attributes:
+  name: WAYFINDER-CONCIERGE
 logoUrl: "emoji:✈️"
 authFlowHandle: wayfinder-agent-auth-flow
 inboundAuthConfig:
@@ -1765,6 +1838,7 @@ inboundAuthConfig:
 
 ---
 resource_type: agent
+projectId: 019e5a00-0000-7000-8000-000000000002
 # CIBA-only client used by the upgrade scheduler to initiate backchannel
 # authentication for users who have a pending upgrade request.
 # Uses wayfinder-ciba-email-flow so ThunderID sends an email notification to the
@@ -1772,14 +1846,17 @@ resource_type: agent
 # auth_flow_handle is shared between authorization_code and CIBA — they need
 # different flows (interactive vs backchannel notification).
 id: wayfinder-upgrade-agent
-name: WAYFINDER-UPGRADE-AGENT
+owner:
+  id: "{{.AGENT_OWNER_ID}}"
 description: Upgrade scheduler agent — initiates CIBA for users with pending flight upgrade requests
 ouHandle: default
 type: default
+attributes:
+  name: WAYFINDER-UPGRADE-AGENT
 logoUrl: "emoji:✈️"
 authFlowHandle: wayfinder-ciba-email-flow
 allowedUserTypes:
-  - Customer
+  - customer
 inboundAuthConfig:
   - type: oauth2
     config:
@@ -1802,6 +1879,7 @@ inboundAuthConfig:
 
 ---
 resource_type: application
+projectId: 019e5a00-0000-7000-8000-000000000002
 # Public OAuth client used by external MCP clients (e.g. MCP Inspector)
 # to call the Wayfinder MCP server on /mcp.
 # Used by the MCP Authorization tryout to demonstrate ThunderID-secured MCP
@@ -1818,7 +1896,7 @@ url: http://localhost:8787/mcp
 # step is shown.
 authFlowHandle: wayfinder-agent-auth-flow
 allowedUserTypes:
-  - Customer
+  - customer
 inboundAuthConfig:
   - type: oauth2
     config:
@@ -1950,7 +2028,7 @@ assignments:
 ---
 resource_type: user
 id: wayfinder-john-doe
-type: Customer
+type: customer
 ouHandle: default
 attributes:
   username: john.doe
@@ -1964,7 +2042,7 @@ credentials:
 ---
 resource_type: user
 id: wayfinder-jane-smith
-type: Customer
+type: customer
 ouHandle: default
 attributes:
   username: jane.smith
@@ -1978,7 +2056,7 @@ credentials:
 ---
 resource_type: user
 id: wayfinder-alex-carter
-type: Staff
+type: staff
 ouHandle: default
 attributes:
   username: alex.carter
@@ -2002,3 +2080,53 @@ name: cors
 value:
   allowedOrigins:
     - "http://localhost:5173"
+
+---
+resource_type: server_config
+# Activates the Wayfinder staff onboarding flow. An import replaces the whole section, so this
+# repeats every default from the server bootstrap and changes only userOnboardingFlow.
+name: flow
+value:
+  authFlow:
+    defaultHandle: default-flow
+    expirySeconds: 3600
+  registrationFlow:
+    expirySeconds: 3600
+  recoveryFlow:
+    expirySeconds: 1800
+  signOutFlow:
+    defaultHandle: default-flow
+    expirySeconds: 1800
+  userOnboardingFlow:
+    defaultHandle: wayfinder-onboarding-flow
+    expirySeconds: 86400
+  selfFlow:
+    expirySeconds: 1800
+  userDeletionFlow:
+    defaultHandle: default-user-deletion-flow
+  agentOnboardingFlow:
+    defaultHandle: default-agent-onboarding-flow
+  adminAttributeVerificationFlow:
+    defaultHandle: default-admin-attribute-verification-flow
+  roleDeletionFlow:
+    defaultHandle: default-role-deletion-flow
+  rolePermissionRemovalFlow:
+    defaultHandle: default-role-permission-removal-flow
+  adminUserCredentialResetFlow:
+    defaultHandle: default-admin-user-credential-reset-flow
+  userUnlockFlow:
+    defaultHandle: default-user-unlock-flow
+  userSuspendFlow:
+    defaultHandle: default-user-suspend-flow
+  userUnsuspendFlow:
+    defaultHandle: default-user-unsuspend-flow
+  agentUnlockFlow:
+    defaultHandle: default-agent-unlock-flow
+  agentSuspendFlow:
+    defaultHandle: default-agent-suspend-flow
+  agentUnsuspendFlow:
+    defaultHandle: default-agent-unsuspend-flow
+  applicationSuspendFlow:
+    defaultHandle: default-application-suspend-flow
+  applicationUnsuspendFlow:
+    defaultHandle: default-application-unsuspend-flow

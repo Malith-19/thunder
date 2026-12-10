@@ -1,27 +1,14 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {useResolveDisplayName} from '@thunderid/hooks';
+import {getContactTypesMissingRegex, isContactAttributeType} from '@thunderid/utils';
 import {FormControl, FormLabel, MenuItem, Paper, Select, Stack, Typography} from '@wso2/oxygen-ui';
 import type {JSX} from 'react';
 import {useCallback, useEffect, useMemo, useRef} from 'react';
 import {useTranslation} from 'react-i18next';
 import type {SchemaPropertyInput} from '../../types/user-types';
+import {getMissingPrimaryContactTypes} from '../../utils/primaryContacts';
 import SchemaPropertyEditor from '../shared/SchemaPropertyEditor';
 
 /**
@@ -37,7 +24,7 @@ export interface ConfigurePropertiesProps {
   displayAttribute: string;
   onDisplayAttributeChange: (displayAttribute: string) => void;
   onReadyChange?: (isReady: boolean) => void;
-  userTypeName?: string;
+  userTypeHandle?: string;
 }
 
 /**
@@ -53,7 +40,7 @@ export default function ConfigureProperties({
   displayAttribute,
   onDisplayAttributeChange,
   onReadyChange = undefined,
-  userTypeName = undefined,
+  userTypeHandle = undefined,
 }: ConfigurePropertiesProps): JSX.Element {
   const {t} = useTranslation();
   const {resolveDisplayName} = useResolveDisplayName({handlers: {t}});
@@ -63,7 +50,7 @@ export default function ConfigureProperties({
     () =>
       properties.filter(
         (p) =>
-          (p.type === 'string' || p.type === 'number' || p.type === 'enum') &&
+          (p.type === 'string' || isContactAttributeType(p.type) || p.type === 'number' || p.type === 'enum') &&
           !p.credential &&
           p.name.trim().length > 0,
       ),
@@ -95,7 +82,11 @@ export default function ConfigureProperties({
   useEffect((): void => {
     if (onReadyChange) {
       const hasValidProperty = properties.some((prop) => prop.name.trim().length > 0);
-      onReadyChange(hasValidProperty);
+      onReadyChange(
+        hasValidProperty &&
+          getContactTypesMissingRegex(properties).length === 0 &&
+          getMissingPrimaryContactTypes(properties).length === 0,
+      );
     }
   }, [properties, onReadyChange]);
 
@@ -115,12 +106,12 @@ export default function ConfigureProperties({
         onPropertiesChange={onPropertiesChange}
         enumInput={enumInput}
         onEnumInputChange={onEnumInputChange}
-        userTypeName={userTypeName}
+        userTypeHandle={userTypeHandle}
         footer={
           eligibleDisplayProperties.length > 0 ? (
             <Paper variant="outlined" sx={{px: 3, py: 3, borderRadius: 2}}>
               <FormControl fullWidth>
-                <FormLabel>{t('userTypes:displayAttribute', 'Display Attribute')}</FormLabel>
+                <FormLabel>{t('userTypes:displayAttribute', 'Display attribute')}</FormLabel>
                 <Typography variant="body2" color="text.secondary" sx={{mb: 1}}>
                   {t(
                     'userTypes:displayAttributeHint',

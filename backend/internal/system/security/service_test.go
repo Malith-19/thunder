@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package security
 
@@ -47,6 +32,7 @@ var testPublicPaths = []string{
 	"/auth/**",
 	"/register/passkey/**",
 	"/access/**",
+	"/mcp/**",
 }
 
 // SecurityServiceTestSuite defines the test suite for SecurityService
@@ -65,7 +51,7 @@ func (suite *SecurityServiceTestSuite) SetupTest() {
 	suite.mockRevocation = &RevocationEnforcerInterfaceMock{}
 	// Default to "not revoked" so existing authentication paths pass; Maybe() keeps it optional for
 	// tests where authentication never yields a security context.
-	suite.mockRevocation.On("EnsureNotRevoked", mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	suite.mockRevocation.On("EnsureNotRevoked", mock.Anything, mock.Anything).Return(nil).Maybe()
 
 	var err error
 	suite.service, err = newSecurityService(
@@ -186,7 +172,7 @@ func (suite *SecurityServiceTestSuite) TestProcess_SuccessfulAuthentication_Seco
 
 // TestInitialize verifies the security middleware is constructed successfully.
 func (suite *SecurityServiceTestSuite) TestInitialize() {
-	mw, err := Initialize(nil, nil)
+	mw, err := Initialize(nil, nil, "", "")
 	suite.Require().NoError(err)
 	suite.Require().NotNil(mw)
 }
@@ -233,7 +219,9 @@ func (suite *SecurityServiceTestSuite) TestProcess_RevokedToken() {
 
 	mockRevocation := &RevocationEnforcerInterfaceMock{}
 	revokedErr := errors.New("token has been revoked")
-	mockRevocation.On("EnsureNotRevoked", mock.Anything, "jti-123", mock.Anything).Return(revokedErr)
+	mockRevocation.On("EnsureNotRevoked", mock.Anything, mock.MatchedBy(func(identity RevocationIdentity) bool {
+		return identity.JTI == "jti-123"
+	})).Return(revokedErr)
 
 	service, err := newSecurityService(
 		[]AuthenticatorInterface{suite.mockAuth1}, mockRevocation, testPublicPaths, apiPermissionEntries)
@@ -257,7 +245,9 @@ func (suite *SecurityServiceTestSuite) TestProcess_RevokedTokenFamily() {
 	suite.mockAuth1.On("Authenticate", req).Return(suite.testCtx, nil)
 
 	mockRevocation := &RevocationEnforcerInterfaceMock{}
-	mockRevocation.On("EnsureNotRevoked", mock.Anything, "jti-clean", "tfid-revoked").
+	mockRevocation.On("EnsureNotRevoked", mock.Anything, mock.MatchedBy(func(identity RevocationIdentity) bool {
+		return identity.JTI == "jti-clean" && identity.TokenFamilyID == "tfid-revoked"
+	})).
 		Return(errors.New("token family has been revoked"))
 
 	service, err := newSecurityService(
@@ -271,6 +261,72 @@ func (suite *SecurityServiceTestSuite) TestProcess_RevokedTokenFamily() {
 	mockRevocation.AssertExpectations(suite.T())
 }
 
+// Test Process drops the token's security context when the token fails authentication or the revocation
+// check on a public path, so the handler sees an anonymous runtime caller, and keeps it when the token
+// itself is valid.
+func (suite *SecurityServiceTestSuite) TestProcess_PublicPathTokenContext() {
+	// The registration endpoint has no API permission entry, so the gate requires the root permission there and
+	// leaves the application permission for the handler to check.
+	InitControlPlanePermissions("")
+	appCreate := []string{GetSystemPermissions().AppCreate}
+	cases := []struct {
+		name         string
+		path         string
+		canHandle    bool
+		authErr      error
+		revokedErr   error
+		wantRuntime  bool
+		wantIdentity bool
+	}{
+		{name: "no authenticator", path: "/oauth2/dcr/register", wantRuntime: true},
+		{name: "authentication fails", path: "/oauth2/dcr/register", canHandle: true, authErr: errInvalidToken,
+			wantRuntime: true},
+		{name: "token revoked", path: "/oauth2/dcr/register", canHandle: true,
+			revokedErr: errors.New("token has been revoked"), wantRuntime: true},
+		{name: "token revoked on flow execute", path: "/flow/execute", canHandle: true,
+			revokedErr: errors.New("token has been revoked"), wantRuntime: true},
+		{name: "valid token the gate does not authorize", path: "/oauth2/dcr/register", canHandle: true,
+			wantRuntime: true, wantIdentity: true},
+		{name: "valid token the gate authorizes", path: "/flow/execute", canHandle: true, wantIdentity: true},
+	}
+
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
+			securityCtx := newSecurityContext("user123", "ou-1", "token", appCreate, nil)
+
+			auth := &AuthenticatorInterfaceMock{}
+			auth.On("CanHandle", req).Return(tc.canHandle)
+			if tc.canHandle && tc.authErr != nil {
+				auth.On("Authenticate", req).Return(nil, tc.authErr)
+			} else if tc.canHandle {
+				auth.On("Authenticate", req).Return(securityCtx, nil)
+			}
+			revocation := &RevocationEnforcerInterfaceMock{}
+			revocation.On("EnsureNotRevoked", mock.Anything, mock.Anything).Return(tc.revokedErr).Maybe()
+
+			service, err := newSecurityService(
+				[]AuthenticatorInterface{auth}, revocation, testPublicPaths, apiPermissionEntries)
+			suite.Require().NoError(err)
+
+			ctx, err := service.Process(req)
+
+			suite.Require().NoError(err)
+			auth.AssertExpectations(suite.T())
+			suite.Equal(tc.wantRuntime, IsRuntimeContext(ctx))
+			if tc.wantIdentity {
+				suite.Equal("user123", GetSubject(ctx))
+				suite.Equal(appCreate, GetPermissions(ctx))
+				return
+			}
+			suite.Nil(getSecurityContext(ctx))
+			suite.Empty(GetSubject(ctx))
+			suite.Empty(GetOUID(ctx))
+			suite.Empty(GetPermissions(ctx))
+		})
+	}
+}
+
 // Test Process consults the enforcer with the token's revocation identifier and proceeds when the
 // token is not revoked.
 func (suite *SecurityServiceTestSuite) TestProcess_NotRevokedToken() {
@@ -281,7 +337,9 @@ func (suite *SecurityServiceTestSuite) TestProcess_NotRevokedToken() {
 	suite.mockAuth1.On("Authenticate", req).Return(suite.testCtx, nil)
 
 	mockRevocation := &RevocationEnforcerInterfaceMock{}
-	mockRevocation.On("EnsureNotRevoked", mock.Anything, "jti-456", mock.Anything).Return(nil)
+	mockRevocation.On("EnsureNotRevoked", mock.Anything, mock.MatchedBy(func(identity RevocationIdentity) bool {
+		return identity.JTI == "jti-456"
+	})).Return(nil)
 
 	service, err := newSecurityService(
 		[]AuthenticatorInterface{suite.mockAuth1}, mockRevocation, testPublicPaths, apiPermissionEntries)
@@ -606,6 +664,66 @@ func (suite *SecurityServiceTestSuite) TestProcess_PublicPath_WithInvalidToken()
 	assert.Empty(suite.T(), userID)
 }
 
+// An authenticated caller reaches the MCP handler as itself, whatever system permission it holds, so
+// the handler checks each tool call against the caller's own permissions.
+func (suite *SecurityServiceTestSuite) TestProcess_MCPKeepsAnAuthenticatedCaller() {
+	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
+		suite.Run(method, func() {
+			suite.SetupTest()
+			req := httptest.NewRequest(method, "/mcp", nil)
+			narrow := newSecurityContext("admin-1", "ou-1", "token", []string{"system:user:view"}, nil)
+			suite.mockAuth1.On("CanHandle", req).Return(true)
+			suite.mockAuth1.On("Authenticate", req).Return(narrow, nil)
+
+			ctx, err := suite.service.Process(req)
+
+			suite.Require().NoError(err)
+			suite.False(IsRuntimeContext(ctx))
+			suite.Equal("admin-1", GetSubject(ctx))
+			suite.Equal([]string{"system:user:view"}, GetPermissions(ctx))
+		})
+	}
+}
+
+func (suite *SecurityServiceTestSuite) TestProcess_MCPLeavesAnAnonymousCallerRuntime() {
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	suite.mockAuth1.On("CanHandle", req).Return(false)
+	suite.mockAuth2.On("CanHandle", req).Return(false)
+
+	ctx, err := suite.service.Process(req)
+
+	suite.Require().NoError(err)
+	suite.True(IsRuntimeContext(ctx))
+	suite.Empty(GetSubject(ctx))
+}
+
+// An authenticated caller reaches the flow engine as itself, whatever system permission it holds.
+func (suite *SecurityServiceTestSuite) TestProcess_FlowExecuteKeepsAnAuthenticatedCaller() {
+	req := httptest.NewRequest(http.MethodPost, "/flow/execute", nil)
+	narrow := newSecurityContext("admin-1", "ou-1", "token", []string{"system:user:create"}, nil)
+	suite.mockAuth1.On("CanHandle", req).Return(true)
+	suite.mockAuth1.On("Authenticate", req).Return(narrow, nil)
+
+	ctx, err := suite.service.Process(req)
+
+	suite.Require().NoError(err)
+	suite.False(IsRuntimeContext(ctx))
+	suite.Equal("admin-1", GetSubject(ctx))
+	suite.Equal([]string{"system:user:create"}, GetPermissions(ctx))
+}
+
+func (suite *SecurityServiceTestSuite) TestProcess_FlowExecuteLeavesAnAnonymousCallerRuntime() {
+	req := httptest.NewRequest(http.MethodPost, "/flow/execute", nil)
+	suite.mockAuth1.On("CanHandle", req).Return(false)
+	suite.mockAuth2.On("CanHandle", req).Return(false)
+
+	ctx, err := suite.service.Process(req)
+
+	suite.Require().NoError(err)
+	suite.True(IsRuntimeContext(ctx))
+	suite.Empty(GetSubject(ctx))
+}
+
 // Test that the service returns errInsufficientPermissions when the authenticated
 // subject lacks the required permission for a protected path.
 func (suite *SecurityServiceTestSuite) TestProcess_AuthorizationFailure_InsufficientPermissions() {
@@ -621,4 +739,69 @@ func (suite *SecurityServiceTestSuite) TestProcess_AuthorizationFailure_Insuffic
 
 	assert.Nil(suite.T(), ctx)
 	assert.ErrorIs(suite.T(), err, errInsufficientPermissions)
+}
+
+// Test that a path longer than the matcher limit is refused without being evaluated against the
+// API permission map.
+//
+// The path sits under "GET /users/me/**", which any authenticated subject may access, and the
+// subject here holds the root permission. Either of those would let the request through had the map
+// been consulted, so the rejection is what shows the scan was skipped and that skipping it fails
+// closed.
+func (suite *SecurityServiceTestSuite) TestProcess_OversizedPath_SkipsPermissionMap() {
+	req := httptest.NewRequest(http.MethodGet,
+		"/users/me/"+strings.Repeat("a", maxAPIPermissionPathLength), nil)
+
+	suite.mockAuth1.On("CanHandle", req).Return(true)
+	suite.mockAuth1.On("Authenticate", req).Return(suite.testCtx, nil)
+
+	ctx, err := suite.service.Process(req)
+
+	assert.Nil(suite.T(), ctx)
+	assert.ErrorIs(suite.T(), err, errForbidden)
+}
+
+// The organization-unit-scoped token and authorize endpoints are public for the same reason the bare
+// ones are: neither is called with a bearer token. The token request carries the client's own
+// credentials, and the authorize request is a browser redirect.
+//
+// The patterns are pinned to those two paths rather than a subtree. "/ou/*/oauth2/**" would open every
+// future organization-unit-scoped OAuth route, including ones nobody has reviewed yet.
+func TestOUScopedPublicPathsArePinned(t *testing.T) {
+	var ouPaths []string
+	for _, p := range publicPaths {
+		if len(p) >= 4 && p[:4] == "/ou/" {
+			ouPaths = append(ouPaths, p)
+		}
+	}
+
+	assert.Equal(t, []string{"/ou/*/oauth2/token", "/ou/*/oauth2/authorize"}, ouPaths,
+		"only the token and authorize endpoints are public beneath /ou/")
+
+	// Compiled the same way the security service compiles them, so the pattern is checked as it is
+	// actually matched rather than as a string.
+	compiled, err := compilePathPatterns(publicPaths)
+	assert.NoError(t, err)
+
+	matches := func(path string) bool {
+		for _, p := range compiled {
+			if p.MatchString(path) {
+				return true
+			}
+		}
+		return false
+	}
+
+	assert.True(t, matches("/ou/customer-a/oauth2/token"), "the scoped token endpoint is public")
+	assert.True(t, matches("/ou/customer-a/oauth2/authorize"), "the scoped authorize endpoint is public")
+	for _, path := range []string{
+		"/ou/customer-a/oauth2/introspect",
+		"/ou/customer-a/oauth2/authorize/extra",
+		"/ou/customer-a/b/oauth2/authorize",
+		"/ou/customer-a/oauth2",
+	} {
+		assert.False(t, matches(path), "nothing else beneath the prefix is: %s", path)
+	}
+	assert.False(t, matches("/ou/customer-a/applications"),
+		"and an organization unit prefix does not make a management path public")
 }

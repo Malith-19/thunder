@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -26,10 +11,6 @@ import (
 	"github.com/stretchr/testify/suite"
 	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
-)
-
-const (
-	mockNotificationServerPort = 8098
 )
 
 var (
@@ -66,6 +47,9 @@ var (
 			{
 				"id":   "generate_otp",
 				"type": "TASK_EXECUTION",
+				"properties": map[string]interface{}{
+					"otpLength": 8,
+				},
 				"executor": map[string]interface{}{
 					"name": "OTPExecutor",
 					"mode": "generate",
@@ -85,7 +69,7 @@ var (
 				"type": "TASK_EXECUTION",
 				"properties": map[string]interface{}{
 					"senderId":    "placeholder-sender-id",
-					"smsTemplate": "OTP",
+					"smsTemplate": "otp",
 				},
 				"executor": map[string]interface{}{
 					"name": "SMSExecutor",
@@ -188,7 +172,7 @@ var (
 				"type": "TASK_EXECUTION",
 				"properties": map[string]interface{}{
 					"senderId":    "placeholder-sender-id",
-					"smsTemplate": "OTP",
+					"smsTemplate": "otp",
 				},
 				"executor": map[string]interface{}{
 					"name": "SMSExecutor",
@@ -250,12 +234,13 @@ var (
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
 		AllowedUserTypes:          []string{"sms_auth_user"},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 
 	smsAuthEntityType = testutils.UserType{
-		Name: "sms_auth_user",
+		Handle:      "sms_auth_user",
+		DisplayName: "Sms Auth User",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -280,7 +265,7 @@ var (
 	}
 
 	testUserWithMobile = testutils.User{
-		Type: smsAuthEntityType.Name,
+		Type: smsAuthEntityType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "smsuser",
 			"password": "testpassword",
@@ -334,13 +319,11 @@ func (ts *SMSAuthFlowTestSuite) SetupSuite() {
 	}
 	smsAuthEntityTypeID = schemaID
 
-	// Start mock notification server
-	ts.mockServer = testutils.NewMockNotificationServer(mockNotificationServerPort)
-	err = ts.mockServer.Start()
+	// Create mock notification server
+	ts.mockServer, err = testutils.NewMockNotificationServer()
 	if err != nil {
-		ts.T().Fatalf("Failed to start mock notification server: %v", err)
+		ts.T().Fatalf("Failed to create mock notification server: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
 	ts.T().Log("Mock notification server started successfully")
 
 	// Create test user with mobile number using the created OU
@@ -448,17 +431,17 @@ func (ts *SMSAuthFlowTestSuite) TearDownSuite() {
 		}
 	}
 
-	// Delete test organization unit
-	if smsAuthTestOU.ID != "" {
-		if err := testutils.DeleteOrganizationUnit(smsAuthTestOU.ID); err != nil {
-			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
 	// Delete test user type
 	if smsAuthEntityTypeID != "" {
 		if err := testutils.DeleteUserType(smsAuthEntityTypeID); err != nil {
 			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
+		}
+	}
+
+	// Delete test organization unit
+	if smsAuthTestOU.ID != "" {
+		if err := testutils.DeleteOrganizationUnit(smsAuthTestOU.ID); err != nil {
+			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
 		}
 	}
 }
@@ -507,6 +490,16 @@ func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowWithMobileNumber() {
 	ts.Require().True(common.HasInput(otpFlowStep.Data.Inputs, "otp"),
 		"OTP input should be required")
 
+	// The generate node is configured with an otpLength of 8, which the OTP step must report so
+	// the client can render a matching number of input boxes.
+	ts.Require().Equal("8", otpFlowStep.Data.AdditionalData["otpLength"],
+		"OTP step should report the configured OTP length")
+
+	// The generate node leaves otpUseNumericOnly at the numeric-only server default, so the OTP step
+	// must report that the client should restrict input to digits.
+	ts.Require().Equal("true", otpFlowStep.Data.AdditionalData["otpNumericOnly"],
+		"OTP step should report the OTP character set")
+
 	// Wait for SMS to be sent
 	time.Sleep(500 * time.Millisecond)
 
@@ -514,6 +507,7 @@ func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowWithMobileNumber() {
 	lastMessage := ts.mockServer.GetLastMessage()
 	ts.Require().NotNil(lastMessage, "Last message should not be nil")
 	ts.Require().NotEmpty(lastMessage.OTP, "OTP should be extracted from message")
+	ts.Require().Len(lastMessage.OTP, 8, "Generated OTP should match the configured length")
 
 	// Step 3: Complete authentication with OTP
 	otpInputs := map[string]string{
@@ -536,7 +530,7 @@ func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowWithMobileNumber() {
 	jwtClaims, err := testutils.ValidateJWTAssertionFields(
 		completeFlowStep.Assertion,
 		smsAuthTestAppID,
-		smsAuthEntityType.Name,
+		smsAuthEntityType.Handle,
 		smsAuthTestOU.ID,
 		smsAuthTestOU.Name,
 		smsAuthTestOU.Handle,
@@ -639,13 +633,49 @@ func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowWithUsername() {
 	jwtClaims, err := testutils.ValidateJWTAssertionFields(
 		completeFlowStep.Assertion,
 		smsAuthTestAppID,
-		smsAuthEntityType.Name,
+		smsAuthEntityType.Handle,
 		smsAuthTestOU.ID,
 		smsAuthTestOU.Name,
 		smsAuthTestOU.Handle,
 	)
 	ts.Require().NoError(err, "Failed to validate JWT assertion fields")
 	ts.Require().NotNil(jwtClaims, "JWT claims should not be nil")
+}
+
+func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowWithUsername_UserWithoutMobile() {
+	err := common.UpdateAppConfig(smsAuthTestAppID, smsAuthFlowUsernameID, "")
+	ts.Require().NoError(err, "Failed to update app config for SMS flow with username")
+	defer func() {
+		_ = common.UpdateAppConfig(smsAuthTestAppID, smsAuthFlowMobileID, "")
+	}()
+
+	username := common.GenerateUniqueUsername("smsnomobile")
+	userIDs, err := testutils.CreateMultipleUsers(testutils.User{
+		OUID: smsAuthTestOU.ID,
+		Type: smsAuthEntityType.Handle,
+		Attributes: json.RawMessage(`{
+			"username": "` + username + `",
+			"password": "testpassword"
+		}`),
+	})
+	ts.Require().NoError(err, "Failed to create the user without a mobile number")
+	defer func() {
+		if err := testutils.CleanupUsers(userIDs); err != nil {
+			ts.T().Logf("Failed to delete the user without a mobile number: %v", err)
+		}
+	}()
+
+	flowStep, err := common.InitiateAuthenticationFlow(smsAuthTestAppID, false, nil, "")
+	ts.Require().NoError(err, "Failed to initiate authentication flow")
+	ts.mockServer.ClearMessages()
+
+	finalStep, err := common.CompleteFlow(flowStep.ExecutionID,
+		map[string]string{"username": username, "mobile_number": "+94770000000"}, "action_001",
+		flowStep.ChallengeToken)
+	ts.Require().NoError(err, "The missing number should be reported in band, not as a failed request")
+	ts.Require().NotEqual("COMPLETE", finalStep.FlowStatus, "The flow must not complete")
+	ts.Require().Empty(finalStep.Assertion, "No assertion should be issued")
+	ts.Require().Nil(ts.mockServer.GetLastMessage(), "No SMS should be sent")
 }
 
 func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowInvalidOTP() {
@@ -778,6 +808,206 @@ func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowRetryAfterInvalidOTP() {
 	ts.Require().Nil(successFlowStep.Error, "No error on success")
 }
 
+// buildOTPPropertiesFlow builds a mobile-number based OTP flow whose generate node carries the given
+// properties, so the OTP configuration options can be exercised one at a time.
+func buildOTPPropertiesFlow(name, handle string, otpProperties map[string]interface{}) testutils.Flow {
+	return testutils.Flow{
+		Name:     name,
+		FlowType: "AUTHENTICATION",
+		Handle:   handle,
+		Nodes: []map[string]interface{}{
+			{"id": "start", "type": "START", "onSuccess": "prompt_mobile"},
+			{
+				"id":   "prompt_mobile",
+				"type": "PROMPT",
+				"prompts": []map[string]interface{}{
+					{
+						"inputs": []map[string]interface{}{
+							{"ref": "input_001", "identifier": "mobile_number", "type": "PHONE_INPUT", "required": true},
+						},
+						"action": map[string]interface{}{"ref": "action_001", "nextNode": "generate_otp"},
+					},
+				},
+			},
+			{
+				"id":         "generate_otp",
+				"type":       "TASK_EXECUTION",
+				"properties": otpProperties,
+				"executor": map[string]interface{}{
+					"name": "OTPExecutor",
+					"mode": "generate",
+					"inputs": []map[string]interface{}{
+						{"ref": "input_mobile", "identifier": "mobile_number", "type": "PHONE_INPUT", "required": true},
+					},
+				},
+				"onSuccess": "sms_send",
+			},
+			{
+				"id":         "sms_send",
+				"type":       "TASK_EXECUTION",
+				"properties": map[string]interface{}{"senderId": smsAuthTestSenderID, "smsTemplate": "otp"},
+				"executor":   map[string]interface{}{"name": "SMSExecutor"},
+				"onSuccess":  "prompt_otp",
+			},
+			{
+				"id":   "prompt_otp",
+				"type": "PROMPT",
+				"prompts": []map[string]interface{}{
+					{
+						"inputs": []map[string]interface{}{
+							{"ref": "input_002", "identifier": "otp", "type": "OTP_INPUT", "required": true},
+						},
+						"action": map[string]interface{}{"ref": "action_002", "nextNode": "verify_otp"},
+					},
+				},
+			},
+			{
+				"id":        "verify_otp",
+				"type":      "TASK_EXECUTION",
+				"executor":  map[string]interface{}{"name": "OTPExecutor", "mode": "verify"},
+				"onSuccess": "auth_assert",
+			},
+			{
+				"id":        "auth_assert",
+				"type":      "TASK_EXECUTION",
+				"executor":  map[string]interface{}{"name": "AuthAssertExecutor"},
+				"onSuccess": "end",
+			},
+			{"id": "end", "type": "END"},
+		},
+	}
+}
+
+// useOTPPropertiesFlow creates a flow with the given OTP properties, points the test application at
+// it, and restores the default mobile flow when the test ends. The restore matters because the suite
+// shares one application and testify runs its tests in alphabetical order.
+func (ts *SMSAuthFlowTestSuite) useOTPPropertiesFlow(
+	handle string, otpProperties map[string]interface{},
+) {
+	flowID, err := testutils.CreateFlow(buildOTPPropertiesFlow("OTP Properties "+handle, handle, otpProperties))
+	ts.Require().NoError(err, "Failed to create OTP properties flow %s", handle)
+	ts.config.CreatedFlowIDs = append(ts.config.CreatedFlowIDs, flowID)
+
+	ts.Require().NoError(common.UpdateAppConfig(smsAuthTestAppID, flowID, ""),
+		"Failed to point the application at flow %s", handle)
+
+	ts.T().Cleanup(func() {
+		if err := common.UpdateAppConfig(smsAuthTestAppID, smsAuthFlowMobileID, ""); err != nil {
+			ts.T().Errorf("Failed to restore the default mobile OTP flow, later tests would run against "+
+				"the wrong flow: %v", err)
+		}
+	})
+}
+
+// sendOTPAndCaptureMessage drives the flow to the OTP prompt and returns that step along with the
+// message the mock notification server received.
+func (ts *SMSAuthFlowTestSuite) sendOTPAndCaptureMessage() (*common.FlowStep, *testutils.SMSMessage) {
+	var userAttrs map[string]interface{}
+	ts.Require().NoError(json.Unmarshal(testUserWithMobile.Attributes, &userAttrs),
+		"Failed to unmarshal user attributes")
+
+	ts.mockServer.ClearMessages()
+
+	flowStep, err := common.InitiateAuthenticationFlow(smsAuthTestAppID, false, nil, "")
+	ts.Require().NoError(err, "Failed to initiate authentication flow")
+
+	otpStep, err := common.CompleteFlow(flowStep.ExecutionID,
+		map[string]string{"mobile_number": userAttrs["mobile_number"].(string)},
+		"action_001", flowStep.ChallengeToken)
+	ts.Require().NoError(err, "Failed to submit the mobile number")
+	ts.Require().Equal("INCOMPLETE", otpStep.FlowStatus, "Expected flow status to be INCOMPLETE")
+
+	// GetLastMessage removes what it returns, so poll for the first arrival rather than sleeping a
+	// fixed amount and hoping the send has landed.
+	var message *testutils.SMSMessage
+	for i := 0; i < 20 && message == nil; i++ {
+		if received := ts.mockServer.GetLastMessage(); received != nil {
+			message = received
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	ts.Require().NotNil(message, "An SMS should have been sent")
+	ts.Require().NotEmpty(message.OTP, "An OTP should be present in the message")
+
+	return otpStep, message
+}
+
+// TestSMSAuthFlowMaxAttemptsExceeded confirms the configured attempt limit ends the flow rather than
+// re-prompting indefinitely.
+func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowMaxAttemptsExceeded() {
+	ts.useOTPPropertiesFlow("auth_flow_sms_max_attempts_test", map[string]interface{}{"maxAttempts": 2})
+
+	otpStep, _ := ts.sendOTPAndCaptureMessage()
+
+	// First wrong attempt, which should still be retryable.
+	step, err := common.CompleteFlow(otpStep.ExecutionID, map[string]string{"otp": "000000"},
+		"action_002", otpStep.ChallengeToken)
+	ts.Require().NoError(err, "Failed to submit the first invalid OTP")
+	ts.Require().Equal("INCOMPLETE", step.FlowStatus, "The first invalid OTP should be retryable")
+
+	// Second wrong attempt reaches the configured limit.
+	finalStep, err := common.CompleteFlow(otpStep.ExecutionID, map[string]string{"otp": "111111"},
+		"action_002", step.ChallengeToken)
+	ts.Require().NoError(err,
+		"Exhausting the attempts should be reported in band, not as a failed request")
+	ts.Require().NotEqual("COMPLETE", finalStep.FlowStatus,
+		"Exceeding the attempt limit must not authenticate")
+	ts.Require().NotNil(finalStep.Error, "Exceeding the attempt limit should report an error")
+}
+
+// TestSMSAuthFlowNumericOnlyOTP confirms the OTP character set and length options are applied to the
+// generated code.
+func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowNumericOnlyOTP() {
+	ts.useOTPPropertiesFlow("auth_flow_sms_numeric_otp_test", map[string]interface{}{
+		"otpLength":         6,
+		"otpUseNumericOnly": true,
+	})
+
+	_, message := ts.sendOTPAndCaptureMessage()
+
+	ts.Require().Len(message.OTP, 6, "The OTP should match the configured length")
+	ts.Require().Regexp("^[0-9]{6}$", message.OTP,
+		"A numeric-only OTP should contain digits alone, got %q", message.OTP)
+}
+
+// TestSMSAuthFlowOTPValidityBelowMinimumIgnored confirms a validity period outside the accepted
+// range is ignored rather than applied. The OTP service only honours an override between 30 and 600
+// seconds, so a 2 second setting leaves the default validity in place and the code stays usable.
+//
+// Expiry itself is not covered here: the shortest honoured validity is 30 seconds, and a test that
+// waits that long does not belong in this suite.
+func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowOTPValidityBelowMinimumIgnored() {
+	ts.useOTPPropertiesFlow("auth_flow_sms_otp_short_validity_test", map[string]interface{}{
+		"otpValidityPeriodSeconds": 2,
+	})
+
+	otpStep, message := ts.sendOTPAndCaptureMessage()
+
+	// Comfortably past the requested validity, but well inside the default.
+	time.Sleep(3 * time.Second)
+
+	finalStep, err := common.CompleteFlow(otpStep.ExecutionID, map[string]string{"otp": message.OTP},
+		"action_002", otpStep.ChallengeToken)
+	ts.Require().NoError(err, "Failed to submit the OTP")
+	ts.Require().Equal("COMPLETE", finalStep.FlowStatus,
+		"A validity period below the accepted minimum should be ignored, leaving the OTP usable")
+	ts.Require().NotEmpty(finalStep.Assertion, "A JWT assertion should be returned")
+}
+
+// TestSMSAuthFlowNonIntegerOTPLength confirms a non-integer length is ignored rather than truncated,
+// so the generated OTP falls back to the default length.
+func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowNonIntegerOTPLength() {
+	ts.useOTPPropertiesFlow("auth_flow_sms_float_otp_length_test", map[string]interface{}{
+		"otpLength": 8.5,
+	})
+
+	_, message := ts.sendOTPAndCaptureMessage()
+
+	ts.Require().Len(message.OTP, 6,
+		"A non-integer OTP length should be ignored, leaving the server default length of 6")
+}
+
 func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowSingleRequestWithMobileNumber() {
 	// Clear any previous messages
 	ts.mockServer.ClearMessages()
@@ -830,7 +1060,7 @@ func (ts *SMSAuthFlowTestSuite) TestSMSAuthFlowSingleRequestWithMobileNumber() {
 	jwtClaims, err := testutils.ValidateJWTAssertionFields(
 		completeFlowStep.Assertion,
 		smsAuthTestAppID,
-		smsAuthEntityType.Name,
+		smsAuthEntityType.Handle,
 		smsAuthTestOU.ID,
 		smsAuthTestOU.Name,
 		smsAuthTestOU.Handle,

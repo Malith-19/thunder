@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -27,10 +12,6 @@ import (
 
 	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
-)
-
-const (
-	mockMultiActionGooglePort = 8093
 )
 
 var (
@@ -119,7 +100,7 @@ var (
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
 		AllowedUserTypes:          []string{"multi_action_input_binding_test_person"},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 
@@ -131,7 +112,8 @@ var (
 	}
 
 	multiActionInputBindingEntityType = testutils.UserType{
-		Name: "multi_action_input_binding_test_person",
+		Handle:      "multi_action_input_binding_test_person",
+		DisplayName: "Multi Action Input Binding Test Person",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -141,9 +123,6 @@ var (
 				"credential": true,
 			},
 			"email": map[string]interface{}{
-				"type": "string",
-			},
-			"sub": map[string]interface{}{
 				"type": "string",
 			},
 			"givenName": map[string]interface{}{
@@ -156,12 +135,11 @@ var (
 	}
 
 	testUserMultiActionInputBinding = testutils.User{
-		Type: multiActionInputBindingEntityType.Name,
+		Type: multiActionInputBindingEntityType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "multiactionuser",
 			"password": "testpassword",
 			"email": "multiactionuser@example.com",
-			"sub": "google-multi-action-user-123",
 			"givenName": "Multi",
 			"familyName": "Action"
 		}`),
@@ -187,9 +165,8 @@ func TestMultiActionInputBindingTestSuite(t *testing.T) {
 func (ts *MultiActionInputBindingTestSuite) SetupSuite() {
 	ts.config = &common.TestSuiteConfig{}
 
-	// Start mock Google server
-	mockServer, err := testutils.NewMockGoogleOIDCServer(mockMultiActionGooglePort,
-		"test_multi_action_google_client", "test_multi_action_google_secret")
+	// Create mock Google server
+	mockServer, err := testutils.NewMockGoogleOIDCServer("test_multi_action_google_client", "test_multi_action_google_secret")
 	ts.Require().NoError(err, "Failed to create mock Google server")
 	ts.mockGoogleServer = mockServer
 
@@ -203,9 +180,6 @@ func (ts *MultiActionInputBindingTestSuite) SetupSuite() {
 		Picture:       "https://example.com/picture.jpg",
 		Locale:        "en",
 	})
-
-	err = ts.mockGoogleServer.Start()
-	ts.Require().NoError(err, "Failed to start mock Google server")
 
 	// Create test organization unit
 	ouID, err := testutils.CreateOrganizationUnit(multiActionInputBindingTestOU)
@@ -242,11 +216,27 @@ func (ts *MultiActionInputBindingTestSuite) SetupSuite() {
 			{Name: "redirect_uri", Value: "http://localhost:3000/callback", IsSecret: false},
 			{Name: "scopes", Value: "openid email profile", IsSecret: false},
 		},
+		// Link on email so SetupSuite can record the link below.
+		AttributeConfiguration: &testutils.AttributeConfiguration{
+			AccountLinking: &testutils.AccountLinking{Attributes: []string{"email"}},
+		},
 	}
 
 	idpID, err := testutils.CreateIDP(googleIDP)
 	ts.Require().NoError(err, "Failed to create Google IDP")
 	ts.config.CreatedIdpIDs = append(ts.config.CreatedIdpIDs, idpID)
+
+	// Record the link the federated sign-ins below resolve through.
+	err = common.LinkAccount(common.LinkRequest{
+		Handle:       "multi-action-link",
+		ExecutorName: "GoogleOIDCAuthExecutor",
+		IDPID:        idpID,
+		OUID:         multiActionInputBindingTestOUID,
+		UserType:     multiActionInputBindingEntityType.Handle,
+		Username:     "multiactionuser",
+		Password:     "testpassword",
+	})
+	ts.Require().NoError(err, "Failed to record the federated link for the existing user")
 
 	// Update flow definition with created IDP ID
 	nodes := multiActionInputBindingFlow.Nodes.([]map[string]interface{})

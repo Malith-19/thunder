@@ -1,22 +1,8 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import userEvent from '@testing-library/user-event';
+import {CapabilitiesProvider} from '@thunderid/contexts';
 import {useGetLanguages} from '@thunderid/i18n';
 import {render, renderHook, screen, fireEvent} from '@thunderid/test-utils';
 import {useTranslation} from 'react-i18next';
@@ -104,6 +90,11 @@ vi.mock('@wso2/oxygen-ui', async () => {
 
 const mockUseGetLanguages = vi.mocked(useGetLanguages);
 
+const viewOnly = {
+  can: (_resource: string, action = 'view') => action === 'view',
+  isLoading: false,
+};
+
 describe('TranslationsListPage', () => {
   let t: (key: string) => string;
 
@@ -123,19 +114,29 @@ describe('TranslationsListPage', () => {
     it('renders the page title', () => {
       render(<TranslationsListPage />);
 
-      expect(screen.getByText('page.title')).toBeInTheDocument();
+      expect(screen.getByText(t('translations:page.title'))).toBeInTheDocument();
     });
 
     it('renders the page subtitle', () => {
       render(<TranslationsListPage />);
 
-      expect(screen.getByText('page.subtitle')).toBeInTheDocument();
+      expect(screen.getByText(t('translations:page.subtitle'))).toBeInTheDocument();
     });
 
     it('renders the Add Language button', () => {
       render(<TranslationsListPage />);
 
       expect(screen.getByRole('button', {name: t('translations:listing.addLanguage')})).toBeInTheDocument();
+    });
+
+    it('hides the Add Language button when the admin may not create translations', () => {
+      render(
+        <CapabilitiesProvider capabilities={viewOnly}>
+          <TranslationsListPage />
+        </CapabilitiesProvider>,
+      );
+
+      expect(screen.queryByRole('button', {name: /add language/i})).not.toBeInTheDocument();
     });
 
     it('renders the data grid', () => {

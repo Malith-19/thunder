@@ -1,45 +1,65 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package export
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/thunder-id/thunderid/internal/application"
 	"github.com/thunder-id/thunderid/internal/connection"
 	"github.com/thunder-id/thunderid/internal/entitytype"
+	"github.com/thunder-id/thunderid/internal/system/cmodels"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/cors"
 	"github.com/thunder-id/thunderid/internal/system/cors/corstest"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	kmprovider "github.com/thunder-id/thunderid/internal/system/kmprovider/common"
+	"github.com/thunder-id/thunderid/internal/system/kmprovider/defaultkm"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 	"github.com/thunder-id/thunderid/tests/mocks/applicationmock"
 	"github.com/thunder-id/thunderid/tests/mocks/entitytypemock"
 	"github.com/thunder-id/thunderid/tests/mocks/idp/idpmock"
 	"github.com/thunder-id/thunderid/tests/mocks/notification/notificationmock"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	yaml "gopkg.in/yaml.v3"
 )
+
+// testCryptoKey is the shared key used so secret property encryption works in tests.
+const testCryptoKey = "0579f866ac7c9273580d0ff163fa01a7b2401a7ff3ddc3e3b14ae3136fa6025e"
+
+// TestMain wires cmodels' package-level config crypto provider once for the whole test
+// binary, so secret Property encryption works regardless of which test's SetupTest last
+// reset the server runtime.
+// testConfigCrypto is the provider TestMain installs, kept so a test that swaps it can put it back.
+var testConfigCrypto kmprovider.ConfigCryptoProvider
+
+func TestMain(m *testing.M) {
+	config.ResetServerRuntime()
+	if err := config.InitializeServerRuntime("/tmp/test", &config.Config{
+		Crypto: config.CryptoConfig{Encryption: engineconfig.EncryptionConfig{Key: testCryptoKey}},
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize server runtime: %v\n", err)
+		os.Exit(1)
+	}
+	_, cfgCryptoSvc, err := defaultkm.Initialize(nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize default crypto provider: %v\n", err)
+		os.Exit(1)
+	}
+	cmodels.SetConfigCryptoProvider(cfgCryptoSvc)
+	testConfigCrypto = cfgCryptoSvc
+	config.ResetServerRuntime()
+	os.Exit(m.Run())
+}
 
 // InitTestSuite contains comprehensive tests for the init.go file.
 // The test suite covers:
@@ -92,9 +112,9 @@ func createTestExporters(
 	entityTypeService *entitytypemock.EntityTypeServiceInterfaceMock,
 ) []declarativeresource.ResourceExporter {
 	return []declarativeresource.ResourceExporter{
-		application.NewApplicationExporterForTest(appService),
-		connection.NewConnectionExporterForTest(idpService, notificationService),
-		entitytype.NewEntityTypeExporterForTest(entityTypeService),
+		application.NewApplicationExporterForTest(appService, nil, nil),
+		connection.NewConnectionExporterForTest(idpService, notificationService, nil, nil),
+		entitytype.NewEntityTypeExporterForTest(entityTypeService, entitytype.TypeCategoryUser),
 	}
 }
 
@@ -105,9 +125,10 @@ func (suite *InitTestSuite) TestInitialize() {
 		suite.mockNotificationService, suite.mockEntityTypeService)
 
 	// Execute
-	service := Initialize(mux, exporters)
+	service, err := Initialize(mux, exporters, TemplatePlaceholders, discardingBus{})
 
 	// Assert
+	suite.Require().NoError(err)
 	assert.NotNil(suite.T(), service)
 	assert.Implements(suite.T(), (*ExportServiceInterface)(nil), service)
 }
@@ -119,9 +140,10 @@ func (suite *InitTestSuite) TestInitialize_ServiceCreation() {
 		suite.mockNotificationService, suite.mockEntityTypeService)
 
 	// Execute
-	service := Initialize(mux, exporters)
+	service, err := Initialize(mux, exporters, TemplatePlaceholders, discardingBus{})
 
 	// Assert
+	suite.Require().NoError(err)
 	assert.NotNil(suite.T(), service)
 	// Verify that the service is properly configured with dependencies
 	// Since we can't directly access the internal fields, we test through interface
@@ -133,7 +155,8 @@ func (suite *InitTestSuite) TestRegisterRoutes() {
 	mux := http.NewServeMux()
 	exporters := createTestExporters(suite.mockAppService, suite.mockIDPService,
 		suite.mockNotificationService, suite.mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 
 	// Execute
@@ -147,7 +170,8 @@ func (suite *InitTestSuite) TestRegisterRoutes_JSONEndpoint() {
 	mux := http.NewServeMux()
 	exporters := createTestExporters(suite.mockAppService, suite.mockIDPService,
 		suite.mockNotificationService, suite.mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 
 	registerRoutes(mux, exportHandler)
@@ -164,33 +188,13 @@ func (suite *InitTestSuite) TestRegisterRoutes_JSONEndpoint() {
 	assert.NotEqual(suite.T(), http.StatusNotFound, w.Code)
 }
 
-// TestRegisterRoutes_ZIPEndpoint tests the ZIP export endpoint registration
-func (suite *InitTestSuite) TestRegisterRoutes_ZIPEndpoint() {
-	mux := http.NewServeMux()
-	exporters := createTestExporters(suite.mockAppService, suite.mockIDPService,
-		suite.mockNotificationService, suite.mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
-	exportHandler := newExportHandler(mockService)
-
-	registerRoutes(mux, exportHandler)
-
-	// Test POST /export/zip endpoint
-	req := httptest.NewRequest("POST", "/export/zip", strings.NewReader(`{}`))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-
-	mux.ServeHTTP(w, req)
-
-	// Should not be 404 (route exists)
-	assert.NotEqual(suite.T(), http.StatusNotFound, w.Code)
-}
-
 // TestRegisterRoutes_OptionsEndpoint tests the OPTIONS endpoint registration
 func (suite *InitTestSuite) TestRegisterRoutes_OptionsEndpoint() {
 	mux := http.NewServeMux()
 	exporters := createTestExporters(suite.mockAppService, suite.mockIDPService,
 		suite.mockNotificationService, suite.mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 
 	registerRoutes(mux, exportHandler)
@@ -213,7 +217,8 @@ func (suite *InitTestSuite) TestRegisterRoutes_CORSHeaders() {
 	mux := http.NewServeMux()
 	exporters := createTestExporters(suite.mockAppService, suite.mockIDPService,
 		suite.mockNotificationService, suite.mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 
 	registerRoutes(mux, exportHandler)
@@ -239,7 +244,8 @@ func (suite *InitTestSuite) TestRegisterRoutes_InvalidMethod() {
 	mux := http.NewServeMux()
 	exporters := createTestExporters(suite.mockAppService, suite.mockIDPService,
 		suite.mockNotificationService, suite.mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 
 	registerRoutes(mux, exportHandler)
@@ -259,7 +265,8 @@ func (suite *InitTestSuite) TestRegisterRoutes_UnregisteredPath() {
 	mux := http.NewServeMux()
 	exporters := createTestExporters(suite.mockAppService, suite.mockIDPService,
 		suite.mockNotificationService, suite.mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 
 	registerRoutes(mux, exportHandler)
@@ -289,7 +296,8 @@ func (suite *InitTestSuite) TestRegisterRoutes_PreflightRequest() {
 	mux := http.NewServeMux()
 	exporters := createTestExporters(suite.mockAppService, suite.mockIDPService,
 		suite.mockNotificationService, suite.mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 
 	registerRoutes(mux, exportHandler)
@@ -325,7 +333,7 @@ func BenchmarkInitialize(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		exporters := createTestExporters(mockAppService, mockIDPService, mockNotificationService, mockEntityTypeService)
 		mux := http.NewServeMux()
-		Initialize(mux, exporters)
+		_, _ = Initialize(mux, exporters, TemplatePlaceholders, discardingBus{})
 	}
 }
 
@@ -336,7 +344,8 @@ func BenchmarkRegisterRoutes(b *testing.B) {
 	mockNotificationService := notificationmock.NewNotificationSenderMgtSvcInterfaceMock(b)
 	mockEntityTypeService := entitytypemock.NewEntityTypeServiceInterfaceMock(b)
 	exporters := createTestExporters(mockAppService, mockIDPService, mockNotificationService, mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 
 	b.ResetTimer()
@@ -371,9 +380,10 @@ func TestInitialize_Standalone(t *testing.T) {
 	mux := http.NewServeMux()
 
 	// Execute
-	service := Initialize(mux, exporters)
+	service, err := Initialize(mux, exporters, TemplatePlaceholders, discardingBus{})
 
 	// Assert
+	require.NoError(t, err)
 	assert.NotNil(t, service)
 	assert.Implements(t, (*ExportServiceInterface)(nil), service)
 }
@@ -398,7 +408,8 @@ func TestRegisterRoutes_Standalone(t *testing.T) {
 	mockNotificationService := notificationmock.NewNotificationSenderMgtSvcInterfaceMock(t)
 	mockEntityTypeService := entitytypemock.NewEntityTypeServiceInterfaceMock(t)
 	exporters := createTestExporters(mockAppService, mockIDPService, mockNotificationService, mockEntityTypeService)
-	mockService := newExportService(exporters, newParameterizer(templatingRules{}))
+	mockService := newExportService(exporters, newParameterizer(templatingRules{}, TemplatePlaceholders),
+		discardingBus{})
 	exportHandler := newExportHandler(mockService)
 	mux := http.NewServeMux()
 
@@ -429,7 +440,8 @@ func TestRouteHandling_Standalone(t *testing.T) {
 	mockEntityTypeService := entitytypemock.NewEntityTypeServiceInterfaceMock(t)
 	exporters := createTestExporters(mockAppService, mockIDPService, mockNotificationService, mockEntityTypeService)
 	mux := http.NewServeMux()
-	Initialize(mux, exporters)
+	_, err = Initialize(mux, exporters, TemplatePlaceholders, discardingBus{})
+	require.NoError(t, err)
 
 	// Test that all routes are registered
 	testCases := []struct {
@@ -438,7 +450,6 @@ func TestRouteHandling_Standalone(t *testing.T) {
 		expectNotFound bool
 	}{
 		{"POST", "/export", false},
-		{"POST", "/export/zip", false},
 		{"OPTIONS", "/export", false},
 		{"GET", "/export", true},   // Should be method not allowed, not not found
 		{"POST", "/invalid", true}, // Should be not found
@@ -487,7 +498,8 @@ func TestCORSConfiguration_Standalone(t *testing.T) {
 	mockEntityTypeService := entitytypemock.NewEntityTypeServiceInterfaceMock(t)
 	exporters := createTestExporters(mockAppService, mockIDPService, mockNotificationService, mockEntityTypeService)
 	mux := http.NewServeMux()
-	Initialize(mux, exporters)
+	_, err = Initialize(mux, exporters, TemplatePlaceholders, discardingBus{})
+	require.NoError(t, err)
 
 	// Test CORS on actual request with Origin header
 	req := httptest.NewRequest("OPTIONS", "/export", nil)
@@ -502,4 +514,27 @@ func TestCORSConfiguration_Standalone(t *testing.T) {
 	// Verify CORS headers are present when Origin is provided
 	headers := w.Header()
 	assert.True(t, len(headers) > 0, "CORS headers should be present")
+}
+
+// styleRecordingExporter records the style the export tells it to write its own placeholders in.
+type styleRecordingExporter struct {
+	declarativeresource.ResourceExporter
+	references *bool
+}
+
+func (e styleRecordingExporter) GetResourceType() string { return "styled" }
+
+func (e styleRecordingExporter) WriteValueReferences(references bool) { *e.references = references }
+
+// An exporter that writes placeholders itself is told which style the export writes, so its
+// placeholders match the ones the parameterizer writes for everything else.
+func TestInitializeTellsExportersTheStyle(t *testing.T) {
+	for style, want := range map[PlaceholderStyle]bool{ValueReferences: true, TemplatePlaceholders: false} {
+		told := !want
+		_, err := Initialize(http.NewServeMux(), []declarativeresource.ResourceExporter{
+			styleRecordingExporter{references: &told},
+		}, style, discardingBus{})
+		require.NoError(t, err)
+		assert.Equal(t, want, told)
+	}
 }

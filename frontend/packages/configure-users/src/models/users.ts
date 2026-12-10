@@ -1,22 +1,8 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import type {User, ApiPaginationLink} from '@thunderid/types';
+import type {AttributeDisplay} from '@thunderid/utils';
 
 /**
  * Error response structure
@@ -48,7 +34,10 @@ export interface UserListResponse {
  * Create user request payload
  */
 export interface CreateUserRequest {
-  ouId: string;
+  /** ID of the organization unit; the system organization unit when omitted with a project */
+  ouId?: string;
+  /** Places the user in the project, in the system organization unit unless ouId names it */
+  projectId?: string;
   type: string;
   groups?: string[];
   attributes?: Record<string, unknown>;
@@ -109,13 +98,15 @@ export interface BasePropertyDefinition {
   type: string;
   required?: boolean;
   displayName?: string;
+  /** How a top-level attribute is ordered and whether it is hidden when an account is created. */
+  display?: AttributeDisplay;
 }
 
 /**
  * String property definition
  */
 export interface StringPropertyDefinition extends BasePropertyDefinition {
-  type: 'string';
+  type: 'string' | 'email' | 'mobile';
   credential?: boolean;
   unique?: boolean;
   enum?: string[];
@@ -174,7 +165,8 @@ export type UserTypeDefinition = Record<string, PropertyDefinition>;
  */
 export interface ApiUserType {
   id: string;
-  name: string;
+  handle: string;
+  displayName: string;
   schema: UserTypeDefinition;
 }
 
@@ -198,7 +190,8 @@ export interface UserTypeListResponse {
 
 export interface SchemaInterface {
   id: string;
-  name: string;
+  handle: string;
+  displayName: string;
   ouId: string;
 }
 
@@ -219,6 +212,25 @@ export interface UserUsage {
 export type UserUsagesSummary = Record<string, number> | null;
 
 /**
+ * An agent a user owns, as the agent list returns it.
+ */
+export interface OwnedAgent {
+  id: string;
+  display?: string;
+  logoUrl?: string;
+  kind?: string;
+}
+
+/**
+ * Response for the agent list filtered by owner.
+ */
+export interface OwnedAgentListResponse {
+  totalResults: number;
+  count: number;
+  agents: OwnedAgent[];
+}
+
+/**
  * Response for the user usages endpoint.
  * totalResults is null when usage data is unavailable; 0 means confirmed empty.
  */
@@ -227,4 +239,32 @@ export interface UserUsagesResponse {
   count: number;
   summary: UserUsagesSummary;
   usages: UserUsage[];
+}
+
+/**
+ * A role a user holds or can be given, as the role lists return it.
+ */
+export interface UserRole {
+  id: string;
+  name: string;
+  description?: string;
+  ouId: string;
+  /** ID of the project the role belongs to; absent when it belongs to no project */
+  projectId?: string;
+  /** True when a user share mandates the user's assignment, so it cannot be removed here */
+  isReadOnly?: boolean;
+  /**
+   * ID of the organization unit the user's assignment is made in, which can differ from the one that owns
+   * the role. Set only on a role the user holds.
+   */
+  assignmentOuId?: string;
+}
+
+/**
+ * A page of roles.
+ */
+export interface UserRoleListResponse {
+  totalResults: number;
+  count: number;
+  roles: UserRole[];
 }

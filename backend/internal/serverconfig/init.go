@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package serverconfig
 
@@ -24,43 +9,54 @@ import (
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
 // Initialize wires the server config store, service, and routes, with one handler per supported
 // section injected at construction. In declarative and composite modes it loads the read-only
 // declarative resources into the file store before serving. It returns the service and the resource
-// exporter for registration at the composition root.
+// exporter for registration at the composition root. observability is optional; when set, each write
+// is published as an administration event. bus is required: the service publishes the audit event of
+// every section write on it.
 func Initialize(mux *http.ServeMux, cacheManager cache.CacheManagerInterface,
-	handlers map[ConfigName]ServerConfigHandlerInterface) (
+	handlers map[ConfigName]ServerConfigHandlerInterface, observability providers.ObservabilityProvider,
+	bus eventbus.EventBusInterface, authzService sysauthz.SystemAuthorizationServiceInterface) (
 	ServerConfigService, declarativeresource.ResourceExporter, error) {
-	store, err := initializeStore(cacheManager, handlers)
+	if bus == nil {
+		return nil, nil, errNilEventBus
+	}
+	mode, err := getServerConfigStoreMode()
 	if err != nil {
 		return nil, nil, err
 	}
-	service := newServerConfigService(store, handlers)
+	store, err := initializeStore(mode, cacheManager, handlers)
+	if err != nil {
+		return nil, nil, err
+	}
+	service := newServerConfigService(store, handlers, observability, bus, authzService,
+		mode == serverconst.StoreModeDeclarative)
+	service.(*serverConfigService).managed = managedresource.GetStore()
 
-	handler := newServerConfigHandler(service)
-	registerRoutes(mux, handler)
+	registerRoutes(mux, newServerConfigHandler(service))
 
-	return service, newServerConfigExporter(service), nil
+	return service, newServerConfigExporter(service, handlers), nil
 }
 
-// initializeStore selects the backing store based on the configured store mode: a mutable (db) store, a
+// initializeStore selects the backing store for the store mode: a mutable (db) store, a
 // declarative (file) store, or a composite of both. The writable layer is always present in the mutable
 // and composite modes selected by getServerConfigStoreMode. Declarative resources are loaded into the
 // file store in the declarative and composite modes.
-func initializeStore(cacheManager cache.CacheManagerInterface,
+func initializeStore(mode serverconst.StoreMode, cacheManager cache.CacheManagerInterface,
 	handlers map[ConfigName]ServerConfigHandlerInterface) (serverConfigStoreInterface, error) {
 	cachedDB := func() serverConfigStoreInterface {
-		configCache := cache.GetCache[*ServerConfig](cacheManager, serverConfigCacheName)
+		configCache := cache.GetCacheWithTTL[*ServerConfig](cacheManager, serverConfigCacheName, serverConfigCacheTTL)
 		return newCachedBackStore(newServerConfigStore(), configCache)
 	}
 
-	mode, err := getServerConfigStoreMode()
-	if err != nil {
-		return nil, err
-	}
 	switch mode {
 	case serverconst.StoreModeDeclarative:
 		fileStore := newFileBasedStore()

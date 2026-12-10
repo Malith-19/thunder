@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package registration
 
@@ -145,12 +130,10 @@ var (
 	}
 
 	googleRegGroupRoleEntityType = testutils.UserType{
-		Name: "google_reg_group_role_user",
+		Handle:      "google_reg_group_role_user",
+		DisplayName: "Google Reg Group Role User",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
-				"type": "string",
-			},
-			"sub": map[string]interface{}{
 				"type": "string",
 			},
 			"email": map[string]interface{}{
@@ -190,9 +173,9 @@ var (
 		ClientID:                  "google_reg_group_role_test_client",
 		ClientSecret:              "google_reg_group_role_test_secret",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{googleRegGroupRoleEntityType.Name},
+		AllowedUserTypes:          []string{googleRegGroupRoleEntityType.Handle},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 )
@@ -200,10 +183,6 @@ var (
 var (
 	googleRegGroupRoleTestAppID string
 	googleRegGroupRoleTestOUID  string
-)
-
-const (
-	mockGoogleRegGroupRoleFlowPort = 8093
 )
 
 type GoogleRegistrationGroupRoleTestSuite struct {
@@ -223,9 +202,8 @@ func TestGoogleRegistrationGroupRoleTestSuite(t *testing.T) {
 func (ts *GoogleRegistrationGroupRoleTestSuite) SetupSuite() {
 	ts.config = &common.TestSuiteConfig{}
 
-	// Start mock Google server
-	mockServer, err := testutils.NewMockGoogleOIDCServer(mockGoogleRegGroupRoleFlowPort,
-		"test_google_client", "test_google_secret")
+	// Create mock Google server
+	mockServer, err := testutils.NewMockGoogleOIDCServer("google_role_group_registration_client", "google_role_group_registration_secret")
 	ts.Require().NoError(err, "Failed to create mock Google server")
 	ts.mockGoogleServer = mockServer
 
@@ -239,9 +217,6 @@ func (ts *GoogleRegistrationGroupRoleTestSuite) SetupSuite() {
 		Picture:       "https://example.com/grouprolepicture.jpg",
 		Locale:        "en",
 	})
-
-	err = ts.mockGoogleServer.Start()
-	ts.Require().NoError(err, "Failed to start mock Google server")
 
 	// Create test organization unit
 	ouID, err := testutils.CreateOrganizationUnit(googleRegGroupRoleTestOU)
@@ -288,12 +263,12 @@ func (ts *GoogleRegistrationGroupRoleTestSuite) SetupSuite() {
 		Properties: []testutils.IDPProperty{
 			{
 				Name:     "client_id",
-				Value:    "test_google_client",
+				Value:    "google_role_group_registration_client",
 				IsSecret: false,
 			},
 			{
 				Name:     "client_secret",
-				Value:    "test_google_secret",
+				Value:    "google_role_group_registration_secret",
 				IsSecret: true,
 			},
 			{
@@ -389,13 +364,6 @@ func (ts *GoogleRegistrationGroupRoleTestSuite) TearDownSuite() {
 		}
 	}
 
-	// Delete test organization unit
-	if googleRegGroupRoleTestOUID != "" {
-		if err := testutils.DeleteOrganizationUnit(googleRegGroupRoleTestOUID); err != nil {
-			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
 	// Clean up any remaining users
 	if len(ts.config.CreatedUserIDs) > 0 {
 		if err := testutils.CleanupUsers(ts.config.CreatedUserIDs); err != nil {
@@ -405,6 +373,13 @@ func (ts *GoogleRegistrationGroupRoleTestSuite) TearDownSuite() {
 
 	if ts.entityTypeID != "" {
 		_ = testutils.DeleteUserType(ts.entityTypeID)
+	}
+
+	// Delete test organization unit
+	if googleRegGroupRoleTestOUID != "" {
+		if err := testutils.DeleteOrganizationUnit(googleRegGroupRoleTestOUID); err != nil {
+			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
+		}
 	}
 
 	// Stop mock server
@@ -446,12 +421,12 @@ func (ts *GoogleRegistrationGroupRoleTestSuite) TestGoogleRegistrationWithGroupA
 	jwtClaims, err := testutils.DecodeJWT(completeFlowStep.Assertion)
 	ts.Require().NoError(err, "Failed to decode JWT assertion")
 	ts.Require().NotNil(jwtClaims, "JWT claims should not be nil")
-	ts.Require().Equal(googleRegGroupRoleEntityType.Name, jwtClaims.UserType, "Expected userType to match")
+	ts.Require().Equal(googleRegGroupRoleEntityType.Handle, jwtClaims.UserTypeHandle, "Expected userTypeHandle to match")
 	ts.Require().Equal(googleRegGroupRoleTestAppID, jwtClaims.Aud, "Expected aud to match application ID")
 
 	// Step 4: Verify user was created
-	user, err := testutils.FindUserByAttribute("sub", "google-group-role-user-789")
-	ts.Require().NoError(err, "Failed to retrieve user by sub")
+	user, err := testutils.GetUserFromAssertion(completeFlowStep.Assertion)
+	ts.Require().NoError(err, "Failed to retrieve the user the assertion was issued for")
 	ts.Require().NotNil(user, "User should be found after registration")
 
 	// Store the created user for cleanup

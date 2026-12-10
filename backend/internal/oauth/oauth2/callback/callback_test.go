@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package callback
 
@@ -34,9 +19,11 @@ import (
 	oauth2authz "github.com/thunder-id/thunderid/internal/oauth/oauth2/authz"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/ciba"
 	oauth2const "github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
+	oauth2model "github.com/thunder-id/thunderid/internal/oauth/oauth2/model"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/authzmock"
 	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/cibamock"
+	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/deviceauthmock"
 	"github.com/thunder-id/thunderid/tests/testhelpers"
 )
 
@@ -54,7 +41,7 @@ func TestCallbackDispatcherSuite(t *testing.T) {
 func (suite *CallbackDispatcherTestSuite) SetupTest() {
 	suite.mockAuthZ = authzmock.NewAuthorizeServiceInterfaceMock(suite.T())
 	suite.mockCIBA = cibamock.NewCIBAServiceInterfaceMock(suite.T())
-	suite.dispatcher = newCallbackDispatcher(testhelpers.OAuthConfig(), suite.mockAuthZ, suite.mockCIBA)
+	suite.dispatcher = newCallbackDispatcher(testhelpers.OAuthConfig(), suite.mockAuthZ, suite.mockCIBA, nil)
 
 	_ = config.InitializeServerRuntime("test", &config.Config{
 		JWT: engineconfig.JWTConfig{
@@ -78,6 +65,14 @@ func (suite *CallbackDispatcherTestSuite) postCallback(body string) *httptest.Re
 }
 
 // --- handleFlowCallback: empty / malformed body ---
+
+func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_OversizedBody_ReturnsBadRequest() {
+	w := suite.postCallback(`{"authId":"auth-1","assertion":"` + strings.Repeat("a", maxCallbackBodyBytes) + `"}`)
+
+	suite.Equal(http.StatusBadRequest, w.Code)
+	suite.mockAuthZ.AssertNotCalled(suite.T(), "HandleAuthorizationCallback",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
 
 func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_EmptyBody_ReturnsBadRequest() {
 	w := suite.postCallback("")
@@ -117,7 +112,7 @@ func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_MissingAssertio
 
 func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_AuthCode_DefaultType_Success() {
 	suite.mockAuthZ.EXPECT().
-		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion").
+		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion", mock.Anything).
 		Return("https://client.example.com/cb?code=xyz", nil)
 
 	w := suite.postCallback(`{"authId":"auth-1","assertion":"the-assertion"}`)
@@ -128,9 +123,22 @@ func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_AuthCode_Defaul
 	suite.Equal("https://client.example.com/cb?code=xyz", resp.RedirectURI)
 }
 
+func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_AuthCode_PassesSessionData() {
+	suite.mockAuthZ.EXPECT().
+		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion", []oauth2model.SessionData{
+			{FlowIdentifier: "f51bdb0f22d906bb", SessionHandle: "handle-1", ExpiresIn: new(int64(600))},
+		}).
+		Return("https://client.example.com/cb?code=xyz", nil)
+
+	w := suite.postCallback(`{"authId":"auth-1","assertion":"the-assertion",` +
+		`"sessionData":[{"flowIdentifier":"f51bdb0f22d906bb","sessionHandle":"handle-1","expiresIn":600}]}`)
+
+	suite.Equal(http.StatusOK, w.Code)
+}
+
 func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_AuthCode_ExplicitType_Success() {
 	suite.mockAuthZ.EXPECT().
-		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion").
+		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion", mock.Anything).
 		Return("https://client.example.com/cb?code=xyz", nil)
 
 	w := suite.postCallback(`{"authId":"auth-1","assertion":"the-assertion","type":"authorization_code"}`)
@@ -150,7 +158,7 @@ func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_AuthCode_ErrorS
 		State:             "state-abc",
 	}
 	suite.mockAuthZ.EXPECT().
-		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion").
+		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion", mock.Anything).
 		Return("", authErr)
 
 	w := suite.postCallback(`{"authId":"auth-1","assertion":"the-assertion"}`)
@@ -171,7 +179,7 @@ func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_AuthCode_ErrorS
 		State:             "",
 	}
 	suite.mockAuthZ.EXPECT().
-		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion").
+		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion", mock.Anything).
 		Return("", authErr)
 
 	w := suite.postCallback(`{"authId":"auth-1","assertion":"the-assertion"}`)
@@ -191,7 +199,7 @@ func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_AuthCode_ErrorP
 		State:             "mystate",
 	}
 	suite.mockAuthZ.EXPECT().
-		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion").
+		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion", mock.Anything).
 		Return("", authErr)
 
 	w := suite.postCallback(`{"authId":"auth-1","assertion":"the-assertion"}`)
@@ -211,7 +219,7 @@ func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_AuthCode_ErrorP
 		State:             "",
 	}
 	suite.mockAuthZ.EXPECT().
-		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion").
+		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion", mock.Anything).
 		Return("", authErr)
 
 	w := suite.postCallback(`{"authId":"auth-1","assertion":"the-assertion"}`)
@@ -256,7 +264,7 @@ func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_CIBA_Error() {
 func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_CIBA_NilCIBAService_ReturnsBadRequest() {
 	// When the CIBA grant type is not in allowed_grant_types, cibaService is nil. A CIBA
 	// callback must be rejected gracefully instead of panicking on the nil service.
-	suite.dispatcher = newCallbackDispatcher(testhelpers.OAuthConfig(), suite.mockAuthZ, nil)
+	suite.dispatcher = newCallbackDispatcher(testhelpers.OAuthConfig(), suite.mockAuthZ, nil, nil)
 
 	w := suite.postCallback(
 		`{"authId":"auth-req-1","assertion":"ciba-assertion","type":"urn:openid:params:grant-type:ciba"}`)
@@ -266,6 +274,24 @@ func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_CIBA_NilCIBASer
 	suite.NoError(json.NewDecoder(w.Body).Decode(&body))
 	suite.Equal(oauth2const.ErrorInvalidRequest, body["error"])
 	suite.Contains(body["error_description"], "Unsupported callback type")
+}
+
+func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_DeviceGrant_Success() {
+	deviceService := deviceauthmock.NewDeviceAuthServiceInterfaceMock(suite.T())
+	posted := []oauth2model.SessionData{{FlowIdentifier: "77e0937879f72858", SessionHandle: "handle-1"}}
+	deviceService.EXPECT().HandleCallback(mock.Anything, "device-request-1", "device-assertion", posted).Return(nil)
+	suite.dispatcher = newCallbackDispatcher(
+		testhelpers.OAuthConfig(), suite.mockAuthZ, suite.mockCIBA, deviceService)
+
+	w := suite.postCallback(
+		`{"authId":"device-request-1","assertion":"device-assertion",` +
+			`"type":"urn:ietf:params:oauth:grant-type:device_code",` +
+			`"sessionData":[{"flowIdentifier":"77e0937879f72858","sessionHandle":"handle-1"}]}`)
+
+	suite.Equal(http.StatusOK, w.Code)
+	var body map[string]string
+	suite.NoError(json.NewDecoder(w.Body).Decode(&body))
+	suite.Equal("OK", body["status"])
 }
 
 // --- handleFlowCallback: unsupported type ---
@@ -369,4 +395,56 @@ func (suite *CallbackDispatcherTestSuite) TestWriteErrorPageRedirect_WithoutStat
 	suite.NoError(json.NewDecoder(w.Body).Decode(&resp))
 	suite.Contains(resp.RedirectURI, "errorCode="+oauth2const.ErrorServerError)
 	suite.NotContains(resp.RedirectURI, "state=")
+}
+
+// --- handleFlowCallback: failure outcomes ---
+//
+// Success and failure assertions share the assertion field, and the dispatcher passes it through
+// opaquely, so a failure produces exactly the same routing as any other error from the grant-type
+// handler (covered above). Which branch the assertion takes is decided inside the services, and is
+// tested in authz/service_test.go and ciba/service_test.go. Only the outcomes those tests cannot
+// reach from the service layer live here.
+
+// TestHandleFlowCallback_SuppressedServerErrorNeverContactsClient covers the dispatcher half of
+// oauth.send_server_errors_to_client: a server_error that is not for the client goes to the error
+// page and the client redirect URI, though present on the error, is not used.
+func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_SuppressedServerErrorNeverContactsClient() {
+	authErr := &oauth2authz.AuthorizationError{
+		Code:              oauth2const.ErrorServerError,
+		Message:           "Flow engine failure",
+		SendErrorToClient: false,
+		ClientRedirectURI: "https://client.example.com/cb",
+		State:             "state-abc",
+	}
+	suite.mockAuthZ.EXPECT().
+		HandleAuthorizationCallback(mock.Anything, "auth-1", "the-assertion", mock.Anything).
+		Return("", authErr)
+
+	w := suite.postCallback(`{"authId":"auth-1","assertion":"the-assertion"}`)
+
+	suite.Equal(http.StatusOK, w.Code)
+	var resp oauth2authz.AuthZPostResponse
+	suite.NoError(json.NewDecoder(w.Body).Decode(&resp))
+	suite.Contains(resp.RedirectURI, "/error")
+	suite.Contains(resp.RedirectURI, "errorCode="+oauth2const.ErrorServerError)
+	suite.NotContains(resp.RedirectURI, "client.example.com")
+}
+
+// TestHandleFlowCallback_CIBA_ServerError_Returns500 pins the status mapping a CIBA server-side flow
+// failure relies on: the polling client must see a 500, not the 400 every other CIBA error produces.
+func (suite *CallbackDispatcherTestSuite) TestHandleFlowCallback_CIBA_ServerError_Returns500() {
+	suite.mockCIBA.EXPECT().
+		HandleCallback(mock.Anything, "auth-req-1", "the-assertion").
+		Return(&ciba.CIBAError{Code: oauth2const.ErrorServerError, Message: "flow failed"})
+
+	w := suite.postCallback(
+		`{"authId":"auth-req-1","assertion":"the-assertion","type":"urn:openid:params:grant-type:ciba"}`)
+
+	suite.Equal(http.StatusInternalServerError, w.Code)
+	var body map[string]string
+	suite.NoError(json.NewDecoder(w.Body).Decode(&body))
+	suite.Equal(oauth2const.ErrorServerError, body["error"])
+	// The CIBA client is never redirected; it learns the outcome by polling the token endpoint.
+	suite.mockAuthZ.AssertNotCalled(suite.T(), "HandleAuthorizationCallback",
+		mock.Anything, mock.Anything, mock.Anything)
 }

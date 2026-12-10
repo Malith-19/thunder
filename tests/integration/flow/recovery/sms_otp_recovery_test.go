@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package recovery
 
@@ -29,10 +14,6 @@ import (
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
-const (
-	smsRecoveryMockNotificationPort = 8099
-)
-
 var (
 	smsRecoveryOU = testutils.OrganizationUnit{
 		Handle:      "sms-recovery-test-ou",
@@ -41,7 +22,8 @@ var (
 	}
 
 	smsRecoveryUserSchema = testutils.UserType{
-		Name: "sms-recovery-user-type",
+		Handle:      "sms-recovery-user-type",
+		DisplayName: "Sms Recovery User Type",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -99,7 +81,7 @@ func (ts *SMSOTPRecoveryFlowTestSuite) SetupSuite() {
 	// Create a test user with known credentials and a mobile number
 	userIDs, err := testutils.CreateMultipleUsers(testutils.User{
 		OUID: ts.testOUID,
-		Type: smsRecoveryUserSchema.Name,
+		Type: smsRecoveryUserSchema.Handle,
 		Attributes: json.RawMessage(`{
 			"username":     "` + ts.testUsername + `",
 			"password":     "` + ts.testPassword + `",
@@ -109,10 +91,9 @@ func (ts *SMSOTPRecoveryFlowTestSuite) SetupSuite() {
 	ts.Require().NoError(err, "Failed to create test user")
 	ts.testUserID = userIDs[0]
 
-	// Start mock SMS notification server
-	ts.mockSMSServer = testutils.NewMockNotificationServer(smsRecoveryMockNotificationPort)
-	ts.Require().NoError(ts.mockSMSServer.Start(), "Failed to start mock SMS notification server")
-	time.Sleep(100 * time.Millisecond)
+	// Create mock SMS notification server
+	ts.mockSMSServer, err = testutils.NewMockNotificationServer()
+	ts.Require().NoError(err, "Failed to create mock SMS notification server")
 
 	// Create notification sender pointing at the mock server
 	senderID, err := testutils.CreateNotificationSender(testutils.NotificationSender{
@@ -151,7 +132,7 @@ func (ts *SMSOTPRecoveryFlowTestSuite) SetupSuite() {
 		ClientID:                  "sms_recovery_test_client",
 		ClientSecret:              "sms_recovery_test_secret",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{smsRecoveryUserSchema.Name},
+		AllowedUserTypes:          []string{smsRecoveryUserSchema.Handle},
 		AuthFlowID:                ts.authFlowID,
 		RecoveryFlowID:            ts.smsFlowID,
 	})
@@ -351,7 +332,7 @@ func (ts *SMSOTPRecoveryFlowTestSuite) TestSMSOTPRecoveryFlow_MissingMobileNumbe
 	usernameNoMobile := common.GenerateUniqueUsername("nomobile")
 	userIDs, err := testutils.CreateMultipleUsers(testutils.User{
 		OUID: ts.testOUID,
-		Type: smsRecoveryUserSchema.Name,
+		Type: smsRecoveryUserSchema.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "` + usernameNoMobile + `",
 			"password": "TestPassword123!"
@@ -364,24 +345,32 @@ func (ts *SMSOTPRecoveryFlowTestSuite) TestSMSOTPRecoveryFlow_MissingMobileNumbe
 		}
 	}()
 
-	ts.mockSMSServer.ClearMessages()
+	for name, inputs := range map[string]map[string]string{
+		"without a mobile number input": {"username": usernameNoMobile},
+		"with a mobile number input":    {"username": usernameNoMobile, "mobile_number": "+94770000000"},
+	} {
+		ts.Run(name, func() {
+			ts.mockSMSServer.ClearMessages()
 
-	// Initiate + submit username of the user with no mobile.
-	flowStep, err := common.InitiateRecoveryFlow(ts.testAppID, false, nil, "")
-	ts.Require().NoError(err)
+			// Initiate + submit username of the user with no mobile.
+			flowStep, err := common.InitiateRecoveryFlow(ts.testAppID, false, nil, "")
+			ts.Require().NoError(err)
 
-	flowStep, err = common.CompleteFlow(
-		flowStep.ExecutionID,
-		map[string]string{"username": usernameNoMobile},
-		"action_submit_username",
-		flowStep.ChallengeToken,
-	)
-	ts.Require().NoError(err)
+			flowStep, err = common.CompleteFlow(
+				flowStep.ExecutionID,
+				inputs,
+				"action_submit_username",
+				flowStep.ChallengeToken,
+			)
+			ts.Require().NoError(err)
 
-	// The flow should still reach otp_sent_status (sms_send onFailure → otp_sent_status).
-	// Users without a mobile number cause sms_send to fail silently and advance to the status node.
-	ts.Require().Equal("INCOMPLETE", flowStep.FlowStatus,
-		"Even when mobile is missing, flow should advance to otp_sent_status via onFailure")
+			// The flow should still reach otp_sent_status (sms_send onFailure → otp_sent_status).
+			// Users without a mobile number cause sms_send to fail silently and advance to the status node.
+			ts.Require().Equal("INCOMPLETE", flowStep.FlowStatus,
+				"Even when mobile is missing, flow should advance to otp_sent_status via onFailure")
+			ts.Require().Nil(ts.mockSMSServer.GetLastMessage(), "No SMS should be sent")
+		})
+	}
 }
 
 // buildSMSOTPRecoveryFlow returns a custom SMS OTP recovery flow definition with
@@ -457,7 +446,7 @@ func buildSMSOTPRecoveryFlow(senderID string) testutils.Flow {
 				"type": "TASK_EXECUTION",
 				"properties": map[string]interface{}{
 					"senderId":    senderID,
-					"smsTemplate": "OTP",
+					"smsTemplate": "otp",
 				},
 				"executor": map[string]interface{}{
 					"name": "SMSExecutor",

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
@@ -403,6 +388,35 @@ func (s *FlowFactoryTestSuite) TestCreateCallNode() {
 	callNode, ok := node.(CallNodeInterface)
 	s.True(ok, "Node should implement CallNodeInterface")
 	s.NotNil(callNode)
+}
+
+func (s *FlowFactoryTestSuite) TestCloneVariablesNode() {
+	node, _ := s.factory.CreateNode("vars-1", string(common.NodeTypeVariables), nil, false, false)
+	node.AddNextNode("next-1")
+	node.AddPreviousNode("prev-1")
+
+	variablesNode, ok := node.(VariablesNodeInterface)
+	s.True(ok)
+	variablesNode.SetOnSuccess("success-node")
+	variablesNode.SetOnFailure("failure-node")
+
+	clonedNode, err := s.factory.CloneNode(node)
+
+	s.NoError(err)
+	s.NotNil(clonedNode)
+	s.Equal(node.GetID(), clonedNode.GetID())
+	s.Equal(node.GetType(), clonedNode.GetType())
+	s.Equal(node.GetNextNodeList(), clonedNode.GetNextNodeList())
+	s.Equal(node.GetPreviousNodeList(), clonedNode.GetPreviousNodeList())
+
+	clonedVariablesNode, ok := clonedNode.(VariablesNodeInterface)
+	s.True(ok, "Cloned node should implement VariablesNodeInterface")
+	s.Equal("success-node", clonedVariablesNode.GetOnSuccess())
+	s.Equal("failure-node", clonedVariablesNode.GetOnFailure())
+
+	// Verify independence: mutating the clone does not affect the source
+	clonedVariablesNode.SetOnFailure("different-node")
+	s.Equal("failure-node", variablesNode.GetOnFailure())
 }
 
 func (s *FlowFactoryTestSuite) TestCloneCallNode() {

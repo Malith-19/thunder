@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package importer
 
@@ -24,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
@@ -160,4 +146,28 @@ func (suite *ImportHandlerTestSuite) TestHandleDeleteImportRequest_Success() {
 	suite.handler.HandleDeleteImportRequest(w, req)
 
 	assert.Equal(suite.T(), http.StatusOK, w.Code)
+}
+
+// An import runs longer than the server's write timeout allows other requests, and answers within
+// the import timeout instead. The import only has to outlast the server's 100 ms, which a slow machine
+// makes it do all the more; the import timeout is an hour, so no pause can reach it.
+func (suite *ImportHandlerTestSuite) TestHandleImportRequest_AnswersWithinTheImportTimeout() {
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime(suite.T().TempDir(), &config.Config{
+		Import: config.ImportConfig{TimeoutSeconds: 3600},
+	}))
+	suite.service.importFn = func(context.Context, *ImportRequest) (*ImportResponse, *tidcommon.ServiceError) {
+		time.Sleep(300 * time.Millisecond)
+		return &ImportResponse{}, nil
+	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(suite.handler.HandleImportRequest))
+	server.Config.WriteTimeout = 100 * time.Millisecond
+	server.Start()
+	suite.T().Cleanup(server.Close)
+
+	resp, err := server.Client().Post(server.URL+"/import", "application/json", strings.NewReader(`{"content":"x"}`))
+
+	suite.Require().NoError(err, "the import lost its connection at the server's write timeout")
+	suite.Equal(http.StatusOK, resp.StatusCode)
+	suite.Require().NoError(resp.Body.Close())
 }

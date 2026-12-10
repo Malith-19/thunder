@@ -1,28 +1,19 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package granthandlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"testing"
 	"time"
+
+	authzdetailexec "github.com/thunder-id/thunderid/internal/authzdetail/exec"
+	httpservice "github.com/thunder-id/thunderid/internal/system/http"
 
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -38,14 +29,26 @@ import (
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/dpop"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/model"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/revocation"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/tokenservice"
+	sharedrevocation "github.com/thunder-id/thunderid/internal/revocation"
 	"github.com/thunder-id/thunderid/internal/system/config"
+	syscontext "github.com/thunder-id/thunderid/internal/system/context"
+	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/tests/mocks/attributecachemock"
+	"github.com/thunder-id/thunderid/tests/mocks/authzdetailprovidermock"
+	"github.com/thunder-id/thunderid/tests/mocks/flow/sessionmock"
 	"github.com/thunder-id/thunderid/tests/mocks/jose/jwtmock"
 	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/authzmock"
+	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/revocationmock"
 	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/tokenservicemock"
 	"github.com/thunder-id/thunderid/tests/mocks/resourcemock"
 )
+
+// noAuthzDetails refuses every detail; the server runtime must be initialized first.
+func noAuthzDetails() providers.AuthorizationDetailProvider {
+	return authzdetailexec.Initialize(nil, time.Second, httpservice.Initialize(false))
+}
 
 const (
 	oidcReadWriteScopes         = "openid read write"
@@ -87,6 +90,7 @@ type AuthorizationCodeGrantHandlerTestSuite struct {
 	mockAuthzService     *authzmock.AuthorizeServiceInterfaceMock
 	mockAttrCacheService *attributecachemock.AttributeCacheServiceInterfaceMock
 	mockResourceService  *resourcemock.ResourceServiceInterfaceMock
+	mockEnforcement      *revocationmock.EnforcementServiceInterfaceMock
 	oauthApp             *providers.OAuthClient
 	testAuthzCode        authz.AuthorizationCode
 	testTokenReq         *model.TokenRequest
@@ -110,6 +114,7 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) SetupTest() {
 	suite.mockAuthzService = authzmock.NewAuthorizeServiceInterfaceMock(suite.T())
 	suite.mockAttrCacheService = attributecachemock.NewAttributeCacheServiceInterfaceMock(suite.T())
 	suite.mockResourceService = resourcemock.NewResourceServiceInterfaceMock(suite.T())
+	suite.mockEnforcement = revocationmock.NewEnforcementServiceInterfaceMock(suite.T())
 
 	// Resolve any explicit resource identifier to an echo RS (ID == Identifier); an empty identifier
 	// resolves to the configured default resource server, as the default-aware provider does.
@@ -124,8 +129,12 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) SetupTest() {
 		}).Maybe()
 	suite.mockResourceService.On("ValidatePermissions", mock.Anything, mock.Anything, mock.Anything).
 		Return([]string{}, nil).Maybe()
+	// A request acting for an organization unit may use every resource server unless a test says otherwise.
+	suite.mockResourceService.On("IsResourceServerAvailableInOU", mock.Anything, mock.Anything, mock.Anything).
+		Return(true, nil).Maybe()
 
 	suite.handler = &authorizationCodeGrantHandler{
+		authzDetails:    noAuthzDetails(),
 		tokenBuilder:    suite.mockTokenBuilder,
 		authzService:    suite.mockAuthzService,
 		attributeCache:  suite.mockAttrCacheService,
@@ -135,9 +144,14 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) SetupTest() {
 	suite.oauthApp = &providers.OAuthClient{
 		ClientID: testClientID,
 
-		RedirectURIs:            []string{"https://client.example.com/callback"},
-		GrantTypes:              []providers.GrantType{providers.GrantTypeAuthorizationCode},
-		ResponseTypes:           []providers.ResponseType{providers.ResponseTypeCode},
+		RedirectURIs:  []string{"https://client.example.com/callback"},
+		GrantTypes:    []providers.GrantType{providers.GrantTypeAuthorizationCode},
+		ResponseTypes: []providers.ResponseType{providers.ResponseTypeCode},
+		ScopeClaims: map[string][]string{
+			"openid":  {"sub"},
+			"profile": {"name", "given_name", "family_name", "picture"},
+			"email":   {"email", "email_verified"},
+		},
 		TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodClientSecretPost,
 		Token: &providers.OAuthTokenConfig{
 			AccessToken: &providers.AccessTokenConfig{
@@ -187,8 +201,8 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) stubDefaultResourceServer()
 }
 
 func (suite *AuthorizationCodeGrantHandlerTestSuite) TestNewAuthorizationCodeGrantHandler() {
-	handler := newAuthorizationCodeGrantHandler(
-		suite.mockAuthzService, suite.mockTokenBuilder, suite.mockAttrCacheService, suite.mockResourceService)
+	handler := newAuthorizationCodeGrantHandler(suite.mockAuthzService, suite.mockTokenBuilder,
+		suite.mockAttrCacheService, suite.mockResourceService, suite.mockEnforcement, nil, noAuthzDetails())
 	assert.NotNil(suite.T(), handler)
 	assert.Implements(suite.T(), (*GrantHandlerInterface)(nil), handler)
 }
@@ -368,6 +382,7 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_ActorClaim(
 			suite.mockResourceService = resourcemock.NewResourceServiceInterfaceMock(suite.T())
 			suite.stubDefaultResourceServer()
 			suite.handler = &authorizationCodeGrantHandler{
+				authzDetails:    noAuthzDetails(),
 				tokenBuilder:    suite.mockTokenBuilder,
 				authzService:    suite.mockAuthzService,
 				attributeCache:  suite.mockAttrCacheService,
@@ -417,6 +432,121 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_ActorClaim(
 			suite.mockTokenBuilder.AssertExpectations(suite.T())
 		})
 	}
+}
+
+// The code carries the subject resolved during login. Reporting it depends on the handler passing it
+// to the builder, so assert on the build context rather than on the response: without it the builder
+// falls back to resolving the token subject, which is a mapped attribute on some deployments and
+// resolves to nothing, silently dropping the subject from the issuance events.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_PassesCodeSubjectToTheBuilder() {
+	authCode := suite.testAuthzCode
+	authCode.SubjectID = "user-entity-1"
+	authCode.SubjectCategory = string(providers.EntityCategoryUser)
+
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+
+	suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything,
+		mock.MatchedBy(func(tokenCtx *tokenservice.AccessTokenBuildContext) bool {
+			return tokenCtx.SubjectEntityID == "user-entity-1" &&
+				tokenCtx.SubjectCategory == string(providers.EntityCategoryUser)
+		})).Return(&model.TokenDTO{
+		Token:     "test-jwt-token",
+		TokenType: constants.TokenTypeBearer,
+		IssuedAt:  time.Now().Unix(),
+		ExpiresIn: 3600,
+		ClientID:  testClientID,
+		Subject:   testUserID,
+	}, nil)
+
+	_, err := suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	assert.Nil(suite.T(), err)
+	suite.mockTokenBuilder.AssertExpectations(suite.T())
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_PassesCodeAuthorizationDetailsToTheBuilder() {
+	details := json.RawMessage(testPaymentValues)
+	authCode := suite.testAuthzCode
+	authCode.AuthorizationDetails = testPaymentDetails
+
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+
+	suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything,
+		mock.MatchedBy(func(tokenCtx *tokenservice.AccessTokenBuildContext) bool {
+			return string(tokenCtx.AuthorizationDetails) == testPaymentValues
+		})).Return(&model.TokenDTO{
+		Token:                "test-jwt-token",
+		TokenType:            constants.TokenTypeBearer,
+		IssuedAt:             time.Now().Unix(),
+		ExpiresIn:            3600,
+		ClientID:             testClientID,
+		Subject:              testUserID,
+		AuthorizationDetails: details,
+	}, nil)
+
+	result, err := suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	assert.Nil(suite.T(), err)
+	assert.Equal(suite.T(), details, result.AccessToken.AuthorizationDetails)
+	suite.mockTokenBuilder.AssertExpectations(suite.T())
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_RefreshCarriesOnlyReusableDetails() {
+	details := json.RawMessage(`[{"type":"payment_initiation"},{"type":"account_information"}]`)
+	account := providers.AuthorizationDetail{Type: "account_information", TypeID: "type-3", TypeVersion: 1,
+		Value: json.RawMessage(`{"type":"account_information"}`), Admitted: true}
+	refreshable := []providers.AuthorizationDetail{account}
+	authCode := suite.testAuthzCode
+	authCode.AuthorizationDetails = []providers.AuthorizationDetail{{Type: "payment_initiation", TypeID: "type-2",
+		TypeVersion: 2, Value: json.RawMessage(`{"type":"payment_initiation"}`), Admitted: true}, account}
+	authzDetails := authzdetailprovidermock.NewAuthorizationDetailProviderMock(suite.T())
+	authzDetails.EXPECT().RefreshableAuthorizationDetails(mock.Anything, authCode.AuthorizationDetails).
+		Return(refreshable, nil).Once()
+	handler := newAuthorizationCodeGrantHandler(
+		suite.mockAuthzService, suite.mockTokenBuilder, suite.mockAttrCacheService, suite.mockResourceService,
+		suite.mockEnforcement, nil, authzDetails)
+	suite.mockEnforcement.EXPECT().EnsureNotRevoked(mock.Anything, mock.Anything).Return(nil)
+
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+	suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything,
+		mock.MatchedBy(func(tokenCtx *tokenservice.AccessTokenBuildContext) bool {
+			return string(tokenCtx.AuthorizationDetails) == string(details)
+		})).Return(&model.TokenDTO{
+		Token: "test-jwt-token", TokenType: constants.TokenTypeBearer, IssuedAt: time.Now().Unix(),
+		ExpiresIn: 3600, ClientID: testClientID, Subject: testUserID, AuthorizationDetails: details,
+	}, nil)
+
+	result, err := handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	assert.Nil(suite.T(), err)
+	assert.Equal(suite.T(), details, result.AccessToken.AuthorizationDetails)
+	assert.Equal(suite.T(), refreshable, result.RefreshableAuthorizationDetails,
+		"the refresh token keeps only the renewed details")
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_CarriesCodeCorrelationID() {
+	authCode := suite.testAuthzCode
+	authCode.CorrelationID = "flow-exec-1"
+
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+
+	suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything, mock.Anything).Return(&model.TokenDTO{
+		Token:     "test-jwt-token",
+		TokenType: constants.TokenTypeBearer,
+		IssuedAt:  time.Now().Unix(),
+		ExpiresIn: 3600,
+		ClientID:  testClientID,
+		Subject:   testUserID,
+	}, nil)
+
+	result, err := suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	assert.Nil(suite.T(), err)
+	assert.Equal(suite.T(), "flow-exec-1", result.CorrelationID)
 }
 
 func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_InvalidAuthorizationCode() {
@@ -648,6 +778,7 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_WithGroups(
 			suite.mockResourceService = resourcemock.NewResourceServiceInterfaceMock(suite.T())
 			suite.stubDefaultResourceServer()
 			suite.handler = &authorizationCodeGrantHandler{
+				authzDetails:    noAuthzDetails(),
 				tokenBuilder:    suite.mockTokenBuilder,
 				authzService:    suite.mockAuthzService,
 				attributeCache:  suite.mockAttrCacheService,
@@ -848,6 +979,7 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_WithEmptyGr
 			suite.mockResourceService = resourcemock.NewResourceServiceInterfaceMock(suite.T())
 			suite.stubDefaultResourceServer()
 			suite.handler = &authorizationCodeGrantHandler{
+				authzDetails:    noAuthzDetails(),
 				tokenBuilder:    suite.mockTokenBuilder,
 				authzService:    suite.mockAuthzService,
 				attributeCache:  suite.mockAttrCacheService,
@@ -1210,6 +1342,60 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_FetchUserGr
 	suite.mockTokenBuilder.AssertExpectations(suite.T())
 }
 
+// The organization unit scoped endpoint redeems a code only when its sign-in recorded that unit as ouId; the
+// bare endpoint redeems any code.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_OUScopedEndpointRedeemsOnlyACodeForThatOU() {
+	cases := []struct {
+		name        string
+		accessingOU string
+		codeOU      string
+		issued      bool
+	}{
+		{"code issued for the unit", "ou-a", "ou-a", true},
+		{"code issued for another unit", "ou-a", "ou-b", false},
+		{"code recording no unit", "ou-a", "", false},
+		{"bare endpoint", "", "ou-b", true},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			code := suite.testAuthzCode
+			code.AttributeCacheID = testCacheID
+			attrs := map[string]interface{}{"username": "testuser"}
+			if tc.codeOU != "" {
+				attrs[constants.ClaimOUID] = tc.codeOU
+			}
+			suite.mockAttrCacheService.On("GetAttributeCache", mock.Anything, testCacheID).
+				Return(&attributecache.AttributeCache{ID: testCacheID, Attributes: attrs},
+					(*tidcommon.ServiceError)(nil))
+			suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+				Return(&code, nil)
+			if tc.issued {
+				suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything, mock.Anything).
+					Return(&model.TokenDTO{Token: "test-jwt-token", TokenType: constants.TokenTypeBearer}, nil)
+			}
+			ctx := context.Background()
+			if tc.accessingOU != "" {
+				ctx = syscontext.WithAccessingOUID(ctx, tc.accessingOU)
+			}
+
+			result, err := suite.handler.HandleGrant(ctx, suite.testTokenReq, suite.oauthApp)
+
+			if tc.issued {
+				suite.Nil(err)
+				suite.Require().NotNil(result)
+				suite.Equal("test-jwt-token", result.AccessToken.Token)
+				return
+			}
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(constants.ErrorInvalidGrant, err.Error)
+			suite.Equal(constants.OUCodeRefusal, err.ErrorDescription)
+			suite.mockTokenBuilder.AssertNotCalled(suite.T(), "BuildAccessToken", mock.Anything, mock.Anything)
+		})
+	}
+}
+
 func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_AttributeCacheFetchError() {
 	authzCodeWithCacheID := suite.testAuthzCode
 	authzCodeWithCacheID.AttributeCacheID = testCacheID
@@ -1266,7 +1452,7 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) TestRetrieveAndValidateAuth
 
 	assert.Nil(suite.T(), result)
 	assert.NotNil(suite.T(), err)
-	assert.Equal(suite.T(), constants.ErrorInvalidRequest, err.Error)
+	assert.Equal(suite.T(), constants.ErrorInvalidGrant, err.Error)
 	assert.Contains(suite.T(), err.ErrorDescription, "code_verifier is required")
 
 	suite.mockAuthzService.AssertExpectations(suite.T())
@@ -1617,4 +1803,459 @@ func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_DownscopeVa
 	assert.Nil(suite.T(), result)
 	assert.NotNil(suite.T(), err)
 	assert.Equal(suite.T(), constants.ErrorServerError, err.Error)
+}
+
+// TestResolveAuthTime_ZeroFallsBackToCreation covers codes minted before AuthTime existed as a field:
+// they unmarshal from the runtime store with a zero value, so a code still in flight across an
+// upgrade must not report a year-1 authentication. Its creation time is the right stand-in, since
+// authorization did not consult an existing session for those codes.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestResolveAuthTime_ZeroFallsBackToCreation() {
+	created := time.Now().Add(-2 * time.Minute)
+	code := &authz.AuthorizationCode{TimeCreated: created}
+
+	got := resolveAuthTime(code)
+
+	suite.Equal(created.Unix(), got, "a zero AuthTime should fall back to the code's creation time")
+	suite.Positive(got, "the fallback must never yield a negative Unix timestamp")
+}
+
+// TestResolveAuthTime_PrefersAuthTime verifies the normal path: when the field is set it wins, which
+// is what keeps auth_time stable across a reused session.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestResolveAuthTime_PrefersAuthTime() {
+	authenticated := time.Now().Add(-time.Hour)
+	code := &authz.AuthorizationCode{
+		TimeCreated: time.Now(),
+		AuthTime:    authenticated,
+	}
+
+	got := resolveAuthTime(code)
+
+	suite.Equal(authenticated.Unix(), got,
+		"auth_time must report the authentication, not when the code was minted")
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_AccessTokenCarriesAuthTime() {
+	authenticated := time.Now().Add(-time.Hour)
+	code := suite.testAuthzCode
+	code.AuthTime = authenticated
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&code, nil)
+
+	suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything,
+		mock.MatchedBy(func(ctx *tokenservice.AccessTokenBuildContext) bool {
+			return ctx.AuthTime == authenticated.Unix()
+		})).Return(&model.TokenDTO{
+		Token:     "test-jwt-token",
+		TokenType: constants.TokenTypeBearer,
+		IssuedAt:  time.Now().Unix(),
+		ExpiresIn: 3600,
+		ClientID:  testClientID,
+		Subject:   testUserID,
+	}, nil)
+
+	result, err := suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	suite.Nil(err)
+	suite.NotNil(result)
+	suite.mockTokenBuilder.AssertExpectations(suite.T())
+}
+
+// testSessionID is the SSO session id the grant tests carry through the sid path.
+const testSessionID = "sess-1"
+
+// The code's session id reaches both the ID token and the grant response.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_CarriesCodeSessionID() {
+	authCode := suite.testAuthzCode
+	authCode.Scopes = oidcReadWriteScopes
+	authCode.SessionID = testSessionID
+
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+
+	suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything, mock.Anything).Return(&model.TokenDTO{
+		Token:     "test-jwt-token",
+		TokenType: constants.TokenTypeBearer,
+		IssuedAt:  time.Now().Unix(),
+		ExpiresIn: 3600,
+		Scopes:    []string{"openid", "read", "write"},
+		ClientID:  testClientID,
+	}, nil)
+	suite.mockTokenBuilder.On("BuildIDToken", mock.Anything, mock.MatchedBy(
+		func(ctx *tokenservice.IDTokenBuildContext) bool {
+			return ctx.SessionID == testSessionID
+		})).Return(&model.TokenDTO{Token: "test-id-token"}, nil)
+
+	result, err := suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	assert.Nil(suite.T(), err)
+	assert.Equal(suite.T(), testSessionID, result.SessionID)
+	suite.mockTokenBuilder.AssertExpectations(suite.T())
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_CapsTokensAtSessionDeadline() {
+	deadline := time.Now().Add(30 * time.Minute).UTC()
+	sessions := sessionmock.NewServiceMock(suite.T())
+	sessions.EXPECT().AbsoluteDeadline(mock.Anything, testSessionID, mock.Anything).Return(deadline, true, nil).Once()
+	suite.handler.ssoSession = sessions
+	authCode := suite.testAuthzCode
+	authCode.SessionID = testSessionID
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+	suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything, mock.MatchedBy(
+		func(ctx *tokenservice.AccessTokenBuildContext) bool { return ctx.SessionDeadline.Equal(deadline) })).
+		Return(&model.TokenDTO{Token: "test-jwt-token", ExpiresIn: 1800, ClientID: testClientID}, nil)
+
+	result, errResp := suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	suite.Require().Nil(errResp)
+	suite.Equal(deadline, result.SessionDeadline)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_EndedSessionRefusesTokens() {
+	sessions := sessionmock.NewServiceMock(suite.T())
+	sessions.EXPECT().AbsoluteDeadline(mock.Anything, testSessionID, mock.Anything).
+		Return(time.Time{}, false, nil).Once()
+	suite.handler.ssoSession = sessions
+	authCode := suite.testAuthzCode
+	authCode.SessionID = testSessionID
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+
+	result, errResp := suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	suite.Nil(result)
+	suite.Require().NotNil(errResp)
+	suite.Equal(constants.ErrorInvalidGrant, errResp.Error)
+	suite.mockTokenBuilder.AssertNotCalled(suite.T(), "BuildAccessToken", mock.Anything, mock.Anything)
+}
+
+// redeemBoundCode redeems a code bound to testResourceURL against the given deny list, echoing the minted scopes.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) redeemBoundCode(scopes string,
+	rows ...revocation.CriteriaRevocation) (*model.TokenResponseDTO, *model.ErrorResponse) {
+	authCode := suite.testAuthzCode
+	authCode.Scopes = scopes
+	authCode.Resources = []string{testResourceURL}
+	authCode.TokenFamilyID = "family-1"
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+	suite.mockTokenBuilder.On("BuildAccessToken", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, ctx *tokenservice.AccessTokenBuildContext) (*model.TokenDTO, error) {
+			return &model.TokenDTO{Token: "test-jwt-token", Scopes: ctx.Scopes, ClientID: testClientID}, nil
+		}).Maybe()
+	suite.mockTokenBuilder.On("BuildIDToken", mock.Anything, mock.Anything).
+		Return(&model.TokenDTO{Token: "test-id-token"}, nil).Maybe()
+	suite.mockEnforcement.EXPECT().EnsureNotRevoked(mock.Anything, mock.Anything).
+		RunAndReturn(denyListLookup(rows...))
+	suite.handler.enforcementService = suite.mockEnforcement
+
+	return suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_ScopeRevokedForSubjectAfterIssueIsNotMinted() {
+	result, errResp := suite.redeemBoundCode(oidcReadWriteScopes, revocation.CriteriaRevocation{
+		Criterion: revocation.Criterion{
+			Type:  revocation.CriterionTypeEntityScope,
+			Value: sharedrevocation.EntityScopeCriterionValue(testUserID, testResourceURL, "write"),
+		},
+		Reason: revocation.RevocationReasonRoleAssignmentRemoved,
+		Cutoff: suite.testAuthzCode.TimeCreated.Add(time.Minute),
+	})
+
+	suite.Require().Nil(errResp)
+	suite.Equal([]string{"openid", "read"}, result.AccessToken.Scopes)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_ScopeRevokedDeploymentWideAfterIssueIsNotMinted() {
+	result, errResp := suite.redeemBoundCode(oidcReadWriteScopes, revocation.CriteriaRevocation{
+		Criterion: revocation.Criterion{
+			Type:  revocation.CriterionTypeScope,
+			Value: sharedrevocation.ScopeCriterionValue(testResourceURL, "read"),
+		},
+		Reason: revocation.RevocationReasonActionDeleted,
+		Cutoff: suite.testAuthzCode.TimeCreated.Add(time.Minute),
+	})
+
+	suite.Require().Nil(errResp)
+	suite.Equal([]string{"openid", "write"}, result.AccessToken.Scopes)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_EveryScopeRevokedAfterIssueIsRefused() {
+	revokedAfterIssue := func(scope string) revocation.CriteriaRevocation {
+		return revocation.CriteriaRevocation{
+			Criterion: revocation.Criterion{
+				Type:  revocation.CriterionTypeEntityScope,
+				Value: sharedrevocation.EntityScopeCriterionValue(testUserID, testResourceURL, scope),
+			},
+			Reason: revocation.RevocationReasonRoleAssignmentRemoved,
+			Cutoff: suite.testAuthzCode.TimeCreated.Add(time.Minute),
+		}
+	}
+
+	result, errResp := suite.redeemBoundCode("read write", revokedAfterIssue("read"), revokedAfterIssue("write"))
+
+	suite.Nil(result)
+	suite.Equal(&model.ErrorResponse{
+		Error: constants.ErrorInvalidGrant, ErrorDescription: "The authorization grant has been revoked"}, errResp)
+	suite.mockTokenBuilder.AssertNotCalled(suite.T(), "BuildAccessToken", mock.Anything, mock.Anything)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_EveryPermissionRevokedStillMintsOIDCScopes() {
+	result, errResp := suite.redeemBoundCode("openid read", revocation.CriteriaRevocation{
+		Criterion: revocation.Criterion{
+			Type:  revocation.CriterionTypeEntityScope,
+			Value: sharedrevocation.EntityScopeCriterionValue(testUserID, testResourceURL, "read"),
+		},
+		Reason: revocation.RevocationReasonRoleAssignmentRemoved,
+		Cutoff: suite.testAuthzCode.TimeCreated.Add(time.Minute),
+	})
+
+	suite.Require().Nil(errResp)
+	suite.Equal([]string{"openid"}, result.AccessToken.Scopes)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_ScopeRevokedBeforeIssueIsMinted() {
+	result, errResp := suite.redeemBoundCode(oidcReadWriteScopes, revocation.CriteriaRevocation{
+		Criterion: revocation.Criterion{
+			Type:  revocation.CriterionTypeEntityScope,
+			Value: sharedrevocation.EntityScopeCriterionValue(testUserID, testResourceURL, "write"),
+		},
+		Reason: revocation.RevocationReasonRoleAssignmentRemoved,
+		Cutoff: suite.testAuthzCode.TimeCreated.Add(-time.Minute),
+	})
+
+	suite.Require().Nil(errResp)
+	suite.Equal([]string{"openid", "read", "write"}, result.AccessToken.Scopes)
+	suite.mockEnforcement.AssertNumberOfCalls(suite.T(), "EnsureNotRevoked", 1)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_OIDCScopesAreNotRevocationCriteria() {
+	result, errResp := suite.redeemBoundCode("openid profile read", revocation.CriteriaRevocation{
+		Criterion: revocation.Criterion{
+			Type:  revocation.CriterionTypeEntityScope,
+			Value: sharedrevocation.EntityScopeCriterionValue(testUserID, testResourceURL, "profile"),
+		},
+		Reason: revocation.RevocationReasonRoleAssignmentRemoved,
+		Cutoff: suite.testAuthzCode.TimeCreated.Add(time.Minute),
+	})
+
+	suite.Require().Nil(errResp)
+	suite.Equal([]string{"openid", "profile", "read"}, result.AccessToken.Scopes)
+	suite.mockEnforcement.AssertCalled(suite.T(), "EnsureNotRevoked", mock.Anything,
+		revocation.RevocationIdentity{
+			EstablishedAt: suite.testAuthzCode.TimeCreated.UTC().Truncate(time.Second),
+			Criteria: append(revocation.ScopeCriteria(testUserID, []string{testResourceURL}, []string{"read"}),
+				[]revocation.Criterion{
+					{Type: revocation.CriterionTypeTokenFamily, Value: "family-1"},
+					{Type: revocation.CriterionTypeSubject, Value: testUserID},
+					{Type: revocation.CriterionTypeApplicationKey, Value: testClientID},
+				}...),
+		})
+}
+
+// redeemCodeIssuedIn redeems a bound code whose sign-in recorded ouID, against the given deny list.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) redeemCodeIssuedIn(ouID string,
+	rows ...revocation.CriteriaRevocation) (*model.TokenResponseDTO, *model.ErrorResponse) {
+	suite.testAuthzCode.AttributeCacheID = testCacheID
+	suite.mockAttrCacheService.On("GetAttributeCache", mock.Anything, testCacheID).
+		Return(&attributecache.AttributeCache{ID: testCacheID, Attributes: map[string]interface{}{"ouId": ouID}},
+			(*tidcommon.ServiceError)(nil))
+	return suite.redeemBoundCode(oidcReadWriteScopes, rows...)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_UserUnsharedFromTheCodesUnitIsRefused() {
+	result, errResp := suite.redeemCodeIssuedIn("ou-a", revocation.CriteriaRevocation{
+		Criterion: revocation.Criterion{
+			Type:  revocation.CriterionTypeSubjectOU,
+			Value: sharedrevocation.SubjectOUCriterionValue(testUserID, "ou-a"),
+		},
+		Reason: revocation.RevocationReason("resource_unshared"),
+		Cutoff: suite.testAuthzCode.TimeCreated.Add(time.Minute),
+	})
+
+	suite.Nil(result)
+	suite.Require().NotNil(errResp)
+	suite.Equal(constants.ErrorInvalidGrant, errResp.Error)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_UnsharingFromAnotherUnitLeavesTheCode() {
+	result, errResp := suite.redeemCodeIssuedIn("ou-b", revocation.CriteriaRevocation{
+		Criterion: revocation.Criterion{
+			Type:  revocation.CriterionTypeSubjectOU,
+			Value: sharedrevocation.SubjectOUCriterionValue(testUserID, "ou-a"),
+		},
+		Reason: revocation.RevocationReason("resource_unshared"),
+		Cutoff: suite.testAuthzCode.TimeCreated.Add(time.Minute),
+	})
+
+	suite.Require().Nil(errResp)
+	suite.Equal([]string{"openid", "read", "write"}, result.AccessToken.Scopes)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_GrantRevokedAfterIssueIsRefused() {
+	testCases := []struct {
+		name      string
+		criterion revocation.Criterion
+		reason    revocation.RevocationReason
+	}{
+		{"Subject", revocation.Criterion{Type: revocation.CriterionTypeSubject, Value: testUserID},
+			revocation.RevocationReasonUserDeleted},
+		{"Application", revocation.Criterion{Type: revocation.CriterionTypeApplicationKey, Value: testClientID},
+			revocation.RevocationReasonApplicationSecretRegenerated},
+		{"TokenFamily", revocation.Criterion{Type: revocation.CriterionTypeTokenFamily, Value: "family-1"},
+			revocation.RevocationReasonSessionLogout},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+
+			result, errResp := suite.redeemBoundCode(oidcReadWriteScopes, revocation.CriteriaRevocation{
+				Criterion: tc.criterion,
+				Reason:    tc.reason,
+				Cutoff:    suite.testAuthzCode.TimeCreated.Add(time.Minute),
+			})
+
+			suite.Nil(result)
+			suite.Require().NotNil(errResp)
+			suite.Equal(constants.ErrorInvalidGrant, errResp.Error)
+			suite.mockTokenBuilder.AssertNotCalled(suite.T(), "BuildAccessToken", mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestHandleGrant_DenyListUnavailableIsRefused() {
+	authCode := suite.testAuthzCode
+	authCode.Resources = []string{testResourceURL}
+	suite.mockAuthzService.On("GetAuthorizationCodeDetails", mock.Anything, testClientID, "test-auth-code").
+		Return(&authCode, nil)
+	suite.mockEnforcement.EXPECT().EnsureNotRevoked(mock.Anything, mock.Anything).
+		Return(revocation.ErrEnforcementUnavailable)
+	suite.handler.enforcementService = suite.mockEnforcement
+
+	result, errResp := suite.handler.HandleGrant(context.Background(), suite.testTokenReq, suite.oauthApp)
+
+	suite.Nil(result)
+	suite.Require().NotNil(errResp)
+	suite.Equal(constants.ErrorServerError, errResp.Error)
+	suite.mockTokenBuilder.AssertNotCalled(suite.T(), "BuildAccessToken", mock.Anything, mock.Anything)
+}
+
+// boundSessions is the SSO sessions the callback kept on the test code.
+var boundSessions = []model.SessionData{
+	{FlowIdentifier: "77e0937879f72858", SessionHandle: "handle-abc"},
+	{FlowIdentifier: "f51bdb0f22d906bb", SessionHandle: "handle-def"},
+}
+
+// boundCode returns the test code keeping the SSO sessions the callback bound to it.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) boundCode() authz.AuthorizationCode {
+	code := suite.testAuthzCode
+	code.SubjectID = "user-entity-id"
+	code.SessionData = boundSessions
+	return code
+}
+
+// sessionsLastingAnHour gives the handler an SSO session service whose sessions last an hour.
+func (suite *AuthorizationCodeGrantHandlerTestSuite) sessionsLastingAnHour() {
+	sessions := sessionmock.NewServiceMock(suite.T())
+	sessions.EXPECT().AbsoluteTimeout(mock.Anything).Return(time.Hour)
+	suite.handler.ssoSession = sessions
+}
+
+// postedSessions returns sessions as the callback posts them, each saying it has the given seconds left; a nil
+// one says nothing.
+func postedSessions(expiresIn ...*int64) []model.SessionData {
+	sessions := make([]model.SessionData, 0, len(expiresIn))
+	for i, seconds := range expiresIn {
+		sessions = append(sessions, model.SessionData{
+			FlowIdentifier: fmt.Sprintf("flow-%d", i), SessionHandle: "handle", ExpiresIn: seconds,
+		})
+	}
+	return sessions
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestDeviceSecret_LastsUntilItsSessionsEnd() {
+	suite.sessionsLastingAnHour()
+	code := suite.testAuthzCode
+	code.SubjectID = "subject-entity"
+	code.TimeCreated = time.Now()
+	code.SessionData = postedSessions(new(int64(600)))
+	var built *tokenservice.DeviceSecretBuildContext
+	suite.mockTokenBuilder.EXPECT().BuildDeviceSecret(mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, c *tokenservice.DeviceSecretBuildContext) (*model.TokenDTO, error) {
+			built = c
+			return &model.TokenDTO{Token: "device-secret"}, nil
+		})
+
+	got := suite.handler.deviceSecret(context.Background(), &code, suite.oauthApp, log.GetLogger())
+
+	suite.Equal("device-secret", got.Token)
+	suite.Require().NotNil(built)
+	suite.Equal("subject-entity", built.SubjectID)
+	suite.NotEqual(code.AuthorizedUserID, built.SubjectID)
+	suite.Equal(code.SessionData, built.SessionData)
+	suite.LessOrEqual(built.ValidityPeriod, int64(600), "the device secret ends with its session, not the validity")
+	suite.Positive(built.ValidityPeriod)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestDeviceSecret_NoneWhenItsSessionsHaveEnded() {
+	suite.sessionsLastingAnHour()
+	code := suite.testAuthzCode
+	code.TimeCreated = time.Now().Add(-10 * time.Minute)
+	code.SessionData = postedSessions(new(int64(60)), new(int64(120)))
+
+	got := suite.handler.deviceSecret(context.Background(), &code, suite.oauthApp, log.GetLogger())
+
+	suite.Empty(got.Token)
+	suite.mockTokenBuilder.AssertNotCalled(suite.T(), "BuildDeviceSecret", mock.Anything, mock.Anything)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestDeviceSecretLifetime() {
+	now := time.Unix(1700000000, 0)
+	cases := []struct {
+		name      string
+		postedAt  time.Time
+		expiresIn []*int64
+		want      time.Duration
+		wantAlive bool
+	}{
+		{"until its session ends", now, []*int64{new(int64(600))}, 600 * time.Second, true},
+		{"until the last of its sessions ends", now, []*int64{new(int64(600)), new(int64(1200))},
+			1200 * time.Second, true},
+		{"less the time since the sessions were posted", now.Add(-100 * time.Second), []*int64{new(int64(600))},
+			500 * time.Second, true},
+		{"never longer than the validity", now, []*int64{new(int64(7200))}, time.Hour, true},
+		{"a time left beyond the clock is capped", now, []*int64{new(int64(math.MaxInt64))}, time.Hour, true},
+		{"the validity when a session does not say", now, []*int64{new(int64(600)), nil}, time.Hour, true},
+		{"the validity when the posting time is unknown", time.Time{}, []*int64{new(int64(600))}, time.Hour, true},
+		{"an ended session does not extend it", now, []*int64{new(int64(600)), new(int64(0))}, 600 * time.Second, true},
+		{"none when every session has ended", now, []*int64{new(int64(0)), new(int64(-5))}, 0, false},
+		{"none when the sessions ended since they were posted", now.Add(-10 * time.Minute),
+			[]*int64{new(int64(60))}, 0, false},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			got, alive := suite.handler.deviceSecretLifetime(postedSessions(tc.expiresIn...), tc.postedAt, now,
+				time.Hour)
+
+			suite.Equal(tc.wantAlive, alive)
+			suite.Equal(tc.want, got)
+		})
+	}
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestDeviceSecret_NoneWhenTheCodeKeepsNoSession() {
+	code := suite.testAuthzCode
+
+	got := suite.handler.deviceSecret(context.Background(), &code, suite.oauthApp, log.GetLogger())
+
+	suite.Empty(got.Token)
+	suite.mockTokenBuilder.AssertNotCalled(suite.T(), "BuildDeviceSecret", mock.Anything, mock.Anything)
+}
+
+func (suite *AuthorizationCodeGrantHandlerTestSuite) TestDeviceSecret_NoneWithoutASessionService() {
+	code := suite.boundCode()
+
+	got := suite.handler.deviceSecret(context.Background(), &code, suite.oauthApp, log.GetLogger())
+
+	suite.Empty(got.Token)
+	suite.mockTokenBuilder.AssertNotCalled(suite.T(), "BuildDeviceSecret", mock.Anything, mock.Anything)
 }

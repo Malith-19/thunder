@@ -1,28 +1,77 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {render, screen} from '@thunderid/test-utils';
-import {describe, it, expect, vi, beforeEach} from 'vitest';
+import {describe, it, expect, vi, beforeEach, afterEach} from 'vitest';
 import SignInSlogan from '../SignInSlogan';
 
 describe('SignInSlogan', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    window.__THUNDERID_RUNTIME_CONFIG__ = undefined;
+  });
+
+  it('renders configured slogan items with icons instead of the defaults', () => {
+    window.__THUNDERID_RUNTIME_CONFIG__ = {
+      brand: {
+        slogan: [{title: 'Cloud Title', description: 'Cloud description.', icon: 'assets/images/cloud.svg'}],
+      },
+    } as unknown as typeof window.__THUNDERID_RUNTIME_CONFIG__;
+
+    const {container} = render(<SignInSlogan />);
+
+    expect(screen.getByText('Cloud Title')).toBeInTheDocument();
+    expect(screen.getByText('Cloud description.')).toBeInTheDocument();
+    expect(screen.queryByText('Agent-native Identity')).not.toBeInTheDocument();
+    expect(container.querySelector('img[src="/assets/images/cloud.svg"]')).toBeInTheDocument();
+  });
+
+  it('renders a string slogan as a single title', () => {
+    window.__THUNDERID_RUNTIME_CONFIG__ = {
+      brand: {slogan: 'Sign in to Acme'},
+    } as unknown as typeof window.__THUNDERID_RUNTIME_CONFIG__;
+
+    const {container} = render(<SignInSlogan />);
+
+    expect(screen.getByText('Sign in to Acme')).toBeInTheDocument();
+    expect(screen.queryByText('Agent-native Identity')).not.toBeInTheDocument();
+    expect(container.querySelector('img[src$="icon.svg"]')).not.toBeInTheDocument();
+  });
+
+  it('renders an object slogan as a single item', () => {
+    window.__THUNDERID_RUNTIME_CONFIG__ = {
+      brand: {slogan: {title: 'Single Title', description: 'Single description.', icon: 'assets/images/single.svg'}},
+    } as unknown as typeof window.__THUNDERID_RUNTIME_CONFIG__;
+
+    const {container} = render(<SignInSlogan />);
+
+    expect(screen.getByText('Single Title')).toBeInTheDocument();
+    expect(screen.getByText('Single description.')).toBeInTheDocument();
+    expect(screen.queryByText('Agent-native Identity')).not.toBeInTheDocument();
+    expect(container.querySelector('img[src="/assets/images/single.svg"]')).toBeInTheDocument();
+  });
+
+  it('falls back to the default items when the slogan is a blank string', () => {
+    window.__THUNDERID_RUNTIME_CONFIG__ = {
+      brand: {slogan: '   '},
+    } as unknown as typeof window.__THUNDERID_RUNTIME_CONFIG__;
+
+    render(<SignInSlogan />);
+
+    expect(screen.getByText('Agent-native Identity')).toBeInTheDocument();
+  });
+
+  it('falls back to the default items when the configured list is empty', () => {
+    window.__THUNDERID_RUNTIME_CONFIG__ = {
+      brand: {slogan: []},
+    } as unknown as typeof window.__THUNDERID_RUNTIME_CONFIG__;
+
+    render(<SignInSlogan />);
+
+    expect(screen.getByText('Agent-native Identity')).toBeInTheDocument();
   });
 
   it('renders without crashing', () => {
@@ -32,9 +81,9 @@ describe('SignInSlogan', () => {
 
   it('renders all slogan items', () => {
     render(<SignInSlogan />);
-    expect(screen.getByText('Native Agent Identity')).toBeInTheDocument();
-    expect(screen.getByText('Post-Quantum Ready')).toBeInTheDocument();
-    expect(screen.getByText('Lightweight, High-Performant Runtime')).toBeInTheDocument();
+    expect(screen.getByText('Agent-native Identity')).toBeInTheDocument();
+    expect(screen.getByText('Post-quantum-safe by Design')).toBeInTheDocument();
+    expect(screen.getByText('Lightweight Runtime with GitOps Support')).toBeInTheDocument();
   });
 
   it('renders item descriptions', () => {

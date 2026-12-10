@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package context provides utilities for managing trace IDs (correlation IDs)
 package context
@@ -23,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"sync"
 )
 
 type contextKey string
@@ -30,6 +16,26 @@ type contextKey string
 const (
 	// TraceIDKey is the context key for storing the trace ID (correlation ID).
 	TraceIDKey contextKey = "trace_id"
+
+	// CSPNonceKey is the context key for storing the per-request Content-Security-Policy nonce.
+	CSPNonceKey contextKey = "csp_nonce"
+
+	// AccessingOUIDKey is the context key for the organization unit a request is made on behalf of,
+	// as opposed to the one the caller belongs to.
+	AccessingOUIDKey contextKey = "accessing_ou_id"
+
+	// ClientAddressKey is the context key for the TCP peer address of the request.
+	ClientAddressKey contextKey = "client_address"
+
+	// ClientUserAgentKey is the context key for the user agent of the request.
+	ClientUserAgentKey contextKey = "client_user_agent"
+
+	// RequestMetadataKey is the context key for the client metadata of a request.
+	RequestMetadataKey contextKey = "request_metadata"
+
+	// accessingOUMemoKey is the context key for the answers about the accessing organization unit a request has
+	// worked out.
+	accessingOUMemoKey contextKey = "accessing_ou_memo"
 )
 
 // ============================================================================
@@ -94,4 +100,110 @@ func EnsureTraceID(ctx context.Context) context.Context {
 	}
 
 	return ctx
+}
+
+// ============================================================================
+// CSP Nonce Functions
+// ============================================================================
+
+// GetCSPNonce retrieves the Content-Security-Policy nonce from the context. Returns "" if absent; it
+// does not generate one, since the nonce must be generated once per request by the middleware that
+// also emits it in the CSP header.
+func GetCSPNonce(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	nonce, _ := ctx.Value(CSPNonceKey).(string)
+	return nonce
+}
+
+// WithCSPNonce adds the Content-Security-Policy nonce to the context.
+func WithCSPNonce(ctx context.Context, nonce string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, CSPNonceKey, nonce)
+}
+
+// ============================================================================
+// Accessing Organization Unit Functions
+// ============================================================================
+
+// GetAccessingOUID retrieves the organization unit a request is made on behalf of, or "" when the
+// request named none. Not the caller's own, which lives on the security context: an M2M
+// application authenticates as itself and then asks for a token for one of its customers.
+func GetAccessingOUID(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	ouID, _ := ctx.Value(AccessingOUIDKey).(string)
+	return ouID
+}
+
+// WithAccessingOUID records the organization unit a request is made on behalf of, and starts a memo for the answers
+// about that unit the request works out, which hold for the rest of the request.
+func WithAccessingOUID(ctx context.Context, ouID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, AccessingOUIDKey, ouID)
+	return context.WithValue(ctx, accessingOUMemoKey, &sync.Map{})
+}
+
+// GetAccessingOUMemo returns the memo WithAccessingOUID started, or nil when the request named no organization unit.
+func GetAccessingOUMemo(ctx context.Context) *sync.Map {
+	if ctx == nil {
+		return nil
+	}
+	memo, _ := ctx.Value(accessingOUMemoKey).(*sync.Map)
+	return memo
+}
+
+// ============================================================================
+// Client Functions
+// ============================================================================
+
+// GetClient retrieves where the request came from, its TCP peer address and its user agent, or ""
+// for each one the context does not carry.
+func GetClient(ctx context.Context) (address, userAgent string) {
+	address, _ = ctx.Value(ClientAddressKey).(string)
+	userAgent, _ = ctx.Value(ClientUserAgentKey).(string)
+	return address, userAgent
+}
+
+// WithClient records where the request came from, its TCP peer address and its user agent. The client
+// middleware records them only for a public peer.
+func WithClient(ctx context.Context, address, userAgent string) context.Context {
+	return context.WithValue(context.WithValue(ctx, ClientAddressKey, address), ClientUserAgentKey, userAgent)
+}
+
+// ============================================================================
+// Request Metadata Functions
+// ============================================================================
+
+// RequestMetadata is the client metadata of a request, set on its context by the
+// RequestMetadataMiddleware.
+type RequestMetadata struct {
+	// ClientIP is the client IP resolved from the trusted proxies, or the connecting address. It is for
+	// display and logging, never for a security decision.
+	ClientIP string
+	// UserAgent is the request's User-Agent header, as the client sent it.
+	UserAgent string
+}
+
+// GetRequestMetadata retrieves the client metadata of the request, or the zero value when none was set.
+func GetRequestMetadata(ctx context.Context) RequestMetadata {
+	if ctx == nil {
+		return RequestMetadata{}
+	}
+	md, _ := ctx.Value(RequestMetadataKey).(RequestMetadata)
+	return md
+}
+
+// WithRequestMetadata adds the client metadata of the request to the context.
+func WithRequestMetadata(ctx context.Context, md RequestMetadata) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, RequestMetadataKey, md)
 }

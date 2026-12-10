@@ -8,6 +8,8 @@ import (
 	"context"
 
 	mock "github.com/stretchr/testify/mock"
+	"github.com/thunder-id/thunderid/internal/revocation"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 )
@@ -18,10 +20,19 @@ func NewRoleAssignmentServiceInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *RoleAssignmentServiceInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &RoleAssignmentServiceInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -37,6 +48,71 @@ type RoleAssignmentServiceInterfaceMock_Expecter struct {
 
 func (_m *RoleAssignmentServiceInterfaceMock) EXPECT() *RoleAssignmentServiceInterfaceMock_Expecter {
 	return &RoleAssignmentServiceInterfaceMock_Expecter{mock: &_m.Mock}
+}
+
+// AddAssigneeToExistingRoles provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) AddAssigneeToExistingRoles(ctx context.Context, assignment RoleAssignment, roleIDs []string) *common.ServiceError {
+	ret := _mock.Called(ctx, assignment, roleIDs)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AddAssigneeToExistingRoles")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, RoleAssignment, []string) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, assignment, roleIDs)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AddAssigneeToExistingRoles'
+type RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call struct {
+	*mock.Call
+}
+
+// AddAssigneeToExistingRoles is a helper method to define mock.On call
+//   - ctx context.Context
+//   - assignment RoleAssignment
+//   - roleIDs []string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) AddAssigneeToExistingRoles(ctx any, assignment any, roleIDs any) *RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call {
+	return &RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call{Call: _e.mock.On("AddAssigneeToExistingRoles", ctx, assignment, roleIDs)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call) Run(run func(ctx context.Context, assignment RoleAssignment, roleIDs []string)) *RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 RoleAssignment
+		if args[1] != nil {
+			arg1 = args[1].(RoleAssignment)
+		}
+		var arg2 []string
+		if args[2] != nil {
+			arg2 = args[2].([]string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call) Return(serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call) RunAndReturn(run func(ctx context.Context, assignment RoleAssignment, roleIDs []string) *common.ServiceError) *RoleAssignmentServiceInterfaceMock_AddAssigneeToExistingRoles_Call {
+	_c.Call.Return(run)
+	return _c
 }
 
 // AddAssigneesToRoles provides a mock function for the type RoleAssignmentServiceInterfaceMock
@@ -67,7 +143,7 @@ type RoleAssignmentServiceInterfaceMock_AddAssigneesToRoles_Call struct {
 //   - ctx context.Context
 //   - assignments []RoleAssignment
 //   - roleIDs []string
-func (_e *RoleAssignmentServiceInterfaceMock_Expecter) AddAssigneesToRoles(ctx interface{}, assignments interface{}, roleIDs interface{}) *RoleAssignmentServiceInterfaceMock_AddAssigneesToRoles_Call {
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) AddAssigneesToRoles(ctx any, assignments any, roleIDs any) *RoleAssignmentServiceInterfaceMock_AddAssigneesToRoles_Call {
 	return &RoleAssignmentServiceInterfaceMock_AddAssigneesToRoles_Call{Call: _e.mock.On("AddAssigneesToRoles", ctx, assignments, roleIDs)}
 }
 
@@ -105,16 +181,16 @@ func (_c *RoleAssignmentServiceInterfaceMock_AddAssigneesToRoles_Call) RunAndRet
 }
 
 // AddAssignments provides a mock function for the type RoleAssignmentServiceInterfaceMock
-func (_mock *RoleAssignmentServiceInterfaceMock) AddAssignments(ctx context.Context, id string, assignments []RoleAssignment) *common.ServiceError {
-	ret := _mock.Called(ctx, id, assignments)
+func (_mock *RoleAssignmentServiceInterfaceMock) AddAssignments(ctx context.Context, id string, ouID string, assignments []RoleAssignment) *common.ServiceError {
+	ret := _mock.Called(ctx, id, ouID, assignments)
 
 	if len(ret) == 0 {
 		panic("no return value specified for AddAssignments")
 	}
 
 	var r0 *common.ServiceError
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []RoleAssignment) *common.ServiceError); ok {
-		r0 = returnFunc(ctx, id, assignments)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, []RoleAssignment) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, id, ouID, assignments)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*common.ServiceError)
@@ -131,12 +207,13 @@ type RoleAssignmentServiceInterfaceMock_AddAssignments_Call struct {
 // AddAssignments is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
+//   - ouID string
 //   - assignments []RoleAssignment
-func (_e *RoleAssignmentServiceInterfaceMock_Expecter) AddAssignments(ctx interface{}, id interface{}, assignments interface{}) *RoleAssignmentServiceInterfaceMock_AddAssignments_Call {
-	return &RoleAssignmentServiceInterfaceMock_AddAssignments_Call{Call: _e.mock.On("AddAssignments", ctx, id, assignments)}
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) AddAssignments(ctx any, id any, ouID any, assignments any) *RoleAssignmentServiceInterfaceMock_AddAssignments_Call {
+	return &RoleAssignmentServiceInterfaceMock_AddAssignments_Call{Call: _e.mock.On("AddAssignments", ctx, id, ouID, assignments)}
 }
 
-func (_c *RoleAssignmentServiceInterfaceMock_AddAssignments_Call) Run(run func(ctx context.Context, id string, assignments []RoleAssignment)) *RoleAssignmentServiceInterfaceMock_AddAssignments_Call {
+func (_c *RoleAssignmentServiceInterfaceMock_AddAssignments_Call) Run(run func(ctx context.Context, id string, ouID string, assignments []RoleAssignment)) *RoleAssignmentServiceInterfaceMock_AddAssignments_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -146,14 +223,19 @@ func (_c *RoleAssignmentServiceInterfaceMock_AddAssignments_Call) Run(run func(c
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
-		var arg2 []RoleAssignment
+		var arg2 string
 		if args[2] != nil {
-			arg2 = args[2].([]RoleAssignment)
+			arg2 = args[2].(string)
+		}
+		var arg3 []RoleAssignment
+		if args[3] != nil {
+			arg3 = args[3].([]RoleAssignment)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
+			arg3,
 		)
 	})
 	return _c
@@ -164,7 +246,89 @@ func (_c *RoleAssignmentServiceInterfaceMock_AddAssignments_Call) Return(service
 	return _c
 }
 
-func (_c *RoleAssignmentServiceInterfaceMock_AddAssignments_Call) RunAndReturn(run func(ctx context.Context, id string, assignments []RoleAssignment) *common.ServiceError) *RoleAssignmentServiceInterfaceMock_AddAssignments_Call {
+func (_c *RoleAssignmentServiceInterfaceMock_AddAssignments_Call) RunAndReturn(run func(ctx context.Context, id string, ouID string, assignments []RoleAssignment) *common.ServiceError) *RoleAssignmentServiceInterfaceMock_AddAssignments_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ApplyMandatedAssignments provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) ApplyMandatedAssignments(ctx context.Context, policyID string, assignee RoleAssignment, desired map[string][]string) ([]sharing.Revocation, *common.ServiceError) {
+	ret := _mock.Called(ctx, policyID, assignee, desired)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ApplyMandatedAssignments")
+	}
+
+	var r0 []sharing.Revocation
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, RoleAssignment, map[string][]string) ([]sharing.Revocation, *common.ServiceError)); ok {
+		return returnFunc(ctx, policyID, assignee, desired)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, RoleAssignment, map[string][]string) []sharing.Revocation); ok {
+		r0 = returnFunc(ctx, policyID, assignee, desired)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]sharing.Revocation)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, RoleAssignment, map[string][]string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, policyID, assignee, desired)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ApplyMandatedAssignments'
+type RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call struct {
+	*mock.Call
+}
+
+// ApplyMandatedAssignments is a helper method to define mock.On call
+//   - ctx context.Context
+//   - policyID string
+//   - assignee RoleAssignment
+//   - desired map[string][]string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) ApplyMandatedAssignments(ctx any, policyID any, assignee any, desired any) *RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call {
+	return &RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call{Call: _e.mock.On("ApplyMandatedAssignments", ctx, policyID, assignee, desired)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call) Run(run func(ctx context.Context, policyID string, assignee RoleAssignment, desired map[string][]string)) *RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 RoleAssignment
+		if args[2] != nil {
+			arg2 = args[2].(RoleAssignment)
+		}
+		var arg3 map[string][]string
+		if args[3] != nil {
+			arg3 = args[3].(map[string][]string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call) Return(revocations []sharing.Revocation, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call {
+	_c.Call.Return(revocations, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call) RunAndReturn(run func(ctx context.Context, policyID string, assignee RoleAssignment, desired map[string][]string) ([]sharing.Revocation, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_ApplyMandatedAssignments_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -204,7 +368,7 @@ type RoleAssignmentServiceInterfaceMock_CascadeDeleteDependencies_Call struct {
 //   - ctx context.Context
 //   - resourceType string
 //   - id string
-func (_e *RoleAssignmentServiceInterfaceMock_Expecter) CascadeDeleteDependencies(ctx interface{}, resourceType interface{}, id interface{}) *RoleAssignmentServiceInterfaceMock_CascadeDeleteDependencies_Call {
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) CascadeDeleteDependencies(ctx any, resourceType any, id any) *RoleAssignmentServiceInterfaceMock_CascadeDeleteDependencies_Call {
 	return &RoleAssignmentServiceInterfaceMock_CascadeDeleteDependencies_Call{Call: _e.mock.On("CascadeDeleteDependencies", ctx, resourceType, id)}
 }
 
@@ -237,6 +401,396 @@ func (_c *RoleAssignmentServiceInterfaceMock_CascadeDeleteDependencies_Call) Ret
 }
 
 func (_c *RoleAssignmentServiceInterfaceMock_CascadeDeleteDependencies_Call) RunAndReturn(run func(ctx context.Context, resourceType string, id string) (int, error)) *RoleAssignmentServiceInterfaceMock_CascadeDeleteDependencies_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeleteAssignmentsInOU provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) DeleteAssignmentsInOU(ctx context.Context, id string, ouID string) ([]string, error) {
+	ret := _mock.Called(ctx, id, ouID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteAssignmentsInOU")
+	}
+
+	var r0 []string
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) ([]string, error)); ok {
+		return returnFunc(ctx, id, ouID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) []string); ok {
+		r0 = returnFunc(ctx, id, ouID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
+		r1 = returnFunc(ctx, id, ouID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteAssignmentsInOU'
+type RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call struct {
+	*mock.Call
+}
+
+// DeleteAssignmentsInOU is a helper method to define mock.On call
+//   - ctx context.Context
+//   - id string
+//   - ouID string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) DeleteAssignmentsInOU(ctx any, id any, ouID any) *RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call {
+	return &RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call{Call: _e.mock.On("DeleteAssignmentsInOU", ctx, id, ouID)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call) Run(run func(ctx context.Context, id string, ouID string)) *RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call) Return(strings []string, err error) *RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call {
+	_c.Call.Return(strings, err)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call) RunAndReturn(run func(ctx context.Context, id string, ouID string) ([]string, error)) *RoleAssignmentServiceInterfaceMock_DeleteAssignmentsInOU_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// FilterRolesAssignableInOU provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) FilterRolesAssignableInOU(ctx context.Context, ouID string, roleIDs []string) ([]string, *common.ServiceError) {
+	ret := _mock.Called(ctx, ouID, roleIDs)
+
+	if len(ret) == 0 {
+		panic("no return value specified for FilterRolesAssignableInOU")
+	}
+
+	var r0 []string
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []string) ([]string, *common.ServiceError)); ok {
+		return returnFunc(ctx, ouID, roleIDs)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []string) []string); ok {
+		r0 = returnFunc(ctx, ouID, roleIDs)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, []string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, ouID, roleIDs)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'FilterRolesAssignableInOU'
+type RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call struct {
+	*mock.Call
+}
+
+// FilterRolesAssignableInOU is a helper method to define mock.On call
+//   - ctx context.Context
+//   - ouID string
+//   - roleIDs []string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) FilterRolesAssignableInOU(ctx any, ouID any, roleIDs any) *RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call {
+	return &RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call{Call: _e.mock.On("FilterRolesAssignableInOU", ctx, ouID, roleIDs)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call) Run(run func(ctx context.Context, ouID string, roleIDs []string)) *RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 []string
+		if args[2] != nil {
+			arg2 = args[2].([]string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call) Return(strings []string, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call {
+	_c.Call.Return(strings, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call) RunAndReturn(run func(ctx context.Context, ouID string, roleIDs []string) ([]string, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_FilterRolesAssignableInOU_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetDirectAssignment provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) GetDirectAssignment(ctx context.Context, id string, ouID string, assigneeID string) (*RoleAssignmentWithDisplay, *common.ServiceError) {
+	ret := _mock.Called(ctx, id, ouID, assigneeID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetDirectAssignment")
+	}
+
+	var r0 *RoleAssignmentWithDisplay
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) (*RoleAssignmentWithDisplay, *common.ServiceError)); ok {
+		return returnFunc(ctx, id, ouID, assigneeID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) *RoleAssignmentWithDisplay); ok {
+		r0 = returnFunc(ctx, id, ouID, assigneeID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*RoleAssignmentWithDisplay)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, id, ouID, assigneeID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetDirectAssignment'
+type RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call struct {
+	*mock.Call
+}
+
+// GetDirectAssignment is a helper method to define mock.On call
+//   - ctx context.Context
+//   - id string
+//   - ouID string
+//   - assigneeID string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetDirectAssignment(ctx any, id any, ouID any, assigneeID any) *RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call {
+	return &RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call{Call: _e.mock.On("GetDirectAssignment", ctx, id, ouID, assigneeID)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call) Run(run func(ctx context.Context, id string, ouID string, assigneeID string)) *RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call) Return(roleAssignmentWithDisplay *RoleAssignmentWithDisplay, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call {
+	_c.Call.Return(roleAssignmentWithDisplay, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call) RunAndReturn(run func(ctx context.Context, id string, ouID string, assigneeID string) (*RoleAssignmentWithDisplay, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_GetDirectAssignment_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetDirectRoleIDs provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) GetDirectRoleIDs(ctx context.Context, assigneeID string, ouID string) ([]string, *common.ServiceError) {
+	ret := _mock.Called(ctx, assigneeID, ouID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetDirectRoleIDs")
+	}
+
+	var r0 []string
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) ([]string, *common.ServiceError)); ok {
+		return returnFunc(ctx, assigneeID, ouID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) []string); ok {
+		r0 = returnFunc(ctx, assigneeID, ouID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, assigneeID, ouID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetDirectRoleIDs'
+type RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call struct {
+	*mock.Call
+}
+
+// GetDirectRoleIDs is a helper method to define mock.On call
+//   - ctx context.Context
+//   - assigneeID string
+//   - ouID string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetDirectRoleIDs(ctx any, assigneeID any, ouID any) *RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call {
+	return &RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call{Call: _e.mock.On("GetDirectRoleIDs", ctx, assigneeID, ouID)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call) Run(run func(ctx context.Context, assigneeID string, ouID string)) *RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call) Return(strings []string, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call {
+	_c.Call.Return(strings, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call) RunAndReturn(run func(ctx context.Context, assigneeID string, ouID string) ([]string, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_GetDirectRoleIDs_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetMandateRemovalRevocationTarget provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) GetMandateRemovalRevocationTarget(ctx context.Context, id string, ouID string, assigneeID string) (*revocation.AccessRevocationTarget, *common.ServiceError) {
+	ret := _mock.Called(ctx, id, ouID, assigneeID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetMandateRemovalRevocationTarget")
+	}
+
+	var r0 *revocation.AccessRevocationTarget
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) (*revocation.AccessRevocationTarget, *common.ServiceError)); ok {
+		return returnFunc(ctx, id, ouID, assigneeID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) *revocation.AccessRevocationTarget); ok {
+		r0 = returnFunc(ctx, id, ouID, assigneeID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*revocation.AccessRevocationTarget)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, id, ouID, assigneeID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetMandateRemovalRevocationTarget'
+type RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call struct {
+	*mock.Call
+}
+
+// GetMandateRemovalRevocationTarget is a helper method to define mock.On call
+//   - ctx context.Context
+//   - id string
+//   - ouID string
+//   - assigneeID string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetMandateRemovalRevocationTarget(ctx any, id any, ouID any, assigneeID any) *RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call {
+	return &RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call{Call: _e.mock.On("GetMandateRemovalRevocationTarget", ctx, id, ouID, assigneeID)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call) Run(run func(ctx context.Context, id string, ouID string, assigneeID string)) *RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call) Return(accessRevocationTarget *revocation.AccessRevocationTarget, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call {
+	_c.Call.Return(accessRevocationTarget, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call) RunAndReturn(run func(ctx context.Context, id string, ouID string, assigneeID string) (*revocation.AccessRevocationTarget, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_GetMandateRemovalRevocationTarget_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -278,7 +832,7 @@ type RoleAssignmentServiceInterfaceMock_GetResourceDependencies_Call struct {
 //   - ctx context.Context
 //   - resourceType string
 //   - id string
-func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetResourceDependencies(ctx interface{}, resourceType interface{}, id interface{}) *RoleAssignmentServiceInterfaceMock_GetResourceDependencies_Call {
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetResourceDependencies(ctx any, resourceType any, id any) *RoleAssignmentServiceInterfaceMock_GetResourceDependencies_Call {
 	return &RoleAssignmentServiceInterfaceMock_GetResourceDependencies_Call{Call: _e.mock.On("GetResourceDependencies", ctx, resourceType, id)}
 }
 
@@ -316,8 +870,8 @@ func (_c *RoleAssignmentServiceInterfaceMock_GetResourceDependencies_Call) RunAn
 }
 
 // GetRoleAssignments provides a mock function for the type RoleAssignmentServiceInterfaceMock
-func (_mock *RoleAssignmentServiceInterfaceMock) GetRoleAssignments(ctx context.Context, id string, limit int, offset int, includeDisplay bool) (*AssignmentList, *common.ServiceError) {
-	ret := _mock.Called(ctx, id, limit, offset, includeDisplay)
+func (_mock *RoleAssignmentServiceInterfaceMock) GetRoleAssignments(ctx context.Context, id string, ouID string, limit int, offset int, includeDisplay bool) (*AssignmentList, *common.ServiceError) {
+	ret := _mock.Called(ctx, id, ouID, limit, offset, includeDisplay)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetRoleAssignments")
@@ -325,18 +879,18 @@ func (_mock *RoleAssignmentServiceInterfaceMock) GetRoleAssignments(ctx context.
 
 	var r0 *AssignmentList
 	var r1 *common.ServiceError
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int, bool) (*AssignmentList, *common.ServiceError)); ok {
-		return returnFunc(ctx, id, limit, offset, includeDisplay)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int, int, bool) (*AssignmentList, *common.ServiceError)); ok {
+		return returnFunc(ctx, id, ouID, limit, offset, includeDisplay)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int, bool) *AssignmentList); ok {
-		r0 = returnFunc(ctx, id, limit, offset, includeDisplay)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int, int, bool) *AssignmentList); ok {
+		r0 = returnFunc(ctx, id, ouID, limit, offset, includeDisplay)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*AssignmentList)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, int, int, bool) *common.ServiceError); ok {
-		r1 = returnFunc(ctx, id, limit, offset, includeDisplay)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, int, int, bool) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, id, ouID, limit, offset, includeDisplay)
 	} else {
 		if ret.Get(1) != nil {
 			r1 = ret.Get(1).(*common.ServiceError)
@@ -353,14 +907,15 @@ type RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call struct {
 // GetRoleAssignments is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
+//   - ouID string
 //   - limit int
 //   - offset int
 //   - includeDisplay bool
-func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetRoleAssignments(ctx interface{}, id interface{}, limit interface{}, offset interface{}, includeDisplay interface{}) *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call {
-	return &RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call{Call: _e.mock.On("GetRoleAssignments", ctx, id, limit, offset, includeDisplay)}
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetRoleAssignments(ctx any, id any, ouID any, limit any, offset any, includeDisplay any) *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call {
+	return &RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call{Call: _e.mock.On("GetRoleAssignments", ctx, id, ouID, limit, offset, includeDisplay)}
 }
 
-func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call) Run(run func(ctx context.Context, id string, limit int, offset int, includeDisplay bool)) *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call {
+func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call) Run(run func(ctx context.Context, id string, ouID string, limit int, offset int, includeDisplay bool)) *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -370,17 +925,21 @@ func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call) Run(run fu
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
-		var arg2 int
+		var arg2 string
 		if args[2] != nil {
-			arg2 = args[2].(int)
+			arg2 = args[2].(string)
 		}
 		var arg3 int
 		if args[3] != nil {
 			arg3 = args[3].(int)
 		}
-		var arg4 bool
+		var arg4 int
 		if args[4] != nil {
-			arg4 = args[4].(bool)
+			arg4 = args[4].(int)
+		}
+		var arg5 bool
+		if args[5] != nil {
+			arg5 = args[5].(bool)
 		}
 		run(
 			arg0,
@@ -388,6 +947,7 @@ func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call) Run(run fu
 			arg2,
 			arg3,
 			arg4,
+			arg5,
 		)
 	})
 	return _c
@@ -398,14 +958,14 @@ func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call) Return(ass
 	return _c
 }
 
-func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call) RunAndReturn(run func(ctx context.Context, id string, limit int, offset int, includeDisplay bool) (*AssignmentList, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call {
+func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call) RunAndReturn(run func(ctx context.Context, id string, ouID string, limit int, offset int, includeDisplay bool) (*AssignmentList, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_GetRoleAssignments_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // GetRoleAssignmentsByType provides a mock function for the type RoleAssignmentServiceInterfaceMock
-func (_mock *RoleAssignmentServiceInterfaceMock) GetRoleAssignmentsByType(ctx context.Context, id string, limit int, offset int, includeDisplay bool, assigneeType string) (*AssignmentList, *common.ServiceError) {
-	ret := _mock.Called(ctx, id, limit, offset, includeDisplay, assigneeType)
+func (_mock *RoleAssignmentServiceInterfaceMock) GetRoleAssignmentsByType(ctx context.Context, id string, ouID string, limit int, offset int, includeDisplay bool, assigneeType string) (*AssignmentList, *common.ServiceError) {
+	ret := _mock.Called(ctx, id, ouID, limit, offset, includeDisplay, assigneeType)
 
 	if len(ret) == 0 {
 		panic("no return value specified for GetRoleAssignmentsByType")
@@ -413,18 +973,18 @@ func (_mock *RoleAssignmentServiceInterfaceMock) GetRoleAssignmentsByType(ctx co
 
 	var r0 *AssignmentList
 	var r1 *common.ServiceError
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int, bool, string) (*AssignmentList, *common.ServiceError)); ok {
-		return returnFunc(ctx, id, limit, offset, includeDisplay, assigneeType)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int, int, bool, string) (*AssignmentList, *common.ServiceError)); ok {
+		return returnFunc(ctx, id, ouID, limit, offset, includeDisplay, assigneeType)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int, bool, string) *AssignmentList); ok {
-		r0 = returnFunc(ctx, id, limit, offset, includeDisplay, assigneeType)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int, int, bool, string) *AssignmentList); ok {
+		r0 = returnFunc(ctx, id, ouID, limit, offset, includeDisplay, assigneeType)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*AssignmentList)
 		}
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, int, int, bool, string) *common.ServiceError); ok {
-		r1 = returnFunc(ctx, id, limit, offset, includeDisplay, assigneeType)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, int, int, bool, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, id, ouID, limit, offset, includeDisplay, assigneeType)
 	} else {
 		if ret.Get(1) != nil {
 			r1 = ret.Get(1).(*common.ServiceError)
@@ -441,15 +1001,16 @@ type RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call struct {
 // GetRoleAssignmentsByType is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
+//   - ouID string
 //   - limit int
 //   - offset int
 //   - includeDisplay bool
 //   - assigneeType string
-func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetRoleAssignmentsByType(ctx interface{}, id interface{}, limit interface{}, offset interface{}, includeDisplay interface{}, assigneeType interface{}) *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call {
-	return &RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call{Call: _e.mock.On("GetRoleAssignmentsByType", ctx, id, limit, offset, includeDisplay, assigneeType)}
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) GetRoleAssignmentsByType(ctx any, id any, ouID any, limit any, offset any, includeDisplay any, assigneeType any) *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call {
+	return &RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call{Call: _e.mock.On("GetRoleAssignmentsByType", ctx, id, ouID, limit, offset, includeDisplay, assigneeType)}
 }
 
-func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call) Run(run func(ctx context.Context, id string, limit int, offset int, includeDisplay bool, assigneeType string)) *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call {
+func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call) Run(run func(ctx context.Context, id string, ouID string, limit int, offset int, includeDisplay bool, assigneeType string)) *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -459,21 +1020,25 @@ func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call) Run(
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
-		var arg2 int
+		var arg2 string
 		if args[2] != nil {
-			arg2 = args[2].(int)
+			arg2 = args[2].(string)
 		}
 		var arg3 int
 		if args[3] != nil {
 			arg3 = args[3].(int)
 		}
-		var arg4 bool
+		var arg4 int
 		if args[4] != nil {
-			arg4 = args[4].(bool)
+			arg4 = args[4].(int)
 		}
-		var arg5 string
+		var arg5 bool
 		if args[5] != nil {
-			arg5 = args[5].(string)
+			arg5 = args[5].(bool)
+		}
+		var arg6 string
+		if args[6] != nil {
+			arg6 = args[6].(string)
 		}
 		run(
 			arg0,
@@ -482,6 +1047,7 @@ func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call) Run(
 			arg3,
 			arg4,
 			arg5,
+			arg6,
 		)
 	})
 	return _c
@@ -492,22 +1058,204 @@ func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call) Retu
 	return _c
 }
 
-func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call) RunAndReturn(run func(ctx context.Context, id string, limit int, offset int, includeDisplay bool, assigneeType string) (*AssignmentList, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call {
+func (_c *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call) RunAndReturn(run func(ctx context.Context, id string, ouID string, limit int, offset int, includeDisplay bool, assigneeType string) (*AssignmentList, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_GetRoleAssignmentsByType_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// HasGroupRoleAssignments provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) HasGroupRoleAssignments(ctx context.Context, groupID string) (bool, *common.ServiceError) {
+	ret := _mock.Called(ctx, groupID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for HasGroupRoleAssignments")
+	}
+
+	var r0 bool
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (bool, *common.ServiceError)); ok {
+		return returnFunc(ctx, groupID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) bool); ok {
+		r0 = returnFunc(ctx, groupID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, groupID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'HasGroupRoleAssignments'
+type RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call struct {
+	*mock.Call
+}
+
+// HasGroupRoleAssignments is a helper method to define mock.On call
+//   - ctx context.Context
+//   - groupID string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) HasGroupRoleAssignments(ctx any, groupID any) *RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call {
+	return &RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call{Call: _e.mock.On("HasGroupRoleAssignments", ctx, groupID)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call) Run(run func(ctx context.Context, groupID string)) *RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call) Return(b bool, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call {
+	_c.Call.Return(b, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call) RunAndReturn(run func(ctx context.Context, groupID string) (bool, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_HasGroupRoleAssignments_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// IsDeclarativeOnly provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) IsDeclarativeOnly() bool {
+	ret := _mock.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsDeclarativeOnly")
+	}
+
+	var r0 bool
+	if returnFunc, ok := ret.Get(0).(func() bool); ok {
+		r0 = returnFunc()
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	return r0
+}
+
+// RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsDeclarativeOnly'
+type RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call struct {
+	*mock.Call
+}
+
+// IsDeclarativeOnly is a helper method to define mock.On call
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) IsDeclarativeOnly() *RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call {
+	return &RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call{Call: _e.mock.On("IsDeclarativeOnly")}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call) Run(run func()) *RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call) Return(b bool) *RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call {
+	_c.Call.Return(b)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call) RunAndReturn(run func() bool) *RoleAssignmentServiceInterfaceMock_IsDeclarativeOnly_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListAssignableRoles provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) ListAssignableRoles(ctx context.Context, ouID string) ([]Role, *common.ServiceError) {
+	ret := _mock.Called(ctx, ouID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListAssignableRoles")
+	}
+
+	var r0 []Role
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) ([]Role, *common.ServiceError)); ok {
+		return returnFunc(ctx, ouID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) []Role); ok {
+		r0 = returnFunc(ctx, ouID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]Role)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, ouID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListAssignableRoles'
+type RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call struct {
+	*mock.Call
+}
+
+// ListAssignableRoles is a helper method to define mock.On call
+//   - ctx context.Context
+//   - ouID string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) ListAssignableRoles(ctx any, ouID any) *RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call {
+	return &RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call{Call: _e.mock.On("ListAssignableRoles", ctx, ouID)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call) Run(run func(ctx context.Context, ouID string)) *RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call) Return(roles []Role, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call {
+	_c.Call.Return(roles, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call) RunAndReturn(run func(ctx context.Context, ouID string) ([]Role, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_ListAssignableRoles_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
 // RemoveAssignments provides a mock function for the type RoleAssignmentServiceInterfaceMock
-func (_mock *RoleAssignmentServiceInterfaceMock) RemoveAssignments(ctx context.Context, id string, assignments []RoleAssignment) *common.ServiceError {
-	ret := _mock.Called(ctx, id, assignments)
+func (_mock *RoleAssignmentServiceInterfaceMock) RemoveAssignments(ctx context.Context, id string, ouID string, assignments []RoleAssignment) *common.ServiceError {
+	ret := _mock.Called(ctx, id, ouID, assignments)
 
 	if len(ret) == 0 {
 		panic("no return value specified for RemoveAssignments")
 	}
 
 	var r0 *common.ServiceError
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []RoleAssignment) *common.ServiceError); ok {
-		r0 = returnFunc(ctx, id, assignments)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, []RoleAssignment) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, id, ouID, assignments)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*common.ServiceError)
@@ -524,12 +1272,13 @@ type RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call struct {
 // RemoveAssignments is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
+//   - ouID string
 //   - assignments []RoleAssignment
-func (_e *RoleAssignmentServiceInterfaceMock_Expecter) RemoveAssignments(ctx interface{}, id interface{}, assignments interface{}) *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call {
-	return &RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call{Call: _e.mock.On("RemoveAssignments", ctx, id, assignments)}
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) RemoveAssignments(ctx any, id any, ouID any, assignments any) *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call {
+	return &RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call{Call: _e.mock.On("RemoveAssignments", ctx, id, ouID, assignments)}
 }
 
-func (_c *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call) Run(run func(ctx context.Context, id string, assignments []RoleAssignment)) *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call {
+func (_c *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call) Run(run func(ctx context.Context, id string, ouID string, assignments []RoleAssignment)) *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -539,14 +1288,19 @@ func (_c *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call) Run(run fun
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
-		var arg2 []RoleAssignment
+		var arg2 string
 		if args[2] != nil {
-			arg2 = args[2].([]RoleAssignment)
+			arg2 = args[2].(string)
+		}
+		var arg3 []RoleAssignment
+		if args[3] != nil {
+			arg3 = args[3].([]RoleAssignment)
 		}
 		run(
 			arg0,
 			arg1,
 			arg2,
+			arg3,
 		)
 	})
 	return _c
@@ -557,7 +1311,229 @@ func (_c *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call) Return(serv
 	return _c
 }
 
-func (_c *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call) RunAndReturn(run func(ctx context.Context, id string, assignments []RoleAssignment) *common.ServiceError) *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call {
+func (_c *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call) RunAndReturn(run func(ctx context.Context, id string, ouID string, assignments []RoleAssignment) *common.ServiceError) *RoleAssignmentServiceInterfaceMock_RemoveAssignments_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RemoveMandatedAssignments provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) RemoveMandatedAssignments(ctx context.Context, policyID string) ([]sharing.Revocation, *common.ServiceError) {
+	ret := _mock.Called(ctx, policyID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RemoveMandatedAssignments")
+	}
+
+	var r0 []sharing.Revocation
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) ([]sharing.Revocation, *common.ServiceError)); ok {
+		return returnFunc(ctx, policyID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) []sharing.Revocation); ok {
+		r0 = returnFunc(ctx, policyID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]sharing.Revocation)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, policyID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RemoveMandatedAssignments'
+type RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call struct {
+	*mock.Call
+}
+
+// RemoveMandatedAssignments is a helper method to define mock.On call
+//   - ctx context.Context
+//   - policyID string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) RemoveMandatedAssignments(ctx any, policyID any) *RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call {
+	return &RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call{Call: _e.mock.On("RemoveMandatedAssignments", ctx, policyID)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call) Run(run func(ctx context.Context, policyID string)) *RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call) Return(revocations []sharing.Revocation, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call {
+	_c.Call.Return(revocations, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call) RunAndReturn(run func(ctx context.Context, policyID string) ([]sharing.Revocation, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_RemoveMandatedAssignments_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ResolveAssignmentOUs provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) ResolveAssignmentOUs(ctx context.Context, assignments []RoleAssignment) ([]RoleAssignment, *common.ServiceError) {
+	ret := _mock.Called(ctx, assignments)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ResolveAssignmentOUs")
+	}
+
+	var r0 []RoleAssignment
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []RoleAssignment) ([]RoleAssignment, *common.ServiceError)); ok {
+		return returnFunc(ctx, assignments)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []RoleAssignment) []RoleAssignment); ok {
+		r0 = returnFunc(ctx, assignments)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]RoleAssignment)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, []RoleAssignment) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, assignments)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ResolveAssignmentOUs'
+type RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call struct {
+	*mock.Call
+}
+
+// ResolveAssignmentOUs is a helper method to define mock.On call
+//   - ctx context.Context
+//   - assignments []RoleAssignment
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) ResolveAssignmentOUs(ctx any, assignments any) *RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call {
+	return &RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call{Call: _e.mock.On("ResolveAssignmentOUs", ctx, assignments)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call) Run(run func(ctx context.Context, assignments []RoleAssignment)) *RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 []RoleAssignment
+		if args[1] != nil {
+			arg1 = args[1].([]RoleAssignment)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call) Return(roleAssignments []RoleAssignment, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call {
+	_c.Call.Return(roleAssignments, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call) RunAndReturn(run func(ctx context.Context, assignments []RoleAssignment) ([]RoleAssignment, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_ResolveAssignmentOUs_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ValidateRemoveAssignment provides a mock function for the type RoleAssignmentServiceInterfaceMock
+func (_mock *RoleAssignmentServiceInterfaceMock) ValidateRemoveAssignment(ctx context.Context, id string, ouID string, assigneeID string) (*revocation.AccessRevocationTarget, *common.ServiceError) {
+	ret := _mock.Called(ctx, id, ouID, assigneeID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ValidateRemoveAssignment")
+	}
+
+	var r0 *revocation.AccessRevocationTarget
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) (*revocation.AccessRevocationTarget, *common.ServiceError)); ok {
+		return returnFunc(ctx, id, ouID, assigneeID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) *revocation.AccessRevocationTarget); ok {
+		r0 = returnFunc(ctx, id, ouID, assigneeID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*revocation.AccessRevocationTarget)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, id, ouID, assigneeID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ValidateRemoveAssignment'
+type RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call struct {
+	*mock.Call
+}
+
+// ValidateRemoveAssignment is a helper method to define mock.On call
+//   - ctx context.Context
+//   - id string
+//   - ouID string
+//   - assigneeID string
+func (_e *RoleAssignmentServiceInterfaceMock_Expecter) ValidateRemoveAssignment(ctx any, id any, ouID any, assigneeID any) *RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call {
+	return &RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call{Call: _e.mock.On("ValidateRemoveAssignment", ctx, id, ouID, assigneeID)}
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call) Run(run func(ctx context.Context, id string, ouID string, assigneeID string)) *RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call) Return(accessRevocationTarget *revocation.AccessRevocationTarget, serviceError *common.ServiceError) *RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call {
+	_c.Call.Return(accessRevocationTarget, serviceError)
+	return _c
+}
+
+func (_c *RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call) RunAndReturn(run func(ctx context.Context, id string, ouID string, assigneeID string) (*revocation.AccessRevocationTarget, *common.ServiceError)) *RoleAssignmentServiceInterfaceMock_ValidateRemoveAssignment_Call {
 	_c.Call.Return(run)
 	return _c
 }

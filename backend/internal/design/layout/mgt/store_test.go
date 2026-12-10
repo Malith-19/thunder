@@ -1,24 +1,10 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package layoutmgt
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -28,6 +14,10 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 // LayoutStoreTestSuite contains tests for the layout store.
@@ -43,11 +33,16 @@ func TestLayoutStoreTestSuite(t *testing.T) {
 }
 
 func (suite *LayoutStoreTestSuite) SetupTest() {
+	// The store resolves its deployment from the loaded runtime rather than holding one, and
+	// other suites in this package reset the runtime, so load it per test.
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: "test-deployment"},
+	})
 	suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 	suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 	suite.store = &layoutMgtStore{
-		dbProvider:   suite.mockDBProvider,
-		deploymentID: "test-deployment",
+		dbProvider: suite.mockDBProvider,
 	}
 }
 
@@ -59,7 +54,7 @@ func (suite *LayoutStoreTestSuite) TestGetLayoutListCount_Success() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("Query", mock.Anything, "test-deployment").Return(results, nil)
 
-	count, err := suite.store.GetLayoutListCount()
+	count, err := suite.store.GetLayoutListCount(context.Background())
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), 5, count)
@@ -69,7 +64,7 @@ func (suite *LayoutStoreTestSuite) TestGetLayoutListCount_Success() {
 func (suite *LayoutStoreTestSuite) TestGetLayoutListCount_DBClientError() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("connection error"))
 
-	count, err := suite.store.GetLayoutListCount()
+	count, err := suite.store.GetLayoutListCount(context.Background())
 
 	assert.Error(suite.T(), err)
 	assert.Equal(suite.T(), 0, count)
@@ -81,7 +76,7 @@ func (suite *LayoutStoreTestSuite) TestGetLayoutListCount_QueryError() {
 	suite.mockDBClient.On("Query", mock.Anything, "test-deployment").
 		Return(nil, errors.New("query error"))
 
-	count, err := suite.store.GetLayoutListCount()
+	count, err := suite.store.GetLayoutListCount(context.Background())
 
 	assert.Error(suite.T(), err)
 	assert.Equal(suite.T(), 0, count)
@@ -110,7 +105,7 @@ func (suite *LayoutStoreTestSuite) TestGetLayoutList_Success() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("Query", mock.Anything, 10, 0, "test-deployment").Return(results, nil)
 
-	layouts, err := suite.store.GetLayoutList(10, 0)
+	layouts, err := suite.store.GetLayoutList(context.Background(), 10, 0)
 
 	assert.NoError(suite.T(), err)
 	assert.Len(suite.T(), layouts, 2)
@@ -122,7 +117,7 @@ func (suite *LayoutStoreTestSuite) TestGetLayoutList_Success() {
 func (suite *LayoutStoreTestSuite) TestGetLayoutList_DBClientError() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("connection error"))
 
-	layouts, err := suite.store.GetLayoutList(10, 0)
+	layouts, err := suite.store.GetLayoutList(context.Background(), 10, 0)
 
 	assert.Error(suite.T(), err)
 	assert.Nil(suite.T(), layouts)
@@ -132,12 +127,13 @@ func (suite *LayoutStoreTestSuite) TestGetLayoutList_DBClientError() {
 func (suite *LayoutStoreTestSuite) TestCreateLayout_Success() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("Execute", mock.Anything, "layout-1", "classic", "Test", "Desc",
-		mock.Anything, "test-deployment").Return(int64(1), nil)
+		mock.Anything, "proj-1", "test-deployment").Return(int64(1), nil)
 
-	err := suite.store.CreateLayout("layout-1", CreateLayoutRequest{
+	err := suite.store.CreateLayout(context.Background(), "layout-1", CreateLayoutRequest{
 		Handle:      "classic",
 		DisplayName: "Test",
 		Description: "Desc",
+		ProjectID:   "proj-1",
 		Layout:      json.RawMessage(`{"structure": "grid"}`),
 	})
 
@@ -160,7 +156,7 @@ func (suite *LayoutStoreTestSuite) TestGetLayout_Success() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("Query", mock.Anything, "layout-123", "test-deployment").Return(results, nil)
 
-	layout, err := suite.store.GetLayout("layout-123")
+	layout, err := suite.store.GetLayout(context.Background(), "layout-123")
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), "layout-123", layout.ID)
@@ -173,7 +169,7 @@ func (suite *LayoutStoreTestSuite) TestGetLayout_NotFound() {
 	suite.mockDBClient.On("Query", mock.Anything, "non-existent", "test-deployment").
 		Return([]map[string]interface{}{}, nil)
 
-	_, err := suite.store.GetLayout("non-existent")
+	_, err := suite.store.GetLayout(context.Background(), "non-existent")
 
 	assert.Error(suite.T(), err)
 	assert.True(suite.T(), errors.Is(err, errLayoutNotFound))
@@ -188,7 +184,7 @@ func (suite *LayoutStoreTestSuite) TestGetLayout_MultipleResults() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("Query", mock.Anything, "layout-123", "test-deployment").Return(results, nil)
 
-	_, err := suite.store.GetLayout("layout-123")
+	_, err := suite.store.GetLayout(context.Background(), "layout-123")
 
 	assert.Error(suite.T(), err)
 	assert.Contains(suite.T(), err.Error(), "unexpected number of results")
@@ -202,7 +198,7 @@ func (suite *LayoutStoreTestSuite) TestIsLayoutExist_True() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("Query", mock.Anything, "layout-123", "test-deployment").Return(results, nil)
 
-	exists, err := suite.store.IsLayoutExist("layout-123")
+	exists, err := suite.store.IsLayoutExist(context.Background(), "layout-123")
 
 	assert.NoError(suite.T(), err)
 	assert.True(suite.T(), exists)
@@ -214,7 +210,7 @@ func (suite *LayoutStoreTestSuite) TestIsLayoutExist_False() {
 	suite.mockDBClient.On("Query", mock.Anything, "non-existent", "test-deployment").
 		Return([]map[string]interface{}{}, nil)
 
-	exists, err := suite.store.IsLayoutExist("non-existent")
+	exists, err := suite.store.IsLayoutExist(context.Background(), "non-existent")
 
 	assert.NoError(suite.T(), err)
 	assert.False(suite.T(), exists)
@@ -226,7 +222,7 @@ func (suite *LayoutStoreTestSuite) TestDeleteLayout_Success() {
 	suite.mockDBClient.On("Execute", mock.Anything, "layout-123", "test-deployment").
 		Return(int64(1), nil)
 
-	err := suite.store.DeleteLayout("layout-123")
+	err := suite.store.DeleteLayout(context.Background(), "layout-123")
 
 	assert.NoError(suite.T(), err)
 }
@@ -384,7 +380,7 @@ func (suite *LayoutStoreTestSuite) TestIsLayoutHandleConflict_Conflict() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("Query", mock.Anything, "classic", "test-deployment", "").Return(results, nil)
 
-	conflict, err := suite.store.IsLayoutHandleConflict("classic", "")
+	conflict, err := suite.store.IsLayoutHandleConflict(context.Background(), "classic", "")
 
 	assert.NoError(suite.T(), err)
 	assert.True(suite.T(), conflict)
@@ -398,7 +394,7 @@ func (suite *LayoutStoreTestSuite) TestIsLayoutHandleConflict_NoConflict() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("Query", mock.Anything, "unique-handle", "test-deployment", "layout-1").Return(results, nil)
 
-	conflict, err := suite.store.IsLayoutHandleConflict("unique-handle", "layout-1")
+	conflict, err := suite.store.IsLayoutHandleConflict(context.Background(), "unique-handle", "layout-1")
 
 	assert.NoError(suite.T(), err)
 	assert.False(suite.T(), conflict)
@@ -408,7 +404,7 @@ func (suite *LayoutStoreTestSuite) TestIsLayoutHandleConflict_NoConflict() {
 func (suite *LayoutStoreTestSuite) TestIsLayoutHandleConflict_DBClientError() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("connection error"))
 
-	conflict, err := suite.store.IsLayoutHandleConflict("classic", "")
+	conflict, err := suite.store.IsLayoutHandleConflict(context.Background(), "classic", "")
 
 	assert.Error(suite.T(), err)
 	assert.False(suite.T(), conflict)
@@ -420,7 +416,7 @@ func (suite *LayoutStoreTestSuite) TestIsLayoutHandleConflict_QueryError() {
 	suite.mockDBClient.On("Query", mock.Anything, "classic", "test-deployment", "").
 		Return(nil, errors.New("query error"))
 
-	conflict, err := suite.store.IsLayoutHandleConflict("classic", "")
+	conflict, err := suite.store.IsLayoutHandleConflict(context.Background(), "classic", "")
 
 	assert.Error(suite.T(), err)
 	assert.False(suite.T(), conflict)
@@ -430,7 +426,7 @@ func (suite *LayoutStoreTestSuite) TestIsLayoutHandleConflict_QueryError() {
 func (suite *LayoutStoreTestSuite) TestUpdateLayout_DBClientError() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("connection error"))
 
-	err := suite.store.UpdateLayout("layout-1", UpdateLayoutRequest{
+	err := suite.store.UpdateLayout(context.Background(), "layout-1", UpdateLayoutRequest{
 		DisplayName: "Updated",
 		Description: "Updated Desc",
 		Layout:      json.RawMessage(`{"structure": "grid"}`),
@@ -443,7 +439,72 @@ func (suite *LayoutStoreTestSuite) TestUpdateLayout_DBClientError() {
 func (suite *LayoutStoreTestSuite) TestDeleteLayout_DBClientError() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("connection error"))
 
-	err := suite.store.DeleteLayout("layout-1")
+	err := suite.store.DeleteLayout(context.Background(), "layout-1")
 
 	assert.Error(suite.T(), err)
+}
+
+// A request names the deployment it acts for, and the store must scope by that rather than by the
+// identifier this server was configured with. Getting this wrong reads another deployment's rows,
+// which no other assertion here would catch: every other test runs on an unscoped context, where
+// the two values coincide.
+func (suite *LayoutStoreTestSuite) TestGetLayoutListCount_ScopesByTheRequestDeployment() {
+	results := []map[string]interface{}{{"total": int64(5)}}
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("Query", mock.Anything, "acme").Return(results, nil)
+
+	count, err := suite.store.GetLayoutListCount(deployment.WithID(context.Background(), "acme"))
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), 5, count)
+}
+
+func (suite *LayoutStoreTestSuite) TestGetLayoutListByProject() {
+	results := []map[string]interface{}{{
+		"id": "layout-1", "handle": "one", "display_name": "Layout 1", "project_id": "proj-1",
+		"created_at": "2024-01-15T10:30:00Z", "updated_at": "2024-01-15T10:30:00Z",
+	}}
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("Query", queryGetLayoutListByProject, "proj-1", 10, 0, "test-deployment").
+		Return(results, nil)
+
+	layouts, err := suite.store.GetLayoutListByProject(context.Background(), "proj-1", 10, 0)
+
+	suite.NoError(err)
+	suite.Require().Len(layouts, 1)
+	suite.Equal("proj-1", layouts[0].ProjectID)
+}
+
+func (suite *LayoutStoreTestSuite) TestGetLayoutListCountByProject() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("Query", queryGetLayoutListCountByProject, "proj-1", "test-deployment").
+		Return([]map[string]interface{}{{"total": int64(4)}}, nil)
+
+	count, err := suite.store.GetLayoutListCountByProject(context.Background(), "proj-1")
+
+	suite.NoError(err)
+	suite.Equal(4, count)
+}
+
+func (suite *LayoutStoreTestSuite) TestGetLayoutListByProject_QueryError() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("Query", queryGetLayoutListByProject, "proj-1", 10, 0, "test-deployment").
+		Return(nil, errors.New("query failed"))
+
+	layouts, err := suite.store.GetLayoutListByProject(context.Background(), "proj-1", 10, 0)
+
+	suite.Error(err)
+	suite.Nil(layouts)
+}
+
+func (suite *LayoutStoreTestSuite) TestUpdateLayout_StoresProject() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("Execute", queryUpdateLayout, "Updated", "", mock.Anything, "proj-1", "layout-1",
+		"test-deployment").Return(int64(1), nil)
+
+	err := suite.store.UpdateLayout(context.Background(), "layout-1", UpdateLayoutRequest{
+		DisplayName: "Updated", ProjectID: "proj-1", Layout: json.RawMessage(`{"a": 1}`),
+	})
+
+	suite.NoError(err)
 }

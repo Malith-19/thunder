@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {act} from 'react';
 import {createRoot, type Root} from 'react-dom/client';
@@ -54,7 +39,6 @@ function ConfigConsumer() {
   return (
     <div>
       <span data-testid="server-url">{ctx.getServerUrl()}</span>
-      <span data-testid="gate-callback-url">{ctx.getGateCallbackUrl()}</span>
       <span data-testid="trusted-issuer-url">{ctx.getTrustedIssuerUrl()}</span>
       <span data-testid="trusted-issuer-client-id">{ctx.getTrustedIssuerClientId()}</span>
       <span data-testid="trusted-issuer-scopes">{JSON.stringify(ctx.getTrustedIssuerScopes())}</span>
@@ -64,6 +48,10 @@ function ConfigConsumer() {
       <span data-testid="server-hostname">{ctx.getServerHostname()}</span>
       <span data-testid="server-port">{ctx.getServerPort()}</span>
       <span data-testid="is-http-only">{String(ctx.isHttpOnly())}</span>
+      <span data-testid="documentation-base-url">{ctx.config.documentation?.baseUrl}</span>
+      <span data-testid="releases-url">{ctx.config.documentation?.releasesUrl}</span>
+      <span data-testid="documentation-link-users">{ctx.getDocumentationLink('users')}</span>
+      <span data-testid="documentation-link-missing">{ctx.getDocumentationLink('missing')}</span>
     </div>
   );
 }
@@ -131,45 +119,6 @@ describe('ConfigProvider', () => {
   it('falls back to the served origin when hostname and port are not configured', () => {
     renderWithConfig(buildConfig({server: {http_only: false}}), ConfigConsumer);
     expect(getTestId('server-url')).toBe(window.location.origin);
-  });
-
-  // --- getGateCallbackUrl ---
-
-  describe('getGateCallbackUrl', () => {
-    it('falls back to the served origin + default callback path when gate_client is not configured', () => {
-      renderWithConfig(buildConfig({server: undefined}), ConfigConsumer);
-      expect(getTestId('gate-callback-url')).toBe(`${window.location.origin}/gate/callback`);
-    });
-
-    it('falls back to the server URL + default callback path when gate_client is not configured', () => {
-      renderWithConfig(buildConfig(), ConfigConsumer);
-      expect(getTestId('gate-callback-url')).toBe('https://localhost:8090/gate/callback');
-    });
-
-    it('uses gate_client public_url with the default callback path', () => {
-      renderWithConfig(buildConfig({gate_client: {public_url: 'https://localhost:5190'}}), ConfigConsumer);
-      expect(getTestId('gate-callback-url')).toBe('https://localhost:5190/gate/callback');
-    });
-
-    it('builds the URL from gate_client hostname/port/scheme', () => {
-      renderWithConfig(buildConfig({gate_client: {hostname: 'localhost', port: 5190, scheme: 'http'}}), ConfigConsumer);
-      expect(getTestId('gate-callback-url')).toBe('http://localhost:5190/gate/callback');
-    });
-
-    it('defaults gate_client scheme to https when hostname/port are set without a scheme', () => {
-      renderWithConfig(buildConfig({gate_client: {hostname: 'localhost', port: 5190}}), ConfigConsumer);
-      expect(getTestId('gate-callback-url')).toBe('https://localhost:5190/gate/callback');
-    });
-
-    it('builds the URL from gate_client hostname without a port', () => {
-      renderWithConfig(buildConfig({gate_client: {hostname: 'gate.example.com'}}), ConfigConsumer);
-      expect(getTestId('gate-callback-url')).toBe('https://gate.example.com/gate/callback');
-    });
-
-    it('strips a trailing slash from public_url before appending the callback path', () => {
-      renderWithConfig(buildConfig({gate_client: {public_url: 'https://localhost:5190/'}}), ConfigConsumer);
-      expect(getTestId('gate-callback-url')).toBe('https://localhost:5190/gate/callback');
-    });
   });
 
   // --- getTrustedIssuerUrl ---
@@ -317,6 +266,64 @@ describe('ConfigProvider', () => {
     it('returns empty when not configured', () => {
       renderWithConfig(buildConfig(), ConfigConsumer);
       expect(getTestId('resource-identifier')).toBe('');
+    });
+  });
+
+  // --- documentation ---
+
+  describe('getDocumentationLink', () => {
+    it('returns undefined for everything when documentation is not configured', () => {
+      renderWithConfig(buildConfig(), ConfigConsumer);
+      expect(getTestId('documentation-base-url')).toBe('');
+      expect(getTestId('releases-url')).toBe('');
+      expect(getTestId('documentation-link-users')).toBe('');
+    });
+
+    it('returns undefined for a key with no baseUrl configured', () => {
+      renderWithConfig(buildConfig({documentation: {links: {users: '/guides/users'}}}), ConfigConsumer);
+      expect(getTestId('documentation-link-users')).toBe('');
+    });
+
+    it('returns undefined for a key missing from links', () => {
+      renderWithConfig(buildConfig({documentation: {baseUrl: 'https://thunderid.dev/docs/next'}}), ConfigConsumer);
+      expect(getTestId('documentation-link-missing')).toBe('');
+    });
+
+    it('joins a relative path with baseUrl', () => {
+      renderWithConfig(
+        buildConfig({
+          documentation: {baseUrl: 'https://thunderid.dev/docs/next/', links: {users: '/guides/users'}},
+        }),
+        ConfigConsumer,
+      );
+      expect(getTestId('documentation-link-users')).toBe('https://thunderid.dev/docs/next/guides/users');
+    });
+
+    it('returns an absolute URL from links as-is', () => {
+      renderWithConfig(
+        buildConfig({
+          documentation: {
+            baseUrl: 'https://thunderid.dev/docs/next',
+            links: {users: 'https://example.com/custom-users-guide'},
+          },
+        }),
+        ConfigConsumer,
+      );
+      expect(getTestId('documentation-link-users')).toBe('https://example.com/custom-users-guide');
+    });
+
+    it('exposes baseUrl and releasesUrl directly', () => {
+      renderWithConfig(
+        buildConfig({
+          documentation: {
+            baseUrl: 'https://thunderid.dev/docs/next',
+            releasesUrl: 'https://thunderid.dev/data/releases.json',
+          },
+        }),
+        ConfigConsumer,
+      );
+      expect(getTestId('documentation-base-url')).toBe('https://thunderid.dev/docs/next');
+      expect(getTestId('releases-url')).toBe('https://thunderid.dev/data/releases.json');
     });
   });
 });

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authn
 
@@ -28,15 +13,16 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/suite"
+	flowcommon "github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
 const (
-	testServerURL    = testutils.TestServerURL
 	googleAuthStart  = "/auth/oauth/google/start"
 	googleAuthFinish = "/auth/oauth/google/finish"
-	mockGooglePort   = 8093
 )
+
+var testServerURL = testutils.TestServerURL
 
 var googleAuthTestOU = testutils.OrganizationUnit{
 	Handle:      "google-auth-test-ou",
@@ -46,7 +32,8 @@ var googleAuthTestOU = testutils.OrganizationUnit{
 }
 
 var googleEntityType = testutils.UserType{
-	Name: "google_user",
+	Handle:      "google_user",
+	DisplayName: "Google User",
 	Schema: map[string]interface{}{
 		"username": map[string]interface{}{
 			"type": "string",
@@ -54,9 +41,6 @@ var googleEntityType = testutils.UserType{
 		"password": map[string]interface{}{
 			"type":       "string",
 			"credential": true,
-		},
-		"sub": map[string]interface{}{
-			"type": "string",
 		},
 		"email": map[string]interface{}{
 			"type": "string",
@@ -84,8 +68,7 @@ func TestGoogleAuthTestSuite(t *testing.T) {
 }
 
 func (suite *GoogleAuthTestSuite) SetupSuite() {
-	mockServer, err := testutils.NewMockGoogleOIDCServer(mockGooglePort,
-		"test-google-client", "test-google-secret")
+	mockServer, err := testutils.NewMockGoogleOIDCServer("test-google-client", "test-google-secret")
 	suite.Require().NoError(err, "Failed to create mock Google server")
 	suite.mockGoogleServer = mockServer
 
@@ -100,9 +83,6 @@ func (suite *GoogleAuthTestSuite) SetupSuite() {
 		Locale:        "en",
 	})
 
-	err = suite.mockGoogleServer.Start()
-	suite.Require().NoError(err, "Failed to start mock Google server")
-
 	ouID, err := testutils.CreateOrganizationUnit(googleAuthTestOU)
 	suite.Require().NoError(err, "Failed to create test organization unit")
 	suite.ouID = ouID
@@ -115,7 +95,6 @@ func (suite *GoogleAuthTestSuite) SetupSuite() {
 	userAttributes := map[string]interface{}{
 		"username":   "googleuser",
 		"password":   "Test@1234",
-		"sub":        "google-test-user-123",
 		"email":      "testuser@gmail.com",
 		"givenName":  "Test",
 		"familyName": "User",
@@ -125,7 +104,7 @@ func (suite *GoogleAuthTestSuite) SetupSuite() {
 	suite.Require().NoError(err)
 
 	user := testutils.User{
-		Type:       googleEntityType.Name,
+		Type:       googleEntityType.Handle,
 		OUID:       suite.ouID,
 		Attributes: json.RawMessage(attributesJSON),
 	}
@@ -160,11 +139,27 @@ func (suite *GoogleAuthTestSuite) SetupSuite() {
 				IsSecret: false,
 			},
 		},
+		// Link on email so SetupSuite can record the link below.
+		AttributeConfiguration: &testutils.AttributeConfiguration{
+			AccountLinking: &testutils.AccountLinking{Attributes: []string{"email"}},
+		},
 	}
 
 	idpID, err := testutils.CreateIDP(idp)
 	suite.Require().NoError(err, "Failed to create Google IDP")
 	suite.idpID = idpID
+
+	// Record the link the federated sign-ins below resolve through.
+	err = flowcommon.LinkAccount(flowcommon.LinkRequest{
+		Handle:       "authn-google-link",
+		ExecutorName: "GoogleOIDCAuthExecutor",
+		IDPID:        idpID,
+		OUID:         suite.ouID,
+		UserType:     googleEntityType.Handle,
+		Username:     "googleuser",
+		Password:     "Test@1234",
+	})
+	suite.Require().NoError(err, "Failed to record the federated link for the local user")
 }
 
 func (suite *GoogleAuthTestSuite) TearDownSuite() {

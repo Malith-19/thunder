@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -22,13 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
-
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
@@ -182,7 +167,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_RegisterRoutes() {
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnit", mock.Anything, "ou-123").
-					Return(providers.OrganizationUnit{ID: "ou-123"}, nil).
+					Return(OrganizationUnit{ID: "ou-123"}, nil).
 					Once()
 			},
 			wantStatus: http.StatusOK,
@@ -197,7 +182,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_RegisterRoutes() {
 						"GetOrganizationUnitChildren", mock.Anything, "ou-123",
 						serverconst.DefaultPageSize, 0, mock.Anything,
 					).
-					Return(&providers.OrganizationUnitListResponse{}, nil).
+					Return(&OrganizationUnitListResponse{}, nil).
 					Once()
 			},
 			wantStatus: http.StatusOK,
@@ -209,7 +194,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_RegisterRoutes() {
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitByPath", mock.Anything, "root").
-					Return(providers.OrganizationUnit{ID: "ou-root"}, nil).
+					Return(OrganizationUnit{ID: "ou-root"}, nil).
 					Once()
 			},
 			wantStatus: http.StatusOK,
@@ -278,10 +263,10 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUListRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitList", mock.Anything, 3, 2, mock.Anything).
-					Return(&providers.OrganizationUnitListResponse{
+					Return(&OrganizationUnitListResponse{
 						TotalResults: 4,
 						Count:        2,
-						OrganizationUnits: []providers.OrganizationUnitBasic{
+						OrganizationUnits: []OrganizationUnitBasic{
 							{ID: "ou-1", Handle: "root"},
 							{ID: "ou-2", Handle: "child"},
 						},
@@ -291,10 +276,87 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUListRequest
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
 				suite.Equal(serverconst.ContentTypeJSON, recorder.Header().Get(serverconst.ContentTypeHeaderName))
-				var resp providers.OrganizationUnitListResponse
+				var resp OrganizationUnitListResponse
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal(4, resp.TotalResults)
 				suite.Len(resp.OrganizationUnits, 2)
+			},
+		},
+		{
+			name: "lists a project's organization units",
+			url:  "/organization-units?projectId=project-1",
+			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
+				serviceMock.
+					On("GetOrganizationUnitListByProject", mock.Anything, "project-1",
+						serverconst.DefaultPageSize, 0, mock.Anything).
+					Return(&OrganizationUnitListResponse{
+						TotalResults:      1,
+						OrganizationUnits: []OrganizationUnitBasic{{ID: "ou-1", ProjectID: "project-1"}},
+					}, nil).
+					Once()
+			},
+			assert: func(recorder *httptest.ResponseRecorder) {
+				suite.Equal(http.StatusOK, recorder.Code)
+				var resp OrganizationUnitListResponse
+				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
+				suite.Equal("project-1", resp.OrganizationUnits[0].ProjectID)
+			},
+			assertService: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
+				serviceMock.AssertNotCalled(suite.T(), "GetOrganizationUnitList", mock.Anything)
+			},
+		},
+		{
+			name: "lists where a project's resources can be placed",
+			url:  "/organization-units?projectId=project-1&placement=true",
+			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
+				serviceMock.
+					On("GetOrganizationUnitPlacementList", mock.Anything, "project-1", "",
+						serverconst.DefaultPageSize, 0).
+					Return(&OrganizationUnitListResponse{
+						TotalResults: 2,
+						OrganizationUnits: []OrganizationUnitBasic{
+							{ID: "system", IsSystem: true},
+							{ID: "ou-1", ProjectID: "project-1"},
+						},
+					}, nil).
+					Once()
+			},
+			assert: func(recorder *httptest.ResponseRecorder) {
+				suite.Equal(http.StatusOK, recorder.Code)
+				suite.Contains(recorder.Body.String(), `"isSystem":true`)
+				var resp OrganizationUnitListResponse
+				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
+				suite.True(resp.OrganizationUnits[0].IsSystem)
+				suite.False(resp.OrganizationUnits[1].IsSystem)
+			},
+			assertService: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
+				serviceMock.AssertNotCalled(suite.T(), "GetOrganizationUnitListByProject",
+					mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			},
+		},
+		{
+			name: "lists the placements within an organization unit",
+			url:  "/organization-units?projectId=project-1&placement=true&within=ou-type",
+			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
+				serviceMock.
+					On("GetOrganizationUnitPlacementList", mock.Anything, "project-1", "ou-type",
+						serverconst.DefaultPageSize, 0).
+					Return(&OrganizationUnitListResponse{
+						TotalResults:      1,
+						OrganizationUnits: []OrganizationUnitBasic{{ID: "ou-type", ProjectID: "project-1"}},
+					}, nil).
+					Once()
+			},
+			assert: func(recorder *httptest.ResponseRecorder) {
+				suite.Equal(http.StatusOK, recorder.Code)
+			},
+		},
+		{
+			name: "refuses a filter on a placement listing",
+			url:  "/organization-units?projectId=project-1&placement=true&filter=" + url.QueryEscape(`name eq "x"`),
+			assert: func(recorder *httptest.ResponseRecorder) {
+				suite.Equal(http.StatusBadRequest, recorder.Code)
+				suite.Contains(recorder.Body.String(), ErrorPlacementWithFilter.Code)
 			},
 		},
 		{
@@ -303,7 +365,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUListRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitList", mock.Anything, serverconst.DefaultPageSize, 1, mock.Anything).
-					Return(&providers.OrganizationUnitListResponse{}, nil).
+					Return(&OrganizationUnitListResponse{}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -355,7 +417,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUListRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitList", mock.Anything, serverconst.DefaultPageSize, 0, mock.Anything).
-					Return((*providers.OrganizationUnitListResponse)(nil), &tidcommon.InternalServerError).
+					Return((*OrganizationUnitListResponse)(nil), &tidcommon.InternalServerError).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -372,7 +434,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUListRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitList", mock.Anything, serverconst.DefaultPageSize, 0, mock.Anything).
-					Return(&providers.OrganizationUnitListResponse{}, nil).
+					Return(&OrganizationUnitListResponse{}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -456,12 +518,12 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			},
 		},
 		{
-			name: "declarative validation failure - handle too short",
-			body: `{"handle": "fi", "name": "Finance Services"}`,
+			name: "declarative validation failure - handle too long",
+			body: fmt.Sprintf(`{"handle": %q, "name": "Finance Services"}`, strings.Repeat("f", 101)),
 			assert: func(recorder *httptest.ResponseRecorder) {
 				if recorder.Code == http.StatusCreated {
 					suite.T().Log("⚠️ Warning: Request passed validation. " +
-						"Ensure your model.go struct fields have `validate:\"min=3\"` tags attached!")
+						"Ensure your model.go struct fields have `native:\"max=100\"` tags attached!")
 					return
 				}
 				suite.Equal(http.StatusBadRequest, recorder.Code)
@@ -469,6 +531,22 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			},
 			assertService: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.AssertNotCalled(suite.T(), "CreateOrganizationUnit", mock.Anything)
+			},
+		},
+		{
+			name: "accepts a single character handle",
+			body: `{"handle": "w", "name": "Workforce"}`,
+			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
+				serviceMock.
+					On("CreateOrganizationUnit", mock.Anything,
+						mock.MatchedBy(func(req OrganizationUnitRequestWithID) bool {
+							return req.Handle == "w" && req.Name == "Workforce"
+						})).
+					Return(OrganizationUnit{ID: "ou-1", Handle: "w", Name: "Workforce"}, nil).
+					Once()
+			},
+			assert: func(recorder *httptest.ResponseRecorder) {
+				suite.Equal(http.StatusCreated, recorder.Code)
 			},
 		},
 		{
@@ -481,17 +559,17 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("CreateOrganizationUnit", mock.Anything,
-						mock.MatchedBy(func(req providers.OrganizationUnitRequestWithID) bool {
+						mock.MatchedBy(func(req OrganizationUnitRequestWithID) bool {
 							return req.Handle == defaultOUHandle &&
-								req.Name == "Finance &lt;script&gt;" &&
+								req.Name == "Finance <script>" &&
 								req.Description == "desc"
 						})).
-					Return(providers.OrganizationUnit{ID: "ou-1", Name: "Finance &lt;script&gt;"}, nil).
+					Return(OrganizationUnit{ID: "ou-1", Name: "Finance <script>"}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusCreated, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal("ou-1", resp.ID)
 			},
@@ -515,7 +593,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("CreateOrganizationUnit", mock.Anything,
-						mock.MatchedBy(func(req providers.OrganizationUnitRequestWithID) bool {
+						mock.MatchedBy(func(req OrganizationUnitRequestWithID) bool {
 							return req.Handle == defaultOUHandle &&
 								req.Name == testOUNameFinance &&
 								req.ThemeID == "theme-123" &&
@@ -528,7 +606,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 								req.SignOutFlowID == "signout-flow-123" &&
 								req.LogoURL == "https://example.com/logo.png"
 						})).
-					Return(providers.OrganizationUnit{
+					Return(OrganizationUnit{
 						ID:                        "ou-1",
 						Handle:                    "finance",
 						Name:                      testOUNameFinance,
@@ -546,7 +624,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusCreated, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal("ou-1", resp.ID)
 				suite.Equal("theme-123", resp.ThemeID)
@@ -573,14 +651,14 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("CreateOrganizationUnit", mock.Anything,
-						mock.MatchedBy(func(req providers.OrganizationUnitRequestWithID) bool {
+						mock.MatchedBy(func(req OrganizationUnitRequestWithID) bool {
 							return req.Handle == defaultOUHandle &&
 								req.Name == testOUNameFinance &&
 								req.TosURI == "https://example.com/tos" &&
 								req.PolicyURI == "https://example.com/privacy" &&
 								req.CookiePolicyURI == "https://example.com/cookie-policy"
 						})).
-					Return(providers.OrganizationUnit{
+					Return(OrganizationUnit{
 						ID:              "ou-1",
 						Handle:          "finance",
 						Name:            testOUNameFinance,
@@ -592,7 +670,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusCreated, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal("ou-1", resp.ID)
 				suite.Equal("https://example.com/tos", resp.TosURI)
@@ -606,8 +684,8 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("CreateOrganizationUnit", mock.Anything,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{}, &ErrorOrganizationUnitNameConflict).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{}, &ErrorOrganizationUnitNameConflict).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -623,8 +701,8 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("CreateOrganizationUnit", mock.Anything,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{}, &tidcommon.InternalServerError).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{}, &tidcommon.InternalServerError).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -641,8 +719,8 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("CreateOrganizationUnit", mock.Anything,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{}, &tidcommon.InternalServerError).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{}, &tidcommon.InternalServerError).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -657,8 +735,8 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPostRequest
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("CreateOrganizationUnit", mock.Anything,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{ID: "ou-1"}, nil).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{ID: "ou-1"}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -742,7 +820,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUGetRequest(
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnit", mock.Anything, defaultOURequestID).
-					Return(providers.OrganizationUnit{}, &ErrorOrganizationUnitNotFound).
+					Return(OrganizationUnit{}, &ErrorOrganizationUnitNotFound).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -761,7 +839,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUGetRequest(
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnit", mock.Anything, defaultOURequestID).
-					Return(providers.OrganizationUnit{ID: defaultOURequestID}, nil).
+					Return(OrganizationUnit{ID: defaultOURequestID}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -777,12 +855,12 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUGetRequest(
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnit", mock.Anything, defaultOURequestID).
-					Return(providers.OrganizationUnit{ID: defaultOURequestID, Name: testOUNameFinance}, nil).
+					Return(OrganizationUnit{ID: defaultOURequestID, Name: testOUNameFinance}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal(testOUNameFinance, resp.Name)
 			},
@@ -795,7 +873,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUGetRequest(
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnit", mock.Anything, defaultOURequestID).
-					Return(providers.OrganizationUnit{
+					Return(OrganizationUnit{
 						ID:       defaultOURequestID,
 						Name:     "Finance",
 						ThemeID:  "theme-123",
@@ -806,7 +884,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUGetRequest(
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal("Finance", resp.Name)
 				suite.Equal("theme-123", resp.ThemeID)
@@ -883,20 +961,20 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutRequest(
 				serviceMock.
 					On("UpdateOrganizationUnit", mock.Anything,
 						defaultOURequestID,
-						mock.MatchedBy(func(req providers.OrganizationUnitRequestWithID) bool {
+						mock.MatchedBy(func(req OrganizationUnitRequestWithID) bool {
 							return req.Handle == defaultOUHandle &&
-								req.Name == "Finance &lt;script&gt;" &&
+								req.Name == "Finance <script>" &&
 								req.Description == "desc"
 						}),
 					).
-					Return(providers.OrganizationUnit{ID: defaultOURequestID, Name: "Finance &lt;script&gt;"}, nil).
+					Return(OrganizationUnit{ID: defaultOURequestID, Name: "Finance <script>"}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
-				suite.Equal("Finance &lt;script&gt;", resp.Name)
+				suite.Equal("Finance <script>", resp.Name)
 			},
 		},
 		{
@@ -923,7 +1001,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutRequest(
 				serviceMock.
 					On("UpdateOrganizationUnit", mock.Anything,
 						defaultOURequestID,
-						mock.MatchedBy(func(req providers.OrganizationUnitRequestWithID) bool {
+						mock.MatchedBy(func(req OrganizationUnitRequestWithID) bool {
 							return req.Handle == defaultOUHandle &&
 								req.Name == testOUNameFinance &&
 								req.ThemeID == "theme-new" &&
@@ -937,7 +1015,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutRequest(
 								req.LogoURL == "https://example.com/new-logo.png"
 						}),
 					).
-					Return(providers.OrganizationUnit{
+					Return(OrganizationUnit{
 						ID:                        defaultOURequestID,
 						Handle:                    "finance",
 						Name:                      testOUNameFinance,
@@ -955,7 +1033,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutRequest(
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal("theme-new", resp.ThemeID)
 				suite.Equal("layout-new", resp.LayoutID)
@@ -979,8 +1057,8 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutRequest(
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("UpdateOrganizationUnit", mock.Anything, defaultOURequestID,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{}, &ErrorOrganizationUnitHandleConflict).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{}, &ErrorOrganizationUnitHandleConflict).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -1002,8 +1080,8 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutRequest(
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("UpdateOrganizationUnit", mock.Anything, defaultOURequestID,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{ID: defaultOURequestID}, nil).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{ID: defaultOURequestID}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -1192,7 +1270,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUChildrenLis
 				serviceMock.
 					On("GetOrganizationUnitChildren", mock.Anything,
 						defaultOURequestID, serverconst.DefaultPageSize, 0, mock.Anything).
-					Return((*providers.OrganizationUnitListResponse)(nil), &tidcommon.InternalServerError).
+					Return((*OrganizationUnitListResponse)(nil), &tidcommon.InternalServerError).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -1212,7 +1290,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUChildrenLis
 				serviceMock.
 					On("GetOrganizationUnitChildren", mock.Anything,
 						defaultOURequestID, serverconst.DefaultPageSize, 0, mock.Anything).
-					Return(&providers.OrganizationUnitListResponse{}, nil).
+					Return(&OrganizationUnitListResponse{}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -1228,12 +1306,12 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUChildrenLis
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitChildren", mock.Anything, defaultOURequestID, 2, 1, mock.Anything).
-					Return(&providers.OrganizationUnitListResponse{TotalResults: 1}, nil).
+					Return(&OrganizationUnitListResponse{TotalResults: 1}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
-				var resp providers.OrganizationUnitListResponse
+				var resp OrganizationUnitListResponse
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal(1, resp.TotalResults)
 			},
@@ -1299,12 +1377,12 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUChildrenLis
 				serviceMock.
 					On("GetOrganizationUnitChildrenByPath", mock.Anything,
 						defaultOUPath, serverconst.DefaultPageSize, 0, mock.Anything).
-					Return(&providers.OrganizationUnitListResponse{TotalResults: 2, Count: 2}, nil).
+					Return(&OrganizationUnitListResponse{TotalResults: 2, Count: 2}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
-				var resp providers.OrganizationUnitListResponse
+				var resp OrganizationUnitListResponse
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal(2, resp.TotalResults)
 			},
@@ -1351,7 +1429,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUGetByPathRe
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitByPath", mock.Anything, defaultOUPath).
-					Return(providers.OrganizationUnit{}, &ErrorOrganizationUnitNotFound).
+					Return(OrganizationUnit{}, &ErrorOrganizationUnitNotFound).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -1370,7 +1448,7 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUGetByPathRe
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitByPath", mock.Anything, defaultOUPath).
-					Return(providers.OrganizationUnit{ID: defaultOURequestID}, nil).
+					Return(OrganizationUnit{ID: defaultOURequestID}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -1386,12 +1464,12 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUGetByPathRe
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("GetOrganizationUnitByPath", mock.Anything, defaultOUPath).
-					Return(providers.OrganizationUnit{ID: defaultOURequestID}, nil).
+					Return(OrganizationUnit{ID: defaultOURequestID}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal(defaultOURequestID, resp.ID)
 			},
@@ -1448,8 +1526,8 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutByPathRe
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("UpdateOrganizationUnitByPath", mock.Anything, defaultOUPath,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{}, &tidcommon.InternalServerError).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{}, &tidcommon.InternalServerError).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -1471,8 +1549,8 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutByPathRe
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("UpdateOrganizationUnitByPath", mock.Anything, defaultOUPath,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{ID: defaultOURequestID}, nil).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{ID: defaultOURequestID}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
@@ -1491,13 +1569,13 @@ func (suite *OrganizationUnitHandlerTestSuite) TestOUHandler_HandleOUPutByPathRe
 			setup: func(serviceMock *OrganizationUnitServiceInterfaceMock) {
 				serviceMock.
 					On("UpdateOrganizationUnitByPath", mock.Anything, defaultOUPath,
-						mock.AnythingOfType("providers.OrganizationUnitRequestWithID")).
-					Return(providers.OrganizationUnit{ID: defaultOURequestID}, nil).
+						mock.AnythingOfType("OrganizationUnitRequestWithID")).
+					Return(OrganizationUnit{ID: defaultOURequestID}, nil).
 					Once()
 			},
 			assert: func(recorder *httptest.ResponseRecorder) {
 				suite.Equal(http.StatusOK, recorder.Code)
-				var resp providers.OrganizationUnit
+				var resp OrganizationUnit
 				suite.NoError(json.Unmarshal(recorder.Body.Bytes(), &resp))
 				suite.Equal(defaultOURequestID, resp.ID)
 			},

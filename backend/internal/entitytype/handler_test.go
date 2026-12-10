@@ -11,6 +11,8 @@ import (
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
 )
 
 // InlineStubEntityTypeService satisfies the service interface contract cleanly.
@@ -33,7 +35,7 @@ func (s *InlineStubEntityTypeService) CreateEntityType(
 	if s.OnCreateEntityType != nil {
 		return s.OnCreateEntityType(ctx, cat, req)
 	}
-	return &EntityType{ID: "type-123", Name: req.Name}, nil
+	return &EntityType{ID: "type-123", Handle: req.Handle, DisplayName: req.DisplayName}, nil
 }
 
 func (s *InlineStubEntityTypeService) UpdateEntityType(
@@ -42,7 +44,7 @@ func (s *InlineStubEntityTypeService) UpdateEntityType(
 	if s.OnUpdateEntityType != nil {
 		return s.OnUpdateEntityType(ctx, cat, id, req)
 	}
-	return &EntityType{ID: id, Name: req.Name}, nil
+	return &EntityType{ID: id, Handle: req.Handle, DisplayName: req.DisplayName}, nil
 }
 
 func (s *InlineStubEntityTypeService) GetEntityType(
@@ -70,21 +72,27 @@ func (s *InlineStubEntityTypeService) GetEntityTypeList(
 }
 
 func (s *InlineStubEntityTypeService) GetAttributes(
-	ctx context.Context, cat TypeCategory, id string, f1, f2, f3 bool,
+	ctx context.Context, cat TypeCategory, id string, filter AttributeFilter,
 ) ([]AttributeInfo, *tidcommon.ServiceError) {
 	return []AttributeInfo{}, nil
 }
 
-func (s *InlineStubEntityTypeService) GetDisplayAttributesByNames(
+func (s *InlineStubEntityTypeService) GetAttributesForEntityType(
+	ctx context.Context, id string, filter AttributeFilter,
+) (map[TypeCategory][]AttributeInfo, *tidcommon.ServiceError) {
+	return map[TypeCategory][]AttributeInfo{}, nil
+}
+
+func (s *InlineStubEntityTypeService) GetDisplayAttributesByHandles(
 	ctx context.Context, cat TypeCategory, names []string,
 ) (map[string]string, *tidcommon.ServiceError) {
 	return map[string]string{}, nil
 }
 
-func (s *InlineStubEntityTypeService) GetEntityTypeByName(
+func (s *InlineStubEntityTypeService) GetEntityTypeByHandle(
 	ctx context.Context, cat TypeCategory, name string,
 ) (*EntityType, *tidcommon.ServiceError) {
-	return &EntityType{Name: name}, nil
+	return &EntityType{Handle: name}, nil
 }
 
 func (s *InlineStubEntityTypeService) GetUniqueAttributes(
@@ -105,6 +113,12 @@ func (s *InlineStubEntityTypeService) ValidateEntity(
 	return true, nil
 }
 
+func (s *InlineStubEntityTypeService) ValidateEntityValues(
+	ctx context.Context, cat TypeCategory, name string, attributes json.RawMessage,
+) (bool, *tidcommon.ServiceError) {
+	return true, nil
+}
+
 func (s *InlineStubEntityTypeService) ValidateEntityUniqueness(
 	ctx context.Context, cat TypeCategory, name string, schema json.RawMessage,
 	eval func(map[string]interface{}) (bool, error),
@@ -112,12 +126,26 @@ func (s *InlineStubEntityTypeService) ValidateEntityUniqueness(
 	return true, nil
 }
 
+func (s *InlineStubEntityTypeService) GetEntityTypeSchema(
+	ctx context.Context, cat TypeCategory, name string,
+) (*EntityType, *tidcommon.ServiceError) {
+	return &EntityType{Handle: name, Category: cat}, nil
+}
+
+func (s *InlineStubEntityTypeService) GetResourceDependencies(
+	ctx context.Context, resourceType, id string,
+) ([]resourcedependency.ResourceDependency, error) {
+	return nil, nil
+}
+
+func (s *InlineStubEntityTypeService) SetDependencyRegistry(_ resourcedependency.Registry) {}
+
 // --- POST ENDPOINT TESTS ---
 
 func TestHandleEntityTypePostRequest_Success(t *testing.T) {
 	stub := &InlineStubEntityTypeService{}
 	handler := newEntityTypeHandler(stub, TypeCategoryUser)
-	goodJSON := `{"name": "CustomUserType", "ouId": "ou-123", "schema": {}}`
+	goodJSON := `{"handle": "custom-user-type", "displayName": "Custom User Type", "ouId": "ou-123", "schema": {}}`
 	req := httptest.NewRequest(http.MethodPost, "/user-types", bytes.NewBufferString(goodJSON))
 	w := httptest.NewRecorder()
 
@@ -128,7 +156,7 @@ func TestHandleEntityTypePostRequest_Success(t *testing.T) {
 func TestHandleEntityTypePostRequest_ValidationError(t *testing.T) {
 	stub := &InlineStubEntityTypeService{}
 	handler := newEntityTypeHandler(stub, TypeCategoryUser)
-	badJSON := `{"name": "ab"}`
+	badJSON := `{"handle": "ab"}`
 	req := httptest.NewRequest(http.MethodPost, "/user-types", bytes.NewBufferString(badJSON))
 	w := httptest.NewRecorder()
 
@@ -158,11 +186,100 @@ func TestHandleEntityTypePostRequest_ConflictError(t *testing.T) {
 		},
 	}
 	handler := newEntityTypeHandler(stub, TypeCategoryUser)
-	goodJSON := `{"name": "DuplicateUserType", "ouId": "ou-123", "schema": {}}`
+	goodJSON := `{"handle": "duplicate-user-type", "displayName": "Duplicate User Type", ` +
+		`"ouId": "ou-123", "schema": {}}`
 	req := httptest.NewRequest(http.MethodPost, "/user-types", bytes.NewBufferString(goodJSON))
 	w := httptest.NewRecorder()
 
 	handler.HandleEntityTypePostRequest(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestHandleEntityTypePostRequest_HandleConflictError(t *testing.T) {
+	stub := &InlineStubEntityTypeService{
+		OnCreateEntityType: func(
+			ctx context.Context, cat TypeCategory, req CreateEntityTypeRequestWithID,
+		) (*EntityType, *tidcommon.ServiceError) {
+			return nil, &ErrorUserTypeHandleConflict
+		},
+	}
+	handler := newEntityTypeHandler(stub, TypeCategoryUser)
+	goodJSON := `{"handle": "employee", "displayName": "Employee", "ouId": "ou-123", "schema": {}}`
+	req := httptest.NewRequest(http.MethodPost, "/user-types", bytes.NewBufferString(goodJSON))
+	w := httptest.NewRecorder()
+
+	handler.HandleEntityTypePostRequest(w, req)
+	assert.Equal(t, http.StatusConflict, w.Code)
+}
+
+// An organization unit that already has an agent type is a conflict, as a taken handle is.
+func TestHandleEntityTypePostRequest_AgentTypeExistsInOUIsAConflict(t *testing.T) {
+	stub := &InlineStubEntityTypeService{
+		OnCreateEntityType: func(
+			ctx context.Context, cat TypeCategory, req CreateEntityTypeRequestWithID,
+		) (*EntityType, *tidcommon.ServiceError) {
+			return nil, &ErrorAgentTypeAlreadyExistsInOU
+		},
+	}
+	handler := newEntityTypeHandler(stub, TypeCategoryAgent)
+	goodJSON := `{"handle": "support-agents", "displayName": "Support Agents", "ouId": "ou-123", "schema": {}}`
+	req := httptest.NewRequest(http.MethodPost, "/agent-types", bytes.NewBufferString(goodJSON))
+	w := httptest.NewRecorder()
+
+	handler.HandleEntityTypePostRequest(w, req)
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), ErrorAgentTypeAlreadyExistsInOU.Code)
+}
+
+func TestHandleEntityTypePostRequest_MissingDisplayName(t *testing.T) {
+	stub := &InlineStubEntityTypeService{}
+	handler := newEntityTypeHandler(stub, TypeCategoryUser)
+	badJSON := `{"handle": "employee", "ouId": "ou-123", "schema": {}}`
+	req := httptest.NewRequest(http.MethodPost, "/user-types", bytes.NewBufferString(badJSON))
+	w := httptest.NewRecorder()
+
+	handler.HandleEntityTypePostRequest(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestHandleEntityTypePostRequest_PassesHandleAndDisplayName(t *testing.T) {
+	var got CreateEntityTypeRequestWithID
+	stub := &InlineStubEntityTypeService{
+		OnCreateEntityType: func(
+			ctx context.Context, cat TypeCategory, req CreateEntityTypeRequestWithID,
+		) (*EntityType, *tidcommon.ServiceError) {
+			got = req
+			return &EntityType{ID: "type-123", Handle: req.Handle, DisplayName: req.DisplayName}, nil
+		},
+	}
+	handler := newEntityTypeHandler(stub, TypeCategoryUser)
+	goodJSON := `{"handle": "employee", "displayName": "Employee", "ouId": "ou-123", "schema": {}}`
+	req := httptest.NewRequest(http.MethodPost, "/user-types", bytes.NewBufferString(goodJSON))
+	w := httptest.NewRecorder()
+
+	handler.HandleEntityTypePostRequest(w, req)
+	assert.Equal(t, http.StatusCreated, w.Code)
+	assert.Equal(t, "employee", got.Handle)
+	assert.Equal(t, "Employee", got.DisplayName)
+	assert.Contains(t, w.Body.String(), `"handle":"employee"`)
+	assert.Contains(t, w.Body.String(), `"displayName":"Employee"`)
+}
+
+func TestHandleEntityTypePutRequest_HandleUpdateNotAllowed(t *testing.T) {
+	stub := &InlineStubEntityTypeService{
+		OnUpdateEntityType: func(
+			ctx context.Context, cat TypeCategory, id string, req UpdateEntityTypeRequest,
+		) (*EntityType, *tidcommon.ServiceError) {
+			return nil, &ErrorEntityTypeHandleUpdateNotAllowed
+		},
+	}
+	handler := newEntityTypeHandler(stub, TypeCategoryUser)
+	goodJSON := `{"handle": "renamed", "displayName": "Renamed", "ouId": "ou-123", "schema": {}}`
+	req := httptest.NewRequest(http.MethodPut, "/user-types/type-123", bytes.NewBufferString(goodJSON))
+	req.SetPathValue("id", "type-123")
+	w := httptest.NewRecorder()
+
+	handler.HandleEntityTypePutRequest(w, req)
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
@@ -175,7 +292,7 @@ func TestHandleEntityTypePostRequest_ServiceError(t *testing.T) {
 		},
 	}
 	handler := newEntityTypeHandler(stub, TypeCategoryUser)
-	goodJSON := `{"name": "CustomUserType", "ouId": "ou-123", "schema": {}}`
+	goodJSON := `{"handle": "custom-user-type", "displayName": "Custom User Type", "ouId": "ou-123", "schema": {}}`
 	req := httptest.NewRequest(http.MethodPost, "/user-types", bytes.NewBufferString(goodJSON))
 	w := httptest.NewRecorder()
 
@@ -188,7 +305,7 @@ func TestHandleEntityTypePostRequest_ServiceError(t *testing.T) {
 func TestHandleEntityTypePutRequest_Success(t *testing.T) {
 	stub := &InlineStubEntityTypeService{}
 	handler := newEntityTypeHandler(stub, TypeCategoryUser)
-	goodJSON := `{"name": "UpdatedUserType", "ouId": "ou-123", "schema": {}}`
+	goodJSON := `{"handle": "updated-user-type", "displayName": "Updated User Type", "ouId": "ou-123", "schema": {}}`
 	req := httptest.NewRequest(http.MethodPut, "/user-types/type-123", bytes.NewBufferString(goodJSON))
 	req.SetPathValue("id", "type-123")
 	w := httptest.NewRecorder()
@@ -238,7 +355,7 @@ func TestHandleEntityTypePutRequest_ServiceError(t *testing.T) {
 		},
 	}
 	handler := newEntityTypeHandler(stub, TypeCategoryUser)
-	goodJSON := `{"name": "UpdatedUserType", "ouId": "ou-123", "schema": {}}`
+	goodJSON := `{"handle": "updated-user-type", "displayName": "Updated User Type", "ouId": "ou-123", "schema": {}}`
 	req := httptest.NewRequest(http.MethodPut, "/user-types/type-123", bytes.NewBufferString(goodJSON))
 	req.SetPathValue("id", "type-123")
 	w := httptest.NewRecorder()
@@ -321,6 +438,23 @@ func TestHandleEntityTypeDeleteRequest_Success(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, w.Code)
 }
 
+// An agent type that agents or configurations still use is a conflict with that state.
+func TestHandleEntityTypeDeleteRequest_AgentTypeInUseIsAConflict(t *testing.T) {
+	stub := &InlineStubEntityTypeService{
+		OnDeleteEntityType: func(ctx context.Context, cat TypeCategory, id string) *tidcommon.ServiceError {
+			return &ErrorAgentTypeInUse
+		},
+	}
+	handler := newEntityTypeHandler(stub, TypeCategoryAgent)
+	req := httptest.NewRequest(http.MethodDelete, "/agent-types/type-123", nil)
+	req.SetPathValue("id", "type-123")
+	w := httptest.NewRecorder()
+
+	handler.HandleEntityTypeDeleteRequest(w, req)
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), ErrorAgentTypeInUse.Code)
+}
+
 func TestHandleEntityTypeDeleteRequest_MissingID(t *testing.T) {
 	stub := &InlineStubEntityTypeService{}
 	handler := newEntityTypeHandler(stub, TypeCategoryUser)
@@ -375,4 +509,9 @@ func TestHandleEntityTypeListRequest_Success(t *testing.T) {
 
 	handler.HandleEntityTypeListRequest(w, req)
 	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestSanitizeSystemAttributes_KeepsPrimaryContacts(t *testing.T) {
+	attrs := &SystemAttributes{Display: "work", PrimaryEmail: "work", PrimaryMobile: "phone"}
+	assert.Equal(t, attrs, sanitizeSystemAttributes(attrs))
 }

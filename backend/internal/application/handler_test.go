@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package application
 
@@ -24,6 +9,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
@@ -36,8 +22,12 @@ import (
 	"github.com/thunder-id/thunderid/internal/application/model"
 	"github.com/thunder-id/thunderid/internal/cert"
 	inboundmodel "github.com/thunder-id/thunderid/internal/inboundclient/model"
+	"github.com/thunder-id/thunderid/internal/sharing"
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/error/apierror"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
+	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
 type HandlerTestSuite struct {
@@ -362,7 +352,7 @@ func (suite *HandlerTestSuite) TestHandleApplicationListRequest_Success() {
 		},
 	}
 
-	mockService.On("GetApplicationList", mock.Anything).Return(expectedList, nil)
+	mockService.On("GetApplicationList", mock.Anything, mock.Anything).Return(expectedList, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/applications", nil)
 	w := httptest.NewRecorder()
@@ -405,7 +395,7 @@ func (suite *HandlerTestSuite) TestHandleApplicationListRequest_WithTemplate() {
 		},
 	}
 
-	mockService.On("GetApplicationList", mock.Anything).Return(expectedList, nil)
+	mockService.On("GetApplicationList", mock.Anything, mock.Anything).Return(expectedList, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/applications", nil)
 	w := httptest.NewRecorder()
@@ -424,13 +414,135 @@ func (suite *HandlerTestSuite) TestHandleApplicationListRequest_WithTemplate() {
 	mockService.AssertExpectations(suite.T())
 }
 
+func (suite *HandlerTestSuite) TestHandleApplicationListRequest_WithOrganizationUnitFilter() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	mockService.On("GetApplicationList", mock.Anything, map[string]interface{}{"ouId": "ou-1"}).
+		Return(&model.ApplicationListResponse{Applications: []model.BasicApplicationResponse{}}, nil)
+
+	req := httptest.NewRequest(http.MethodGet,
+		"/applications?filter="+url.QueryEscape(`ouId eq "ou-1"`), nil)
+	w := httptest.NewRecorder()
+
+	handler.HandleApplicationListRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusOK, w.Code)
+	mockService.AssertExpectations(suite.T())
+}
+
+func (suite *HandlerTestSuite) TestHandleApplicationListRequest_InvalidFilter() {
+	for name, expression := range map[string]string{
+		"an empty filter":                   "",
+		"no value":                          "ouId eq",
+		"an unquoted ID":                    "ouId eq ou-1",
+		"another operator":                  `ouId sw "ou-1"`,
+		"a second expression joined by and": `ouId eq "ou-1" and name eq "App 1"`,
+	} {
+		suite.Run(name, func() {
+			mockService := NewApplicationServiceInterfaceMock(suite.T())
+			handler := newApplicationHandler(mockService)
+
+			req := httptest.NewRequest(http.MethodGet, "/applications?filter="+url.QueryEscape(expression), nil)
+			w := httptest.NewRecorder()
+
+			handler.HandleApplicationListRequest(w, req)
+
+			assert.Equal(suite.T(), http.StatusBadRequest, w.Code)
+			var errResp apierror.ErrorResponse
+			suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &errResp))
+			assert.Equal(suite.T(), ErrorInvalidFilter.Code, errResp.Code)
+		})
+	}
+}
+
+func (suite *HandlerTestSuite) TestHandleApplicationListRequest_WithProject() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	mockService.On("GetApplicationListByProject", mock.Anything, testProjectID, mock.Anything).
+		Return(&model.ApplicationListResponse{Applications: []model.BasicApplicationResponse{}}, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/applications?projectId=project-1", nil)
+	w := httptest.NewRecorder()
+
+	handler.HandleApplicationListRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusOK, w.Code)
+	mockService.AssertExpectations(suite.T())
+}
+
+func (suite *HandlerTestSuite) TestHandleApplicationListRequest_ProjectWithFilter() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	mockService.On("GetApplicationListByProject", mock.Anything, testProjectID,
+		map[string]interface{}{"ouId": "ou-1"}).
+		Return(&model.ApplicationListResponse{Applications: []model.BasicApplicationResponse{}}, nil)
+
+	req := httptest.NewRequest(http.MethodGet,
+		"/applications?projectId=project-1&filter="+url.QueryEscape(`ouId eq "ou-1"`), nil)
+	w := httptest.NewRecorder()
+
+	handler.HandleApplicationListRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusOK, w.Code)
+	mockService.AssertExpectations(suite.T())
+}
+
+func (suite *HandlerTestSuite) TestHandleApplicationPostRequest_PassesTheProject() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	mockService.On("CreateApplication", mock.Anything, mock.MatchedBy(func(app *model.ApplicationDTO) bool {
+		return app.ProjectID == testProjectID && app.OUID == ""
+	})).Return(nil, &ErrorInvalidProject)
+
+	body, _ := json.Marshal(model.ApplicationRequest{ProjectID: testProjectID, Name: "TestApp"})
+	req := httptest.NewRequest(http.MethodPost, "/applications", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	handler.HandleApplicationPostRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusBadRequest, w.Code)
+	var errResp apierror.ErrorResponse
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &errResp))
+	assert.Equal(suite.T(), ErrorInvalidProject.Code, errResp.Code)
+	mockService.AssertExpectations(suite.T())
+}
+
+func (suite *HandlerTestSuite) TestHandleApplicationPutRequest_PassesTheProject() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	mockService.On("UpdateApplication", mock.Anything, "test-app-id",
+		mock.MatchedBy(func(app *model.ApplicationDTO) bool {
+			return app.ProjectID == testProjectID && app.OUID == ""
+		})).Return(nil, &ErrorInvalidProject)
+
+	body, _ := json.Marshal(model.ApplicationRequest{ProjectID: testProjectID, Name: "UpdatedApp"})
+	req := httptest.NewRequest(http.MethodPut, "/applications/test-app-id", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", "test-app-id")
+	w := httptest.NewRecorder()
+
+	handler.HandleApplicationPutRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusBadRequest, w.Code)
+	var errResp apierror.ErrorResponse
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &errResp))
+	assert.Equal(suite.T(), ErrorInvalidProject.Code, errResp.Code)
+	mockService.AssertExpectations(suite.T())
+}
+
 func (suite *HandlerTestSuite) TestHandleApplicationListRequest_ServiceError() {
 	mockService := NewApplicationServiceInterfaceMock(suite.T())
 	handler := newApplicationHandler(mockService)
 
 	svcErr := &tidcommon.InternalServerError
 
-	mockService.On("GetApplicationList", mock.Anything).Return(nil, svcErr)
+	mockService.On("GetApplicationList", mock.Anything, mock.Anything).Return(nil, svcErr)
 
 	req := httptest.NewRequest(http.MethodGet, "/applications", nil)
 	w := httptest.NewRecorder()
@@ -476,6 +588,40 @@ func (suite *HandlerTestSuite) TestHandleApplicationGetRequest_Success() {
 	assert.Equal(suite.T(), "test-app-id", response.ID)
 	assert.Equal(suite.T(), "TestApp", response.Name)
 	assert.Equal(suite.T(), map[string]interface{}{"key3": "val3"}, response.Metadata)
+
+	mockService.AssertExpectations(suite.T())
+}
+
+// The detail response carries the effective status, and a held application does not read as active.
+// The handler rebuilds its response field by field, so status has to be copied explicitly.
+func (suite *HandlerTestSuite) TestHandleApplicationGetRequest_CarriesTheHeldStatus() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	mockService.On("GetApplication", mock.Anything, "held-app").Return(&providers.Application{
+		ID:   "held-app",
+		Name: "HeldApp",
+		Status: &providers.ApplicationStatusReport{
+			Value: providers.AccessStatusSuspended,
+		},
+	}, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/applications/held-app", nil)
+	req.SetPathValue("id", "held-app")
+	w := httptest.NewRecorder()
+
+	handler.HandleApplicationGetRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusOK, w.Code)
+
+	var response model.ApplicationGetResponse
+	assert.NoError(suite.T(), json.Unmarshal(w.Body.Bytes(), &response))
+	if assert.NotNil(suite.T(), response.Status) {
+		assert.Equal(suite.T(), providers.AccessStatusSuspended, response.Status.Value)
+		var body map[string]json.RawMessage
+		assert.NoError(suite.T(), json.Unmarshal(w.Body.Bytes(), &body))
+		assert.JSONEq(suite.T(), `{"value":"SUSPENDED"}`, string(body["status"]))
+	}
 
 	mockService.AssertExpectations(suite.T())
 }
@@ -758,6 +904,30 @@ func (suite *HandlerTestSuite) TestHandleApplicationPutRequest_Success() {
 	assert.Equal(suite.T(), map[string]interface{}{"key2": "val2"}, response.Metadata)
 
 	mockService.AssertExpectations(suite.T())
+}
+
+func (suite *HandlerTestSuite) TestHandleApplicationPutRequest_ReportsTheDerivedStatus() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.On("UpdateApplication", mock.Anything, "test-app-id",
+		mock.MatchedBy(func(dto *model.ApplicationDTO) bool { return dto.Status == nil })).
+		Return(&model.ApplicationDTO{ID: "test-app-id", Name: "UpdatedApp",
+			Status: &providers.ApplicationStatusReport{Value: providers.AccessStatusActive}}, nil).Once()
+
+	body := `{"ouId":"ou-123","name":"UpdatedApp","status":{"value":"SUSPENDED"}}`
+	req := httptest.NewRequest(http.MethodPut, "/applications/test-app-id", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", "test-app-id")
+	w := httptest.NewRecorder()
+
+	handler.HandleApplicationPutRequest(w, req)
+
+	suite.Equal(http.StatusOK, w.Code)
+	var response struct {
+		Status json.RawMessage `json:"status"`
+	}
+	suite.NoError(json.Unmarshal(w.Body.Bytes(), &response))
+	suite.JSONEq(`{"value":"ACTIVE"}`, string(response.Status))
 }
 
 func (suite *HandlerTestSuite) TestHandleApplicationPutRequest_WithTemplate() {
@@ -1045,6 +1215,77 @@ func (suite *HandlerTestSuite) TestHandleApplicationDeleteRequest_ServiceError()
 	mockService.AssertExpectations(suite.T())
 }
 
+// The new secret is returned once, in the body, and the response is not cached.
+func (suite *HandlerTestSuite) TestHandleClientSecretRegenerateRequest_Success() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.On("RegenerateClientSecret", mock.Anything, "test-app-id").
+		Return(&model.ClientSecretResponse{ClientSecret: "new-secret"}, nil).Once()
+
+	req := httptest.NewRequest(http.MethodPost, "/applications/test-app-id/client-secret/regenerate", nil)
+	req.SetPathValue("id", "test-app-id")
+	w := httptest.NewRecorder()
+
+	handler.HandleClientSecretRegenerateRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusOK, w.Code)
+	assert.Equal(suite.T(), "no-store", w.Header().Get("Cache-Control"))
+	var resp model.ClientSecretResponse
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(suite.T(), "new-secret", resp.ClientSecret)
+	assert.NotContains(suite.T(), w.Body.String(), "revocationIncomplete", "a complete revocation is not flagged")
+}
+
+func (suite *HandlerTestSuite) TestHandleClientSecretRegenerateRequest_InvalidID() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	req := httptest.NewRequest(http.MethodPost, "/applications//client-secret/regenerate", nil)
+	req.SetPathValue("id", "")
+	w := httptest.NewRecorder()
+
+	handler.HandleClientSecretRegenerateRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusBadRequest, w.Code)
+	var errResp apierror.ErrorResponse
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &errResp))
+	assert.Equal(suite.T(), ErrorInvalidApplicationID.Code, errResp.Code)
+}
+
+// Each refusal of the service is answered with the status its kind calls for, and no secret.
+func (suite *HandlerTestSuite) TestHandleClientSecretRegenerateRequest_Errors() {
+	tests := []struct {
+		name   string
+		err    *tidcommon.ServiceError
+		status int
+	}{
+		{"not found", &ErrorApplicationNotFound, http.StatusNotFound},
+		{"no client secret", &ErrorApplicationHasNoClientSecret, http.StatusBadRequest},
+		{"declarative", &ErrorCannotModifyDeclarativeResource, http.StatusBadRequest},
+		{"not permitted", &sysauthz.ErrorGrantNotPermitted, http.StatusForbidden},
+		{"unauthorized", &tidcommon.ErrorUnauthorized, http.StatusForbidden},
+		{"server error", &tidcommon.InternalServerError, http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		suite.Run(tt.name, func() {
+			mockService := NewApplicationServiceInterfaceMock(suite.T())
+			handler := newApplicationHandler(mockService)
+			mockService.On("RegenerateClientSecret", mock.Anything, "test-app-id").Return(nil, tt.err).Once()
+
+			req := httptest.NewRequest(http.MethodPost, "/applications/test-app-id/client-secret/regenerate", nil)
+			req.SetPathValue("id", "test-app-id")
+			w := httptest.NewRecorder()
+
+			handler.HandleClientSecretRegenerateRequest(w, req)
+
+			assert.Equal(suite.T(), tt.status, w.Code)
+			var errResp apierror.ErrorResponse
+			suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &errResp))
+			assert.Equal(suite.T(), tt.err.Code, errResp.Code)
+		})
+	}
+}
+
 func (suite *HandlerTestSuite) TestProcessInboundAuthConfig_Success() {
 	mockService := NewApplicationServiceInterfaceMock(suite.T())
 	handler := newApplicationHandler(mockService)
@@ -1242,6 +1483,41 @@ func (suite *HandlerTestSuite) TestHandleError_ClientError() {
 	err := json.Unmarshal(w.Body.Bytes(), &errResp)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), ErrorInvalidApplicationName.Code, errResp.Code)
+}
+
+func (suite *HandlerTestSuite) TestHandleError_SharedApplicationReadOnly() {
+	handler := newApplicationHandler(NewApplicationServiceInterfaceMock(suite.T()))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPut, "/applications/app-1", nil)
+
+	handler.handleError(context.Background(), w, r, &ErrorSharedApplicationReadOnly)
+
+	assert.Equal(suite.T(), http.StatusForbidden, w.Code)
+	var errResp apierror.ErrorResponse
+	assert.NoError(suite.T(), json.Unmarshal(w.Body.Bytes(), &errResp))
+	assert.Equal(suite.T(), ErrorSharedApplicationReadOnly.Code, errResp.Code)
+}
+
+func (suite *HandlerTestSuite) TestHandleApplicationGetRequest_SharedApplication() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.On("GetApplication", mock.Anything, "app-1").Return(&providers.Application{
+		ID: "app-1", OUID: "ou-1", Name: "TestApp", IsOwnedByOU: new(false), IsReadOnly: true,
+	}, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/applications/app-1", nil)
+	req.SetPathValue("id", "app-1")
+	w := httptest.NewRecorder()
+
+	handler.HandleApplicationGetRequest(w, req)
+
+	assert.Equal(suite.T(), http.StatusOK, w.Code)
+	var response map[string]interface{}
+	assert.NoError(suite.T(), json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(suite.T(), "ou-1", response["ouId"])
+	assert.Equal(suite.T(), false, response["isOwnedByOU"])
+	assert.Equal(suite.T(), true, response["isReadOnly"])
 }
 
 func (suite *HandlerTestSuite) TestHandleError_NotFoundError() {
@@ -1689,7 +1965,7 @@ func (suite *HandlerTestSuite) TestHandleApplicationListRequest_EncodeResponseEr
 		Count:        1,
 	}
 
-	mockService.On("GetApplicationList", mock.Anything).Return(listResponse, nil)
+	mockService.On("GetApplicationList", mock.Anything, mock.Anything).Return(listResponse, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/applications", nil)
 	w := &failingResponseWriter{failOnce: true}
@@ -2495,4 +2771,476 @@ func (suite *HandlerTestSuite) TestHandleApplicationPutRequest_ForwardsPasskeyAl
 
 	assert.Equal(suite.T(), http.StatusOK, w.Code)
 	mockService.AssertExpectations(suite.T())
+}
+
+// ----- Sharing policy handlers -----
+
+// sharingRequest builds a request carrying the path values the mux would have set.
+func sharingRequest(method, target string, body interface{}, pathValues map[string]string,
+) *http.Request {
+	var reader *bytes.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		reader = bytes.NewReader(raw)
+	} else {
+		reader = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, target, reader)
+	for k, v := range pathValues {
+		req.SetPathValue(k, v)
+	}
+	return req
+}
+
+// The framework refuses a limit below one, so a listing that names none, or names zero as the
+// other listings allow, has to send a page size rather than a zero.
+func (suite *HandlerTestSuite) TestSharingPaginationDefaultsToAPage() {
+	for name, query := range map[string]url.Values{
+		"no limit":     {},
+		"a zero limit": {"limit": {"0"}},
+	} {
+		suite.Run(name, func() {
+			limit, offset, svcErr := parsePaginationParams(query)
+
+			suite.Require().Nil(svcErr)
+			suite.Equal(serverconst.DefaultPageSize, limit)
+			suite.Equal(0, offset)
+		})
+	}
+}
+
+// A value the caller did send is passed through, bounds included, because the bounds are the
+// framework's to enforce and its refusal names which one was wrong.
+func (suite *HandlerTestSuite) TestSharingPaginationPassesThroughWhatWasAsked() {
+	limit, offset, svcErr := parsePaginationParams(url.Values{
+		"limit": {"5"}, "offset": {"10"}})
+
+	suite.Require().Nil(svcErr)
+	suite.Equal(5, limit)
+	suite.Equal(10, offset)
+}
+
+// A value that is not a number never reaches the framework, and the refusal names which parameter.
+func (suite *HandlerTestSuite) TestSharingPaginationRefusesNonNumbers() {
+	_, _, svcErr := parsePaginationParams(url.Values{"limit": {"all"}})
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorInvalidLimit.Code, svcErr.Code)
+
+	_, _, svcErr = parsePaginationParams(url.Values{"offset": {"back"}})
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorInvalidOffset.Code, svcErr.Code)
+}
+
+// A page the handler cannot parse and a page the framework refuses are the same mistake, so the
+// caller gets the same answer either way. Without the translation below, limit=-1 would come back
+// as APP-1051 and describe a policy the caller never sent.
+func (suite *HandlerTestSuite) TestSharingPaginationAnswersAlikeFromEitherSide() {
+	for _, tc := range []struct {
+		name      string
+		unparsed  url.Values
+		fromStack *tidcommon.ServiceError
+		want      tidcommon.ServiceError
+	}{
+		{
+			name:      "limit",
+			unparsed:  url.Values{"limit": {"all"}},
+			fromStack: &sharing.ErrorInvalidLimit,
+			want:      ErrorInvalidLimit,
+		},
+		{
+			name:      "offset",
+			unparsed:  url.Values{"offset": {"back"}},
+			fromStack: &sharing.ErrorInvalidOffset,
+			want:      ErrorInvalidOffset,
+		},
+	} {
+		suite.Run(tc.name, func() {
+			_, _, parseErr := parsePaginationParams(tc.unparsed)
+			suite.Require().NotNil(parseErr)
+
+			translated := translateSharingError(tc.fromStack)
+			suite.Require().NotNil(translated)
+
+			suite.Equal(tc.want.Code, parseErr.Code, "the handler answers in this package's namespace")
+			suite.Equal(tc.want.Code, translated.Code, "and so does the framework's own refusal")
+			suite.Equal(parseErr.Code, translated.Code)
+			suite.NotEqual(ErrorInvalidSharingPolicy.Code, translated.Code,
+				"a bad page is not an invalid policy")
+		})
+	}
+}
+
+// The status separates the three kinds of refusal a sharing call produces: a malformed request, a
+// policy that is not there, and a conflict with state the caller has not seen.
+func (suite *HandlerTestSuite) TestSharingErrorsCarryTheirOwnStatus() {
+	for _, tc := range []struct {
+		name       string
+		svcErr     *tidcommon.ServiceError
+		wantStatus int
+	}{
+		{"a policy the unit may not write", &ErrorInvalidSharingPolicy, http.StatusBadRequest},
+		{"no such policy", &ErrorSharingPolicyNotFound, http.StatusNotFound},
+		{"a second policy for one unit", &ErrorSharingPolicyExists, http.StatusConflict},
+		{"a stale version", &ErrorSharingPolicyVersionMismatch, http.StatusConflict},
+		{"a declared policy", &ErrorSharingPolicyDeclared, http.StatusBadRequest},
+		{"an unshared organization unit", &ErrorApplicationNotSharedToOU, http.StatusNotFound},
+		{"a framework failure", &tidcommon.InternalServerError, http.StatusInternalServerError},
+	} {
+		suite.Run(tc.name, func() {
+			mockService := NewApplicationServiceInterfaceMock(suite.T())
+			handler := newApplicationHandler(mockService)
+			mockService.EXPECT().GetSharingPolicy(mock.Anything, "app-1", "p1").
+				Return(sharing.Policy{}, tc.svcErr)
+
+			w := httptest.NewRecorder()
+			handler.HandleSharingPolicyGetRequest(w,
+				sharingRequest(http.MethodGet, "/applications/app-1/sharing-policies/p1", nil,
+					map[string]string{"id": "app-1", "policyId": "p1"}))
+
+			suite.Equal(tc.wantStatus, w.Code)
+			var body map[string]interface{}
+			suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &body))
+			suite.Equal(tc.svcErr.Code, body["code"])
+		})
+	}
+}
+
+// A create answers 201 with the recorded policy.
+func (suite *HandlerTestSuite) TestSharingPolicyPostAnswersCreated() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.EXPECT().CreateSharingPolicy(mock.Anything, "app-1", mock.Anything).
+		Return(sharing.Policy{ID: "p1", Version: 1,
+			ChildUnits: &sharing.ChildUnits{Mode: sharing.ChildUnitsAll}}, nil)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyPostRequest(w, sharingRequest(http.MethodPost,
+		"/applications/app-1/sharing-policies",
+		map[string]interface{}{"childUnits": map[string]string{"mode": "all"}},
+		map[string]string{"id": "app-1"}))
+
+	suite.Require().Equal(http.StatusCreated, w.Code, "body: %s", w.Body.String())
+	var body map[string]interface{}
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &body))
+	suite.Equal("p1", body["id"])
+	suite.Equal(map[string]interface{}{"mode": "all"}, body["childUnits"],
+		"the policy comes back stating its sections the way a request does")
+	suite.NotContains(body, "targets")
+}
+
+// A body that is not a policy request is refused before the service is asked anything.
+func (suite *HandlerTestSuite) TestSharingPolicyPostRefusesAMalformedBody() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/applications/app-1/sharing-policies",
+		bytes.NewReader([]byte("{not json")))
+	req.SetPathValue("id", "app-1")
+	handler.HandleSharingPolicyPostRequest(w, req)
+
+	suite.Equal(http.StatusBadRequest, w.Code)
+}
+
+// A field name the body gets wrong is refused rather than dropped. The spec marks every section
+// additionalProperties: false, and nothing validates a request against the spec at runtime, so
+// without this a misspelled excludedOuIds would read as a section with no exclusions and share the
+// application with the organization unit the caller named to keep it from.
+func (suite *HandlerTestSuite) TestSharingPolicyPostRefusesAnUnknownField() {
+	for _, tc := range []struct {
+		name string
+		body map[string]interface{}
+	}{
+		{
+			name: "a misspelled exclusion silently widens the share",
+			body: map[string]interface{}{"childUnits": map[string]interface{}{
+				"mode": "all", "excludeOuIds": []string{"acme-trial"}}},
+		},
+		{
+			name: "an unknown field beside the sections",
+			body: map[string]interface{}{
+				"childUnits":    map[string]string{"mode": "all"},
+				"totallyMadeUp": "x"},
+		},
+		{
+			name: "the flat targets list this API used to take",
+			body: map[string]interface{}{
+				"targets": []map[string]string{{"scope": "allChildren"}}},
+		},
+		{
+			name: "an unknown field on a named unit",
+			body: map[string]interface{}{"childUnits": map[string]interface{}{
+				"mode": "selected",
+				"units": []map[string]string{
+					{"ouId": "acme-customer-a", "reach": "unit", "scope": "child"}}}},
+		},
+	} {
+		suite.Run(tc.name, func() {
+			mockService := NewApplicationServiceInterfaceMock(suite.T())
+			handler := newApplicationHandler(mockService)
+
+			w := httptest.NewRecorder()
+			handler.HandleSharingPolicyPostRequest(w, sharingRequest(http.MethodPost,
+				"/applications/app-1/sharing-policies", tc.body, map[string]string{"id": "app-1"}))
+
+			// The service mock records no call: the body never gets that far.
+			suite.Equal(http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+		})
+	}
+}
+
+// The schema lists no policy id, so a body carrying one is refused rather than silently accepted
+// and dropped. The id is the framework's to mint.
+func (suite *HandlerTestSuite) TestSharingPolicyPostRefusesWhatTheSchemaOmits() {
+	for _, tc := range []struct {
+		name string
+		body map[string]interface{}
+	}{
+		{
+			name: "a policy id",
+			body: map[string]interface{}{
+				"id":         "caller-chosen",
+				"childUnits": map[string]string{"mode": "all"},
+			},
+		},
+	} {
+		suite.Run(tc.name, func() {
+			mockService := NewApplicationServiceInterfaceMock(suite.T())
+			handler := newApplicationHandler(mockService)
+
+			w := httptest.NewRecorder()
+			handler.HandleSharingPolicyPostRequest(w, sharingRequest(http.MethodPost,
+				"/applications/app-1/sharing-policies", tc.body, map[string]string{"id": "app-1"}))
+
+			// The service mock records no call: the body never gets that far.
+			suite.Equal(http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+		})
+	}
+}
+
+// The spelling the spec gives still decodes, so the refusal above is about the unknown name and not
+// about exclusions in general.
+func (suite *HandlerTestSuite) TestSharingPolicyPostAcceptsExclusions() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	var recorded sharing.PolicyRequest
+	mockService.EXPECT().CreateSharingPolicy(mock.Anything, "app-1", mock.Anything).
+		Run(func(_ context.Context, _ string, req sharing.PolicyRequest) { recorded = req }).
+		Return(sharing.Policy{ID: "p1", Version: 1}, nil)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyPostRequest(w, sharingRequest(http.MethodPost,
+		"/applications/app-1/sharing-policies",
+		map[string]interface{}{"childUnits": map[string]interface{}{
+			"mode": "all", "excludedOuIds": []string{"acme-trial"}}},
+		map[string]string{"id": "app-1"}))
+
+	suite.Require().Equal(http.StatusCreated, w.Code, "body: %s", w.Body.String())
+	suite.Require().NotNil(recorded.ChildUnits)
+	suite.Equal(sharing.ChildUnitsAll, recorded.ChildUnits.Mode)
+	suite.Equal([]string{"acme-trial"}, recorded.ChildUnits.ExcludedOUIDs)
+}
+
+// Overlay rules decode and reach the service, on a section and on a named unit. The refusal is the
+// framework's, since an application declares no field for them to govern.
+func (suite *HandlerTestSuite) TestSharingPolicyPostPassesOverlayRulesToTheService() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	var recorded sharing.PolicyRequest
+	mockService.EXPECT().CreateSharingPolicy(mock.Anything, "app-1", mock.Anything).
+		Run(func(_ context.Context, _ string, req sharing.PolicyRequest) { recorded = req }).
+		Return(sharing.Policy{}, &ErrorInvalidSharingPolicy)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyPostRequest(w, sharingRequest(http.MethodPost,
+		"/applications/app-1/sharing-policies",
+		map[string]interface{}{"childUnits": map[string]interface{}{
+			"mode":         "selected",
+			"overlayRules": map[string]interface{}{"isRecoveryFlowEnabled": map[string]bool{"editable": false}},
+			"units": []map[string]interface{}{{
+				"ouId": "acme-customer-a", "reach": "unit",
+				"overlayRules": map[string]interface{}{"isRecoveryFlowEnabled": map[string]bool{"editable": true}},
+			}}}},
+		map[string]string{"id": "app-1"}))
+
+	suite.Equal(http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	var errResp apierror.ErrorResponse
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &errResp))
+	suite.Equal(ErrorInvalidSharingPolicy.Code, errResp.Code)
+	suite.Require().NotNil(recorded.ChildUnits)
+	suite.Contains(recorded.ChildUnits.OverlayRules, "isRecoveryFlowEnabled")
+	suite.Require().Len(recorded.ChildUnits.Units, 1)
+	suite.Contains(recorded.ChildUnits.Units[0].OverlayRules, "isRecoveryFlowEnabled")
+}
+
+// This API leaves a deployment-wide reach to resource files and imports, so a create stating one is
+// refused before the service is asked anything. The framework itself would accept it.
+func (suite *HandlerTestSuite) TestSharingPolicyPostRefusesADeploymentWideReach() {
+	for _, tc := range []struct {
+		name string
+		body map[string]interface{}
+	}{
+		{"all units", map[string]interface{}{"allUnits": map[string]interface{}{}}},
+		{"every other tree's root", map[string]interface{}{
+			"otherTreeRoots": map[string]string{"mode": "all"}}},
+		{"every other tree's root beside child units", map[string]interface{}{
+			"childUnits":     map[string]string{"mode": "all"},
+			"otherTreeRoots": map[string]string{"mode": "all"}}},
+	} {
+		suite.Run(tc.name, func() {
+			mockService := NewApplicationServiceInterfaceMock(suite.T())
+			handler := newApplicationHandler(mockService)
+
+			w := httptest.NewRecorder()
+			handler.HandleSharingPolicyPostRequest(w, sharingRequest(http.MethodPost,
+				"/applications/app-1/sharing-policies", tc.body, map[string]string{"id": "app-1"}))
+
+			// The service mock records no call: the body never gets that far.
+			suite.Require().Equal(http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+			var body map[string]interface{}
+			suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &body))
+			suite.Equal(ErrorDeploymentWideSharingNotAllowed.Code, body["code"])
+		})
+	}
+}
+
+// Named roots of other trees are not deployment-wide, so they still reach the service.
+func (suite *HandlerTestSuite) TestSharingPolicyPostPassesNamedRoots() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.EXPECT().CreateSharingPolicy(mock.Anything, "app-1", mock.Anything).
+		Return(sharing.Policy{ID: "p1", Version: 1}, nil)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyPostRequest(w, sharingRequest(http.MethodPost,
+		"/applications/app-1/sharing-policies",
+		map[string]interface{}{"otherTreeRoots": map[string]interface{}{
+			"mode": "selected", "units": []map[string]string{{"ouId": "partner-root"}}}},
+		map[string]string{"id": "app-1"}))
+
+	suite.Equal(http.StatusCreated, w.Code, "body: %s", w.Body.String())
+}
+
+// An edit cannot change whose decision a policy is, since that would be another policy, so a PUT
+// naming an issuer is refused rather than answered with the old issuer as though it had applied.
+func (suite *HandlerTestSuite) TestSharingPolicyPutRefusesAnIssuer() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyPutRequest(w, sharingRequest(http.MethodPut,
+		"/applications/app-1/sharing-policies/p1",
+		map[string]interface{}{"version": 1, "initiatingOuId": "another-ou",
+			"childUnits": map[string]string{"mode": "all"}},
+		map[string]string{"id": "app-1", "policyId": "p1"}))
+
+	// The service mock records no call: the body never gets that far.
+	suite.Require().Equal(http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	var body map[string]interface{}
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &body))
+	suite.Equal(ErrorInvalidRequestFormat.Code, body["code"])
+}
+
+// An edit restates a deployment-wide section to move its exclusions, so the refusal a create gets
+// does not apply here. Whether the edit widens the policy is the framework's rule to enforce.
+func (suite *HandlerTestSuite) TestSharingPolicyPutPassesADeploymentWideSection() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	var recorded sharing.PolicyRequest
+	mockService.EXPECT().UpdateSharingPolicy(mock.Anything, "app-1", "p1", mock.Anything).
+		Run(func(_ context.Context, _, _ string, req sharing.PolicyRequest) { recorded = req }).
+		Return(sharing.Policy{ID: "p1", Version: 3}, nil)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyPutRequest(w, sharingRequest(http.MethodPut,
+		"/applications/app-1/sharing-policies/p1",
+		map[string]interface{}{"version": 2,
+			"allUnits": map[string]interface{}{"excludedOuIds": []string{"acme-trial"}}},
+		map[string]string{"id": "app-1", "policyId": "p1"}))
+
+	suite.Require().Equal(http.StatusOK, w.Code, "body: %s", w.Body.String())
+	suite.Require().NotNil(recorded.AllUnits)
+	suite.Equal([]string{"acme-trial"}, recorded.AllUnits.ExcludedOUIDs)
+}
+
+// A delete answers 204 with no body.
+func (suite *HandlerTestSuite) TestSharingPolicyDeleteAnswersNoContent() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.EXPECT().DeleteSharingPolicy(mock.Anything, "app-1", "p1").Return(nil)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyDeleteRequest(w, sharingRequest(http.MethodDelete,
+		"/applications/app-1/sharing-policies/p1", nil,
+		map[string]string{"id": "app-1", "policyId": "p1"}))
+
+	suite.Equal(http.StatusNoContent, w.Code)
+	suite.Empty(w.Body.String())
+}
+
+// The organization unit to resolve for travels as a query parameter, and the empty collections
+// come back as collections rather than as null, so a client can read them without a nil check.
+func (suite *HandlerTestSuite) TestOverlayRulesReadsTheUnitFromTheQuery() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.EXPECT().ResolveSharingOverlay(mock.Anything, "app-1", "child-a").
+		Return(sharing.ResolvedOverlay{OUID: "child-a", Visible: true}, nil)
+
+	w := httptest.NewRecorder()
+	handler.HandleOverlayRuleGetRequest(w, sharingRequest(http.MethodGet,
+		"/applications/app-1/overlay-rules?ouId=child-a", nil, map[string]string{"id": "app-1"}))
+
+	suite.Require().Equal(http.StatusOK, w.Code)
+	var body map[string]interface{}
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &body))
+	suite.Equal("child-a", body["ouId"])
+	suite.Equal(true, body["visible"])
+	suite.NotNil(body["rules"], "an absent rule set is an empty object, not null")
+	suite.NotNil(body["policyIds"], "an absent policy list is an empty array, not null")
+}
+
+// A listing shapes every policy it returns and carries the page counts through.
+func (suite *HandlerTestSuite) TestSharingPolicyListShapesThePage() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.EXPECT().ListSharingPolicies(mock.Anything, "app-1", serverconst.DefaultPageSize, 0).
+		Return(sharing.PolicyList{
+			TotalResults: 1, StartIndex: 1, Count: 1,
+			Policies: []sharing.Policy{{ID: "p1", ChildUnits: &sharing.ChildUnits{
+				Mode:  sharing.ChildUnitsSelected,
+				Units: []sharing.ChildUnit{{OUID: "child-a", Reach: sharing.ReachUnit}}}}},
+		}, nil)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyListRequest(w, sharingRequest(http.MethodGet,
+		"/applications/app-1/sharing-policies", nil, map[string]string{"id": "app-1"}))
+
+	suite.Require().Equal(http.StatusOK, w.Code)
+	var body sharing.PolicyListResponse
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &body))
+	suite.Equal(1, body.TotalResults)
+	suite.Require().Len(body.Policies, 1)
+	suite.Require().NotNil(body.Policies[0].ChildUnits)
+	suite.Equal([]sharing.ChildUnitRequest{{OUID: "child-a", Reach: sharing.ReachUnit}},
+		body.Policies[0].ChildUnits.Units)
+	suite.Empty(body.Links, "one page has nowhere to link to")
+}
+
+// The page links point at this application's own policy listing.
+func (suite *HandlerTestSuite) TestSharingPolicyListLinksThePages() {
+	mockService := NewApplicationServiceInterfaceMock(suite.T())
+	handler := newApplicationHandler(mockService)
+	mockService.EXPECT().ListSharingPolicies(mock.Anything, "app-1", 1, 0).
+		Return(sharing.PolicyList{TotalResults: 2, StartIndex: 1, Count: 1,
+			Policies: []sharing.Policy{{ID: "p1"}}}, nil)
+
+	w := httptest.NewRecorder()
+	handler.HandleSharingPolicyListRequest(w, sharingRequest(http.MethodGet,
+		"/applications/app-1/sharing-policies?limit=1&offset=0", nil, map[string]string{"id": "app-1"}))
+
+	suite.Require().Equal(http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var body sharing.PolicyListResponse
+	suite.Require().NoError(json.Unmarshal(w.Body.Bytes(), &body))
+	suite.Contains(body.Links, sysutils.Link{
+		Href: "/applications/app-1/sharing-policies?offset=1&limit=1", Rel: "next"})
 }

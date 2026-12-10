@@ -1,25 +1,12 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
-import {Box, Card, CardActionArea, CardContent, Chip, Stack, Typography} from '@wso2/oxygen-ui';
-import {ArrowLeftRight, CircleCheck, KeyRound, LogIn, Send, ShieldCheck, Webhook} from '@wso2/oxygen-ui-icons-react';
+import {Box, Stack, Typography} from '@wso2/oxygen-ui';
+import {KeyRound, Mail, MessagesSquare, ServerCog, ShieldCheck, Webhook} from '@wso2/oxygen-ui-icons-react';
 import type {JSX} from 'react';
 import {useTranslation} from 'react-i18next';
+import SelectableConnectionCard from './SelectableConnectionCard';
+import {POLICY_DECISION_POINT_TYPE} from '../../constants/connection-wizard';
 import {type ConnectionType, ConnectionTypes} from '../../models/connection';
 
 /**
@@ -28,7 +15,7 @@ import {type ConnectionType, ConnectionTypes} from '../../models/connection';
  * OIDC connection through the dedicated trusted-issuer form rather than the generic
  * `ConnectionForm`.
  */
-export type SelectableConnectionType = ConnectionType | 'trusted-idp';
+export type SelectableConnectionType = ConnectionType | 'trusted-idp' | typeof POLICY_DECISION_POINT_TYPE;
 
 interface SelectConnectionTypeProps {
   selectedType: SelectableConnectionType | null;
@@ -38,10 +25,12 @@ interface SelectConnectionTypeProps {
 interface TypeOption {
   type: SelectableConnectionType;
   labelKey: string;
+  labelDefault: string;
   descriptionKey: string;
+  descriptionDefault: string;
   tagKey: string;
+  tagDefault: string;
   icon: JSX.Element;
-  tagIcon: JSX.Element;
   comingSoon: boolean;
 }
 
@@ -52,100 +41,109 @@ export default function SelectConnectionType({selectedType, onSelect}: SelectCon
     {
       type: ConnectionTypes.OIDC,
       labelKey: 'wizard.type.oidc.label',
+      labelDefault: 'OpenID Connect Provider',
       descriptionKey: 'wizard.type.oidc.description',
+      descriptionDefault: 'Connect any OpenID Connect identity provider.',
       tagKey: 'wizard.type.oidc.tag',
+      tagDefault: 'Login provider · Enterprise',
       icon: <ShieldCheck size={28} />,
-      tagIcon: <LogIn size={14} />,
       comingSoon: false,
     },
     {
       type: ConnectionTypes.OAUTH,
       labelKey: 'wizard.type.oauth.label',
+      labelDefault: 'OAuth 2 Provider',
       descriptionKey: 'wizard.type.oauth.description',
+      descriptionDefault: 'Connect any OAuth 2 identity provider.',
       tagKey: 'wizard.type.oauth.tag',
+      tagDefault: 'Login provider · Enterprise',
       icon: <KeyRound size={28} />,
-      tagIcon: <LogIn size={14} />,
       comingSoon: false,
     },
     {
       type: 'trusted-idp',
       labelKey: 'wizard.type.trustedIdp.label',
+      labelDefault: 'Trusted token issuer',
       descriptionKey: 'wizard.type.trustedIdp.description',
+      descriptionDefault: "Trust an external IdP's identity assertions and exchange them for access tokens.",
       tagKey: 'wizard.type.trustedIdp.tag',
+      tagDefault: 'Token exchange · ID-JAG',
       icon: <ShieldCheck size={28} />,
-      tagIcon: <ArrowLeftRight size={14} />,
       comingSoon: false,
     },
     {
-      // Backend support (/connections/sms-gateway) is wired; the console wizard for this
-      // card is a follow-up, so it stays comingSoon here.
-      type: 'custom-sms' as ConnectionType,
+      type: POLICY_DECISION_POINT_TYPE,
+      labelKey: 'wizard.type.policyDecisionPoint.label',
+      labelDefault: 'Policy decision point (PDP)',
+      descriptionKey: 'wizard.type.policyDecisionPoint.description',
+      descriptionDefault: 'Connect a policy decision point using a supported authorization protocol.',
+      tagKey: 'wizard.type.policyDecisionPoint.tag',
+      tagDefault: 'Authorization · PDP',
+      icon: <ServerCog size={28} />,
+      comingSoon: false,
+    },
+    {
+      type: ConnectionTypes.SMS_GATEWAY,
       labelKey: 'wizard.type.sms.label',
+      labelDefault: 'SMS gateway',
       descriptionKey: 'wizard.type.sms.description',
+      descriptionDefault: 'Route SMS through your own HTTP gateway.',
       tagKey: 'wizard.type.sms.tag',
+      tagDefault: 'Message sender · SMS',
+      icon: <MessagesSquare size={28} />,
+      comingSoon: false,
+    },
+    {
+      type: ConnectionTypes.SMTP,
+      labelKey: 'wizard.type.smtp.label',
+      labelDefault: 'Email provider (SMTP)',
+      descriptionKey: 'wizard.type.smtp.description',
+      descriptionDefault: 'Deliver email through your own SMTP server.',
+      tagKey: 'wizard.type.smtp.tag',
+      tagDefault: 'Message sender · Email',
+      icon: <Mail size={28} />,
+      comingSoon: false,
+    },
+    {
+      type: ConnectionTypes.HTTP,
+      labelKey: 'wizard.type.http.label',
+      labelDefault: 'Service endpoint',
+      descriptionKey: 'wizard.type.http.description',
+      descriptionDefault: 'Call an HTTP service from a flow, such as a risk engine or a custom check.',
+      tagKey: 'wizard.type.http.tag',
+      tagDefault: 'Extension · HTTP',
       icon: <Webhook size={28} />,
-      tagIcon: <Send size={14} />,
-      comingSoon: true,
+      comingSoon: false,
     },
   ];
 
   return (
-    <Stack direction="column" spacing={1} data-testid="select-connection-type">
-      <Typography variant="h1" gutterBottom>
-        {t('wizard.type.heading')}
-      </Typography>
-      <Typography variant="subtitle1" gutterBottom>
-        {t('wizard.type.subheading')}
-      </Typography>
+    <Stack direction="column" spacing={3} data-testid="select-connection-type">
+      <Stack direction="column" spacing={0.5}>
+        <Typography variant="h1">{t('wizard.type.heading', 'What kind of connection do you want to add?')}</Typography>
+        <Typography variant="body1" color="text.secondary">
+          {t(
+            'wizard.type.subheading',
+            "Custom connections aren't in the vendor catalog. Pick the type of integration you want to wire up.",
+          )}
+        </Typography>
+      </Stack>
 
-      <Box
-        sx={{
-          display: 'grid',
-          gridTemplateColumns: {xs: '1fr', sm: 'repeat(2, 1fr)', md: 'repeat(3, 1fr)', xl: 'repeat(4, 1fr)'},
-          gap: 2,
-          mt: 3,
-        }}
-      >
+      <Box sx={{display: 'grid', gridTemplateColumns: {xs: '1fr', md: 'repeat(3, 1fr)'}, gap: 2}}>
         {options.map((option) => {
           const isSelected: boolean = selectedType === option.type;
           return (
-            <Card key={option.type} variant="outlined" sx={{opacity: option.comingSoon ? 0.6 : 1}}>
-              <CardActionArea
-                disabled={option.comingSoon}
-                onClick={() => onSelect(option.type)}
-                data-testid={`connection-type-option-${option.type}`}
-                sx={{
-                  height: '100%',
-                  border: 1,
-                  borderColor: isSelected ? 'primary.main' : 'divider',
-                  transition: 'all 0.2s ease-in-out',
-                  '&:hover': {borderColor: option.comingSoon ? 'divider' : 'primary.main'},
-                }}
-              >
-                <CardContent sx={{p: 2.5}}>
-                  <Stack direction="row" justifyContent="space-between" alignItems="flex-start">
-                    <Box sx={{color: isSelected ? 'primary.main' : 'text.secondary'}}>{option.icon}</Box>
-                    {option.comingSoon ? (
-                      <Chip size="small" label={t('card.comingSoon')} />
-                    ) : (
-                      isSelected && <CircleCheck size={20} color="var(--mui-palette-primary-main)" />
-                    )}
-                  </Stack>
-                  <Typography variant="h6" sx={{mt: 2}}>
-                    {t(option.labelKey)}
-                  </Typography>
-                  <Typography variant="body2" color="text.secondary" sx={{mt: 0.5}}>
-                    {t(option.descriptionKey)}
-                  </Typography>
-                  <Stack direction="row" spacing={0.5} alignItems="center" sx={{mt: 1.5, color: 'text.secondary'}}>
-                    {option.tagIcon}
-                    <Typography variant="caption" color="text.secondary">
-                      {t(option.tagKey)}
-                    </Typography>
-                  </Stack>
-                </CardContent>
-              </CardActionArea>
-            </Card>
+            <SelectableConnectionCard
+              key={option.type}
+              description={t(option.descriptionKey, option.descriptionDefault)}
+              disabled={option.comingSoon}
+              icon={option.icon}
+              label={t(option.labelKey, option.labelDefault)}
+              selected={isSelected}
+              tags={t(option.tagKey, option.tagDefault).split(' · ')}
+              testId={`connection-type-option-${option.type}`}
+              onSelect={() => onSelect(option.type)}
+            />
           );
         })}
       </Box>

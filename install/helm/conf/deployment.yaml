@@ -1,24 +1,36 @@
-# Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
-#
-# WSO2 LLC. licenses this file to you under the Apache License,
-# Version 2.0 (the "License"); you may not use this file except
-# in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied. See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# Copyright 2025-2026 The ThunderID Authors
+# SPDX-License-Identifier: Apache-2.0
 
 server:
   hostname: "0.0.0.0"
   port: {{ .Values.configuration.server.port }}
   http_only: {{ .Values.configuration.server.httpOnly }}
+  allow_private_addresses: {{ .Values.configuration.server.allowPrivateAddresses | default false }}
   public_url: {{ .Values.configuration.server.publicUrl | quote }}
+  {{- if .Values.configuration.server.identifier }}
+  identifier: {{ .Values.configuration.server.identifier | quote }}
+  {{- end }}
+  {{- if .Values.configuration.server.productName }}
+  product_name: {{ .Values.configuration.server.productName | quote }}
+  {{- end }}
+  {{- if .Values.configuration.server.systemOuId }}
+  system_ou_id: {{ .Values.configuration.server.systemOuId | quote }}
+  {{- end }}
+  {{- with .Values.configuration.server.timeouts }}
+  timeouts:
+    read_header_seconds: {{ .readHeaderSeconds }}
+    write_seconds: {{ .writeSeconds }}
+    idle_seconds: {{ .idleSeconds }}
+  {{- end }}
+  {{- with .Values.configuration.server.trustedProxies }}
+  trusted_proxies:
+    {{- range . }}
+    - cidr: {{ .cidr | quote }}
+      {{- if .header }}
+      header: {{ .header | quote }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
   {{- if or .Values.configuration.server.security .Values.setup.enabled }}
   security:
     {{- with .Values.configuration.server.security }}
@@ -37,6 +49,43 @@ server:
           value: {{ .value | quote }}
         {{- end }}
       {{- end }}
+      {{- if .trustedIssuer.userIdClaim }}
+      user_id_claim: {{ .trustedIssuer.userIdClaim | quote }}
+      {{- end }}
+      {{- with .trustedIssuer.userLookup }}
+      {{- if not (dig "clientSecretRef" "name" "" .) }}
+      {{- fail "configuration.server.security.trustedIssuer.userLookup.clientSecretRef.name is required: the client secret is read from a Kubernetes Secret, never from the chart values" }}
+      {{- end }}
+      user_lookup:
+        url: {{ .url | quote }}
+        token_url: {{ .tokenUrl | quote }}
+        client_id: {{ .clientId | quote }}
+        # The Secret clientSecretRef names is mounted under config/secrets/user-lookup; the server reads
+        # the file at load time, so the secret is in neither this ConfigMap nor the release values.
+        client_secret: "file://config/secrets/user-lookup/client_secret"
+        {{- if .scopes }}
+        scopes:
+          {{- range .scopes }}
+          - {{ . | quote }}
+          {{- end }}
+        {{- end }}
+        {{- if .nameAttribute }}
+        name_attribute: {{ .nameAttribute | quote }}
+        {{- end }}
+        {{- if .cacheTtl }}
+        cache_ttl: {{ .cacheTtl }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+    {{- /* hasKey, not truthiness: an empty `rest:`/`mcp:` block is falsy, and skipping it would
+           silently leave the audience unenforced for an operator who asked for it. */}}
+    {{- if hasKey . "rest" }}
+    rest:
+      audience: {{ (default dict .rest).audience | default (include "thunderid.resourceIdentifier" $) | quote }}
+    {{- end }}
+    {{- if hasKey . "mcp" }}
+    mcp:
+      audience: {{ (default dict .mcp).audience | default (include "thunderid.resourceIdentifier" $) | quote }}
     {{- end }}
     {{- end }}
     {{- if and .Values.configuration.server.security .Values.configuration.server.security.directAuthSecret }}
@@ -98,6 +147,13 @@ crypto:
       key_file: {{ .keyFile | quote }}
   {{- end }}
 
+attribute_cache:
+  encryption:
+    enabled: {{ .Values.configuration.attributeCache.encryption.enabled }}
+
+resource_sharing:
+  allow_child_ou_cross_tree_sharing: {{ .Values.configuration.resourceSharing.allowChildOuCrossTreeSharing }}
+
 database:
   config:
     type: {{ .Values.configuration.database.config.type | quote }}
@@ -145,6 +201,21 @@ database:
       password: {{ "{{.DB_RUNTIME_TRANSIENT_REDIS_PASSWORD}}" | quote }}
       db: {{ .Values.configuration.database.runtime_transient.redis.db }}
       key_prefix: {{ .Values.configuration.database.runtime_transient.redis.key_prefix | quote }}
+      {{- with .Values.configuration.database.runtime_transient.redis.tls }}
+      {{- if .enabled }}
+      tls:
+        enabled: true
+        {{- if .secretName }}
+        ca_file: "config/redis-tls/runtime-transient/ca.crt"
+        {{- if .clientAuth }}
+        cert_file: "config/redis-tls/runtime-transient/tls.crt"
+        key_file: "config/redis-tls/runtime-transient/tls.key"
+        {{- end }}
+        {{- end }}
+        server_name: {{ .serverName | quote }}
+        insecure_skip_verify: {{ .insecureSkipVerify | default false }}
+      {{- end }}
+      {{- end }}
     {{- else }}
     postgres:
       hostname: {{ .Values.configuration.database.runtime_transient.postgres.hostname | quote }}
@@ -229,6 +300,21 @@ cache:
     password: {{ "{{.CACHE_REDIS_PASSWORD}}" | quote }}
     db: {{ .Values.configuration.cache.redis.db }}
     key_prefix: {{ .Values.configuration.cache.redis.keyPrefix | quote }}
+    {{- with .Values.configuration.cache.redis.tls }}
+    {{- if .enabled }}
+    tls:
+      enabled: true
+      {{- if .secretName }}
+      ca_file: "config/redis-tls/cache/ca.crt"
+      {{- if .clientAuth }}
+      cert_file: "config/redis-tls/cache/tls.crt"
+      key_file: "config/redis-tls/cache/tls.key"
+      {{- end }}
+      {{- end }}
+      server_name: {{ .serverName | quote }}
+      insecure_skip_verify: {{ .insecureSkipVerify | default false }}
+    {{- end }}
+    {{- end }}
   {{- end }}
 
 jwt:
@@ -244,9 +330,39 @@ oauth:
     validity_period: {{ .Values.configuration.oauth.refreshToken.validityPeriod }}
   authorization_code:
     validity_period: {{ .Values.configuration.oauth.authorizationCode.validityPeriod }}
+  authorization_request:
+    validity_period: {{ .Values.configuration.oauth.authorizationRequest.validityPeriod }}
   dcr:
     enabled: {{ .Values.configuration.oauth.dcr.enabled }}
     insecure: {{ .Values.configuration.oauth.dcr.insecure }}
+  logout:
+    backchannel:
+      {{- /* rejectPrivateAddresses was replaced by configuration.server.allowPrivateAddresses, which also
+      covers the server's other calls to administrator-configured destinations. true, the default an
+      upgrade with --reuse-values carries over, is what the server does now, so it is ignored. false is
+      refused rather than mapped, so the wider setting is chosen on purpose. */}}
+      {{- $backchannel := .Values.configuration.oauth.logout.backchannel }}
+      {{- if and (hasKey $backchannel "rejectPrivateAddresses") (eq (toString $backchannel.rejectPrivateAddresses) "false") }}
+      {{- fail "configuration.oauth.logout.backchannel.rejectPrivateAddresses was removed. Remove it, and set configuration.server.allowPrivateAddresses to true if back-channel logout receivers (or other administrator-configured destinations) run on private addresses." }}
+      {{- end }}
+      enabled: {{ .Values.configuration.oauth.logout.backchannel.enabled }}
+  client_assertion:
+    max_lifetime: {{ .Values.configuration.oauth.clientAssertion.maxLifetime }}
+    max_iat_age: {{ .Values.configuration.oauth.clientAssertion.maxIatAge }}
+  cimd:
+    enabled: {{ .Values.configuration.oauth.cimd.enabled }}
+  id_jag:
+    issuance:
+      enabled: {{ .Values.configuration.oauth.idJag.issuance.enabled }}
+    acceptance:
+      enabled: {{ .Values.configuration.oauth.idJag.acceptance.enabled }}
+  authorization_details:
+    processor_timeout: {{ .Values.configuration.oauth.authorizationDetails.processorTimeout }}
+    type_metadata_enabled: {{ .Values.configuration.oauth.authorizationDetails.typeMetadataEnabled }}
+  revocation:
+    criteria:
+      max_entries_per_change: {{ .Values.configuration.oauth.revocation.criteria.maxEntriesPerChange }}
+  send_server_errors_to_client: {{ .Values.configuration.oauth.sendServerErrorsToClient }}
   allowed_auth_methods:
   {{- range .Values.configuration.oauth.allowedAuthMethods }}
     - {{ . | quote }}
@@ -263,6 +379,9 @@ oauth:
 flow:
   max_version_history: {{ .Values.configuration.flow.maxVersionHistory }}
   auto_infer_registration: {{ .Values.configuration.flow.autoInferRegistration }}
+{{- if .Values.configuration.flow.store }}
+  store: {{ include "thunderid.validateStoreMode" (dict "value" .Values.configuration.flow.store "field" "configuration.flow.store") | quote }}
+{{- end }}
 {{- if .Values.configuration.flow.executors }}
   executors:
   {{- range .Values.configuration.flow.executors }}
@@ -275,6 +394,24 @@ flow:
     - {{ . | quote }}
   {{- end }}
 {{- end }}
+
+session:
+  tracking:
+    enabled: {{ .Values.configuration.session.tracking.enabled }}
+  activity_refresh_interval_seconds: {{ .Values.configuration.session.activityRefreshIntervalSeconds }}
+  max_idle_timeout_seconds: {{ .Values.configuration.session.maxIdleTimeoutSeconds | int64 }}
+  max_absolute_timeout_seconds: {{ .Values.configuration.session.maxAbsoluteTimeoutSeconds | int64 }}
+
+import:
+  timeout_seconds: {{ .Values.configuration.import.timeoutSeconds }}
+
+gateway:
+  apply_timeout_seconds: {{ .Values.configuration.gateway.applyTimeoutSeconds }}
+  unused_value_grace_seconds: {{ .Values.configuration.gateway.unusedValueGraceSeconds }}
+  unused_value_sweep_interval_seconds: {{ .Values.configuration.gateway.unusedValueSweepIntervalSeconds }}
+
+direct_api:
+  enabled: {{ .Values.configuration.directApi.enabled }}
 
 passkey:
   allowed_origins:
@@ -297,10 +434,8 @@ openid4vp:
   result_token_validity_seconds: {{ .Values.configuration.openid4vp.resultTokenValiditySeconds }}
   enforce_key_binding: {{ .Values.configuration.openid4vp.enforceKeyBinding }}
   registration_cert_file: {{ .Values.configuration.openid4vp.registrationCertFile | quote }}
-  trusted_anchors:
-  {{- range .Values.configuration.openid4vp.trustedAnchors }}
-    - name: {{ .name | quote }}
-      cert_file: {{ .certFile | quote }}
+  {{- if .Values.configuration.openid4vp.store }}
+  store: {{ include "thunderid.validateStoreMode" (dict "value" .Values.configuration.openid4vp.store "field" "configuration.openid4vp.store") | quote }}
   {{- end }}
 
 openid4vci:
@@ -310,6 +445,192 @@ openid4vci:
   credential_validity_seconds: {{ .Values.configuration.openid4vci.credentialValiditySeconds | int64 }}
   batch_size: {{ .Values.configuration.openid4vci.batchSize }}
   enforce_scope: {{ .Values.configuration.openid4vci.enforceScope }}
+  {{- if .Values.configuration.openid4vci.store }}
+  store: {{ include "thunderid.validateStoreMode" (dict "value" .Values.configuration.openid4vci.store "field" "configuration.openid4vci.store") | quote }}
+  {{- end }}
+
+{{- /* Values copied from a v1.0.0 chart carry an email block with an empty host, which never enabled email. */}}
+{{- $legacyEmail := default dict (default dict .Values.configuration).email }}
+{{- if (default dict $legacyEmail.smtp).host }}
+{{- fail "configuration.email is no longer supported. Create an email provider connection and set senderId on each email flow step." }}
+{{- end }}
+
+{{- $log := default dict .Values.configuration.log }}
+{{- $logOutput := default dict $log.output }}
+{{- $logConsole := default dict $logOutput.console }}
+{{- $logFile := default dict $logOutput.file }}
+{{- $logAccess := default dict $log.access }}
+{{- $logRotation := default dict $logFile.rotation }}
+{{- $logSizeRotation := default dict $logRotation.size }}
+{{- $logTimeRotation := default dict $logRotation.time }}
+{{- if or $log.level (hasKey $logConsole "enabled") $logFile $logAccess.excludePaths }}
+
+log:
+  {{- if $log.level }}
+  level: {{ $log.level | quote }}
+  {{- end }}
+  {{- if or (hasKey $logConsole "enabled") $logFile }}
+  output:
+    {{- if hasKey $logConsole "enabled" }}
+    console:
+      enabled: {{ $logConsole.enabled }}
+    {{- end }}
+    {{- if $logFile }}
+    file:
+      {{- if hasKey $logFile "enabled" }}
+      enabled: {{ $logFile.enabled }}
+      {{- end }}
+      {{- if $logFile.path }}
+      path: {{ $logFile.path | quote }}
+      {{- end }}
+      {{- if $logFile.fileName }}
+      file_name: {{ $logFile.fileName | quote }}
+      {{- end }}
+      {{- if $logFile.format }}
+      format: {{ $logFile.format | quote }}
+      {{- end }}
+      {{- if $logRotation }}
+      rotation:
+        {{- if hasKey $logSizeRotation "enabled" }}
+        size:
+          enabled: {{ $logSizeRotation.enabled }}
+          {{- if $logSizeRotation.maxSizeMb }}
+          max_size_mb: {{ $logSizeRotation.maxSizeMb }}
+          {{- end }}
+        {{- end }}
+        {{- if hasKey $logTimeRotation "enabled" }}
+        time:
+          enabled: {{ $logTimeRotation.enabled }}
+          {{- if $logTimeRotation.intervalDays }}
+          interval_days: {{ $logTimeRotation.intervalDays }}
+          {{- end }}
+        {{- end }}
+        {{- if hasKey $logRotation "maxBackups" }}
+        max_backups: {{ $logRotation.maxBackups }}
+        {{- end }}
+        {{- if hasKey $logRotation "maxAgeDays" }}
+        max_age_days: {{ $logRotation.maxAgeDays }}
+        {{- end }}
+        {{- if hasKey $logRotation "compress" }}
+        compress: {{ $logRotation.compress }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- if $logAccess.excludePaths }}
+  access:
+    exclude_paths:
+    {{- range $logAccess.excludePaths }}
+      - {{ . | quote }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+
+{{- $audit := default dict .Values.configuration.audit }}
+{{- if hasKey $audit "enabled" }}
+
+audit:
+  enabled: {{ $audit.enabled }}
+{{- end }}
+
+{{- $stores := default dict .Values.configuration.stores }}
+{{- $userSelfService := default dict .Values.configuration.userSelfService }}
+{{- range $section := (list "user" "group" "role" "theme" "layout" "translation" "agent" "user_type" "organization_unit" "identity_provider" "application" "server_config" "resource" "authorization_detail_type" "http_connection") }}
+{{- $mode := index $stores $section }}
+{{- $maxAge := and (eq $section "user") (hasKey $userSelfService "maxAuthenticationAgeSeconds") }}
+{{- if or $mode $maxAge }}
+
+{{ $section }}:
+{{- if $mode }}
+  store: {{ include "thunderid.validateStoreMode" (dict "value" $mode "field" (printf "configuration.stores.%s" $section)) | quote }}
+{{- end }}
+{{- if $maxAge }}
+  self_service:
+    max_authentication_age_seconds: {{ $userSelfService.maxAuthenticationAgeSeconds }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* Account access policy: rendered only for the keys set, so the product defaults apply otherwise. */}}
+{{- $accountAccess := default dict .Values.configuration.accountAccess }}
+{{- if $accountAccess }}
+
+account_access:
+{{- range $category := list "user" "agent" }}
+{{- $c := index $accountAccess $category }}
+{{- if $c }}
+  {{ $category }}:
+{{- if hasKey $c "lockGranularity" }}
+    lock_granularity: {{ $c.lockGranularity | quote }}
+{{- end }}
+{{- if hasKey $c "recordLastLogin" }}
+    record_last_login: {{ $c.recordLastLogin }}
+{{- end }}
+{{- if hasKey $c "lastLoginResolutionSeconds" }}
+    last_login_resolution_seconds: {{ $c.lastLoginResolutionSeconds | int64 }}
+{{- end }}
+{{- $policy := index $c "default" }}
+{{- if $policy }}
+    default:
+{{- if hasKey $policy "enabled" }}
+      enabled: {{ $policy.enabled }}
+{{- end }}
+{{- if hasKey $policy "threshold" }}
+      threshold: {{ $policy.threshold | int64 }}
+{{- end }}
+{{- if hasKey $policy "failureWindowSeconds" }}
+      failure_window_seconds: {{ $policy.failureWindowSeconds | int64 }}
+{{- end }}
+{{- if hasKey $policy "lockDurationsSeconds" }}
+      lock_durations_seconds:
+{{- range $policy.lockDurationsSeconds }}
+        - {{ . | int64 }}
+{{- end }}
+{{- end }}
+{{- if hasKey $policy "lockDecaySeconds" }}
+      lock_decay_seconds: {{ $policy.lockDecaySeconds | int64 }}
+{{- end }}
+{{- if hasKey $policy "maxConsecutiveFailures" }}
+      max_consecutive_failures: {{ $policy.maxConsecutiveFailures | int64 }}
+{{- end }}
+{{- end }}
+{{- $email := (((default dict $c.notifications).onLock | default dict).email) | default dict }}
+{{- if $email }}
+    notifications:
+      on_lock:
+        email:
+{{- if hasKey $email "enabled" }}
+          enabled: {{ $email.enabled }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* Identity governance provider: rendered only when set, so the product default applies otherwise. */}}
+{{- $governanceProviderType := (default dict .Values.configuration.identityGovernanceProvider).type }}
+{{- if $governanceProviderType }}
+
+identity_governance_provider:
+  type: {{ $governanceProviderType | quote }}
+{{- end }}
+{{- /* Notification template store and content-length limits live under the notification.template path. */}}
+{{- $ntTemplate := default dict (default dict .Values.configuration.notification).template }}
+{{- if or $stores.notification_template $ntTemplate.maxSubjectLength $ntTemplate.maxEmailBodyLength $ntTemplate.maxSmsBodyLength }}
+
+notification:
+  template:
+{{- if $stores.notification_template }}
+    store: {{ include "thunderid.validateStoreMode" (dict "value" $stores.notification_template "field" "configuration.stores.notification_template") | quote }}
+{{- end }}
+{{- if $ntTemplate.maxSubjectLength }}
+    max_subject_length: {{ $ntTemplate.maxSubjectLength | int64 }}
+{{- end }}
+{{- if $ntTemplate.maxEmailBodyLength }}
+    max_email_body_length: {{ $ntTemplate.maxEmailBodyLength | int64 }}
+{{- end }}
+{{- if $ntTemplate.maxSmsBodyLength }}
+    max_sms_body_length: {{ $ntTemplate.maxSmsBodyLength | int64 }}
+{{- end }}
+{{- end }}
 
 declarative_resources:
   enabled: {{ .Values.declarativeResources.enabled }}

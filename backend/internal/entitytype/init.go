@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entitytype
 
@@ -27,34 +12,44 @@ import (
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
 	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
 // Initialize initializes the entity type service and registers its routes.
+//
+// bus is required: the service publishes the audit event of every user type and agent type it creates,
+// updates or deletes on it.
 func Initialize(
 	mux *http.ServeMux,
 	mcpServer *mcp.Server,
 	cacheManager cache.CacheManagerInterface,
 	ouService oupkg.OrganizationUnitServiceInterface,
 	authzService sysauthz.SystemAuthorizationServiceInterface,
-) (EntityTypeServiceInterface, declarativeresource.ResourceExporter, error) {
+	bus eventbus.EventBusInterface,
+) (EntityTypeServiceInterface, declarativeresource.ResourceExporter, declarativeresource.ResourceExporter, error) {
+	if bus == nil {
+		return nil, nil, nil, errNilEventBus
+	}
 	// Step 1: Determine store mode and initialize store and transactioner
 	storeMode := getEntityTypeStoreMode()
 	entityTypeStore, transactioner, err := initializeStore(storeMode, cacheManager)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Step 2: Create service with store
 	entityTypeService := newEntityTypeService(ouService, entityTypeStore, transactioner,
-		authzService)
+		authzService, bus)
+	setManagedStore(entityTypeService, managedresource.GetStore())
 
 	// Step 3: Load declarative resources into store (if applicable)
 	if storeMode == serverconst.StoreModeComposite || storeMode == serverconst.StoreModeDeclarative {
 		if err := loadDeclarativeResources(entityTypeStore, entityTypeService); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
@@ -67,8 +62,9 @@ func Initialize(
 		registerMCPTools(mcpServer, entityTypeService)
 	}
 
-	exporter := newEntityTypeExporter(entityTypeService)
-	return entityTypeService, exporter, nil
+	userTypeExporter := newEntityTypeExporter(entityTypeService, TypeCategoryUser)
+	agentTypeExporter := newEntityTypeExporter(entityTypeService, TypeCategoryAgent)
+	return entityTypeService, userTypeExporter, agentTypeExporter, nil
 }
 
 // Store Selection (based on entity_type.store configuration):
@@ -101,7 +97,7 @@ func Initialize(
 func initializeStore(storeMode serverconst.StoreMode, cacheManager cache.CacheManagerInterface) (
 	entityTypeStoreInterface, providers.Transactioner, error) {
 	entityTypeByIDCache := cache.GetCache[*EntityType](cacheManager, "EntityTypeByIDCache")
-	entityTypeByNameCache := cache.GetCache[*EntityType](cacheManager, "EntityTypeByNameCache")
+	entityTypeByHandleCache := cache.GetCache[*EntityType](cacheManager, "EntityTypeByHandleCache")
 
 	switch storeMode {
 	case serverconst.StoreModeComposite:
@@ -110,7 +106,7 @@ func initializeStore(storeMode serverconst.StoreMode, cacheManager cache.CacheMa
 		if err != nil {
 			return nil, nil, err
 		}
-		cachedDBStore := newCachedBackedEntityTypeStore(dbStore, entityTypeByIDCache, entityTypeByNameCache)
+		cachedDBStore := newCachedBackedEntityTypeStore(dbStore, entityTypeByIDCache, entityTypeByHandleCache)
 		return newCompositeEntityTypeStore(fileStore, cachedDBStore), transactioner, nil
 
 	case serverconst.StoreModeDeclarative:
@@ -122,7 +118,7 @@ func initializeStore(storeMode serverconst.StoreMode, cacheManager cache.CacheMa
 		if err != nil {
 			return nil, nil, err
 		}
-		return newCachedBackedEntityTypeStore(dbStore, entityTypeByIDCache, entityTypeByNameCache), transactioner, nil
+		return newCachedBackedEntityTypeStore(dbStore, entityTypeByIDCache, entityTypeByHandleCache), transactioner, nil
 	}
 }
 

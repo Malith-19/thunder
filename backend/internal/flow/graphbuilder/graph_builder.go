@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package graphbuilder
 
@@ -29,7 +14,6 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/internal/flow/core"
-	"github.com/thunder-id/thunderid/internal/flow/executor"
 	"github.com/thunder-id/thunderid/internal/flow/interceptor"
 	"github.com/thunder-id/thunderid/internal/system/log"
 )
@@ -37,7 +21,7 @@ import (
 // graphBuilder is the implementation of GraphBuilderInterface.
 type graphBuilder struct {
 	flowFactory         core.FlowFactoryInterface
-	executorRegistry    executor.ExecutorRegistryInterface
+	executorRegistry    core.ExecutorMetadataProvider
 	interceptorRegistry interceptor.InterceptorRegistryInterface
 	graphCache          core.GraphCacheInterface
 	logger              *log.Logger
@@ -46,7 +30,7 @@ type graphBuilder struct {
 // Initialize creates a new graph builder instance.
 func Initialize(
 	flowFactory core.FlowFactoryInterface,
-	executorRegistry executor.ExecutorRegistryInterface,
+	executorRegistry core.ExecutorMetadataProvider,
 	interceptorRegistry interceptor.InterceptorRegistryInterface,
 	graphCache core.GraphCacheInterface,
 ) GraphBuilderInterface {
@@ -89,10 +73,7 @@ func (b *graphBuilder) GetGraph(ctx context.Context, flow *providers.CompleteFlo
 	graph, err := b.buildGraph(ctx, flow)
 	if err != nil {
 		logger.Error(ctx, "Failed to build graph", log.Error(err))
-		return nil, tidcommon.CustomServiceError(errorGraphBuildFailure, tidcommon.I18nMessage{
-			Key:          "error.flow.graphbuilder.graph_build_failure_description",
-			DefaultValue: err.Error(),
-		})
+		return nil, &errorGraphBuildFailure
 	}
 
 	// Cache the built graph
@@ -168,6 +149,23 @@ func (b *graphBuilder) buildGraph(
 	return graph, nil
 }
 
+// variablesNodeProperties returns the properties every VARIABLES node of the flow carries: the declarations of all the
+// VARIABLES nodes, so that each time one runs it resolves the whole set of variables again. The flow definition keeps
+// each node with only what it declares.
+func (b *graphBuilder) variablesNodeProperties(nodes []providers.NodeDefinition) (map[string]interface{}, error) {
+	var all []providers.VariableDefinition
+	for i := range nodes {
+		if nodes[i].Type == string(common.NodeTypeVariables) {
+			all = append(all, nodes[i].Inputs...)
+		}
+	}
+	properties, err := core.PropertiesFor(all)
+	if err != nil {
+		return nil, fmt.Errorf("the variables of the flow are not readable: %w", err)
+	}
+	return properties, nil
+}
+
 // processNode processes a single node definition and adds it to the graph.
 func (b *graphBuilder) processNode(
 	ctx context.Context,
@@ -191,8 +189,16 @@ func (b *graphBuilder) processNode(
 		}
 	}
 
+	properties := nodeDef.Properties
+	if nodeDef.Type == string(common.NodeTypeVariables) {
+		var err error
+		if properties, err = b.variablesNodeProperties(allNodes); err != nil {
+			return err
+		}
+	}
+
 	// Construct a new node. Here we set isStartNode to false by default
-	node, err := b.flowFactory.CreateNode(nodeDef.ID, nodeDef.Type, nodeDef.Properties,
+	node, err := b.flowFactory.CreateNode(nodeDef.ID, nodeDef.Type, properties,
 		false, isFinalNode)
 	if err != nil {
 		return fmt.Errorf("failed to create node %s: %w", nodeDef.ID, err)
@@ -255,6 +261,9 @@ func (b *graphBuilder) configureNodeNavigation(nodeDef *providers.NodeDefinition
 		}
 		if callNode, ok := node.(core.CallNodeInterface); ok {
 			callNode.SetOnFailure(nodeDef.OnFailure)
+		}
+		if variablesNode, ok := node.(core.VariablesNodeInterface); ok {
+			variablesNode.SetOnFailure(nodeDef.OnFailure)
 		}
 
 		// Add edge for graph structure
@@ -348,7 +357,7 @@ func (b *graphBuilder) configureNodeInputs(
 	nodeDef *providers.NodeDefinition,
 	node core.NodeInterface,
 ) {
-	logger := b.logger.With(log.String("nodeID", nodeDef.ID))
+	logger := b.logger.With(log.String(log.LoggerKeyNodeID, nodeDef.ID))
 
 	executorNode, ok := node.(core.ExecutorBackedNodeInterface)
 	if !ok {
@@ -365,34 +374,16 @@ func (b *graphBuilder) configureNodeInputs(
 	inputs := make([]providers.Input, len(nodeDef.Executor.Inputs))
 	for i, input := range nodeDef.Executor.Inputs {
 		inputs[i] = providers.Input{
-			Ref:        input.Ref,
-			Identifier: input.Identifier,
-			Type:       input.Type,
-			Required:   input.Required,
-			OneTimeUse: input.OneTimeUse,
+			Ref:          input.Ref,
+			Identifier:   input.Identifier,
+			Type:         input.Type,
+			Required:     input.Required,
+			OneTimeUse:   input.OneTimeUse,
+			DefaultValue: input.DefaultValue,
+			Constant:     input.Constant,
 		}
 	}
 	executorNode.SetInputs(inputs)
-}
-
-// toValidationRules converts mgt rule definitions to runtime ValidationRule
-// values and pre-compiles their regex patterns. Returns nil for an empty input.
-func toValidationRules(defs []providers.ValidationRuleDefinition) ([]providers.ValidationRule, error) {
-	if len(defs) == 0 {
-		return nil, nil
-	}
-	rules := make([]providers.ValidationRule, len(defs))
-	for i, d := range defs {
-		rules[i] = providers.ValidationRule{
-			Type:    providers.ValidationType(d.Type),
-			Value:   d.Value,
-			Message: d.Message,
-		}
-	}
-	if err := common.PrepareValidationRules(rules); err != nil {
-		return nil, err
-	}
-	return rules, nil
 }
 
 // configureNodeVariant sets the prompt node's variant from the node definition.
@@ -435,7 +426,7 @@ func (b *graphBuilder) configureNodePrompts(
 	node core.NodeInterface,
 	edges map[string][]string,
 ) error {
-	logger := b.logger.With(log.String("nodeID", nodeDef.ID))
+	logger := b.logger.With(log.String(log.LoggerKeyNodeID, nodeDef.ID))
 
 	if len(nodeDef.Prompts) == 0 {
 		logger.Debug(ctx, "No prompts to configure for this node")
@@ -453,18 +444,20 @@ func (b *graphBuilder) configureNodePrompts(
 		// Convert inputs
 		inputs := make([]providers.Input, len(promptDef.Inputs))
 		for j, inputDef := range promptDef.Inputs {
-			validation, err := toValidationRules(inputDef.Validation)
+			validation, err := common.ToValidationRules(inputDef.Validation)
 			if err != nil {
 				return fmt.Errorf("node %s, prompt %d, input %s: %w",
 					nodeDef.ID, i, inputDef.Identifier, err)
 			}
 			inputs[j] = providers.Input{
-				Ref:        inputDef.Ref,
-				Identifier: inputDef.Identifier,
-				Type:       inputDef.Type,
-				Required:   inputDef.Required,
-				OneTimeUse: inputDef.OneTimeUse,
-				Validation: validation,
+				Ref:          inputDef.Ref,
+				Identifier:   inputDef.Identifier,
+				Type:         inputDef.Type,
+				Required:     inputDef.Required,
+				OneTimeUse:   inputDef.OneTimeUse,
+				DefaultValue: inputDef.DefaultValue,
+				Constant:     inputDef.Constant,
+				Validation:   validation,
 			}
 		}
 		prompts[i].Inputs = inputs
@@ -495,7 +488,7 @@ func (b *graphBuilder) configureNodePrompts(
 func (b *graphBuilder) configureDisplayOnlyProperties(
 	ctx context.Context, nodeDef *providers.NodeDefinition, node core.NodeInterface,
 	edges map[string][]string, boundaries *[]segmentBoundary) error {
-	logger := b.logger.With(log.String("nodeID", nodeDef.ID))
+	logger := b.logger.With(log.String(log.LoggerKeyNodeID, nodeDef.ID))
 
 	if nodeDef.Next == "" {
 		return nil
@@ -564,7 +557,7 @@ func (b *graphBuilder) computeSegments(g core.GraphInterface, boundaries []segme
 // configureNodeExecutor configures the executor for a node.
 func (b *graphBuilder) configureNodeExecutor(
 	ctx context.Context, nodeDef *providers.NodeDefinition, node core.NodeInterface) error {
-	logger := b.logger.With(log.String("nodeID", nodeDef.ID))
+	logger := b.logger.With(log.String(log.LoggerKeyNodeID, nodeDef.ID))
 
 	if nodeDef.Executor == nil {
 		logger.Debug(ctx, "No executor to configure for this node")

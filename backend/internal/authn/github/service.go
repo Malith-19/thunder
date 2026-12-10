@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package github implements an authentication service for authentication via GitHub OAuth.
 package github
@@ -149,11 +134,10 @@ func (g *githubOAuthAuthnService) GetOAuthClientConfig(ctx context.Context, idpI
 }
 
 // Authenticate performs the full GitHub OAuth authentication flow: exchanges the code for a token,
-// fetches user info, and resolves the internal user.
-// A missing internal user is NOT an error — the caller decides how to handle it.
+// fetches user info, and builds the federated token. The entity is resolved later through recorded links.
 func (g *githubOAuthAuthnService) Authenticate(ctx context.Context, idpID string,
 	authzData authncm.AuthorizationData) (*authncm.AuthnResult, *tidcommon.ServiceError) {
-	logger := g.logger.With(log.String("idpId", idpID))
+	logger := g.logger.With(log.String(log.LoggerKeyIDPID, idpID))
 	logger.Debug(ctx, "Performing federated GitHub OAuth authentication")
 
 	tokenResp, svcErr := g.ExchangeCodeForToken(ctx, idpID, authzData.Code, true)
@@ -181,7 +165,7 @@ func (g *githubOAuthAuthnService) Authenticate(ctx context.Context, idpID string
 }
 
 // BuildFederatedAuthResult delegates to the underlying OAuth service, which applies attribute mapping
-// and account-linking resolution uniformly for all federated authenticators.
+// uniformly for all federated authenticators.
 func (g *githubOAuthAuthnService) BuildFederatedAuthResult(ctx context.Context, idpID, sub string,
 	claims map[string]interface{}) (*authncm.AuthnResult, *tidcommon.ServiceError) {
 	return g.internal.BuildFederatedAuthResult(ctx, idpID, sub, claims)

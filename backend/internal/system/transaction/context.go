@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package transaction provides transaction management capabilities.
 package transaction
@@ -48,4 +33,23 @@ func KeyedTxFromContext(ctx context.Context, dbName string) *sql.Tx {
 // HasKeyedTx checks if the context contains a transaction for a database name.
 func HasKeyedTx(ctx context.Context, dbName string) bool {
 	return KeyedTxFromContext(ctx, dbName) != nil
+}
+
+// endHooksKey carries the functions to run when the innermost transaction in a context ends.
+const endHooksKey contextKey = "tx_end_hooks"
+
+// withEndHooks returns ctx carrying a new, empty list of end hooks.
+func withEndHooks(ctx context.Context) (context.Context, *[]func()) {
+	hooks := &[]func(){}
+	return context.WithValue(ctx, endHooksKey, hooks), hooks
+}
+
+// OnTransactionEnd runs fn once the innermost transaction ctx carries ends, whether it commits or rolls
+// back, so work that must follow a write's outcome, such as dropping a cached copy a concurrent read
+// may have refilled, runs after it. It does nothing when ctx carries no transaction, where the write
+// has already taken effect.
+func OnTransactionEnd(ctx context.Context, fn func()) {
+	if hooks, ok := ctx.Value(endHooksKey).(*[]func()); ok {
+		*hooks = append(*hooks, fn)
+	}
 }

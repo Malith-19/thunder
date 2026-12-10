@@ -18,10 +18,19 @@ func NewServerConfigServiceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *ServerConfigServiceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &ServerConfigServiceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -75,7 +84,7 @@ type ServerConfigServiceMock_GetConfig_Call struct {
 // GetConfig is a helper method to define mock.On call
 //   - ctx context.Context
 //   - name ConfigName
-func (_e *ServerConfigServiceMock_Expecter) GetConfig(ctx interface{}, name interface{}) *ServerConfigServiceMock_GetConfig_Call {
+func (_e *ServerConfigServiceMock_Expecter) GetConfig(ctx any, name any) *ServerConfigServiceMock_GetConfig_Call {
 	return &ServerConfigServiceMock_GetConfig_Call{Call: _e.mock.On("GetConfig", ctx, name)}
 }
 
@@ -145,7 +154,7 @@ type ServerConfigServiceMock_GetMergedConfig_Call struct {
 // GetMergedConfig is a helper method to define mock.On call
 //   - ctx context.Context
 //   - name string
-func (_e *ServerConfigServiceMock_Expecter) GetMergedConfig(ctx interface{}, name interface{}) *ServerConfigServiceMock_GetMergedConfig_Call {
+func (_e *ServerConfigServiceMock_Expecter) GetMergedConfig(ctx any, name any) *ServerConfigServiceMock_GetMergedConfig_Call {
 	return &ServerConfigServiceMock_GetMergedConfig_Call{Call: _e.mock.On("GetMergedConfig", ctx, name)}
 }
 
@@ -167,8 +176,8 @@ func (_c *ServerConfigServiceMock_GetMergedConfig_Call) Run(run func(ctx context
 	return _c
 }
 
-func (_c *ServerConfigServiceMock_GetMergedConfig_Call) Return(v any, serviceError *common.ServiceError) *ServerConfigServiceMock_GetMergedConfig_Call {
-	_c.Call.Return(v, serviceError)
+func (_c *ServerConfigServiceMock_GetMergedConfig_Call) Return(anyMoqParam any, serviceError *common.ServiceError) *ServerConfigServiceMock_GetMergedConfig_Call {
+	_c.Call.Return(anyMoqParam, serviceError)
 	return _c
 }
 
@@ -215,7 +224,7 @@ type ServerConfigServiceMock_GetReadOnlyConfig_Call struct {
 // GetReadOnlyConfig is a helper method to define mock.On call
 //   - ctx context.Context
 //   - name string
-func (_e *ServerConfigServiceMock_Expecter) GetReadOnlyConfig(ctx interface{}, name interface{}) *ServerConfigServiceMock_GetReadOnlyConfig_Call {
+func (_e *ServerConfigServiceMock_Expecter) GetReadOnlyConfig(ctx any, name any) *ServerConfigServiceMock_GetReadOnlyConfig_Call {
 	return &ServerConfigServiceMock_GetReadOnlyConfig_Call{Call: _e.mock.On("GetReadOnlyConfig", ctx, name)}
 }
 
@@ -237,8 +246,8 @@ func (_c *ServerConfigServiceMock_GetReadOnlyConfig_Call) Run(run func(ctx conte
 	return _c
 }
 
-func (_c *ServerConfigServiceMock_GetReadOnlyConfig_Call) Return(v any, serviceError *common.ServiceError) *ServerConfigServiceMock_GetReadOnlyConfig_Call {
-	_c.Call.Return(v, serviceError)
+func (_c *ServerConfigServiceMock_GetReadOnlyConfig_Call) Return(anyMoqParam any, serviceError *common.ServiceError) *ServerConfigServiceMock_GetReadOnlyConfig_Call {
+	_c.Call.Return(anyMoqParam, serviceError)
 	return _c
 }
 
@@ -285,7 +294,7 @@ type ServerConfigServiceMock_GetWritableConfig_Call struct {
 // GetWritableConfig is a helper method to define mock.On call
 //   - ctx context.Context
 //   - name string
-func (_e *ServerConfigServiceMock_Expecter) GetWritableConfig(ctx interface{}, name interface{}) *ServerConfigServiceMock_GetWritableConfig_Call {
+func (_e *ServerConfigServiceMock_Expecter) GetWritableConfig(ctx any, name any) *ServerConfigServiceMock_GetWritableConfig_Call {
 	return &ServerConfigServiceMock_GetWritableConfig_Call{Call: _e.mock.On("GetWritableConfig", ctx, name)}
 }
 
@@ -307,8 +316,8 @@ func (_c *ServerConfigServiceMock_GetWritableConfig_Call) Run(run func(ctx conte
 	return _c
 }
 
-func (_c *ServerConfigServiceMock_GetWritableConfig_Call) Return(v any, serviceError *common.ServiceError) *ServerConfigServiceMock_GetWritableConfig_Call {
-	_c.Call.Return(v, serviceError)
+func (_c *ServerConfigServiceMock_GetWritableConfig_Call) Return(anyMoqParam any, serviceError *common.ServiceError) *ServerConfigServiceMock_GetWritableConfig_Call {
+	_c.Call.Return(anyMoqParam, serviceError)
 	return _c
 }
 
@@ -354,7 +363,7 @@ type ServerConfigServiceMock_ListConfigNames_Call struct {
 
 // ListConfigNames is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *ServerConfigServiceMock_Expecter) ListConfigNames(ctx interface{}) *ServerConfigServiceMock_ListConfigNames_Call {
+func (_e *ServerConfigServiceMock_Expecter) ListConfigNames(ctx any) *ServerConfigServiceMock_ListConfigNames_Call {
 	return &ServerConfigServiceMock_ListConfigNames_Call{Call: _e.mock.On("ListConfigNames", ctx)}
 }
 
@@ -409,7 +418,7 @@ type ServerConfigServiceMock_SetConfig_Call struct {
 //   - ctx context.Context
 //   - name ConfigName
 //   - value json.RawMessage
-func (_e *ServerConfigServiceMock_Expecter) SetConfig(ctx interface{}, name interface{}, value interface{}) *ServerConfigServiceMock_SetConfig_Call {
+func (_e *ServerConfigServiceMock_Expecter) SetConfig(ctx any, name any, value any) *ServerConfigServiceMock_SetConfig_Call {
 	return &ServerConfigServiceMock_SetConfig_Call{Call: _e.mock.On("SetConfig", ctx, name, value)}
 }
 
@@ -442,6 +451,71 @@ func (_c *ServerConfigServiceMock_SetConfig_Call) Return(serviceError *common.Se
 }
 
 func (_c *ServerConfigServiceMock_SetConfig_Call) RunAndReturn(run func(ctx context.Context, name ConfigName, value json.RawMessage) *common.ServiceError) *ServerConfigServiceMock_SetConfig_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateConfig provides a mock function for the type ServerConfigServiceMock
+func (_mock *ServerConfigServiceMock) UpdateConfig(ctx context.Context, name ConfigName, updater ConfigUpdater) *common.ServiceError {
+	ret := _mock.Called(ctx, name, updater)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateConfig")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, ConfigName, ConfigUpdater) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, name, updater)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// ServerConfigServiceMock_UpdateConfig_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateConfig'
+type ServerConfigServiceMock_UpdateConfig_Call struct {
+	*mock.Call
+}
+
+// UpdateConfig is a helper method to define mock.On call
+//   - ctx context.Context
+//   - name ConfigName
+//   - updater ConfigUpdater
+func (_e *ServerConfigServiceMock_Expecter) UpdateConfig(ctx any, name any, updater any) *ServerConfigServiceMock_UpdateConfig_Call {
+	return &ServerConfigServiceMock_UpdateConfig_Call{Call: _e.mock.On("UpdateConfig", ctx, name, updater)}
+}
+
+func (_c *ServerConfigServiceMock_UpdateConfig_Call) Run(run func(ctx context.Context, name ConfigName, updater ConfigUpdater)) *ServerConfigServiceMock_UpdateConfig_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 ConfigName
+		if args[1] != nil {
+			arg1 = args[1].(ConfigName)
+		}
+		var arg2 ConfigUpdater
+		if args[2] != nil {
+			arg2 = args[2].(ConfigUpdater)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ServerConfigServiceMock_UpdateConfig_Call) Return(serviceError *common.ServiceError) *ServerConfigServiceMock_UpdateConfig_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *ServerConfigServiceMock_UpdateConfig_Call) RunAndReturn(run func(ctx context.Context, name ConfigName, updater ConfigUpdater) *common.ServiceError) *ServerConfigServiceMock_UpdateConfig_Call {
 	_c.Call.Return(run)
 	return _c
 }

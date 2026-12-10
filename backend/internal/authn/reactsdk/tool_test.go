@@ -1,26 +1,10 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package reactsdk
 
 import (
 	"context"
-	"reflect"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -30,6 +14,7 @@ import (
 
 type ReactSDKToolsTestSuite struct {
 	suite.Suite
+	tools *reactSDKTools
 }
 
 func TestReactSDKToolsTestSuite(t *testing.T) {
@@ -37,7 +22,7 @@ func TestReactSDKToolsTestSuite(t *testing.T) {
 }
 
 func (suite *ReactSDKToolsTestSuite) SetupTest() {
-
+	suite.tools = &reactSDKTools{productName: "Acme IAM"}
 }
 
 func (suite *ReactSDKToolsTestSuite) TestIntegrateReactSDK() {
@@ -45,7 +30,7 @@ func (suite *ReactSDKToolsTestSuite) TestIntegrateReactSDK() {
 		ServerURL: "https://thunder.example.com",
 	}
 
-	result, output, err := integrateReactSDK(context.Background(), nil, input)
+	result, output, err := suite.tools.integrateReactSDK(context.Background(), nil, input)
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), result)
@@ -57,7 +42,7 @@ func (suite *ReactSDKToolsTestSuite) TestIntegrateReactSDK_Defaults() {
 	// Empty input to trigger defaults
 	input := integrateReactSDKInput{}
 
-	result, output, err := integrateReactSDK(context.Background(), nil, input)
+	result, output, err := suite.tools.integrateReactSDK(context.Background(), nil, input)
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), result)
@@ -66,32 +51,42 @@ func (suite *ReactSDKToolsTestSuite) TestIntegrateReactSDK_Defaults() {
 	assert.Contains(suite.T(), output.CodeSnippets, "https://localhost:8090")
 }
 
+func (suite *ReactSDKToolsTestSuite) TestIntegrateReactSDK_NamesToolsWithoutPrefix() {
+	_, output, err := suite.tools.integrateReactSDK(context.Background(), nil, integrateReactSDKInput{})
+
+	assert.NoError(suite.T(), err)
+	assert.NotContains(suite.T(), output.Instructions, "thunderid_")
+	assert.Contains(suite.T(), output.Instructions, "`update_application`")
+}
+
+func (suite *ReactSDKToolsTestSuite) TestIntegrateReactSDK_NamesConfiguredProduct() {
+	_, output, err := suite.tools.integrateReactSDK(context.Background(), nil, integrateReactSDKInput{})
+
+	assert.NoError(suite.T(), err)
+	assert.Contains(suite.T(), output.Instructions, "# Acme IAM Authentication – React Integration Instructions")
+	assert.NotContains(suite.T(), output.Instructions, productNamePlaceholder)
+}
+
 func (suite *ReactSDKToolsTestSuite) TestRegisterTools() {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "test-server",
 		Version: "1.0.0",
 	}, nil)
 
-	RegisterTools(server)
+	RegisterTools(server, "Acme IAM")
 
-	toolsField := reflect.ValueOf(server).Elem().FieldByName("tools")
-	if !toolsField.IsValid() {
-		suite.T().Fatal("tools field not found in mcp.Server")
-	}
+	ctx := context.Background()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	_, err := server.Connect(ctx, serverTransport, nil)
+	suite.Require().NoError(err)
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil).
+		Connect(ctx, clientTransport, nil)
+	suite.Require().NoError(err)
+	defer func() { _ = session.Close() }()
+	tools, err := session.ListTools(ctx, nil)
+	suite.Require().NoError(err)
 
-	featuresField := toolsField.Elem().FieldByName("features")
-	if !featuresField.IsValid() {
-		suite.T().Fatal("features field not found in featureSet")
-	}
-
-	// Check if our tool is in the map
-	found := false
-	iter := featuresField.MapRange()
-	for iter.Next() {
-		if iter.Key().String() == "thunderid_integrate_react_sdk" {
-			found = true
-			break
-		}
-	}
-	assert.True(suite.T(), found, "thunderid_integrate_react_sdk tool should be registered")
+	suite.Require().Len(tools.Tools, 1)
+	suite.Equal("integrate_react_sdk", tools.Tools[0].Name)
+	suite.True(tools.Tools[0].Annotations.ReadOnlyHint, "the tool only returns instructions")
 }

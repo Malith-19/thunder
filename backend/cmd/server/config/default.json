@@ -4,13 +4,32 @@
     "port": 8090,
     "http_only": false,
     "identifier": "default-deployment",
+    "product_name": "ThunderID",
+    "system_ou_id": "",
+    "trusted_proxies": [],
+    "allow_private_addresses": false,
+    "timeouts": {
+      "read_header_seconds": 10,
+      "write_seconds": 10,
+      "idle_seconds": 120
+    },
     "security": {
       "jwks_cache_ttl": 300,
       "trusted_issuer": {
         "issuer": "",
         "jwks_url": "",
         "audience": "",
-        "required_claims": []
+        "required_claims": [],
+        "user_id_claim": "sub",
+        "user_lookup": {
+          "url": "",
+          "token_url": "",
+          "client_id": "",
+          "client_secret": "",
+          "scopes": [],
+          "name_attribute": "username",
+          "cache_ttl": 300
+        }
       },
       "token_revocation": {
         "enabled": true,
@@ -33,7 +52,7 @@
       "type": "sqlite",
       "sqlite": {
         "path": "database/configdb.db",
-        "options": "_journal_mode=WAL&_busy_timeout=5000&_pragma=foreign_keys(1)",
+        "options": "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)",
         "max_open_conns": 500,
         "max_idle_conns": 100,
         "conn_max_lifetime": 3600,
@@ -46,7 +65,7 @@
       "type": "sqlite",
       "sqlite": {
         "path": "database/runtime_transient.db",
-        "options": "_journal_mode=WAL&_busy_timeout=5000&_pragma=foreign_keys(1)",
+        "options": "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)",
         "max_open_conns": 500,
         "max_idle_conns": 100,
         "conn_max_lifetime": 3600,
@@ -72,7 +91,7 @@
       "type": "sqlite",
       "sqlite": {
         "path": "database/entitydb.db",
-        "options": "_journal_mode=WAL&_busy_timeout=5000&_pragma=foreign_keys(1)",
+        "options": "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)",
         "max_open_conns": 500,
         "max_idle_conns": 100,
         "conn_max_lifetime": 3600,
@@ -85,7 +104,7 @@
       "type": "sqlite",
       "sqlite": {
         "path": "database/runtime_persistent.db",
-        "options": "_journal_mode=WAL&_busy_timeout=5000&_pragma=foreign_keys(1)",
+        "options": "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)",
         "max_open_conns": 500,
         "max_idle_conns": 100,
         "conn_max_lifetime": 3600,
@@ -125,16 +144,34 @@
   },
   "oauth": {
     "refresh_token": {
-      "renew_on_grant": false,
+      "renew_on_grant": true,
       "revoke_previous_on_renew": true,
       "validity_period": 86400
     },
     "authorization_code": {
       "validity_period": 600
     },
+    "authorization_request": {
+      "validity_period": 3600
+    },
     "dcr": {
       "enabled" : true,
       "insecure": false
+    },
+    "cimd": {
+      "enabled": true
+    },
+    "id_jag": {
+      "issuance": {
+        "enabled": true
+      },
+      "acceptance": {
+        "enabled": true
+      }
+    },
+    "device_grant": {
+      "expires_in": 600,
+      "interval": 5
     },
     "par": {
       "require_par": false,
@@ -144,28 +181,46 @@
       "required": false,
       "iat_window": 60,
       "leeway": 5,
-      "allowed_algs": ["ES256", "PS256", "ES384", "ES512", "EdDSA", "RS256"],
+      "allowed_algs": ["ES256", "PS256", "ES384", "ES512", "EdDSA", "RS256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"],
       "max_jti_length": 256
     },
+    "client_assertion": {
+      "max_lifetime": 300,
+      "max_iat_age": 60
+    },
     "allow_wildcard_redirect_uri": false,
+    "send_server_errors_to_client": false,
     "allowed_auth_methods" :["client_secret_basic", "client_secret_post", "private_key_jwt", "none"],
     "allowed_response_types" : ["code"],
-    "allowed_grant_types" : ["client_credentials", "authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange", "urn:openid:params:grant-type:ciba", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
+    "allowed_grant_types" : ["client_credentials", "authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:token-exchange", "urn:openid:params:grant-type:ciba", "urn:ietf:params:oauth:grant-type:device_code", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
     "token_revocation" : {
       "enabled" : true
     },
     "logout" : {
-      "enabled" : true
+      "enabled" : true,
+      "backchannel" : {
+        "enabled" : true,
+        "token_validity_period" : 120,
+        "request_timeout" : 5,
+        "max_attempts" : 3,
+        "retry_delay" : 2,
+        "max_in_flight" : 16,
+        "queue_size" : 1024
+      }
+    },
+    "authorization_details": {
+      "processor_timeout": 5,
+      "type_metadata_enabled": true
     },
     "revocation": {
       "token_family": {
         "on_refresh_replay": true,
         "on_explicit_revoke": true,
         "on_code_replay": true
+      },
+      "criteria": {
+        "max_entries_per_change": 10000
       }
-    },
-    "token_exchange": {
-      "token_family": "none"
     }
   },
   "flow": {
@@ -173,19 +228,35 @@
     "auto_infer_registration": false,
     "store": "composite"
   },
+  "direct_api": {
+    "enabled": true
+  },
   "notification": {
     "otp": {
       "length": 6,
       "use_numeric_only": true,
       "validity_period_seconds": 120
+    },
+    "template": {
+      "store": "composite",
+      "max_subject_length": 1000,
+      "max_email_body_length": 50000,
+      "max_sms_body_length": 4096
     }
   },
   "user": {
-    "indexed_attributes": ["username", "email", "mobile_number", "sub"],
-    "store": "composite"
+    "indexed_attributes": ["username", "email", "mobile_number"],
+    "store": "composite",
+    "self_service": {
+      "max_authentication_age_seconds": 180
+    }
   },
   "group": {
     "store": "composite"
+  },
+  "scim": {
+    "core_user_type_id": "01900000-0000-7000-8000-000000000010",
+    "urn_prefix": "urn:thunderid:params:scim:schemas:"
   },
   "declarative_resources": {
     "enabled": false
@@ -222,6 +293,9 @@
     "access": {
       "exclude_paths": []
     }
+  },
+  "audit": {
+    "enabled": true
   },
   "observability": {
     "enabled": false,
@@ -268,14 +342,80 @@
       }
     ]
   },
+  "attribute_cache": {
+    "encryption": {
+      "enabled": false
+    }
+  },
   "resource": {
     "default_delimiter": ":",
     "store": "composite"
+  },
+  "authorization_detail_type": {
+    "store": "composite"
+  },
+  "resource_sharing": {
+    "allow_child_ou_cross_tree_sharing": false
+  },
+  "account_access": {
+    "user": {
+      "lock_granularity": "authentication_method",
+      "record_last_login": false,
+      "last_login_resolution_seconds": 3600,
+      "default": {
+        "enabled": true,
+        "threshold": 5,
+        "failure_window_seconds": 3600,
+        "lock_durations_seconds": [
+          300,
+          900,
+          1800,
+          3600
+        ],
+        "lock_decay_seconds": 86400,
+        "max_consecutive_failures": 50
+      },
+      "notifications": {
+        "on_lock": {
+          "email": {
+            "enabled": true
+          }
+        }
+      }
+    },
+    "agent": {
+      "lock_granularity": "authentication_method",
+      "record_last_login": false,
+      "last_login_resolution_seconds": 3600,
+      "default": {
+        "enabled": true,
+        "threshold": 5,
+        "failure_window_seconds": 900,
+        "lock_durations_seconds": [
+          60,
+          300,
+          900
+        ],
+        "lock_decay_seconds": 3600,
+        "max_consecutive_failures": 50
+      }
+    }
+  },
+  "session": {
+    "activity_refresh_interval_seconds": 60,
+    "max_idle_timeout_seconds": 2592000,
+    "max_absolute_timeout_seconds": 31536000,
+    "tracking": {
+      "enabled": true
+    }
   },
   "organization_unit": {
     "store": "composite"
   },
   "identity_provider": {
+    "store": "composite"
+  },
+  "http_connection": {
     "store": "composite"
   },
   "application": {
@@ -311,13 +451,20 @@
       }
     }
   },
+  "authzen_pdp": {
+    "timeout_ms": 1000,
+    "retry_count": 1
+  },
   "consent": {
     "enabled": false,
     "base_url": "",
     "timeout": 5,
     "max_retries": 3
   },
-  "user_provider": {
+  "user_mgt_provider": {
+    "type": "default"
+  },
+  "identity_governance_provider": {
     "type": "default"
   },
   "openid4vp": {
@@ -336,7 +483,7 @@
     "key_binding_max_age_seconds": 300,
     "result_token_validity_seconds": 300,
     "enforce_key_binding": true,
-    "trusted_anchors": []
+    "store": "composite"
   },
   "openid4vci": {
     "signing_key_id": "ecdsa-key",
@@ -344,11 +491,27 @@
     "proof_max_age_seconds": 300,
     "credential_validity_seconds": 2592000,
     "batch_size": 5,
-    "enforce_scope": false
+    "enforce_scope": false,
+    "store": "composite"
   },
   "attestation": {
     "apple": {
       "root_certificate": "-----BEGIN CERTIFICATE-----\nMIICITCCAaegAwIBAgIQC/O+DvHN0uD7jG5yH2IXmDAKBggqhkjOPQQDAzBSMSYw\nJAYDVQQDDB1BcHBsZSBBcHAgQXR0ZXN0YXRpb24gUm9vdCBDQTETMBEGA1UECgwK\nQXBwbGUgSW5jLjETMBEGA1UECAwKQ2FsaWZvcm5pYTAeFw0yMDAzMTgxODMyNTNa\nFw00NTAzMTUwMDAwMDBaMFIxJjAkBgNVBAMMHUFwcGxlIEFwcCBBdHRlc3RhdGlv\nbiBSb290IENBMRMwEQYDVQQKDApBcHBsZSBJbmMuMRMwEQYDVQQIDApDYWxpZm9y\nbmlhMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAERTHhmLW07ATaFQIEVwTtT4dyctdh\nNbJhFs/Ii2FdCgAHGbpphY3+d8qjuDngIN3WVhQUBHAoMeQ/cLiP1sOUtgjqK9au\nYen1mMEvRq9Sk3Jm5X8U62H+xTD3FE9TgS41o0IwQDAPBgNVHRMBAf8EBTADAQH/\nMB0GA1UdDgQWBBSskRBTM72+aEH/pwyp5frq5eWKoTAOBgNVHQ8BAf8EBAMCAQYw\nCgYIKoZIzj0EAwMDaAAwZQIwQgFGnByvsiVbpTKwSga0kP0e8EeDS4+sQmTvb7vn\n53O5+FRXgeLhpJ06ysC5PrOyAjEAp5U4xDgEgllF7En3VcE3iexZZtKeYnpqtijV\noyFraWVIyd/dganmrduC1bmTBGwD\n-----END CERTIFICATE-----\n"
     }
+  },
+  "gateway": {
+    "max_gateways": 1,
+    "max_versions": 3,
+    "auto_apply": false,
+    "allow_private_addresses": false,
+    "removal_confirmation_threshold": 5,
+    "store": "composite",
+    "apply_timeout_seconds": 300,
+    "unused_value_grace_seconds": 3600,
+    "unused_value_sweep_interval_seconds": 300,
+    "pipeline": []
+  },
+  "import": {
+    "timeout_seconds": 120
   }
 }

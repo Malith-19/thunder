@@ -1,26 +1,13 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package export
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,13 +15,15 @@ import (
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/log"
 )
 
 // templateVariablePattern matches only uppercase-only parameter names in the exact forms
-// "{{.NAME}}" and "{{- range .NAME}}". This relies on the parameterizer normalizing names
-// via toSnakeCase() (which calls strings.ToUpper()) and only emitting those two template
-// forms in parameterizer.go. Adding lowercase names or new actions like "if"/"with" will
+// "{{.NAME}}" and "{{- range .NAME}}". This relies on variable names being upper case, as
+// varname.DeriveVariableName writes them, and on parameterizer.go only emitting those two template
+// forms. Adding lowercase names or new actions like "if"/"with" will
 // require updating this regex.
 var templateVariablePattern = regexp.MustCompile(`\{\{\.([A-Z0-9_]+)\}\}|\{\{\-\s*range\s+\.([A-Z0-9_]+)\s*\}\}`)
 
@@ -42,43 +31,64 @@ const (
 	formatYAML = "yaml"
 	formatJSON = "json"
 
-	resourceTypeApplication    = "application"
-	resourceTypeConnection     = "connection"
-	resourceTypeUserType       = "user_type"
-	resourceTypeOU             = "organization_unit"
-	resourceTypeUser           = "user"
-	resourceTypeGroup          = "group"
-	resourceTypeResourceServer = "resource_server"
-	resourceTypeRole           = "role"
-	resourceTypeFlow           = "flow"
-	resourceTypeTranslation    = "translation"
-	resourceTypeLayout         = "layout"
-	resourceTypeTheme          = "theme"
-	resourceTypeAgent          = "agent"
-	resourceTypeServerConfig   = "server_config"
+	resourceTypeApplication             = "application"
+	resourceTypeConnection              = "connection"
+	resourceTypeUserType                = "user_type"
+	resourceTypeAgentType               = "agent_type"
+	resourceTypeOU                      = "organization_unit"
+	resourceTypeProject                 = "project"
+	resourceTypeUser                    = "user"
+	resourceTypeGroup                   = "group"
+	resourceTypeResourceServer          = "resource_server"
+	resourceTypeAuthorizationDetailType = "authorization_detail_type"
+	resourceTypeRole                    = "role"
+	resourceTypeFlow                    = "flow"
+	resourceTypeTranslation             = "translation"
+	resourceTypeLayout                  = "layout"
+	resourceTypeTheme                   = "theme"
+	resourceTypeAgent                   = "agent"
+	resourceTypeServerConfig            = "server_config"
+	resourceTypeCredentialConfiguration = "credential_configuration" //nolint:gosec
+	resourceTypePresentationDefinition  = "presentation_definition"
+	resourceTypeNotificationTemplate    = "notification_template"
 )
 
 // parameterizerInterface defines the interface for template parameterization.
 type parameterizerInterface interface {
 	ToParameterizedYAML(ctx context.Context, obj interface{},
-		resourceType string, resourceName string,
-		rules *declarativeresource.ResourceRules) (string, map[string]string, error)
+		resourceType, resourceID string,
+		rules *declarativeresource.ResourceRules) (string, map[string]string, map[string]bool, error)
+	PlaceholderValues(ctx context.Context, obj interface{},
+		resourceType, resourceID string,
+		rules *declarativeresource.ResourceRules) (map[string]string, map[string]string, error)
 }
 
 // ExportServiceInterface defines the interface for the export service.
 type ExportServiceInterface interface {
 	ExportResources(ctx context.Context, request *ExportRequest) (*ExportResponse, *tidcommon.ServiceError)
+	// ReadResources answers as ExportResources does without recording an export, for a caller that
+	// reads the configuration on the deployment's behalf, such as a gateway capturing a version.
+	ReadResources(ctx context.Context, request *ExportRequest) (*ExportResponse, *tidcommon.ServiceError)
+	// PlaceholderValues returns the values an export of one resource would refer to by name, as
+	// variables and secrets keyed by the name the export writes, without exporting anything.
+	//
+	// It reads the resource it is given rather than the stored one, so a caller that has just
+	// written a resource can pass what it wrote, including a value no read returns. The resource
+	// must be of the type the exporter registered for resourceType reads back.
+	PlaceholderValues(ctx context.Context, resourceType string, resource interface{}) (
+		map[string]string, map[string]string, error)
 }
 
 // exportService implements the ExportServiceInterface.
 type exportService struct {
 	parameterizer parameterizerInterface
 	registry      *resourceExporterRegistry
+	bus           eventbus.EventBusInterface
 }
 
 // newExportService creates a new instance of exportService.
 func newExportService(
-	exporters []declarativeresource.ResourceExporter, param parameterizerInterface,
+	exporters []declarativeresource.ResourceExporter, param parameterizerInterface, bus eventbus.EventBusInterface,
 ) ExportServiceInterface {
 	// Create registry and register all exporters
 	registry := newResourceExporterRegistry()
@@ -89,11 +99,32 @@ func newExportService(
 	return &exportService{
 		parameterizer: param,
 		registry:      registry,
+		bus:           bus,
 	}
 }
 
-// ExportResources exports the specified resources as YAML files.
+// ExportResources exports the specified resources as YAML files. The request is recorded once, as failed
+// when any resource it names could not be exported; what it names and what it returns are never recorded.
 func (es *exportService) ExportResources(
+	ctx context.Context, request *ExportRequest,
+) (*ExportResponse, *tidcommon.ServiceError) {
+	response, svcErr := es.exportResources(ctx, request)
+	itemFailed := response != nil && response.Summary != nil && len(response.Summary.Errors) > 0
+	target := audit.Ref{Type: audit.TargetTypeConfiguration}
+	eventbus.TryPublish(ctx, es.bus, eventbus.NewEvent(ctx, audit.EventConfigurationExport).With(
+		audit.BatchPayload(ctx, target, audit.ActionExport, svcErr, itemFailed)))
+	return response, svcErr
+}
+
+// ReadResources exports the specified resources as YAML files without publishing an audit event.
+func (es *exportService) ReadResources(
+	ctx context.Context, request *ExportRequest,
+) (*ExportResponse, *tidcommon.ServiceError) {
+	return es.exportResources(ctx, request)
+}
+
+// exportResources exports the specified resources as YAML files without publishing an audit event.
+func (es *exportService) exportResources(
 	ctx context.Context, request *ExportRequest,
 ) (*ExportResponse, *tidcommon.ServiceError) {
 	if request == nil {
@@ -121,20 +152,26 @@ func (es *exportService) ExportResources(
 
 	// Map resource types to their IDs from the request
 	resourceMap := map[string][]string{
-		resourceTypeApplication:    request.Applications,
-		resourceTypeConnection:     request.Connections,
-		resourceTypeUserType:       request.UserTypes,
-		resourceTypeOU:             request.OrganizationUnits,
-		resourceTypeUser:           request.Users,
-		resourceTypeGroup:          request.Groups,
-		resourceTypeResourceServer: request.ResourceServers,
-		resourceTypeRole:           request.Roles,
-		resourceTypeFlow:           request.Flows,
-		resourceTypeTranslation:    request.Translations,
-		resourceTypeLayout:         request.Layouts,
-		resourceTypeTheme:          request.Themes,
-		resourceTypeAgent:          request.Agents,
-		resourceTypeServerConfig:   request.ServerConfigs,
+		resourceTypeApplication:             request.Applications,
+		resourceTypeConnection:              request.Connections,
+		resourceTypeUserType:                request.UserTypes,
+		resourceTypeAgentType:               request.AgentTypes,
+		resourceTypeOU:                      request.OrganizationUnits,
+		resourceTypeProject:                 request.Projects,
+		resourceTypeUser:                    request.Users,
+		resourceTypeGroup:                   request.Groups,
+		resourceTypeResourceServer:          request.ResourceServers,
+		resourceTypeAuthorizationDetailType: request.AuthorizationDetailTypes,
+		resourceTypeRole:                    request.Roles,
+		resourceTypeFlow:                    request.Flows,
+		resourceTypeTranslation:             request.Translations,
+		resourceTypeLayout:                  request.Layouts,
+		resourceTypeTheme:                   request.Themes,
+		resourceTypeAgent:                   request.Agents,
+		resourceTypeServerConfig:            request.ServerConfigs,
+		resourceTypeCredentialConfiguration: request.CredentialConfigurations,
+		resourceTypePresentationDefinition:  request.PresentationDefinitions,
+		resourceTypeNotificationTemplate:    request.NotificationTemplates,
 	}
 
 	// Export resources using the registry
@@ -143,6 +180,11 @@ func (es *exportService) ExportResources(
 		resourceTypes = append(resourceTypes, k)
 	}
 	sort.Strings(resourceTypes)
+
+	// Which resource claimed each template variable, across the whole export. A name is claimed once:
+	// two resources sharing one would import with each other's value, and the later one would also
+	// overwrite the earlier value collected for the environment file.
+	variableOwners := make(map[string]string)
 
 	for _, resourceType := range resourceTypes {
 		resourceIDs := resourceMap[resourceType]
@@ -157,7 +199,16 @@ func (es *exportService) ExportResources(
 			continue
 		}
 
-		files, vars, errors := es.exportResourcesWithExporter(ctx, exporter, resourceIDs, options)
+		files, vars, errors, duplicate := es.exportResourcesWithExporter(ctx, exporter, resourceIDs, options,
+			variableOwners)
+		if duplicate != nil {
+			return nil, tidcommon.CustomServiceError(ErrorDuplicateTemplateVariable, tidcommon.I18nMessage{
+				Key: "error.exportservice.duplicate_template_variable_description",
+				DefaultValue: fmt.Sprintf(
+					"%s and %s derive the same template variable, so both would import the same value",
+					duplicate.previous, duplicate.owner),
+			})
+		}
 		exportFiles = append(exportFiles, files...)
 		for k, v := range vars {
 			allVariables[k] = v
@@ -207,6 +258,9 @@ func (es *exportService) ExportResources(
 // payload, populating each entry with its original value where available.
 func (es *exportService) generateEnvFile(files []ExportFile, variables map[string]string) *EnvironmentFile {
 	variablesSet := make(map[string]struct{})
+	// A list the resource does not have is still a range over its variable, which an import cannot
+	// range over as no value, so it is written as an empty list.
+	ranged := make(map[string]bool)
 
 	for _, file := range files {
 		matches := templateVariablePattern.FindAllStringSubmatch(file.Content, -1)
@@ -216,6 +270,9 @@ func (es *exportService) generateEnvFile(files []ExportFile, variables map[strin
 					continue
 				}
 				variablesSet[match[i]] = struct{}{}
+				if i == 2 {
+					ranged[match[i]] = true
+				}
 			}
 		}
 	}
@@ -234,7 +291,11 @@ func (es *exportService) generateEnvFile(files []ExportFile, variables map[strin
 	for _, varName := range varNames {
 		contentBuilder.WriteString(varName)
 		contentBuilder.WriteString("=")
-		contentBuilder.WriteString(variables[varName])
+		value := variables[varName]
+		if value == "" && ranged[varName] {
+			value = "[]"
+		}
+		contentBuilder.WriteString(value)
 		contentBuilder.WriteString("\n")
 	}
 
@@ -252,20 +313,21 @@ func (es *exportService) exportResourcesWithExporter(
 	exporter declarativeresource.ResourceExporter,
 	resourceIDs []string,
 	options *ExportOptions,
-) ([]ExportFile, map[string]string, []declarativeresource.ExportError) {
+	variableOwners map[string]string,
+) ([]ExportFile, map[string]string, []declarativeresource.ExportError, *duplicateVariable) {
 	logger := log.GetLogger().With(log.String("component", "ExportService"))
 	resourceType := exporter.GetResourceType()
 	exportFiles := make([]ExportFile, 0, len(resourceIDs))
 	exportErrors := make([]declarativeresource.ExportError, 0, len(resourceIDs))
 	variableValues := make(map[string]string)
 	var resourceIDList []string
-	if len(resourceIDs) == 1 && resourceIDs[0] == "*" {
+	if slices.Equal(resourceIDs, []string{"*"}) {
 		// Export all resources
 		ids, err := exporter.GetAllResourceIDs(ctx)
 		if err != nil {
 			logger.Warn(ctx, "Failed to get all resources",
 				log.String("resourceType", resourceType), log.Any("error", err))
-			return []ExportFile{}, variableValues, []declarativeresource.ExportError{}
+			return []ExportFile{}, variableValues, []declarativeresource.ExportError{}, nil
 		}
 		resourceIDList = ids
 	} else {
@@ -307,7 +369,7 @@ func (es *exportService) exportResourcesWithExporter(
 		}
 
 		templateContent, vars, err := es.generateTemplateFromStruct(ctx,
-			resource, exporter.GetParameterizerType(), validatedName, exporter)
+			resource, exporter.GetParameterizerType(), resourceID, exporter)
 		if err != nil {
 			logger.Warn(ctx, "Failed to generate template from struct",
 				log.String("resourceType", resourceType),
@@ -316,11 +378,18 @@ func (es *exportService) exportResourcesWithExporter(
 			exportErrors = append(exportErrors, declarativeresource.ExportError{
 				ResourceType: resourceType,
 				ResourceID:   resourceID,
-				Error:        err.Error(),
+				Error:        "The resource could not be exported",
 				Code:         "TemplateGenerationError",
 			})
 			continue
 		}
+		owner := resourceType + "/" + resourceID
+		if clash, previous := claimedElsewhere(templateContent, variableOwners, owner); clash != "" {
+			return exportFiles, variableValues, exportErrors,
+				&duplicateVariable{owner: owner, previous: previous, name: clash}
+		}
+		claimVariables(templateContent, variableOwners, owner)
+
 		for k, v := range vars {
 			variableValues[k] = v
 		}
@@ -341,20 +410,48 @@ func (es *exportService) exportResourcesWithExporter(
 		exportFiles = append(exportFiles, exportFile)
 	}
 
-	return exportFiles, variableValues, exportErrors
+	return exportFiles, variableValues, exportErrors, nil
+}
+
+// PlaceholderValues names each value the way an export of the resource would, from the resource's own
+// type and ID.
+func (es *exportService) PlaceholderValues(ctx context.Context, resourceType string,
+	resource interface{}) (map[string]string, map[string]string, error) {
+	exporter, exists := es.registry.Get(resourceType)
+	if !exists {
+		return nil, nil, fmt.Errorf("no exporter is registered for resource type %q", resourceType)
+	}
+	logger := log.GetLogger().With(log.String("component", "ExportService"))
+	_, exportErr := exporter.ValidateResource(ctx, resource, "", logger)
+	if exportErr != nil {
+		return nil, nil, fmt.Errorf("the %s cannot be exported: %s", resourceType, exportErr.Error)
+	}
+	return es.parameterizer.PlaceholderValues(ctx, resource, exporter.GetParameterizerType(),
+		resourceIDOf(exporter, resource), rulesFor(exporter, resource))
+}
+
+// resourceIDOf returns the ID of a resource, read by an exporter that can, or "" when it cannot.
+func resourceIDOf(exporter declarativeresource.ResourceExporter, resource interface{}) string {
+	if identifier, ok := exporter.(declarativeresource.ResourceIdentifier); ok {
+		return identifier.GetResourceID(resource)
+	}
+	return ""
+}
+
+// rulesFor returns the parameterization rules an exporter applies to one resource.
+func rulesFor(exporter declarativeresource.ResourceExporter,
+	data interface{}) *declarativeresource.ResourceRules {
+	if pr, ok := exporter.(declarativeresource.PerResourceRuler); ok {
+		return pr.GetResourceRulesForResource(data)
+	}
+	return exporter.GetResourceRules()
 }
 
 func (es *exportService) generateTemplateFromStruct(ctx context.Context, data interface{},
-	paramResourceType string, resourceName string,
+	paramResourceType, resourceID string,
 	exporter declarativeresource.ResourceExporter) (string, map[string]string, error) {
-	var rules *declarativeresource.ResourceRules
-	if pr, ok := exporter.(declarativeresource.PerResourceRuler); ok {
-		rules = pr.GetResourceRulesForResource(data)
-	} else {
-		rules = exporter.GetResourceRules()
-	}
-	template, vars, err := es.parameterizer.ToParameterizedYAML(ctx,
-		data, paramResourceType, resourceName, rules)
+	template, vars, _, err := es.parameterizer.ToParameterizedYAML(ctx,
+		data, paramResourceType, resourceID, rulesFor(exporter, data))
 	if err != nil {
 		return "", nil, err
 	}
@@ -431,4 +528,52 @@ func (es *exportService) generateFolderPath(resourceType string, options *Export
 	}
 
 	return ""
+}
+
+// claimedElsewhere reports the first template variable in content that another resource already
+// claimed, along with that resource. It returns empty strings when nothing is claimed twice.
+func claimedElsewhere(content string, owners map[string]string, resourceID string) (string, string) {
+	for _, name := range templateVariableNames(content) {
+		if previous, taken := owners[name]; taken && previous != resourceID {
+			return name, previous
+		}
+	}
+	return "", ""
+}
+
+// claimVariables records this resource as the owner of every variable its template names.
+func claimVariables(content string, owners map[string]string, resourceID string) {
+	for _, name := range templateVariableNames(content) {
+		owners[name] = resourceID
+	}
+}
+
+// claimedVariablePattern matches the template actions an exporter may write into a resource.
+//
+// It is deliberately broader than templateVariablePattern, whose matching the environment file
+// depends on: a spaced or trimmed action still claims its name here rather than slipping past.
+var claimedVariablePattern = regexp.MustCompile(`\{\{-?\s*(?:range\s+)?\.([A-Za-z_][A-Za-z0-9_]*)\s*-?\}\}`)
+
+// templateVariableNames returns the distinct variables a template names, in the order they appear.
+func templateVariableNames(content string) []string {
+	seen := make(map[string]bool)
+	var names []string
+	for _, match := range claimedVariablePattern.FindAllStringSubmatch(content, -1) {
+		for _, name := range match[1:] {
+			if name != "" && !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+// duplicateVariable names two resources that derive one template variable, and the variable itself.
+// The name is carried for the log and not returned to the caller, which only needs to know which two
+// resources clashed.
+type duplicateVariable struct {
+	owner    string
+	previous string
+	name     string
 }

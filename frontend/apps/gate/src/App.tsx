@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {PageLoader} from '@thunderid/components';
 import {CallbackRoute} from '@thunderid/react-router';
@@ -29,6 +14,7 @@ const SignOutPage = lazy(() => import('./pages/SignOutPage'));
 const RecoveryPage = lazy(() => import('./pages/RecoveryPage'));
 const SignInPage = lazy(() => import('./pages/SignInPage'));
 const SignUpPage = lazy(() => import('./pages/SignUpPage'));
+const DevicePage = lazy(() => import('./pages/DevicePage'));
 
 export default function App(): JSX.Element {
   return (
@@ -38,6 +24,7 @@ export default function App(): JSX.Element {
           <Route path={RouteConfig.root()} element={<DefaultLayout />}>
             <Route path={RouteConfig.root()} element={<Navigate to={RouteConfig.signIn()} replace />} />
             <Route path={RouteConfig.signIn()} element={<SignInPage />} />
+            <Route path={RouteConfig.device()} element={<DevicePage />} />
             <Route path={RouteConfig.signUp()} element={<SignUpPage />} />
             <Route path={RouteConfig.invite()} element={<AcceptInvitePage />} />
             <Route path={RouteConfig.recovery()} element={<RecoveryPage />} />

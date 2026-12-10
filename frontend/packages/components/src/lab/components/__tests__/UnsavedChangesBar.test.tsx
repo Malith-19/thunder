@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {render, screen, fireEvent} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -82,6 +67,20 @@ describe('UnsavedChangesBar', () => {
     });
   });
 
+  describe('Reset Button State', () => {
+    it('should enable the reset button by default', () => {
+      render(<UnsavedChangesBar {...defaultProps} />);
+
+      expect(screen.getByRole('button', {name: 'Reset'})).not.toBeDisabled();
+    });
+
+    it('should disable the reset button when asked to', () => {
+      render(<UnsavedChangesBar {...defaultProps} resetDisabled />);
+
+      expect(screen.getByRole('button', {name: 'Reset'})).toBeDisabled();
+    });
+  });
+
   describe('Interactions', () => {
     it('should call onReset when the reset button is clicked', async () => {
       const user = userEvent.setup();
@@ -120,6 +119,20 @@ describe('UnsavedChangesBar', () => {
       await user.click(screen.getByRole('button', {name: 'Save'}));
 
       expect(onReset).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Error', () => {
+    it('should not render an alert when error is not provided', () => {
+      render(<UnsavedChangesBar {...defaultProps} />);
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('should render an alert with the error message when provided', () => {
+      render(<UnsavedChangesBar {...defaultProps} error="Failed to save. Please try again." />);
+
+      expect(screen.getByRole('alert')).toHaveTextContent('Failed to save. Please try again.');
     });
   });
 

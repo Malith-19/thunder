@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package granthandlers
 
@@ -25,24 +10,32 @@ import (
 	"time"
 
 	"github.com/thunder-id/thunderid/internal/attributecache"
+	"github.com/thunder-id/thunderid/internal/flow/session"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/authz"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/dpop"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/model"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/pkce"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/resourceindicators"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/revocation"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/tokenservice"
 	oauth2utils "github.com/thunder-id/thunderid/internal/oauth/oauth2/utils"
+	syscontext "github.com/thunder-id/thunderid/internal/system/context"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
 // authorizationCodeGrantHandler handles the authorization code grant type.
 type authorizationCodeGrantHandler struct {
-	authzService    authz.AuthorizeServiceInterface
-	tokenBuilder    tokenservice.TokenBuilderInterface
-	attributeCache  attributecache.AttributeCacheServiceInterface
-	resourceService providers.ResourceServerProvider
+	authzService       authz.AuthorizeServiceInterface
+	tokenBuilder       tokenservice.TokenBuilderInterface
+	attributeCache     attributecache.AttributeCacheServiceInterface
+	resourceService    providers.ResourceServerProvider
+	enforcementService revocation.EnforcementServiceInterface
+	// ssoSession says how long a device secret stays usable: as long as an SSO session can last. It is
+	// nil when the deployment has no SSO session service, and then no device secret is returned.
+	ssoSession   session.Service
+	authzDetails providers.AuthorizationDetailProvider
 }
 
 // newAuthorizationCodeGrantHandler creates a new instance of AuthorizationCodeGrantHandler.
@@ -51,13 +44,29 @@ func newAuthorizationCodeGrantHandler(
 	tokenBuilder tokenservice.TokenBuilderInterface,
 	attributeCache attributecache.AttributeCacheServiceInterface,
 	resourceService providers.ResourceServerProvider,
-) GrantHandlerInterface {
+	enforcementService revocation.EnforcementServiceInterface,
+	ssoSession session.Service,
+	authzDetails providers.AuthorizationDetailProvider,
+) *authorizationCodeGrantHandler {
 	return &authorizationCodeGrantHandler{
-		authzService:    authzService,
-		tokenBuilder:    tokenBuilder,
-		attributeCache:  attributeCache,
-		resourceService: resourceService,
+		authzService:       authzService,
+		tokenBuilder:       tokenBuilder,
+		attributeCache:     attributeCache,
+		resourceService:    resourceService,
+		enforcementService: enforcementService,
+		ssoSession:         ssoSession,
+		authzDetails:       authzDetails,
 	}
+}
+
+// resolveAuthTime returns when the subject authenticated. Codes minted before AuthTime existed as a
+// field unmarshal with a zero value, so their creation time stands in: for those codes the two
+// moments coincided anyway, since authorization did not consult an existing session.
+func resolveAuthTime(authCode *authz.AuthorizationCode) int64 {
+	if authCode.AuthTime.IsZero() {
+		return authCode.TimeCreated.Unix()
+	}
+	return authCode.AuthTime.Unix()
 }
 
 // ValidateGrant validates the authorization code grant request.
@@ -111,6 +120,21 @@ func (h *authorizationCodeGrantHandler) HandleGrant(ctx context.Context, tokenRe
 		return nil, errResp
 	}
 
+	tokenResponse, errResp := h.issueTokens(ctx, tokenRequest, oauthApp, authCode,
+		providers.GrantTypeAuthorizationCode, logger)
+	if errResp != nil {
+		return nil, errResp
+	}
+	tokenResponse.DeviceSecret = h.deviceSecret(ctx, authCode, oauthApp, logger)
+
+	return tokenResponse, nil
+}
+
+// issueTokens issues the access token, and the ID token when openid was granted, for an authorization
+// code that has been validated, as the grant type given.
+func (h *authorizationCodeGrantHandler) issueTokens(ctx context.Context, tokenRequest *model.TokenRequest,
+	oauthApp *providers.OAuthClient, authCode *authz.AuthorizationCode, grantType providers.GrantType,
+	logger *log.Logger) (*model.TokenResponseDTO, *model.ErrorResponse) {
 	// Parse authorized scopes
 	authorizedScopes := tokenservice.ParseScopes(authCode.Scopes)
 
@@ -129,6 +153,19 @@ func (h *authorizationCodeGrantHandler) HandleGrant(ctx context.Context, tokenRe
 		attrs = userAttributes.Attributes
 	}
 
+	// The organization unit scoped endpoint redeems only a code issued for that unit, which the sign-in records
+	// as its ouId attribute when the application asks for it.
+	if accessingOUID := syscontext.GetAccessingOUID(ctx); accessingOUID != "" &&
+		grantType == providers.GrantTypeAuthorizationCode {
+		if ouID, _ := attrs[constants.ClaimOUID].(string); ouID != accessingOUID {
+			logger.Debug(ctx, "Authorization code was not issued for the requested organization unit")
+			return nil, &model.ErrorResponse{
+				Error:            constants.ErrorInvalidGrant,
+				ErrorDescription: constants.OUCodeRefusal,
+			}
+		}
+	}
+
 	// Bind the token to a single target resource server. Prefer the token request's resource
 	// (validated as a subset of the code's resources); otherwise use the resource recorded on the
 	// authorization code; otherwise fall back to the configured default resource server.
@@ -141,90 +178,140 @@ func (h *authorizationCodeGrantHandler) HandleGrant(ctx context.Context, tokenRe
 	oidcScopes, nonOidcScopes := oauth2utils.SeparateOIDCAndNonOIDCScopes(
 		strings.Join(authorizedScopes, " "), oauthApp.ScopeClaims)
 	targetRS, errResp := resourceindicators.ResolveAudienceBinding(
-		ctx, h.resourceService, effectiveResources, nonOidcScopes)
+		ctx, h.resourceService, effectiveResources, nonOidcScopes, len(authCode.AuthorizationDetails) > 0)
 	if errResp != nil {
 		return nil, errResp
 	}
 
-	var accessTokenAudiences, accessTokenScopes []string
+	var accessTokenAudiences, permissionScopes []string
 	if targetRS == nil {
 		// OIDC-only (or scopeless) request with no resource: the token is not bound to a resource
 		// server, so its audience is the app's configured default audiences (falling back to the
 		// client_id) and it carries only the OIDC scopes.
 		accessTokenAudiences = []string{oauthApp.ResolveDefaultAudience(tokenRequest.ClientID)}
-		accessTokenScopes = oidcScopes
 	} else {
-		downscopedNonOidc, dErr := resourceindicators.DownscopeToResourceServer(
+		permissionScopes, errResp = resourceindicators.DownscopeToResourceServer(
 			ctx, h.resourceService, targetRS.ID, nonOidcScopes)
-		if dErr != nil {
-			return nil, dErr
+		if errResp != nil {
+			return nil, errResp
 		}
 		accessTokenAudiences = []string{targetRS.Identifier}
-		accessTokenScopes = make([]string, 0, len(oidcScopes)+len(downscopedNonOidc))
-		accessTokenScopes = append(accessTokenScopes, oidcScopes...)
-		accessTokenScopes = append(accessTokenScopes, downscopedNonOidc...)
+	}
+
+	// The code snapshots the authorization decision, so a scope revoked since it was issued is not minted.
+	accessTokenScopes, errResp := excludeRevokedScopes(ctx, h.enforcementService, revocation.RevocationIdentity{
+		EstablishedAt: authCode.TimeCreated,
+		Criteria: []revocation.Criterion{
+			{Type: revocation.CriterionTypeTokenFamily, Value: authCode.TokenFamilyID},
+			{Type: revocation.CriterionTypeSubject, Value: authCode.AuthorizedUserID},
+			{Type: revocation.CriterionTypeApplicationKey, Value: authCode.ClientID},
+		},
+	}, authCode.AuthorizedUserID, authCode.ClientID, issuedOUID(attrs), accessTokenAudiences, oidcScopes,
+		permissionScopes)
+	if errResp != nil {
+		return nil, errResp
+	}
+
+	authorizationDetails, errResp := modifyGrantedAuthorizationDetails(ctx, h.authzDetails,
+		authCode.AuthorizationDetails, tokenRequest.AuthorizationDetails)
+	if errResp != nil {
+		return nil, errResp
+	}
+
+	accessTokenScopes = compactPermissionScopes(accessTokenScopes, oidcScopes, targetRS)
+
+	sessionDeadline, err := loginSessionDeadline(ctx, h.ssoSession, authCode.SessionID)
+	if err != nil {
+		return nil, tokenBuildErrorResponse(ctx, logger, err, "Session state could not be verified")
 	}
 
 	// Generate access token using tokenBuilder (attributes will be filtered in BuildAccessToken)
 	userSubConfig := oauthApp.UserAccessTokenConfig()
 	accessTokenCtx := &tokenservice.AccessTokenBuildContext{
-		Subject:           authCode.AuthorizedUserID,
-		Audiences:         accessTokenAudiences,
-		ClientID:          tokenRequest.ClientID,
-		Scopes:            accessTokenScopes,
-		SubjectAttributes: tokenservice.FilterAttributesByAllowList(attrs, userSubConfig),
-		AttributeCacheID:  authCode.AttributeCacheID,
-		GrantType:         string(providers.GrantTypeAuthorizationCode),
-		OAuthApp:          oauthApp,
-		ClaimsRequest:     authCode.ClaimsRequest,
-		ClaimsLocales:     authCode.ClaimsLocales,
-		ValidityPeriod:    userSubConfig.ValidityPeriodOrZero(),
-		DPoPJkt:           dpop.GetJkt(ctx),
-		TokenFamilyID:     authCode.TokenFamilyID,
+		Subject:              authCode.AuthorizedUserID,
+		Audiences:            accessTokenAudiences,
+		ClientID:             tokenRequest.ClientID,
+		Scopes:               accessTokenScopes,
+		SubjectAttributes:    tokenservice.FilterAttributesByAllowList(attrs, userSubConfig),
+		AttributeCacheID:     authCode.AttributeCacheID,
+		GrantType:            string(grantType),
+		OAuthApp:             oauthApp,
+		ClaimsRequest:        authCode.ClaimsRequest,
+		ClaimsLocales:        authCode.ClaimsLocales,
+		ValidityPeriod:       userSubConfig.ValidityPeriodOrZero(),
+		DPoPJkt:              dpop.GetJkt(ctx),
+		TokenFamilyID:        authCode.TokenFamilyID,
+		SubjectEntityID:      authCode.SubjectID,
+		SubjectCategory:      authCode.SubjectCategory,
+		AuthorizationDetails: authorizationDetails,
+		AuthTime:             resolveAuthTime(authCode),
+		SessionDeadline:      sessionDeadline,
 	}
 	if oauthApp.ShouldAppendActorClaim() {
 		accessTokenCtx.ActorClaims = &tokenservice.SubjectTokenClaims{Sub: oauthApp.ID}
 	}
 	accessToken, err := h.tokenBuilder.BuildAccessToken(ctx, accessTokenCtx)
 	if err != nil {
-		return nil, &model.ErrorResponse{
-			Error:            constants.ErrorServerError,
-			ErrorDescription: "Failed to generate token",
-		}
+		return nil, tokenBuildErrorResponse(ctx, logger, err, "Failed to generate token")
 	}
 
 	// The refresh token preserves this single audience for continuity.
 	accessToken.OriginalAudiences = accessTokenAudiences
 
+	// A one-off detail is not carried on the refresh token.
+	refreshableDetails, errResp := refreshableAuthorizationDetails(ctx, h.authzDetails,
+		authCode.AuthorizationDetails)
+	if errResp != nil {
+		return nil, errResp
+	}
+
 	// Build token response
 	tokenResponse := &model.TokenResponseDTO{
-		AccessToken: *accessToken,
+		AccessToken:                     *accessToken,
+		CorrelationID:                   authCode.CorrelationID,
+		SessionID:                       authCode.SessionID,
+		SessionDeadline:                 sessionDeadline,
+		RefreshableAuthorizationDetails: refreshableDetails,
 	}
 
 	// Generate ID token if 'openid' scope is present
 	if slices.Contains(accessTokenScopes, constants.ScopeOpenID) {
 		idToken, err := h.tokenBuilder.BuildIDToken(ctx, &tokenservice.IDTokenBuildContext{
-			Subject:        authCode.AuthorizedUserID,
-			Audience:       tokenRequest.ClientID,
-			Scopes:         accessTokenScopes,
-			UserAttributes: attrs,
-			AuthTime:       authCode.TimeCreated.Unix(),
-			OAuthApp:       oauthApp,
-			ClaimsRequest:  authCode.ClaimsRequest,
-			Nonce:          authCode.Nonce,
-			CompletedACR:   authCode.CompletedACR,
+			Subject:         authCode.AuthorizedUserID,
+			Audience:        tokenRequest.ClientID,
+			Scopes:          accessTokenScopes,
+			UserAttributes:  attrs,
+			AuthTime:        resolveAuthTime(authCode),
+			OAuthApp:        oauthApp,
+			ClaimsRequest:   authCode.ClaimsRequest,
+			Nonce:           authCode.Nonce,
+			CompletedACR:    authCode.CompletedACR,
+			SessionID:       authCode.SessionID,
+			SubjectEntityID: accessToken.SubjectID,
 		})
 		if err != nil {
-			logger.Error(ctx, "Failed to generate ID token", log.Error(err))
-			return nil, &model.ErrorResponse{
-				Error:            constants.ErrorServerError,
-				ErrorDescription: "Failed to generate token",
-			}
+			return nil, tokenBuildErrorResponse(ctx, logger, err, "Failed to generate token")
 		}
 		tokenResponse.IDToken = *idToken
 	}
-
 	return tokenResponse, nil
+}
+
+// deviceSecret returns the device secret carrying the SSO sessions kept with the code, lasting until the last
+// of them ends, or none when every one has ended or the deployment has no SSO session service.
+func (h *authorizationCodeGrantHandler) deviceSecret(ctx context.Context, authCode *authz.AuthorizationCode,
+	oauthApp *providers.OAuthClient, logger *log.Logger) model.TokenDTO {
+	if h.ssoSession == nil || len(authCode.SessionData) == 0 {
+		return model.TokenDTO{}
+	}
+	// The sessions were posted in the request that minted the code.
+	validity, alive := h.deviceSecretLifetime(authCode.SessionData, authCode.TimeCreated, time.Now(),
+		h.ssoSession.AbsoluteTimeout(ctx))
+	if !alive {
+		return model.TokenDTO{}
+	}
+	return buildDeviceSecret(ctx, h.tokenBuilder, validity, oauthApp, authCode.SubjectID, authCode.SessionData,
+		logger)
 }
 
 func (h *authorizationCodeGrantHandler) retrieveAndValidateAuthCode(
@@ -251,7 +338,7 @@ func (h *authorizationCodeGrantHandler) retrieveAndValidateAuthCode(
 	if oauthApp.RequiresPKCE() || authCode.CodeChallenge != "" {
 		if tokenRequest.CodeVerifier == "" {
 			return nil, &model.ErrorResponse{
-				Error:            constants.ErrorInvalidRequest,
+				Error:            constants.ErrorInvalidGrant,
 				ErrorDescription: "code_verifier is required",
 			}
 		}
@@ -267,6 +354,37 @@ func (h *authorizationCodeGrantHandler) retrieveAndValidateAuthCode(
 		}
 	}
 	return authCode, nil
+}
+
+// deviceSecretLifetime returns how long from now a device secret carrying sessions posted at postedAt lasts:
+// until the last of them ends, as each one's expiresIn said, and never longer than the device secret
+// validity, as long as an SSO session can last. A session that did not say, or an unknown postedAt, gives
+// the full validity; a session that said zero or less has ended. It reports false when every session has
+// ended.
+func (h *authorizationCodeGrantHandler) deviceSecretLifetime(sessionData []model.SessionData,
+	postedAt, now time.Time, validity time.Duration) (time.Duration, bool) {
+	if postedAt.IsZero() {
+		return validity, true
+	}
+	var lastEnd time.Time
+	for _, entry := range sessionData {
+		if entry.ExpiresIn == nil {
+			return validity, true
+		}
+		if *entry.ExpiresIn <= 0 {
+			continue
+		}
+		// Clamped to the validity before it becomes a duration, so no posted value can overflow it.
+		left := time.Duration(min(*entry.ExpiresIn, int64(validity/time.Second))) * time.Second
+		if end := postedAt.Add(left); end.After(lastEnd) {
+			lastEnd = end
+		}
+	}
+	remaining := lastEnd.Sub(now)
+	if lastEnd.IsZero() || remaining <= 0 {
+		return 0, false
+	}
+	return min(remaining, validity), true
 }
 
 // validateAuthorizationCode validates the authorization code against the token request.

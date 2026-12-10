@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package presentation
 
@@ -28,7 +13,11 @@ import (
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 )
 
-const definitionsPath = "/openid4vp/presentation-definitions"
+const (
+	definitionsPath = "/openid4vp/presentation-definitions"
+	// projectIDQueryParam is the list query parameter that names a project.
+	projectIDQueryParam = "projectId"
+)
 
 // definitionHandler serves the management API for presentation definitions.
 type definitionHandler struct {
@@ -55,9 +44,17 @@ func (h *definitionHandler) HandleCreate(w http.ResponseWriter, r *http.Request)
 	sysutils.WriteSuccessResponse(r.Context(), w, http.StatusCreated, toResponse(*created))
 }
 
-// HandleList returns a minimal summary of all presentation definitions.
+// HandleList returns a minimal summary of all presentation definitions, or of a project's when the projectId
+// query parameter names one.
 func (h *definitionHandler) HandleList(w http.ResponseWriter, r *http.Request) {
-	summaries, svcErr := h.service.ListPresentationDefinitionSummaries(r.Context())
+	var summaries []PresentationDefinitionList
+	var svcErr *tidcommon.ServiceError
+	if query := r.URL.Query(); query.Has(projectIDQueryParam) {
+		summaries, svcErr = h.service.ListPresentationDefinitionSummariesByProject(r.Context(),
+			sysutils.SanitizeString(query.Get(projectIDQueryParam)))
+	} else {
+		summaries, svcErr = h.service.ListPresentationDefinitionSummaries(r.Context())
+	}
 	if svcErr != nil {
 		writeDefinitionError(r.Context(), w, svcErr)
 		return
@@ -117,20 +114,35 @@ func (h *definitionHandler) HandleDelete(w http.ResponseWriter, r *http.Request)
 // requestToDTO maps and sanitizes an API request to a managed DTO.
 func requestToDTO(req *presentationDefinitionRequest) *PresentationDefinitionDTO {
 	return &PresentationDefinitionDTO{
-		Handle:               sysutils.SanitizeString(req.Handle),
-		OUID:                 sysutils.SanitizeString(req.OUID),
-		OUHandle:             sysutils.SanitizeString(req.OUHandle),
-		Name:                 sysutils.SanitizeString(req.Name),
-		Description:          sysutils.SanitizeString(req.Description),
-		VCT:                  sysutils.SanitizeString(req.VCT),
-		Format:               sysutils.SanitizeString(req.Format),
-		RequestedClaims:      sanitizeStrings(req.RequestedClaims),
-		MandatoryClaims:      sanitizeStrings(req.MandatoryClaims),
-		OptionalClaims:       sanitizeStrings(req.OptionalClaims),
-		ClaimValues:          sanitizeClaimValues(req.ClaimValues),
-		EnforceTrustedIssuer: req.EnforceTrustedIssuer,
-		TrustedAuthorities:   sanitizeStrings(req.TrustedAuthorities),
+		Handle:             sysutils.SanitizeString(req.Handle),
+		OUID:               sysutils.SanitizeString(req.OUID),
+		ProjectID:          sysutils.SanitizeString(req.ProjectID),
+		Name:               sysutils.SanitizeString(req.Name),
+		Description:        sysutils.SanitizeString(req.Description),
+		VCT:                sysutils.SanitizeString(req.VCT),
+		Format:             sysutils.SanitizeString(req.Format),
+		RequestedClaims:    sanitizeStrings(req.RequestedClaims),
+		MandatoryClaims:    sanitizeStrings(req.MandatoryClaims),
+		OptionalClaims:     sanitizeStrings(req.OptionalClaims),
+		ClaimValues:        sanitizeClaimValues(req.ClaimValues),
+		TrustedAuthorities: sanitizeTrustedAuthorities(req.TrustedAuthorities),
+		SubjectClaim:       sysutils.SanitizeString(req.SubjectClaim),
 	}
+}
+
+// sanitizeTrustedAuthorities returns a new slice with each trusted authority's name and certificate sanitized.
+func sanitizeTrustedAuthorities(in []TrustedAuthority) []TrustedAuthority {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]TrustedAuthority, 0, len(in))
+	for _, a := range in {
+		out = append(out, TrustedAuthority{
+			Name:        sysutils.SanitizeString(a.Name),
+			Certificate: sysutils.SanitizeString(a.Certificate),
+		})
+	}
+	return out
 }
 
 // sanitizeStrings returns a new slice with each input string sanitized.

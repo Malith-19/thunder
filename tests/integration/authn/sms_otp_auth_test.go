@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authn
 
@@ -32,14 +17,14 @@ import (
 )
 
 const (
-	mockNotificationServerPort = 8099
-	smsOTPAuthSendEndpoint     = "/auth/otp/sms/send"
-	smsOTPAuthVerifyEndpoint   = "/auth/otp/sms/verify"
-	testMobileNumber           = "+1234567890"
+	smsOTPAuthSendEndpoint   = "/auth/otp/sms/send"
+	smsOTPAuthVerifyEndpoint = "/auth/otp/sms/verify"
+	testMobileNumber         = "+1234567890"
 )
 
 var smsOTPEntityType = testutils.UserType{
-	Name: "smsotp_user",
+	Handle:      "smsotp_user",
+	DisplayName: "Smsotp User",
 	Schema: map[string]interface{}{
 		"username": map[string]interface{}{
 			"type": "string",
@@ -83,11 +68,9 @@ func (suite *SMSOTPAuthTestSuite) SetupSuite() {
 	suite.client = testutils.GetHTTPClient()
 	suite.mobileNumber = testMobileNumber
 
-	suite.mockServer = testutils.NewMockNotificationServer(mockNotificationServerPort)
-	err := suite.mockServer.Start()
-	suite.Require().NoError(err, "Failed to start mock notification server")
-
-	time.Sleep(100 * time.Millisecond)
+	var err error
+	suite.mockServer, err = testutils.NewMockNotificationServer()
+	suite.Require().NoError(err, "Failed to create mock notification server")
 
 	ouID, err := testutils.CreateOrganizationUnit(smsOTPAuthTestOU)
 	suite.Require().NoError(err, "Failed to create test organization unit")
@@ -113,6 +96,11 @@ func (suite *SMSOTPAuthTestSuite) SetupSuite() {
 				Value:    "JSON",
 				IsSecret: false,
 			},
+			{
+				Name:     "http_headers",
+				Value:    "X-SMS-OTP-Test: integration",
+				IsSecret: false,
+			},
 		},
 	}
 
@@ -135,7 +123,7 @@ func (suite *SMSOTPAuthTestSuite) SetupSuite() {
 	suite.Require().NoError(err)
 
 	user := testutils.User{
-		Type:       smsOTPEntityType.Name,
+		Type:       smsOTPEntityType.Handle,
 		OUID:       suite.ouID,
 		Attributes: userAttributesJSON,
 	}
@@ -204,6 +192,8 @@ func (suite *SMSOTPAuthTestSuite) TestSendOTPSuccess() {
 	lastMessage := suite.mockServer.GetLastMessage()
 	suite.Require().NotNil(lastMessage, "OTP message should be sent to mock server")
 	suite.NotEmpty(lastMessage.OTP, "OTP should be extractable from message")
+	suite.Equal("integration", lastMessage.Headers[http.CanonicalHeaderKey("X-SMS-OTP-Test")],
+		"The configured header should be present on the outbound request, got %v", lastMessage.Headers)
 }
 
 func (suite *SMSOTPAuthTestSuite) TestSendOTPInvalidSender() {
@@ -698,9 +688,14 @@ func (suite *SMSOTPAuthTestSuite) sendOTPAndExtract() (string, string) {
 // createNotificationSender creates a custom SMS sender via /connections/sms-gateway. Only the
 // "custom" provider is used by this suite; other providers aren't supported by this helper.
 func (suite *SMSOTPAuthTestSuite) createNotificationSender(sender NotificationSenderRequest) (string, error) {
+	ouID, err := testutils.DefaultConnectionOUID()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve the connection organization unit: %w", err)
+	}
 	body := map[string]interface{}{
 		"name":        sender.Name,
 		"description": sender.Description,
+		"ouId":        ouID,
 	}
 	for _, prop := range sender.Properties {
 		switch prop.Name {

@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {OxygenThemeType} from '@wso2/oxygen-ui/styles/index';
 
@@ -170,6 +155,22 @@ export interface DesignConfig {
 }
 
 /**
+ * One item of the Gate sign-in slogan panel.
+ *
+ * @public
+ */
+export interface SloganItemConfig {
+  /** Heading of the item. */
+  title: string;
+
+  /** Optional supporting text under the title. */
+  description?: string;
+
+  /** Optional icon image path, relative to the Gate base path. */
+  icon?: string;
+}
+
+/**
  * Branding configuration interface that defines product name and other branding-related settings.
  *
  * @public
@@ -188,14 +189,56 @@ export interface BrandConfig {
   favicon: {light: string; dark: string};
 
   /**
-   * Documentation site URLs.
-   */
-  documentation?: {baseUrl: string; releasesUrl: string};
-
-  /**
    * Design configuration for theming and UI customization.
    */
   design?: DesignConfig;
+
+  /**
+   * Overrides the content shown beside the Gate sign-in card when no application design applies.
+   * A string is a single title. An object is a single item. An array is a list of items.
+   * When omitted or empty, the built-in ThunderID items are shown.
+   * @example "Sign in to Acme"
+   * @example { title: "Fast", description: "Sign in quickly.", icon: "assets/images/fast.svg" }
+   * @example [{ title: "Fast", description: "Sign in quickly.", icon: "assets/images/fast.svg" }]
+   */
+  slogan?: string | SloganItemConfig | SloganItemConfig[];
+}
+
+/**
+ * Documentation configuration interface that defines the documentation site's base URL,
+ * the release feed URL, and per-section "Learn more" link paths.
+ *
+ * @public
+ */
+export interface DocumentationConfig {
+  /**
+   * Base URL of the documentation site. Relative entries in `links` are resolved against it.
+   * @example "https://thunderid.dev/docs/next"
+   */
+  baseUrl?: string;
+
+  /**
+   * URL of the releases feed, used to surface "what's new" information.
+   * @example "https://thunderid.dev/data/releases.json"
+   */
+  releasesUrl?: string;
+
+  /**
+   * URL of the ecosystem releases feed, which lists the released SDKs and sample apps with their
+   * downloadable archives. Used to offer a sample app to download.
+   * @example "https://thunderid.dev/data/ecosystem-releases.json"
+   */
+  ecosystemReleasesUrl?: string;
+
+  /**
+   * Flat map of feature/section id to documentation link. A value starting with `http` is
+   * used as-is; any other value is treated as a path and resolved against `baseUrl`. A key is
+   * plain for a top-level section ("users", "applications") and dot-notated if a sub-page ever
+   * needs its own link ("applications.oauth"), matching the dot-namespaced convention i18n keys
+   * already use in this codebase. A missing key means no link is shown for that section.
+   * @example { users: "/guides/users", applications: "/guides/applications" }
+   */
+  links?: Record<string, string>;
 }
 
 /**
@@ -256,6 +299,57 @@ export interface TrustedIssuerConfig {
 }
 
 /**
+ * Direct API configuration. Mirrors the backend's `direct_api` deployment config.
+ *
+ * @public
+ */
+export interface DirectApiConfig {
+  /**
+   * Whether the server exposes the Direct API authentication endpoints
+   * (`/auth/**`, `/register/passkey/**`). Defaults to true when omitted.
+   */
+  enabled?: boolean;
+}
+
+/**
+ * Deploy configuration interface that defines where the console places the pages of the gateways a
+ * version is deployed and promoted through.
+ *
+ * @public
+ */
+export interface DeployConfig {
+  /**
+   * The path of a gateway's own page, before the gateway's id, such as `environments`. Defaults to
+   * `deploy/gateways`. Within a project, the page is under the project's.
+   */
+  gateway_path?: string;
+  /**
+   * Where a project's gateways and the pipeline between them are edited, such as a hosting platform's own
+   * page for them, with `{project}` standing for the project's handle. When set, a project's pipeline
+   * links to it.
+   */
+  edit_pipeline_url?: string;
+  /**
+   * Where the organization's gateways are managed, such as a hosting platform's own page for them. When
+   * set, the organization's overview links to it.
+   */
+  manage_environments_url?: string;
+}
+
+/**
+ * Administrators configuration for a Control Plane console.
+ *
+ * @public
+ */
+export interface AdministratorsConfig {
+  /**
+   * The roles an administrator is given when added. An administrator is a user added outside any
+   * project. Empty or unset, an administrator is given none.
+   */
+  role_ids?: string[];
+}
+
+/**
  * Runtime overrides for the ThunderID SDK provider (ThunderIDProvider props).
  *
  * Accepts any valid ThunderIDProvider prop. Values are deep-merged on top of
@@ -298,15 +392,30 @@ export interface ProductConfig {
   /**
    * Optional gate-client configuration for the login gate app's location. When omitted,
    * the OAuth redirect/callback URL shown in connection wizards falls back to
-   * `${getServerUrl()}/gate/callback`.
+   * `${useRuntimeUrl()}/gate/callback`.
    */
   gate_client?: GateClientConfig;
+
+  /**
+   * Optional Direct API configuration. When `enabled` is false, the Direct API endpoints are
+   * hidden in the UI.
+   */
+  direct_api?: DirectApiConfig;
 
   /** Optional design configuration for theming and UI customization */
   design?: DesignConfig;
 
+  /** Optional documentation configuration for "Learn more" links and release info */
+  documentation?: DocumentationConfig;
+
   /** Optional SDK provider overrides. Values here take precedence over computed defaults. */
   sdk?: SdkConfig;
+
+  /** Optional deploy configuration, such as where a gateway's own page is. */
+  deploy?: DeployConfig;
+
+  /** Optional administrators configuration, such as the roles a new administrator is given. */
+  administrators?: AdministratorsConfig;
 }
 
 /**

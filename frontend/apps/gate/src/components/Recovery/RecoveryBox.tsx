@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -24,7 +9,7 @@
 import {FlowComponentRenderer, AuthCardLayout, useDesign} from '@thunderid/design';
 import {useTemplateLiteralResolver} from '@thunderid/hooks';
 import {useLogger} from '@thunderid/logger/react';
-import {EmbeddedFlowEventType, Recovery, type EmbeddedFlowComponent} from '@thunderid/react';
+import {EmbeddedFlowEventType, Recovery, useThunderID, type EmbeddedFlowComponent} from '@thunderid/react';
 import {TemplateLiteralType} from '@thunderid/utils';
 import {Box, Alert, CircularProgress} from '@wso2/oxygen-ui';
 import type {JSX, ReactNode} from 'react';
@@ -32,6 +17,7 @@ import {useState} from 'react';
 import {useTranslation} from 'react-i18next';
 import {useSearchParams} from 'react-router';
 import RouteConfig from '../../configs/RouteConfig';
+import FlowExpired from '../FlowExpired/FlowExpired';
 
 export default function RecoveryBox(): JSX.Element {
   const {resolveAll} = useTemplateLiteralResolver();
@@ -40,6 +26,7 @@ export default function RecoveryBox(): JSX.Element {
   const {t} = useTranslation();
   const logger = useLogger('RecoveryBox');
   const {isDesignEnabled} = useDesign();
+  const {meta} = useThunderID();
   const [flowError, setFlowError] = useState<string | null>(null);
 
   const base = import.meta.env.BASE_URL.replace(/\/$/, '');
@@ -63,6 +50,7 @@ export default function RecoveryBox(): JSX.Element {
     >
       <Recovery
         afterRecoveryUrl={signInUrl}
+        afterFlowExpiredUrl={meta?.application?.url}
         onError={(error: Error) => {
           logger.error('Recovery error:', error);
         }}
@@ -92,14 +80,24 @@ export default function RecoveryBox(): JSX.Element {
             values,
             handleInputChange,
             handleSubmit,
+            isFlowExpired,
+            isFlowRestarted,
+            flowExpiryRedirect,
             meta: flowMeta,
           }: any) =>
-            isLoading && !components?.length ? (
+            isFlowExpired ? (
+              <FlowExpired applicationName={flowMeta?.application?.name} redirect={flowExpiryRedirect} />
+            ) : isLoading && !components?.length ? (
               <Box sx={{display: 'flex', justifyContent: 'center', p: 3}}>
                 <CircularProgress />
               </Box>
             ) : (
               <>
+                {isFlowRestarted && (
+                  <Alert severity="info" sx={{mb: 2}}>
+                    {t('auth:flowExpired.restarted', 'Your session expired, so we started again.')}
+                  </Alert>
+                )}
                 {(flowError ?? error) && (
                   <Alert severity="error" sx={{mb: 2}}>
                     {flowError ??

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package testutils
 
@@ -60,6 +45,13 @@ const (
 	AdminPassword = "integration-admin-password"
 )
 
+// DeclaredGatewayToken is the management token the declared gateway holds
+// (resources/declarative_resources/gateways/declared-gateway.yaml). That file names its key as the
+// environment reference "{{.GATEWAY_TOKEN}}" rather than carrying the credential, so the harness
+// sets GATEWAY_TOKEN to this on every path that starts the server. Unset, the reference fails to
+// resolve and the server refuses to start.
+const DeclaredGatewayToken = "declared-integration-management-token"
+
 // isDirectAuthPath reports whether the path is one of the Direct API endpoints gated by the Direct API
 // Secret.
 func isDirectAuthPath(path string) bool {
@@ -104,8 +96,33 @@ func GetRawHTTPClient() *http.Client {
 	}
 }
 
+// StatusWithBearer calls GET path on the test server with token as the bearer credential and returns
+// the response status code.
+func StatusWithBearer(path, token string) (int, error) {
+	req, err := http.NewRequest(http.MethodGet, TestServerURL+path, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := GetRawHTTPClient().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
 // isPublicEndpoint determines if an endpoint requires authentication
 func isPublicEndpoint(path string) bool {
+	// The organization-unit-scoped token and authorize endpoints are public for the same reason the bare
+	// forms are: the token caller authenticates as an OAuth client, and authorize is a browser redirect.
+	// Injecting the admin bearer here would overwrite or misrepresent that. Mirrors the server's own
+	// allow-list, which names these two paths.
+	if strings.HasPrefix(path, "/ou/") &&
+		(strings.HasSuffix(path, "/oauth2/token") || strings.HasSuffix(path, "/oauth2/authorize")) {
+		return true
+	}
+
 	publicPrefixes := []string{
 		"/health/",
 		"/auth/",
@@ -151,20 +168,130 @@ func GetHTTPClientWithToken(token string) *http.Client {
 	})
 }
 
+// OUSignInRedirectURI is the redirect URI of the applications CreateOUSignInApplication creates.
+const OUSignInRedirectURI = "https://localhost:3000/ou-sign-in"
+
+// CreateOUSignInApplication creates a public client owned by ouID that signs users in through the default flow
+// and puts their OU in its access tokens, as the Console does for the default OU. A sign-in is bounded to its
+// application's OU, so a user outside the default OU signs in through one of these instead of the Console.
+func CreateOUSignInApplication(ouID, clientID string) (string, error) {
+	return CreateApplication(Application{
+		Name: "OU Sign-in " + clientID,
+		OUID: ouID,
+		Type: "browser",
+		InboundAuthConfig: []map[string]interface{}{
+			{
+				"type": "oauth2",
+				"config": map[string]interface{}{
+					"clientId":                clientID,
+					"redirectUris":            []string{OUSignInRedirectURI},
+					"grantTypes":              []string{"authorization_code"},
+					"responseTypes":           []string{"code"},
+					"pkceRequired":            true,
+					"tokenEndpointAuthMethod": "none",
+					"publicClient":            true,
+					"token": map[string]interface{}{
+						"accessToken": map[string]interface{}{
+							"userConfig": map[string]interface{}{
+								"attributes": []string{"given_name", "family_name", "email", "groups", "name", "ouId"},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+}
+
+// OUSignInApps creates one CreateOUSignInApplication client per organization unit, on first use, for a suite whose
+// users live outside the default OU. DeleteAll removes them, before the suite deletes the units.
+type OUSignInApps struct {
+	appIDs    map[string]string
+	clientIDs map[string]string
+}
+
+// ClientID returns the client ID of ouID's sign-in application, creating the application on first use.
+func (a *OUSignInApps) ClientID(ouID string) (string, error) {
+	if clientID, ok := a.clientIDs[ouID]; ok {
+		return clientID, nil
+	}
+	// Each registration takes a client id of its own: deleting an application revokes what its client id
+	// issued up to the deletion and for a grace past it, so a later suite must not reuse the id.
+	clientID := fmt.Sprintf("ou_sign_in_%s_%d", ouID, time.Now().UnixNano())
+	appID, err := CreateOUSignInApplication(ouID, clientID)
+	if err != nil {
+		return "", err
+	}
+	if a.appIDs == nil {
+		a.appIDs = map[string]string{}
+		a.clientIDs = map[string]string{}
+	}
+	a.appIDs[ouID] = appID
+	a.clientIDs[ouID] = clientID
+	return clientID, nil
+}
+
+// ObtainAccessToken is ObtainAccessTokenWithPassword through ouID's sign-in application, with PKCE and the
+// RFC 8707 resource, which may be empty.
+func (a *OUSignInApps) ObtainAccessToken(ouID, scope, username, password, resource string) (*TokenResponse,
+	error) {
+	clientID, err := a.ClientID(ouID)
+	if err != nil {
+		return nil, err
+	}
+	return ObtainAccessTokenWithPassword(clientID, OUSignInRedirectURI, scope, username, password, true, "",
+		resource)
+}
+
+// HTTPClientForUser is GetHTTPClientForUser through ouID's sign-in application.
+func (a *OUSignInApps) HTTPClientForUser(ouID, username, password string) (*http.Client, error) {
+	clientID, err := a.ClientID(ouID)
+	if err != nil {
+		return nil, err
+	}
+	return GetHTTPClientForOUUser(clientID, username, password)
+}
+
+// DeleteAll deletes every sign-in application created, returning the first failure.
+func (a *OUSignInApps) DeleteAll() error {
+	var firstErr error
+	for ouID, appID := range a.appIDs {
+		if err := DeleteApplication(appID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(a.appIDs, ouID)
+		delete(a.clientIDs, ouID)
+	}
+	return firstErr
+}
+
 // GetHTTPClientForUser obtains a token using password grant (via CONSOLE app) and returns an HTTP client that
 // injects that token. This keeps token generation out of individual tests.
 func GetHTTPClientForUser(username, password string) (*http.Client, error) {
+	return getHTTPClientForUser("CONSOLE", TestServerURL+"/console", username, password)
+}
+
+// GetHTTPClientForOUUser is GetHTTPClientForUser through a CreateOUSignInApplication client, for a user outside
+// the default OU.
+func GetHTTPClientForOUUser(clientID, username, password string) (*http.Client, error) {
+	return getHTTPClientForUser(clientID, OUSignInRedirectURI, username, password)
+}
+
+// getHTTPClientForUser signs the user in through the client and returns an HTTP client that injects the token.
+func getHTTPClientForUser(clientID, redirectURI, username, password string) (*http.Client, error) {
 	if username == "" || password == "" {
 		return nil, fmt.Errorf("username and password are required")
 	}
 
 	tokenResp, err := ObtainAccessTokenWithPassword(
-		"CONSOLE",
-		"https://localhost:8095/console",
+		clientID,
+		redirectURI,
 		"openid",
 		username,
 		password,
 		true,
+		"",
+		SystemResourceIdentifier,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to obtain token for user %s: %w", username, err)
@@ -191,7 +318,7 @@ func ObtainAdminAccessToken() error {
 	var err error
 	adminTokenState, err = ObtainAccessTokenWithPassword(
 		"CONSOLE",
-		"https://localhost:8095/console",
+		TestServerURL+"/console",
 		"system",
 		adminUsername,
 		adminPassword,

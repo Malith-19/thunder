@@ -1,29 +1,17 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import {EditOrViewAction, QueryErrorNotice} from '@thunderid/components';
+import {useCapabilitiesContext} from '@thunderid/contexts';
 import {useDataGridLocaleText} from '@thunderid/hooks';
 import {useLogger} from '@thunderid/logger/react';
+import {getErrorMessage} from '@thunderid/utils';
 import {
   Chip,
   IconButton,
+  Stack,
   Tooltip,
   Typography,
-  Snackbar,
   Alert,
   ListingTable,
   Dialog,
@@ -34,7 +22,7 @@ import {
   Button,
   DataGrid,
 } from '@wso2/oxygen-ui';
-import {Eye, Pencil, Trash2} from '@wso2/oxygen-ui-icons-react';
+import {Eye, Trash2} from '@wso2/oxygen-ui-icons-react';
 import {useCallback, useMemo, useState} from 'react';
 import {useTranslation} from 'react-i18next';
 import {useNavigate} from 'react-router';
@@ -52,29 +40,14 @@ export default function UserTypesList() {
   const {t} = useTranslation();
   const logger = useLogger('UserTypesList');
   const routes = useUserTypeRoutes();
+  const {can} = useCapabilitiesContext();
   const dataGridLocaleText = useDataGridLocaleText();
 
-  const {data: userTypesData, isLoading, error: userTypesRequestError} = useGetUserTypes();
+  const {data: userTypesData, isLoading, error: userTypesRequestError, refetch} = useGetUserTypes();
   const deleteUserTypeMutation = useDeleteUserType();
 
-  const error = userTypesRequestError;
-
-  const [snackbarOpen, setSnackbarOpen] = useState(false);
   const [selectedUserTypeId, setSelectedUserTypeId] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
-
-  // Show snackbar when error occurs
-  const [prevError, setPrevError] = useState<typeof error>(null);
-  if (prevError !== error) {
-    setPrevError(error);
-    if (error) {
-      setSnackbarOpen(true);
-    }
-  }
-
-  const handleCloseSnackbar = () => {
-    setSnackbarOpen(false);
-  };
 
   const handleDeleteClick = useCallback((userTypeId: string): void => {
     setSelectedUserTypeId(userTypeId);
@@ -113,17 +86,24 @@ export default function UserTypesList() {
   const columns: GridColDef<UserTypeListItem>[] = useMemo(
     () => [
       {
-        field: 'name',
+        field: 'displayName',
         headerName: t('userTypes:listing.columns.name', 'Name'),
         flex: 1.5,
         minWidth: 220,
         renderCell: (params: DataGrid.GridRenderCellParams<UserTypeListItem>) => (
-          <Typography variant="body2">{params.row.name}</Typography>
+          <Stack justifyContent="center" sx={{height: '100%'}}>
+            <Typography variant="body2" sx={{fontWeight: 500, lineHeight: 1.3}}>
+              {params.row.displayName}
+            </Typography>
+            <Typography variant="caption" color="text.secondary" sx={{lineHeight: 1.2}}>
+              {params.row.handle}
+            </Typography>
+          </Stack>
         ),
       },
       {
         field: 'id',
-        headerName: t('userTypes:listing.columns.id', 'User Type ID'),
+        headerName: t('userTypes:listing.columns.id', 'User type ID'),
         width: 350,
         renderCell: (params: DataGrid.GridRenderCellParams<UserTypeListItem>) => (
           <Typography variant="body2" sx={{fontFamily: 'monospace', fontSize: '0.875rem'}}>
@@ -133,7 +113,7 @@ export default function UserTypesList() {
       },
       {
         field: 'ouHandle',
-        headerName: t('userTypes:listing.columns.organizationUnit', 'Organization Unit'),
+        headerName: t('userTypes:listing.columns.organizationUnit', 'Organization unit'),
         flex: 1,
         minWidth: 220,
         renderCell: (params: DataGrid.GridRenderCellParams<UserTypeListItem>) => (
@@ -144,7 +124,7 @@ export default function UserTypesList() {
       },
       {
         field: 'allowSelfRegistration',
-        headerName: t('userTypes:listing.columns.allowSelfRegistration', 'Self Registration'),
+        headerName: t('userTypes:listing.columns.allowSelfRegistration', 'Self registration'),
         width: 200,
         renderCell: (params: GridRenderCellParams<UserTypeListItem>) => (
           <Chip
@@ -166,44 +146,54 @@ export default function UserTypesList() {
         renderCell: (params: GridRenderCellParams<UserTypeListItem>) => (
           <ListingTable.RowActions>
             {params.row.isReadOnly ? (
-              <Tooltip title={t('common:status.readOnly', 'Read Only')}>
-                <IconButton size="small" disableRipple sx={{cursor: 'default'}}>
+              <Tooltip title={t('common:status.readOnly', 'Read only')}>
+                <IconButton
+                  aria-label={t('common:status.readOnly', 'Read only')}
+                  size="small"
+                  disableRipple
+                  sx={{cursor: 'default'}}
+                >
                   <Eye size={16} />
                 </IconButton>
               </Tooltip>
             ) : (
               <>
-                <Tooltip title={t('common:actions.edit')}>
-                  <IconButton
-                    size="small"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleViewClick(params.row.id);
-                    }}
-                  >
-                    <Pencil size={16} />
-                  </IconButton>
-                </Tooltip>
-                <Tooltip title={t('common:actions.delete')}>
-                  <IconButton
-                    size="small"
-                    color="error"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleDeleteClick(params.row.id);
-                    }}
-                  >
-                    <Trash2 size={16} />
-                  </IconButton>
-                </Tooltip>
+                <EditOrViewAction canEdit={can('usertype', 'update')} onClick={() => handleViewClick(params.row.id)} />
+                {can('usertype', 'delete') && (
+                  <Tooltip title={t('common:actions.delete', 'Delete')}>
+                    <IconButton
+                      aria-label={t('common:actions.delete', 'Delete')}
+                      size="small"
+                      color="error"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteClick(params.row.id);
+                      }}
+                    >
+                      <Trash2 size={16} />
+                    </IconButton>
+                  </Tooltip>
+                )}
               </>
             )}
           </ListingTable.RowActions>
         ),
       },
     ],
-    [t, handleDeleteClick, handleViewClick],
+    [can, t, handleDeleteClick, handleViewClick],
   );
+
+  if (userTypesRequestError) {
+    return (
+      <QueryErrorNotice
+        error={userTypesRequestError}
+        t={(key, options) => t(key.includes(':') ? key : `userTypes:${key}`, options)}
+        variant="block"
+        title={t('userTypes:listing.error', 'Failed to load user types')}
+        onRetry={() => void refetch()}
+      />
+    );
+  }
 
   return (
     <>
@@ -223,6 +213,8 @@ export default function UserTypesList() {
             }}
             pageSizeOptions={[5, 10, 25, 50]}
             disableRowSelectionOnClick
+            // Filtering is not wired end to end, so the column filter panel stays hidden.
+            disableColumnFilter
             localeText={dataGridLocaleText}
             autoHeight
             sx={{
@@ -242,7 +234,12 @@ export default function UserTypesList() {
           {deleteUserTypeMutation.error && (
             <Alert severity="error" sx={{mt: 2}}>
               <Typography variant="body2" sx={{fontWeight: 'bold'}}>
-                {deleteUserTypeMutation.error.message}
+                {getErrorMessage(
+                  deleteUserTypeMutation.error,
+                  (key, options) => t(key.includes(':') ? key : `userTypes:${key}`, options),
+                  'delete.error',
+                  'Failed to delete user type. Please try again.',
+                )}
               </Typography>
             </Alert>
           )}
@@ -265,17 +262,6 @@ export default function UserTypesList() {
           </Button>
         </DialogActions>
       </Dialog>
-
-      <Snackbar
-        open={snackbarOpen}
-        autoHideDuration={6000}
-        onClose={handleCloseSnackbar}
-        anchorOrigin={{vertical: 'bottom', horizontal: 'right'}}
-      >
-        <Alert onClose={handleCloseSnackbar} severity="error" sx={{width: '100%'}}>
-          {error?.message ?? t('common:messages.saveError')}
-        </Alert>
-      </Snackbar>
     </>
   );
 }

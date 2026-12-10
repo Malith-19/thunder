@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -23,13 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/suite"
 	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
-	"github.com/stretchr/testify/suite"
-)
-
-const (
-	mockHTTPServerPort = 9091
 )
 
 var (
@@ -55,7 +36,7 @@ var (
 				"id":   "http_request_notification",
 				"type": "TASK_EXECUTION",
 				"properties": map[string]interface{}{
-					"url":    "http://localhost:9091/api/notifications",
+					"url":    common.MockHTTPBaseURL + "/api/notifications",
 					"method": "POST",
 					"headers": "{\"Content-Type\": \"application/json\", " +
 						"\"X-Flow-Id\": \"{{ctx(flowID)}}\"}",
@@ -107,7 +88,7 @@ var (
 				"id":   "http_request_notification",
 				"type": "TASK_EXECUTION",
 				"properties": map[string]interface{}{
-					"url":           "http://localhost:9091/api/error",
+					"url":           common.MockHTTPBaseURL + "/api/error",
 					"method":        "POST",
 					"headers":       "{\"Content-Type\": \"application/json\"}",
 					"body":          "{\"userId\": \"{{ctx(userId)}}\"}",
@@ -156,12 +137,130 @@ var (
 				"id":   "http_request_notification",
 				"type": "TASK_EXECUTION",
 				"properties": map[string]interface{}{
-					"url":           "http://localhost:9091/api/error",
+					"url":           common.MockHTTPBaseURL + "/api/error",
 					"method":        "POST",
 					"headers":       "{\"Content-Type\": \"application/json\"}",
 					"body":          "{\"userId\": \"{{ctx(userId)}}\"}",
 					"errorHandling": "{\"failOnError\": true}",
 					"timeout":       "5",
+				},
+				"executor": map[string]interface{}{
+					"name": "HTTPRequestExecutor",
+				},
+				"onSuccess": "auth_assert",
+			},
+			{
+				"id":   "auth_assert",
+				"type": "TASK_EXECUTION",
+				"executor": map[string]interface{}{
+					"name": "AuthAssertExecutor",
+				},
+				"onSuccess": "end",
+			},
+			{
+				"id":   "end",
+				"type": "END",
+			},
+		},
+	}
+
+	// httpRequestExecutorRedirectFlow calls an endpoint that answers with a redirect, failing on error.
+	httpRequestExecutorRedirectFlow = testutils.Flow{
+		Name:     "HTTP Request Executor Auth Flow - Redirect",
+		FlowType: "AUTHENTICATION",
+		Handle:   "auth_flow_http_request_redirect",
+		Nodes: []map[string]interface{}{
+			{
+				"id":        "start",
+				"type":      "START",
+				"onSuccess": "credentials_auth",
+			},
+			{
+				"id":   "credentials_auth",
+				"type": "TASK_EXECUTION",
+				"executor": map[string]interface{}{
+					"name": "CredentialsAuthExecutor",
+				},
+				"onSuccess": "http_request_redirect",
+			},
+			{
+				"id":   "http_request_redirect",
+				"type": "TASK_EXECUTION",
+				"properties": map[string]interface{}{
+					"url":           common.MockHTTPBaseURL + "/api/redirect",
+					"method":        "POST",
+					"headers":       "{\"Content-Type\": \"application/json\"}",
+					"body":          "{\"userId\": \"{{ctx(userId)}}\"}",
+					"errorHandling": "{\"failOnError\": true}",
+					"timeout":       "5",
+				},
+				"executor": map[string]interface{}{
+					"name": "HTTPRequestExecutor",
+				},
+				"onSuccess": "auth_assert",
+			},
+			{
+				"id":   "auth_assert",
+				"type": "TASK_EXECUTION",
+				"executor": map[string]interface{}{
+					"name": "AuthAssertExecutor",
+				},
+				"onSuccess": "end",
+			},
+			{
+				"id":   "end",
+				"type": "END",
+			},
+		},
+	}
+
+	// httpRequestExecutorRequestPlaceholderFlow exercises {{request(...)}} in the HTTP Request
+	// Executor body: resolvable current-source and sourceless (source omitted → current) header
+	// lookups, plus every unresolvable shape (absent/init-source/missing-name/invalid-type/malformed)
+	// that must be kept verbatim.
+	httpRequestExecutorRequestPlaceholderFlow = testutils.Flow{
+		Name:     "HTTP Request Executor Auth Flow - Request Placeholders",
+		FlowType: "AUTHENTICATION",
+		Handle:   "auth_flow_http_request_placeholders",
+		Nodes: []map[string]interface{}{
+			{
+				"id":        "start",
+				"type":      "START",
+				"onSuccess": "credentials_auth",
+			},
+			{
+				"id":   "credentials_auth",
+				"type": "TASK_EXECUTION",
+				"executor": map[string]interface{}{
+					"name": "CredentialsAuthExecutor",
+				},
+				"onSuccess": "http_request_notification",
+			},
+			{
+				"id":   "http_request_notification",
+				"type": "TASK_EXECUTION",
+				"properties": map[string]interface{}{
+					"url":     common.MockHTTPBaseURL + "/api/notifications",
+					"method":  "POST",
+					"headers": "{\"Content-Type\": \"application/json\"}",
+					// The current request carries Accept and Content-Type, so current-source and
+					// sourceless (→current) lookups resolve. This app-native flow captures no init
+					// request, so init-source and malformed selectors are unresolvable and kept as-is.
+					"body": "{" +
+						"\"flowAccept\": \"{{request(current.header.Accept)}}\", " +
+						"\"flowContentType\": \"{{request(current.header.Content-Type)}}\", " +
+						"\"flowAbsentHeader\": \"{{request(current.header.X-Absent-Header)}}\", " +
+						"\"flowMissingQuery\": \"{{request(current.query.missingparam)}}\", " +
+						"\"flowNoName\": \"{{request(current.header)}}\", " +
+						"\"flowEmptyName\": \"{{request(current.header.)}}\", " +
+						"\"initContentType\": \"{{request(init.header.Content-Type)}}\", " +
+						"\"noSourceAccept\": \"{{request(header.Accept)}}\", " +
+						"\"invalidType\": \"{{request(current.wrongtype.x)}}\", " +
+						"\"malformed\": \"{{request(malformedselector)}}\", " +
+						"\"userId\": \"{{ctx(userId)}}\"" +
+						"}",
+					"responseMapping": "{\"notificationId\": \"id\", \"status\": \"status\"}",
+					"timeout":         "5",
 				},
 				"executor": map[string]interface{}{
 					"name": "HTTPRequestExecutor",
@@ -192,7 +291,7 @@ var (
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
 		AllowedUserTypes:          []string{"http_request_test_person"},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 
@@ -203,7 +302,8 @@ var (
 	}
 
 	httpRequestTestEntityType = testutils.UserType{
-		Name: "http_request_test_person",
+		Handle:      "http_request_test_person",
+		DisplayName: "Http Request Test Person",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -269,14 +369,16 @@ func (ts *HTTPRequestExecutorTestSuite) SetupSuite() {
 	}
 	ts.entityTypeID = schemaID
 
-	// Start mock HTTP server
-	ts.mockNotificationServer = testutils.NewMockHTTPServer(mockHTTPServerPort)
-	err = ts.mockNotificationServer.Start()
+	// Create mock HTTP server
+	ts.mockNotificationServer, err = testutils.NewMockHTTPServer()
 	if err != nil {
-		ts.T().Fatalf("Failed to start mock HTTP server: %v", err)
+		ts.T().Fatalf("Failed to create mock HTTP server: %v", err)
 	}
-	time.Sleep(100 * time.Millisecond)
-	ts.T().Log("Mock HTTP server started successfully")
+	for _, flow := range []testutils.Flow{httpRequestExecutorFlow, httpRequestExecutorContinueWithErrorFlow,
+		httpRequestExecutorFailOnErrorFlow, httpRequestExecutorRequestPlaceholderFlow,
+		httpRequestExecutorRedirectFlow} {
+		common.UseMockHTTPServer(flow, ts.mockNotificationServer)
+	}
 
 	// Create test user for authentication
 	testUser := httpRequestTestUser
@@ -332,17 +434,17 @@ func (ts *HTTPRequestExecutorTestSuite) TearDownSuite() {
 		}
 	}
 
-	// Delete test organization unit
-	if ts.ouID != "" {
-		if err := testutils.DeleteOrganizationUnit(ts.ouID); err != nil {
-			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
 	// Delete test user type
 	if ts.entityTypeID != "" {
 		if err := testutils.DeleteUserType(ts.entityTypeID); err != nil {
 			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
+		}
+	}
+
+	// Delete test organization unit
+	if ts.ouID != "" {
+		if err := testutils.DeleteOrganizationUnit(ts.ouID); err != nil {
+			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
 		}
 	}
 }
@@ -441,4 +543,99 @@ func (ts *HTTPRequestExecutorTestSuite) TestHTTPRequestAuthFlow_WithFailOnErrorT
 	})
 
 	ts.Require().Error(err, "HTTP request failure should cause authentication flow to fail")
+}
+
+// A redirect is not followed, since it could resend the step's headers to another host: with
+// failOnError it fails the flow, and the redirect target is never called.
+func (ts *HTTPRequestExecutorTestSuite) TestHTTPRequestAuthFlow_RedirectFailsWithFailOnErrorTrue() {
+	flowID, err := testutils.CreateFlow(httpRequestExecutorRedirectFlow)
+	ts.Require().NoError(err, "Failed to create redirect flow")
+	ts.config.CreatedFlowIDs = append(ts.config.CreatedFlowIDs, flowID)
+
+	err = common.UpdateAppConfig(ts.testAppID, flowID, "")
+	ts.NoError(err, "App config update should succeed")
+
+	defer func() {
+		common.UpdateAppConfig(ts.testAppID, ts.testFlowID, "")
+	}()
+
+	_, err = common.InitiateAuthFlowWithError(ts.testAppID, map[string]string{
+		"username": "httprequestuser",
+		"password": "SecurePass123!",
+	})
+
+	ts.Require().Error(err, "A redirect should fail the flow when failOnError is true")
+	ts.NotNil(ts.mockNotificationServer.GetRequestByPath("/api/redirect"), "The endpoint should be called")
+	ts.Nil(ts.mockNotificationServer.GetRequestByPath("/api/notifications"), "The redirect should not be followed")
+}
+
+func (ts *HTTPRequestExecutorTestSuite) TestHTTPRequestAuthFlow_RequestPlaceholders() {
+	// Create the flow that uses {{request(...)}} placeholders and point the app at it.
+	flowID, err := testutils.CreateFlow(httpRequestExecutorRequestPlaceholderFlow)
+	ts.Require().NoError(err, "Failed to create request-placeholder flow")
+	ts.config.CreatedFlowIDs = append(ts.config.CreatedFlowIDs, flowID)
+
+	err = common.UpdateAppConfig(ts.testAppID, flowID, "")
+	ts.NoError(err, "App config update should succeed")
+
+	defer func() {
+		common.UpdateAppConfig(ts.testAppID, ts.testFlowID, "")
+	}()
+
+	step1, err := common.InitiateAuthenticationFlow(ts.testAppID, false, map[string]string{
+		"username": "httprequestuser",
+		"password": "SecurePass123!",
+	}, "")
+
+	ts.NoError(err, "Authentication flow should complete without error")
+	ts.Require().NotNil(step1, "Flow response should not be nil")
+	ts.Equal("COMPLETE", step1.FlowStatus, "Flow status should be COMPLETE")
+	ts.Require().Nil(step1.Error, "Error should be nil")
+
+	time.Sleep(200 * time.Millisecond)
+
+	requests := ts.mockNotificationServer.GetCapturedRequests()
+	ts.Require().NotEmpty(requests, "At least one HTTP request should be captured")
+
+	var notificationRequest *testutils.HTTPRequest
+	for i := range requests {
+		if requests[i].Path == "/api/notifications" {
+			notificationRequest = &requests[i]
+			break
+		}
+	}
+	ts.Require().NotNil(notificationRequest, "Notification request should be sent")
+	ts.Require().NotNil(notificationRequest.Body, "Request body should not be nil")
+
+	// Current-source header selectors resolve from the current /flow/execute request, which always
+	// carries Accept and Content-Type headers.
+	ts.Equal("application/json", notificationRequest.Body["flowAccept"],
+		"{{request(current.header.Accept)}} should resolve from the current request headers")
+	ts.Equal("application/json", notificationRequest.Body["flowContentType"],
+		"{{request(current.header.Content-Type)}} should resolve from the current request headers")
+
+	// This app-native flow captures no init request, so explicit init-source selectors are kept as-is.
+	// A sourceless selector defaults to current, so it resolves from the current request.
+	ts.Equal("{{request(init.header.Content-Type)}}", notificationRequest.Body["initContentType"],
+		"init-source selectors keep the placeholder when no init request is captured")
+	ts.Equal("application/json", notificationRequest.Body["noSourceAccept"],
+		"a sourceless selector defaults to current and resolves from the current request")
+
+	// Unresolvable selectors are kept verbatim so downstream systems can detect them.
+	ts.Equal("{{request(current.header.X-Absent-Header)}}", notificationRequest.Body["flowAbsentHeader"],
+		"an absent header keeps the placeholder")
+	ts.Equal("{{request(current.query.missingparam)}}", notificationRequest.Body["flowMissingQuery"],
+		"an absent query parameter keeps the placeholder")
+	ts.Equal("{{request(current.header)}}", notificationRequest.Body["flowNoName"],
+		"a selector with no name keeps the placeholder")
+	ts.Equal("{{request(current.header.)}}", notificationRequest.Body["flowEmptyName"],
+		"a selector with an empty name keeps the placeholder")
+	ts.Equal("{{request(current.wrongtype.x)}}", notificationRequest.Body["invalidType"],
+		"a selector with an invalid type keeps the placeholder")
+	ts.Equal("{{request(malformedselector)}}", notificationRequest.Body["malformed"],
+		"a malformed selector keeps the placeholder")
+
+	// {{ctx(...)}} placeholders still resolve alongside {{request(...)}} placeholders.
+	ts.Equal(ts.config.CreatedUserIDs[0], notificationRequest.Body["userId"],
+		"ctx placeholders should still resolve")
 }

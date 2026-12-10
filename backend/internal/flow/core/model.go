@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
@@ -22,8 +7,32 @@ import (
 	"context"
 
 	"github.com/thunder-id/thunderid/internal/flow/common"
+	systemutils "github.com/thunder-id/thunderid/internal/system/utils"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
+
+// ExternalIdentity is what an external party (a federated identity provider or a credential issuer)
+// asserted, as stored under common.RuntimeKeyExternalIdentity. IdpID, Sub and AttributesSync are set
+// only for a federated connection.
+type ExternalIdentity struct {
+	IdpID  string                 `json:"idpId,omitempty"`
+	Sub    string                 `json:"sub,omitempty"`
+	Claims map[string]interface{} `json:"claims,omitempty"`
+	// AttributesSync is the connection's attributes sync mode at the sign-in.
+	AttributesSync providers.SyncMode `json:"attributesSync,omitempty"`
+}
+
+// Claim returns one claim as a string, and whether it is present. It is safe on a nil identity.
+func (e *ExternalIdentity) Claim(name string) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	value, ok := e.Claims[name]
+	if !ok {
+		return "", false
+	}
+	return systemutils.ConvertInterfaceValueToString(value), true
+}
 
 // NodeCondition represents a condition that must be met for a node to execute.
 // If specified, the node will only execute when the resolved value of key matches value.

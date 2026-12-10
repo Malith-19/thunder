@@ -1,37 +1,37 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package inboundclient
 
 import (
+	"fmt"
+
 	"github.com/thunder-id/thunderid/internal/cert"
+	"github.com/thunder-id/thunderid/internal/cimd"
 	layoutmgt "github.com/thunder-id/thunderid/internal/design/layout/mgt"
 	thememgt "github.com/thunder-id/thunderid/internal/design/theme/mgt"
 	"github.com/thunder-id/thunderid/internal/entityprovider"
 	"github.com/thunder-id/thunderid/internal/entitytype"
 	flowmgt "github.com/thunder-id/thunderid/internal/flow/mgt"
+	inboundclientconfig "github.com/thunder-id/thunderid/internal/inboundclient/config"
 	inboundmodel "github.com/thunder-id/thunderid/internal/inboundclient/model"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	dre "github.com/thunder-id/thunderid/internal/system/declarative_resource/entity"
+	"github.com/thunder-id/thunderid/internal/system/jose/jwe"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
-// Initialize initializes the inbound client service.
+// Option adjusts the inbound client service for the plane it runs on.
+type Option func(*inboundClientService)
+
+// KeepingValueReferences is for a control plane, which keeps a reference to the redirect URIs each
+// deployment holds where the URIs belong.
+func KeepingValueReferences() Option {
+	return func(s *inboundClientService) { s.keepsReferences = true }
+}
+
+// Initialize initializes the inbound client service with the configuration cfg.
 func Initialize(
 	cacheManager cache.CacheManagerInterface,
 	certService cert.CertificateServiceInterface,
@@ -40,13 +40,26 @@ func Initialize(
 	layoutMgt layoutmgt.LayoutMgtServiceInterface,
 	flowMgt flowmgt.FlowMgtServiceInterface,
 	entityType entitytype.EntityTypeServiceInterface,
+	cryptoProvider providers.RuntimeCryptoProvider,
+	jweService jwe.JWEServiceInterface,
+	cimdService cimd.CIMDServiceInterface,
+	sharingService sharing.SharingServiceInterface,
+	sharedTypes SharedTypeResolver,
+	cfg inboundclientconfig.Config,
+	options ...Option,
 ) (InboundClientServiceInterface, error) {
 	store, transactioner, err := initializeStore(cacheManager)
 	if err != nil {
 		return nil, err
 	}
-	return newInboundClientService(store, transactioner, certService, entityProvider,
-		themeMgt, layoutMgt, flowMgt, entityType), nil
+	service := newInboundClientService(store, transactioner, certService, entityProvider,
+		themeMgt, layoutMgt, flowMgt, entityType, cryptoProvider, jweService, cimdService,
+		sharingService, sharedTypes)
+	service.allowPrivateAddresses = cfg.AllowPrivateAddresses
+	for _, option := range options {
+		option(service)
+	}
+	return service, nil
 }
 
 // initializeStore always creates a composite store (DB + in-memory file store).
@@ -61,4 +74,16 @@ func initializeStore(cacheManager cache.CacheManagerInterface) (
 	oauthProfileCache := cache.GetCache[*providers.OAuthProfile](cacheManager, oauthProfileCacheName)
 	cached := newCachedBackStore(dbStore, inboundClientCache, oauthProfileCache)
 	return newCompositeStore(fileStore, cached), transactioner, nil
+}
+
+// SetSystemFlowProvider gives the inbound client service the engine that runs the system flows around a
+// client's deletion. It is bound after the service, once the engine exists, and only on a server that issues
+// tokens. A service that cannot take it is reported rather than left without one.
+func SetSystemFlowProvider(service InboundClientServiceInterface, provider systemFlowProvider) error {
+	ics, ok := service.(*inboundClientService)
+	if !ok {
+		return fmt.Errorf("inbound client service does not support system flow provider injection")
+	}
+	ics.systemFlows = provider
+	return nil
 }

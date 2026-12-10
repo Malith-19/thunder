@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package revocation implements single-token revocation over the database.runtime_persistent deny list (the
 // JTI deny list): the RFC 7009 POST /oauth2/revoke write path (RevocationService) and the read/
@@ -24,50 +9,72 @@ package revocation
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"time"
 
+	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/clientauth"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/discovery"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/jti"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
 	"github.com/thunder-id/thunderid/internal/system/jose/jwt"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
-// Initialize wires the revocation feature and registers the RFC 7009 revocation endpoint. It returns
-// the enforcement service (the read path, injected into the hot paths: refresh grant, token exchange,
-// introspection) and the revocation service (the write path, covering single-token revocation via
-// RevokeRefreshToken and token-family revocation via RevokeTokenFamily). Consumers depend on the narrow
-// RefreshTokenRevokerInterface / CriteriaRevokerInterface subsets of the revocation service.
-// tokenFamilyRevocationTTL bounds each token-family deny-list entry; pass the refresh-token lifetime.
+// Initialize constructs the shared revocation read and write services from the OAuth config.
 func Initialize(
+	cfg oauthconfig.Config,
+	jwtService jwt.JWTServiceInterface,
+	observabilitySvc providers.ObservabilityProvider,
+) (EnforcementServiceInterface, RevocationServiceInterface, error) {
+	revocationCfg := cfg.OAuth.Revocation
+	maxEntriesPerChange := revocationCfg.Criteria.MaxEntriesPerChange
+	if maxEntriesPerChange < 0 {
+		return nil, nil, fmt.Errorf(
+			"oauth.revocation.criteria.max_entries_per_change must not be negative, got %d", maxEntriesPerChange)
+	}
+	tokenFamilyRevocationTTL := time.Duration(cfg.OAuth.RefreshToken.ValidityPeriod) * time.Second
+	validationLeeway := time.Duration(cfg.JWT.Leeway) * time.Second
+	store := newRevocationStore()
+	return newEnforcementService(observabilitySvc, store), newRevocationService(
+		jwtService, store, tokenFamilyRevocationTTL, validationLeeway,
+		revocationCfg.TokenFamily.OnExplicitRevokeEnabled(), cfg.OAuth.TokenRevocation.IsEnabled(), observabilitySvc,
+		maxEntriesPerChange), nil
+}
+
+// SetParticipantRemover gives the revocation service the session service, through which an explicit revocation that
+// revokes a token family takes the revoking application's participant out of its session. It is bound after the
+// session service, which depends on this one. A service that cannot take it is reported rather than left without one.
+func SetParticipantRemover(service RevocationServiceInterface, sessions participantRemover) error {
+	svc, ok := service.(*revocationService)
+	if !ok {
+		return fmt.Errorf("revocation service does not support participant remover injection")
+	}
+	svc.sessions = sessions
+	return nil
+}
+
+// RegisterRoutes registers the RFC 7009 revocation endpoint using the shared revocation service. Every
+// revocation request and every refused client authentication is audited on bus.
+func RegisterRoutes(
 	mux *http.ServeMux,
 	jwtService jwt.JWTServiceInterface,
 	actorProvider providers.ActorProvider,
 	authnProvider providers.AuthnProviderManager,
 	discoveryService discovery.DiscoveryServiceInterface,
-	observabilitySvc providers.ObservabilityProvider,
-	tokenFamilyRevocationTTL time.Duration,
-	revokeTokenFamilyOnExplicit bool,
-) (EnforcementServiceInterface, RevocationServiceInterface) {
-	store := newRevocationStore()
-	enforcementService := newEnforcementService(observabilitySvc, store)
-	revocationService := newRevocationService(jwtService, store, tokenFamilyRevocationTTL,
-		revokeTokenFamilyOnExplicit, observabilitySvc)
-	revocationHandler := newRevocationHandler(revocationService)
-	registerRoutes(mux, revocationHandler, actorProvider, authnProvider, jwtService, discoveryService)
-	return enforcementService, revocationService
-}
-
-// InitializeCriteriaRevoker builds a standalone criteria revoker for consumers wired at the composition
-// root that cannot receive the revocation service from Initialize (which is created inside the OAuth
-// engine after those consumers are constructed) — notably the SSO session service, which revokes a
-// session's families on sign-out. It returns a revocation service narrowed to CriteriaRevokerInterface;
-// only RevokeTokenFamily is reachable, which needs just the store and TTL, so the unused jwt and
-// observability dependencies are nil and the family write path shares no mutable state (it is a
-// stateless, idempotent writer). tokenFamilyRevocationTTL bounds each entry.
-func InitializeCriteriaRevoker(tokenFamilyRevocationTTL time.Duration) CriteriaRevokerInterface {
-	return newRevocationService(nil, newRevocationStore(), tokenFamilyRevocationTTL, false, nil)
+	revocationService RevocationServiceInterface,
+	jtiStore jti.JTIStoreInterface,
+	governance providers.IdentityGovernanceProvider,
+	assertionCfg engineconfig.ClientAssertionConfig,
+	jwtLeeway int64,
+	bus eventbus.EventBusInterface,
+) {
+	revocationHandler := newRevocationHandler(revocationService, bus)
+	registerRoutes(mux, revocationHandler, actorProvider, authnProvider, jwtService, discoveryService,
+		jtiStore, governance, assertionCfg, jwtLeeway, bus)
 }
 
 // registerRoutes registers the routes for the token revocation endpoint.
@@ -78,6 +85,11 @@ func registerRoutes(
 	authnProvider providers.AuthnProviderManager,
 	jwtService jwt.JWTServiceInterface,
 	discoveryService discovery.DiscoveryServiceInterface,
+	jtiStore jti.JTIStoreInterface,
+	governance providers.IdentityGovernanceProvider,
+	assertionCfg engineconfig.ClientAssertionConfig,
+	jwtLeeway int64,
+	bus eventbus.EventBusInterface,
 ) {
 	opts := middleware.CORSOptions{
 		AllowedMethods:   []string{"POST", "OPTIONS"},
@@ -87,7 +99,8 @@ func registerRoutes(
 	}
 
 	issuer := discoveryService.GetOAuth2AuthorizationServerMetadata(context.Background()).Issuer
-	clientAuthMiddleware := clientauth.ClientAuthMiddleware(actorProvider, authnProvider, jwtService, issuer)
+	clientAuthMiddleware := clientauth.ClientAuthMiddleware(actorProvider, authnProvider, governance, jwtService,
+		jtiStore, issuer, assertionCfg, jwtLeeway, bus)
 	handler := clientAuthMiddleware(http.HandlerFunc(revocationHandler.HandleRevoke))
 
 	pattern, wrappedHandler := middleware.WithCORS(

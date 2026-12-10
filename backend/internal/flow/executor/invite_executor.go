@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -31,6 +16,11 @@ import (
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/utils"
 )
+
+// inviteLinkExposableFlowTypes are the flow types whose Generate Invite step reads exposeInviteLink.
+var inviteLinkExposableFlowTypes = map[providers.FlowType]bool{
+	providers.FlowTypeRegistration: true,
+}
 
 // inviteExecutor generates an invite link for the user to complete registration.
 type inviteExecutor struct {
@@ -57,6 +47,7 @@ func newInviteExecutor(flowFactory core.FlowFactoryInterface) *inviteExecutor {
 			SupportedModes: []string{ExecutorModeGenerate, ExecutorModeVerify},
 			SupportedProperties: []providers.ExecutorSupportedProperties{
 				{Property: propertyKeyInviteBaseURL},
+				{Property: propertyKeyExposeInviteLink},
 			},
 		},
 	)
@@ -119,12 +110,38 @@ func (e *inviteExecutor) executeGenerate(ctx *providers.NodeContext) (*providers
 		"appName":    ctx.Application.Name,
 	}
 
-	if ctx.FlowType == providers.FlowTypeUserOnboarding {
+	exposeLink, err := e.isExposingInviteLink(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if exposeLink {
 		execResp.AdditionalData[common.DataInviteLink] = inviteLink
 	}
 
 	execResp.Status = providers.ExecComplete
 	return execResp, nil
+}
+
+// isExposingInviteLink reports whether the step adds the invite link to the flow response. The onboarding admin
+// always gets it, for a screen that shows it when no email can be sent. A registration node gets it only when it sets
+// exposeInviteLink, and never while a contact is pinned, where opening the link must prove the person got it.
+// Elsewhere the link proves control of an account, so it never leaves the flow: an invitation's admin could accept
+// for an existing user, so the email step surfaces it only when sending fails.
+func (e *inviteExecutor) isExposingInviteLink(ctx *providers.NodeContext) (bool, error) {
+	if ctx.FlowType == providers.FlowTypeUserOnboarding {
+		return true, nil
+	}
+	if !inviteLinkExposableFlowTypes[ctx.FlowType] {
+		return false, nil
+	}
+	if expose, _ := ctx.NodeProperties[propertyKeyExposeInviteLink].(bool); !expose {
+		return false, nil
+	}
+	proof, err := pinnedVerificationEvidence(ctx)
+	if err != nil {
+		return false, err
+	}
+	return proof == nil, nil
 }
 
 // executeVerify validates the user-provided invite token against the stored token.
@@ -137,6 +154,11 @@ func (e *inviteExecutor) executeVerify(ctx *providers.NodeContext) (*providers.E
 		RuntimeData:    make(map[string]string),
 	}
 
+	proof, err := pinnedVerificationEvidence(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	// If the user has not yet provided the invite token, request it
 	if !e.HasRequiredInputs(ctx, execResp) {
 		execResp.Status = providers.ExecUserInputRequired
@@ -147,7 +169,7 @@ func (e *inviteExecutor) executeVerify(ctx *providers.NodeContext) (*providers.E
 	inviteTokenInput := ctx.UserInputs[userInputInviteToken]
 	storedToken, hasStoredToken := ctx.RuntimeData[common.RuntimeKeyStoredInviteToken]
 
-	if !hasStoredToken {
+	if !hasStoredToken || storedToken == "" {
 		logger.Debug(ctx.Context, "No invite token found in runtime data")
 		execResp.Status = providers.ExecFailure
 		execResp.Error = &ErrInvalidInviteToken
@@ -160,6 +182,16 @@ func (e *inviteExecutor) executeVerify(ctx *providers.NodeContext) (*providers.E
 		execResp.Status = providers.ExecFailure
 		execResp.Error = &ErrInvalidInviteToken
 		return execResp, nil
+	}
+
+	if proof != nil {
+		proof.Passed = true
+		shared, err := sharedVerificationEvidence(*proof)
+		if err != nil {
+			return nil, err
+		}
+
+		execResp.SharedRuntimeData = shared
 	}
 
 	logger.Debug(ctx.Context, "Invite token validated successfully")

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package openid4vp
 
@@ -46,11 +31,10 @@ func TestOpenID4VPHandlerTestSuite(t *testing.T) {
 
 func (suite *OpenID4VPHandlerTestSuite) TestHandleRequestObject() {
 	t := suite.T()
-	b := newPIDBuilder(t)
-	svc, _ := newTestService(t, b)
+	svc, _ := newTestService(t)
 	h := newOpenID4VPHandler(svc, svc)
 
-	init, svcErr := svc.Initiate(context.Background(), testDefinitionID)
+	init, svcErr := svc.Initiate(context.Background(), testDefinitionID, false)
 	suite.Require().Nil(svcErr)
 
 	suite.Run("success", func() {
@@ -84,11 +68,11 @@ func (suite *OpenID4VPHandlerTestSuite) TestHandleRequestObject() {
 func (suite *OpenID4VPHandlerTestSuite) TestHandleResponse() {
 	t := suite.T()
 	b := newPIDBuilder(t)
-	svc, store := newTestService(t, b)
+	svc, store := newTestService(t)
 	svc.cfg.ResultRedirectURIBase = resultRedirectURIBase
 	h := newOpenID4VPHandler(svc, svc)
 
-	init, svcErr := svc.Initiate(context.Background(), testDefinitionID)
+	init, svcErr := svc.Initiate(context.Background(), testDefinitionID, false)
 	suite.Require().Nil(svcErr)
 	rs := store[init.State]
 
@@ -122,10 +106,10 @@ func (suite *OpenID4VPHandlerTestSuite) TestHandleResponse() {
 func (suite *OpenID4VPHandlerTestSuite) TestHandleResponseVerificationFailure() {
 	t := suite.T()
 	b := newPIDBuilder(t)
-	svc, store := newTestService(t, b)
+	svc, store := newTestService(t)
 	h := newOpenID4VPHandler(svc, svc)
 
-	init, svcErr := svc.Initiate(context.Background(), testDefinitionID)
+	init, svcErr := svc.Initiate(context.Background(), testDefinitionID, false)
 	suite.Require().Nil(svcErr)
 	rs := store[init.State]
 
@@ -143,31 +127,12 @@ func (suite *OpenID4VPHandlerTestSuite) TestHandleResponseVerificationFailure() 
 	suite.Equal(ErrorVerificationFailed.Code, decodeErrorCode(suite.T(), rec))
 }
 
-func (suite *OpenID4VPHandlerTestSuite) TestHandleTrustAnchors() {
-	t := suite.T()
-	b := newPIDBuilder(t)
-	svc, _ := newTestService(t, b)
-	h := newOpenID4VPHandler(svc, svc)
-
-	req := httptest.NewRequest(http.MethodGet, apiTrustAnchorsPath, nil)
-	rec := httptest.NewRecorder()
-	h.HandleTrustAnchors(rec, req)
-
-	suite.Require().Equal(http.StatusOK, rec.Code)
-	var anchors []TrustAnchorInfo
-	suite.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &anchors))
-	suite.Require().Len(anchors, 1)
-	suite.Equal("test-root", anchors[0].Name)
-	suite.NotEmpty(anchors[0].Subject)
-}
-
 func (suite *OpenID4VPHandlerTestSuite) TestHandleRequestObjectWriteError() {
 	t := suite.T()
-	b := newPIDBuilder(t)
-	svc, _ := newTestService(t, b)
+	svc, _ := newTestService(t)
 	h := newOpenID4VPHandler(svc, svc)
 
-	init, svcErr := svc.Initiate(context.Background(), testDefinitionID)
+	init, svcErr := svc.Initiate(context.Background(), testDefinitionID, false)
 	suite.Require().Nil(svcErr)
 
 	req := httptest.NewRequest(http.MethodGet, "/openid4vp/request?state="+url.QueryEscape(init.State), nil)
@@ -180,8 +145,7 @@ func (suite *OpenID4VPHandlerTestSuite) TestHandleRequestObjectWriteError() {
 
 func (suite *OpenID4VPHandlerTestSuite) TestHandleResponseParseFormError() {
 	t := suite.T()
-	b := newPIDBuilder(t)
-	svc, _ := newTestService(t, b)
+	svc, _ := newTestService(t)
 	h := newOpenID4VPHandler(svc, svc)
 
 	req := httptest.NewRequest(http.MethodPost, "/openid4vp/response", strings.NewReader("%zz"))

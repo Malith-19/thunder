@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package revocation
 
@@ -31,11 +16,9 @@ import (
 // refresh grant, token exchange) under a fail-closed policy: when a deny list cannot be consulted,
 // tokens are rejected rather than allowed.
 type EnforcementServiceInterface interface {
-	// EnsureNotRevoked returns nil when the token may proceed. It returns ErrTokenRevoked when the
-	// token's jti is on the single-token deny list or its token family id (tfid) is on the criteria
-	// deny list, and ErrEnforcementUnavailable when a deny list cannot be consulted (fail-closed).
-	// Empty jti and tokenFamilyID are each a no-op for their respective check.
-	EnsureNotRevoked(ctx context.Context, jti, tokenFamilyID string) error
+	// EnsureNotRevoked rejects an artifact when its JTI (ErrTokenIDRevoked) or any supplied criterion
+	// (ErrTokenRevoked) is revoked.
+	EnsureNotRevoked(ctx context.Context, identity RevocationIdentity) error
 }
 
 // enforcement service is the default EnforcementServiceInterface. It consults the runtime persistent DB behind a
@@ -62,10 +45,11 @@ func newEnforcementService(observabilitySvc providers.ObservabilityProvider,
 	}
 }
 
-// EnsureNotRevoked checks the single-token deny list (by jti) and the criteria deny list (by token
-// family id), applying the circuit breaker and the fail-closed policy.
-func (c *enforcementService) EnsureNotRevoked(ctx context.Context, jti, tokenFamilyID string) error {
-	if jti == "" && tokenFamilyID == "" {
+// EnsureNotRevoked checks the single-token deny list (by jti) and the criteria deny list (every
+// criterion in one query), applying the circuit breaker and the fail-closed policy.
+func (c *enforcementService) EnsureNotRevoked(ctx context.Context, identity RevocationIdentity) error {
+	criteria := populatedCriteria(identity.Criteria)
+	if identity.JTI == "" && len(criteria) == 0 {
 		return nil
 	}
 
@@ -74,19 +58,19 @@ func (c *enforcementService) EnsureNotRevoked(ctx context.Context, jti, tokenFam
 		return ErrEnforcementUnavailable
 	}
 
-	if jti != "" {
-		revoked, err := c.store.IsTokenRevoked(ctx, jti)
+	if identity.JTI != "" {
+		revoked, err := c.store.IsTokenRevoked(ctx, identity.JTI)
 		if err != nil {
 			return c.failClosed(ctx, err)
 		}
 		if revoked {
 			c.breaker.recordSuccess()
-			return ErrTokenRevoked
+			return ErrTokenIDRevoked
 		}
 	}
 
-	if tokenFamilyID != "" {
-		revoked, err := c.store.isCriterionRevoked(ctx, criterionTypeTokenFamily, tokenFamilyID)
+	if len(criteria) > 0 {
+		revoked, err := c.store.areCriteriaRevoked(ctx, criteria, identity.EstablishedAt)
 		if err != nil {
 			return c.failClosed(ctx, err)
 		}
@@ -98,6 +82,18 @@ func (c *enforcementService) EnsureNotRevoked(ctx context.Context, jti, tokenFam
 
 	c.breaker.recordSuccess()
 	return nil
+}
+
+// populatedCriteria drops criteria the artifact did not carry, so an absent dimension never widens
+// the deny-list query.
+func populatedCriteria(criteria []Criterion) []Criterion {
+	populated := make([]Criterion, 0, len(criteria))
+	for _, criterion := range criteria {
+		if criterion.Value != "" {
+			populated = append(populated, criterion)
+		}
+	}
+	return populated
 }
 
 // failClosed records a deny-list lookup failure against the circuit breaker (alerting when it trips)

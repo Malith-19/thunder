@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package serverconfig provides the server-wide configuration store and service layer.
 package serverconfig
@@ -31,6 +16,14 @@ const (
 	ConfigNameSession ConfigName = "session"
 	// ConfigNameFlow is the configuration key for the flow defaults.
 	ConfigNameFlow ConfigName = "flow"
+	// ConfigNameCSP is the configuration key for the deny-first Content-Security-Policy baseline.
+	ConfigNameCSP ConfigName = "csp"
+	// ConfigNameAccountAccess is the configuration key for the automatic account-lockout policy.
+	ConfigNameAccountAccess ConfigName = "accountAccess"
+	// ConfigNameNotification is the configuration key for the notification defaults.
+	ConfigNameNotification ConfigName = "notification"
+	// ConfigNameGateway is the configuration key for how a control plane deploys to its gateways.
+	ConfigNameGateway ConfigName = "gateway"
 )
 
 // supportedConfigNames lists all the supported server configuration names.
@@ -39,6 +32,17 @@ var supportedConfigNames = []ConfigName{
 	ConfigNameDefaultResourceServer,
 	ConfigNameSession,
 	ConfigNameFlow,
+	ConfigNameCSP,
+	ConfigNameAccountAccess,
+	ConfigNameNotification,
+	ConfigNameGateway,
+}
+
+// IsPortable reports whether the section moves with the configuration: it is exported, captured into
+// versions and imported. A section that sets how this server itself deploys, such as gateway, stays on
+// the server it is set on.
+func (n ConfigName) IsPortable() bool {
+	return n != ConfigNameGateway
 }
 
 // IsValid reports whether the config name is one of the supported values.

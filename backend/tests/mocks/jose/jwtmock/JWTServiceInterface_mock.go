@@ -6,10 +6,11 @@ package jwtmock
 
 import (
 	"context"
-	"crypto"
+	"time"
 
 	mock "github.com/stretchr/testify/mock"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/common"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
 // NewJWTServiceInterfaceMock creates a new instance of JWTServiceInterfaceMock. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
@@ -18,10 +19,19 @@ func NewJWTServiceInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *JWTServiceInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &JWTServiceInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -86,7 +96,7 @@ type JWTServiceInterfaceMock_GenerateJWT_Call struct {
 //   - claims map[string]interface{}
 //   - typ string
 //   - alg string
-func (_e *JWTServiceInterfaceMock_Expecter) GenerateJWT(ctx interface{}, sub interface{}, iss interface{}, validityPeriod interface{}, claims interface{}, typ interface{}, alg interface{}) *JWTServiceInterfaceMock_GenerateJWT_Call {
+func (_e *JWTServiceInterfaceMock_Expecter) GenerateJWT(ctx any, sub any, iss any, validityPeriod any, claims any, typ any, alg any) *JWTServiceInterfaceMock_GenerateJWT_Call {
 	return &JWTServiceInterfaceMock_GenerateJWT_Call{Call: _e.mock.On("GenerateJWT", ctx, sub, iss, validityPeriod, claims, typ, alg)}
 }
 
@@ -143,6 +153,116 @@ func (_c *JWTServiceInterfaceMock_GenerateJWT_Call) RunAndReturn(run func(ctx co
 	return _c
 }
 
+// GenerateJWTAt provides a mock function for the type JWTServiceInterfaceMock
+func (_mock *JWTServiceInterfaceMock) GenerateJWTAt(ctx context.Context, sub string, iss string, iat time.Time, validityPeriod int64, claims map[string]interface{}, typ string, alg string) (string, int64, *common.ServiceError) {
+	ret := _mock.Called(ctx, sub, iss, iat, validityPeriod, claims, typ, alg)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GenerateJWTAt")
+	}
+
+	var r0 string
+	var r1 int64
+	var r2 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, time.Time, int64, map[string]interface{}, string, string) (string, int64, *common.ServiceError)); ok {
+		return returnFunc(ctx, sub, iss, iat, validityPeriod, claims, typ, alg)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, time.Time, int64, map[string]interface{}, string, string) string); ok {
+		r0 = returnFunc(ctx, sub, iss, iat, validityPeriod, claims, typ, alg)
+	} else {
+		r0 = ret.Get(0).(string)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, time.Time, int64, map[string]interface{}, string, string) int64); ok {
+		r1 = returnFunc(ctx, sub, iss, iat, validityPeriod, claims, typ, alg)
+	} else {
+		r1 = ret.Get(1).(int64)
+	}
+	if returnFunc, ok := ret.Get(2).(func(context.Context, string, string, time.Time, int64, map[string]interface{}, string, string) *common.ServiceError); ok {
+		r2 = returnFunc(ctx, sub, iss, iat, validityPeriod, claims, typ, alg)
+	} else {
+		if ret.Get(2) != nil {
+			r2 = ret.Get(2).(*common.ServiceError)
+		}
+	}
+	return r0, r1, r2
+}
+
+// JWTServiceInterfaceMock_GenerateJWTAt_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GenerateJWTAt'
+type JWTServiceInterfaceMock_GenerateJWTAt_Call struct {
+	*mock.Call
+}
+
+// GenerateJWTAt is a helper method to define mock.On call
+//   - ctx context.Context
+//   - sub string
+//   - iss string
+//   - iat time.Time
+//   - validityPeriod int64
+//   - claims map[string]interface{}
+//   - typ string
+//   - alg string
+func (_e *JWTServiceInterfaceMock_Expecter) GenerateJWTAt(ctx any, sub any, iss any, iat any, validityPeriod any, claims any, typ any, alg any) *JWTServiceInterfaceMock_GenerateJWTAt_Call {
+	return &JWTServiceInterfaceMock_GenerateJWTAt_Call{Call: _e.mock.On("GenerateJWTAt", ctx, sub, iss, iat, validityPeriod, claims, typ, alg)}
+}
+
+func (_c *JWTServiceInterfaceMock_GenerateJWTAt_Call) Run(run func(ctx context.Context, sub string, iss string, iat time.Time, validityPeriod int64, claims map[string]interface{}, typ string, alg string)) *JWTServiceInterfaceMock_GenerateJWTAt_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 time.Time
+		if args[3] != nil {
+			arg3 = args[3].(time.Time)
+		}
+		var arg4 int64
+		if args[4] != nil {
+			arg4 = args[4].(int64)
+		}
+		var arg5 map[string]interface{}
+		if args[5] != nil {
+			arg5 = args[5].(map[string]interface{})
+		}
+		var arg6 string
+		if args[6] != nil {
+			arg6 = args[6].(string)
+		}
+		var arg7 string
+		if args[7] != nil {
+			arg7 = args[7].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+			arg5,
+			arg6,
+			arg7,
+		)
+	})
+	return _c
+}
+
+func (_c *JWTServiceInterfaceMock_GenerateJWTAt_Call) Return(s string, n int64, serviceError *common.ServiceError) *JWTServiceInterfaceMock_GenerateJWTAt_Call {
+	_c.Call.Return(s, n, serviceError)
+	return _c
+}
+
+func (_c *JWTServiceInterfaceMock_GenerateJWTAt_Call) RunAndReturn(run func(ctx context.Context, sub string, iss string, iat time.Time, validityPeriod int64, claims map[string]interface{}, typ string, alg string) (string, int64, *common.ServiceError)) *JWTServiceInterfaceMock_GenerateJWTAt_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // VerifyJWT provides a mock function for the type JWTServiceInterfaceMock
 func (_mock *JWTServiceInterfaceMock) VerifyJWT(ctx context.Context, jwtToken string, expectedAud string, expectedIss string) *common.ServiceError {
 	ret := _mock.Called(ctx, jwtToken, expectedAud, expectedIss)
@@ -172,7 +292,7 @@ type JWTServiceInterfaceMock_VerifyJWT_Call struct {
 //   - jwtToken string
 //   - expectedAud string
 //   - expectedIss string
-func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWT(ctx interface{}, jwtToken interface{}, expectedAud interface{}, expectedIss interface{}) *JWTServiceInterfaceMock_VerifyJWT_Call {
+func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWT(ctx any, jwtToken any, expectedAud any, expectedIss any) *JWTServiceInterfaceMock_VerifyJWT_Call {
 	return &JWTServiceInterfaceMock_VerifyJWT_Call{Call: _e.mock.On("VerifyJWT", ctx, jwtToken, expectedAud, expectedIss)}
 }
 
@@ -241,7 +361,7 @@ type JWTServiceInterfaceMock_VerifyJWTSignature_Call struct {
 // VerifyJWTSignature is a helper method to define mock.On call
 //   - ctx context.Context
 //   - jwtToken string
-func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTSignature(ctx interface{}, jwtToken interface{}) *JWTServiceInterfaceMock_VerifyJWTSignature_Call {
+func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTSignature(ctx any, jwtToken any) *JWTServiceInterfaceMock_VerifyJWTSignature_Call {
 	return &JWTServiceInterfaceMock_VerifyJWTSignature_Call{Call: _e.mock.On("VerifyJWTSignature", ctx, jwtToken)}
 }
 
@@ -301,7 +421,7 @@ type JWTServiceInterfaceMock_VerifyJWTSignatureWithJWKS_Call struct {
 //   - ctx context.Context
 //   - jwtToken string
 //   - jwksURL string
-func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTSignatureWithJWKS(ctx interface{}, jwtToken interface{}, jwksURL interface{}) *JWTServiceInterfaceMock_VerifyJWTSignatureWithJWKS_Call {
+func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTSignatureWithJWKS(ctx any, jwtToken any, jwksURL any) *JWTServiceInterfaceMock_VerifyJWTSignatureWithJWKS_Call {
 	return &JWTServiceInterfaceMock_VerifyJWTSignatureWithJWKS_Call{Call: _e.mock.On("VerifyJWTSignatureWithJWKS", ctx, jwtToken, jwksURL)}
 }
 
@@ -339,16 +459,16 @@ func (_c *JWTServiceInterfaceMock_VerifyJWTSignatureWithJWKS_Call) RunAndReturn(
 }
 
 // VerifyJWTSignatureWithPublicKey provides a mock function for the type JWTServiceInterfaceMock
-func (_mock *JWTServiceInterfaceMock) VerifyJWTSignatureWithPublicKey(jwtToken string, jwtPublicKey crypto.PublicKey) *common.ServiceError {
-	ret := _mock.Called(jwtToken, jwtPublicKey)
+func (_mock *JWTServiceInterfaceMock) VerifyJWTSignatureWithPublicKey(ctx context.Context, jwtToken string, keyRef providers.KeyRef) *common.ServiceError {
+	ret := _mock.Called(ctx, jwtToken, keyRef)
 
 	if len(ret) == 0 {
 		panic("no return value specified for VerifyJWTSignatureWithPublicKey")
 	}
 
 	var r0 *common.ServiceError
-	if returnFunc, ok := ret.Get(0).(func(string, crypto.PublicKey) *common.ServiceError); ok {
-		r0 = returnFunc(jwtToken, jwtPublicKey)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, providers.KeyRef) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, jwtToken, keyRef)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*common.ServiceError)
@@ -363,25 +483,31 @@ type JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call struct {
 }
 
 // VerifyJWTSignatureWithPublicKey is a helper method to define mock.On call
+//   - ctx context.Context
 //   - jwtToken string
-//   - jwtPublicKey crypto.PublicKey
-func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTSignatureWithPublicKey(jwtToken interface{}, jwtPublicKey interface{}) *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call {
-	return &JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call{Call: _e.mock.On("VerifyJWTSignatureWithPublicKey", jwtToken, jwtPublicKey)}
+//   - keyRef providers.KeyRef
+func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTSignatureWithPublicKey(ctx any, jwtToken any, keyRef any) *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call {
+	return &JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call{Call: _e.mock.On("VerifyJWTSignatureWithPublicKey", ctx, jwtToken, keyRef)}
 }
 
-func (_c *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call) Run(run func(jwtToken string, jwtPublicKey crypto.PublicKey)) *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call {
+func (_c *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call) Run(run func(ctx context.Context, jwtToken string, keyRef providers.KeyRef)) *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 string
+		var arg0 context.Context
 		if args[0] != nil {
-			arg0 = args[0].(string)
+			arg0 = args[0].(context.Context)
 		}
-		var arg1 crypto.PublicKey
+		var arg1 string
 		if args[1] != nil {
-			arg1 = args[1].(crypto.PublicKey)
+			arg1 = args[1].(string)
+		}
+		var arg2 providers.KeyRef
+		if args[2] != nil {
+			arg2 = args[2].(providers.KeyRef)
 		}
 		run(
 			arg0,
 			arg1,
+			arg2,
 		)
 	})
 	return _c
@@ -392,7 +518,84 @@ func (_c *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call) Return(s
 	return _c
 }
 
-func (_c *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call) RunAndReturn(run func(jwtToken string, jwtPublicKey crypto.PublicKey) *common.ServiceError) *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call {
+func (_c *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call) RunAndReturn(run func(ctx context.Context, jwtToken string, keyRef providers.KeyRef) *common.ServiceError) *JWTServiceInterfaceMock_VerifyJWTSignatureWithPublicKey_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// VerifyJWTWithClientJWKS provides a mock function for the type JWTServiceInterfaceMock
+func (_mock *JWTServiceInterfaceMock) VerifyJWTWithClientJWKS(ctx context.Context, jwtToken string, jwksURL string, expectedAud string, expectedIss string) *common.ServiceError {
+	ret := _mock.Called(ctx, jwtToken, jwksURL, expectedAud, expectedIss)
+
+	if len(ret) == 0 {
+		panic("no return value specified for VerifyJWTWithClientJWKS")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, string) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, jwtToken, jwksURL, expectedAud, expectedIss)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'VerifyJWTWithClientJWKS'
+type JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call struct {
+	*mock.Call
+}
+
+// VerifyJWTWithClientJWKS is a helper method to define mock.On call
+//   - ctx context.Context
+//   - jwtToken string
+//   - jwksURL string
+//   - expectedAud string
+//   - expectedIss string
+func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTWithClientJWKS(ctx any, jwtToken any, jwksURL any, expectedAud any, expectedIss any) *JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call {
+	return &JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call{Call: _e.mock.On("VerifyJWTWithClientJWKS", ctx, jwtToken, jwksURL, expectedAud, expectedIss)}
+}
+
+func (_c *JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call) Run(run func(ctx context.Context, jwtToken string, jwksURL string, expectedAud string, expectedIss string)) *JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		var arg4 string
+		if args[4] != nil {
+			arg4 = args[4].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+		)
+	})
+	return _c
+}
+
+func (_c *JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call) Return(serviceError *common.ServiceError) *JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call) RunAndReturn(run func(ctx context.Context, jwtToken string, jwksURL string, expectedAud string, expectedIss string) *common.ServiceError) *JWTServiceInterfaceMock_VerifyJWTWithClientJWKS_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -427,7 +630,7 @@ type JWTServiceInterfaceMock_VerifyJWTWithJWKS_Call struct {
 //   - jwksURL string
 //   - expectedAud string
 //   - expectedIss string
-func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTWithJWKS(ctx interface{}, jwtToken interface{}, jwksURL interface{}, expectedAud interface{}, expectedIss interface{}) *JWTServiceInterfaceMock_VerifyJWTWithJWKS_Call {
+func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTWithJWKS(ctx any, jwtToken any, jwksURL any, expectedAud any, expectedIss any) *JWTServiceInterfaceMock_VerifyJWTWithJWKS_Call {
 	return &JWTServiceInterfaceMock_VerifyJWTWithJWKS_Call{Call: _e.mock.On("VerifyJWTWithJWKS", ctx, jwtToken, jwksURL, expectedAud, expectedIss)}
 }
 
@@ -475,16 +678,16 @@ func (_c *JWTServiceInterfaceMock_VerifyJWTWithJWKS_Call) RunAndReturn(run func(
 }
 
 // VerifyJWTWithPublicKey provides a mock function for the type JWTServiceInterfaceMock
-func (_mock *JWTServiceInterfaceMock) VerifyJWTWithPublicKey(ctx context.Context, jwtToken string, jwtPublicKey crypto.PublicKey, expectedAud string, expectedIss string) *common.ServiceError {
-	ret := _mock.Called(ctx, jwtToken, jwtPublicKey, expectedAud, expectedIss)
+func (_mock *JWTServiceInterfaceMock) VerifyJWTWithPublicKey(ctx context.Context, jwtToken string, keyRef providers.KeyRef, expectedAud string, expectedIss string) *common.ServiceError {
+	ret := _mock.Called(ctx, jwtToken, keyRef, expectedAud, expectedIss)
 
 	if len(ret) == 0 {
 		panic("no return value specified for VerifyJWTWithPublicKey")
 	}
 
 	var r0 *common.ServiceError
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, crypto.PublicKey, string, string) *common.ServiceError); ok {
-		r0 = returnFunc(ctx, jwtToken, jwtPublicKey, expectedAud, expectedIss)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, providers.KeyRef, string, string) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, jwtToken, keyRef, expectedAud, expectedIss)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(*common.ServiceError)
@@ -501,14 +704,14 @@ type JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call struct {
 // VerifyJWTWithPublicKey is a helper method to define mock.On call
 //   - ctx context.Context
 //   - jwtToken string
-//   - jwtPublicKey crypto.PublicKey
+//   - keyRef providers.KeyRef
 //   - expectedAud string
 //   - expectedIss string
-func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTWithPublicKey(ctx interface{}, jwtToken interface{}, jwtPublicKey interface{}, expectedAud interface{}, expectedIss interface{}) *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call {
-	return &JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call{Call: _e.mock.On("VerifyJWTWithPublicKey", ctx, jwtToken, jwtPublicKey, expectedAud, expectedIss)}
+func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTWithPublicKey(ctx any, jwtToken any, keyRef any, expectedAud any, expectedIss any) *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call {
+	return &JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call{Call: _e.mock.On("VerifyJWTWithPublicKey", ctx, jwtToken, keyRef, expectedAud, expectedIss)}
 }
 
-func (_c *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call) Run(run func(ctx context.Context, jwtToken string, jwtPublicKey crypto.PublicKey, expectedAud string, expectedIss string)) *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call {
+func (_c *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call) Run(run func(ctx context.Context, jwtToken string, keyRef providers.KeyRef, expectedAud string, expectedIss string)) *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -518,9 +721,9 @@ func (_c *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call) Run(run func(ctx 
 		if args[1] != nil {
 			arg1 = args[1].(string)
 		}
-		var arg2 crypto.PublicKey
+		var arg2 providers.KeyRef
 		if args[2] != nil {
-			arg2 = args[2].(crypto.PublicKey)
+			arg2 = args[2].(providers.KeyRef)
 		}
 		var arg3 string
 		if args[3] != nil {
@@ -546,7 +749,84 @@ func (_c *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call) Return(serviceErr
 	return _c
 }
 
-func (_c *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call) RunAndReturn(run func(ctx context.Context, jwtToken string, jwtPublicKey crypto.PublicKey, expectedAud string, expectedIss string) *common.ServiceError) *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call {
+func (_c *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call) RunAndReturn(run func(ctx context.Context, jwtToken string, keyRef providers.KeyRef, expectedAud string, expectedIss string) *common.ServiceError) *JWTServiceInterfaceMock_VerifyJWTWithPublicKey_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// VerifyJWTWithTrustedJWKS provides a mock function for the type JWTServiceInterfaceMock
+func (_mock *JWTServiceInterfaceMock) VerifyJWTWithTrustedJWKS(ctx context.Context, jwtToken string, jwksURL string, expectedAud string, expectedIss string) *common.ServiceError {
+	ret := _mock.Called(ctx, jwtToken, jwksURL, expectedAud, expectedIss)
+
+	if len(ret) == 0 {
+		panic("no return value specified for VerifyJWTWithTrustedJWKS")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, string) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, jwtToken, jwksURL, expectedAud, expectedIss)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'VerifyJWTWithTrustedJWKS'
+type JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call struct {
+	*mock.Call
+}
+
+// VerifyJWTWithTrustedJWKS is a helper method to define mock.On call
+//   - ctx context.Context
+//   - jwtToken string
+//   - jwksURL string
+//   - expectedAud string
+//   - expectedIss string
+func (_e *JWTServiceInterfaceMock_Expecter) VerifyJWTWithTrustedJWKS(ctx any, jwtToken any, jwksURL any, expectedAud any, expectedIss any) *JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call {
+	return &JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call{Call: _e.mock.On("VerifyJWTWithTrustedJWKS", ctx, jwtToken, jwksURL, expectedAud, expectedIss)}
+}
+
+func (_c *JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call) Run(run func(ctx context.Context, jwtToken string, jwksURL string, expectedAud string, expectedIss string)) *JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		var arg4 string
+		if args[4] != nil {
+			arg4 = args[4].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+		)
+	})
+	return _c
+}
+
+func (_c *JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call) Return(serviceError *common.ServiceError) *JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call) RunAndReturn(run func(ctx context.Context, jwtToken string, jwksURL string, expectedAud string, expectedIss string) *common.ServiceError) *JWTServiceInterfaceMock_VerifyJWTWithTrustedJWKS_Call {
 	_c.Call.Return(run)
 	return _c
 }

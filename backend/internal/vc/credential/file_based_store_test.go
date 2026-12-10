@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package credential
 
@@ -24,6 +9,9 @@ import (
 
 	"github.com/stretchr/testify/suite"
 )
+
+// mutatedValue is written to a returned DTO to prove the store hands out a copy.
+const mutatedValue = "mutated"
 
 type CredentialFileBasedStoreTestSuite struct {
 	suite.Suite
@@ -168,4 +156,77 @@ func (s *CredentialFileBasedStoreTestSuite) TestIsDeclarative() {
 	isDeclarative, err = s.store.IsCredentialConfigurationDeclarative(s.ctx, "missing")
 	s.Require().NoError(err)
 	s.False(isDeclarative)
+}
+
+func (s *CredentialFileBasedStoreTestSuite) TestGetReturnsIsolatedCopy() {
+	s.seed("cfg-copy", "eudi-pid", "urn:eudi:pid:1")
+
+	// The service stamps OUHandle onto every configuration it reads, so without a copy
+	// each read would write into the shared declarative entry.
+	first, err := s.store.GetCredentialConfigurationByID(s.ctx, "cfg-copy")
+	s.Require().NoError(err)
+	first.OUHandle = mutatedValue
+	first.Handle = mutatedValue
+
+	second, err := s.store.GetCredentialConfigurationByID(s.ctx, "cfg-copy")
+	s.Require().NoError(err)
+	s.Empty(second.OUHandle, "a caller must not be able to mutate the declarative store")
+	s.Equal("eudi-pid", second.Handle)
+}
+
+func (s *CredentialFileBasedStoreTestSuite) TestGetByHandleReturnsIsolatedCopy() {
+	s.seed("cfg-copy-h", "eudi-pid", "urn:eudi:pid:1")
+
+	first, err := s.store.GetCredentialConfigurationByHandle(s.ctx, "eudi-pid")
+	s.Require().NoError(err)
+	first.VCT = mutatedValue
+
+	second, err := s.store.GetCredentialConfigurationByHandle(s.ctx, "eudi-pid")
+	s.Require().NoError(err)
+	s.Equal("urn:eudi:pid:1", second.VCT)
+}
+
+func (s *CredentialFileBasedStoreTestSuite) TestListSummariesByOUID() {
+	for _, dto := range []CredentialConfigurationDTO{
+		{ID: "id-1", Handle: "h1", VCT: "v1", OUID: "ou-1"},
+		{ID: "id-2", Handle: "h2", VCT: "v2", OUID: "ou-2"},
+	} {
+		s.Require().NoError(s.storer.Create(dto.ID, &dto))
+	}
+
+	summaries, err := s.store.ListCredentialConfigurationSummariesByOUID(s.ctx, "ou-1")
+	s.Require().NoError(err)
+	s.Require().Len(summaries, 1)
+	s.Equal("id-1", summaries[0].ID)
+
+	summaries, err = s.store.ListCredentialConfigurationSummariesByOUID(s.ctx, "ou-missing")
+	s.Require().NoError(err)
+	s.Empty(summaries)
+}
+
+func (s *CredentialFileBasedStoreTestSuite) TestListSummariesByProject() {
+	for _, dto := range []CredentialConfigurationDTO{
+		{ID: "id-1", Handle: "h1", VCT: "v1", OUID: "ou-1", ProjectID: "proj-1"},
+		{ID: "id-2", Handle: "h2", VCT: "v2", OUID: "ou-1"},
+	} {
+		s.Require().NoError(s.storer.Create(dto.ID, &dto))
+	}
+
+	summaries, err := s.store.ListCredentialConfigurationSummariesByProject(s.ctx, "proj-1")
+	s.Require().NoError(err)
+	s.Require().Len(summaries, 1)
+	s.Equal("proj-1", summaries[0].ProjectID)
+}
+
+func (s *CredentialFileBasedStoreTestSuite) TestCountByProject() {
+	for _, dto := range []CredentialConfigurationDTO{
+		{ID: "id-1", Handle: "h1", VCT: "v1", OUID: "ou-1", ProjectID: "proj-1"},
+		{ID: "id-2", Handle: "h2", VCT: "v2", OUID: "ou-1"},
+	} {
+		s.Require().NoError(s.storer.Create(dto.ID, &dto))
+	}
+
+	count, err := s.store.CountCredentialConfigurationsByProject(s.ctx, "proj-1")
+	s.Require().NoError(err)
+	s.Equal(1, count)
 }

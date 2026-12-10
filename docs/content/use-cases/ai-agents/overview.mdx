@@ -1,78 +1,102 @@
 ---
+title: Understand It
 docType: use-case
-title: Identity for AI Agents
-description: Identify when to use this pattern for AI agent identity and access management, and review the supported use case scope.
 sidebar_position: 1
+description: Why AI agents need identities of their own, and how AgentID management lets you create, control, authorize, and trace every action an agent takes.
 ---
 
-# Identity for AI Agents
+import {Bot, Clock, KeyRound, ShieldCheck, UserCheck, Workflow} from '@wso2/oxygen-ui-icons-react';
+import {AgentDocCards, AgentDocCard} from '@site/src/components/AgentDocCards';
 
-An application owner deploying an autonomous AI agent has to answer three questions about every action it takes: who is acting, what are they allowed to do, and on whose authority. <ProductName /> answers them by giving each agent a managed identity, verifiable credentials, scoped authorization, and a complete audit trail.
+# Understand It
 
-## Why Agents Need Their Own Identity Class
+An AI agent is no longer just generating an answer.
 
-Enterprise identity was built for two audiences: humans who sign in through a browser, and machines that exchange credentials through an API. Agents fit neither. An agent needs the contextual, session-based access patterns of a human user, but it cannot complete an interactive sign-in. It needs the programmatic reliability of a service account, but it carries far more autonomy and a far broader access scope than any service account was designed for.
+It can search your systems, read customer data, call APIs, create records, make decisions, and perform actions on someone's behalf. Once an agent can do these things, your systems need to know **which agent is acting, what it is allowed to do, and who it is acting for**.
 
-Forcing an agent into an existing category creates ungovernable gaps. Registered as a service account, it lacks lifecycle governance, contextual authorization, and individual accountability. Issued a human user's credentials, it destroys auditability: you can no longer tell whether the human or the agent took an action. <ProductName /> provisions agents as a distinct identity class, with governance built for how agents actually behave.
+Consider a customer using a travel application. They ask an assistant to find flights for an upcoming trip. The assistant searches available flights and returns the options. The customer selects one and asks the assistant to book it.
 
-## How Agent Identity Works
+To the customer, this is one conversation. To your backend, however, the two actions can represent different identity situations:
 
-- **Agent**: A first-class identity with its own credentials, assigned permissions, owner, and lifecycle. Identity is bound to the configured agent, not the underlying model, so two agents built on the same model but carrying different prompts, tool grants, and scopes are two distinct identities.
-- **Owner**: The accountable party, a liable human or team, that every action the agent takes traces back to.
-- **Postures**: A single agent occupies three identity postures, sometimes within one task, and each demands a different mechanism:
+- The agent searches for flights **using its own authority**.
+- The agent books a flight **on behalf of the customer**.
 
-    | Posture | The agent is... | Question it must answer |
-    |---|---|---|
-    | **Subject** | acting on its own behalf | "Who is this agent?" |
-    | **Actor** | acting on behalf of a principal | "Who authorized this, and is the agent a permitted delegate?" | 
-    | **Resource** | being invoked by a caller | "Who is calling, and are they authorized?" | 
+That distinction matters. Your APIs need to be able to tell not only **what happened**, but also **which agent performed the action and whose authority it was using**.
 
-<ProductName /> handles authentication and authorization for agents, issues tokens that represent the agent, the user, or both depending on the flow. Services validate those tokens, check scopes, and enforce audience restrictions, and delegated flows preserve actor context so downstream services can audit who initiated each action.
+## The Problem
 
-## AI Agent Identity and Access Journey
+Giving an agent an existing API key gets its first request working. But when several agents share that credential, your services cannot reliably tell them apart. Running those agents raises questions that the shared key cannot answer:
 
-From an application owner's perspective, you need to solve the full agent lifecycle: registering an accountable identity, letting users invoke the agent, and governing every interaction the agent has with models, internal services, external platforms, and other agents. <ProductName /> provides capabilities for each stage. It governs every interaction, but first it governs the agent itself.
+<AgentDocCards>
+<AgentDocCard title="Onboarding" icon={<Workflow size={22} />}>
 
-An agent sits at the center of a web of interactions. Invoking parties call it, it reasons over foundation models, it reaches internal services and external systems, and it delegates work to sub-agents.
+How do teams collect the details each agent needs? A booking assistant needs an owner and customer sign-in settings; a fare monitor needs a different setup. Missing details end up in tickets or spreadsheets.
 
-<AgentInteractionsDiagram />
+</AgentDocCard>
+<AgentDocCard title="Identity and accountability" icon={<Bot size={22} />}>
 
-Each of these interactions is a distinct identity and access boundary that <ProductName /> governs, and each maps to a use case below.
+Which agent made the call, and who owns it? Shared credentials leave logs naming an application instead of the individual agent responsible for the action.
 
-## Start With Governance
+</AgentDocCard>
+<AgentDocCard title="Access and credentials" icon={<KeyRound size={22} />}>
 
-Before an agent handles a single interaction, it has to exist as a governed identity with an accountable owner. Registration, credential rotation, revocation, and ownership transfer are the foundation every other pattern builds on.
+An agent allowed to search bookings should not automatically be able to cancel them. Its access needs limits, and a leaked credential needs to be replaced without disrupting other agents.
 
-- **[Managed Identity](../managed-agent-identity)**: register an agent as a first-class identity, rotate its credentials, revoke it (and cascade that revocation through its delegation chain), and trace every action back to a liable human.
+</AgentDocCard>
+<AgentDocCard title="Delegation" icon={<UserCheck size={22} />}>
 
-## Being Invoked (Inbound)
+Is the agent acting for itself or a customer? A booking request needs to identify both the person who authorized it and the agent carrying it out.
 
-These patterns govern who may call an agent and how the agent proves its own identity when it is the one calling.
+</AgentDocCard>
+<AgentDocCard title="Access to the agent" icon={<ShieldCheck size={22} />}>
 
-- **[Invoking the Agent and Authenticating Users](../invoking-the-agent)**: authenticate the users, applications, and agents that call an agent; enforce step-up for sensitive actions; and manage the structured, time-bound consent that lets an agent act for a user.
-- **[Agent as Subject](../agent-as-subject)**: let an agent prove its own identity to the systems it accesses with its own credentials (`client_credentials`, `private_key_jwt`, OIDC), distinct from human users and service accounts.
+Who can use its capabilities? An assistant that reaches private systems must check its callers, not accept every request sent to it.
 
-## Reaching Out (Outbound)
+</AgentDocCard>
+<AgentDocCard title="Autonomous work" icon={<Clock size={22} />}>
 
-These patterns govern what an agent may reach once it is running: models, internal tools, and third-party platforms.
+Who authorizes a scheduled run when nobody is signed in? The agent still needs its own identity and defined permissions to call protected services.
 
-- **[Model Interaction Controls](../model-interaction)**: give an AI gateway a verifiable agent identity so model access, quotas, and guardrails are enforced per agent and, when the agent acts for a user, per delegated user.
-- **[Accessing Internal Business Services](../internal-services)**: solve the dual-identity problem when an agent calls internal APIs and MCP servers, carrying both the agent and the user in one token and scoping access down to individual tool operations.
-- **[External Integration](../external-integration)**: let an agent act across third-party SaaS (Gmail, Slack, Salesforce) using short-lived, just-in-time tokens from a managed vault, so the agent never holds a long-lived secret.
+</AgentDocCard>
+</AgentDocCards>
 
-## Working With Other Agents
+These are not separate problems. They all come back to one fundamental requirement:
 
-- **[Multi-Agent Interactions](../multi-agent)**: delegate work between agents with tokens that downscope at every hop, preserve the full delegation chain from the originating user to the final actor, and obtain out-of-band approval (CIBA) for headless agents.
+> **An agent that can act in your system needs an identity of its own.**
 
-## Choosing the Pattern You Need
+## How It Works
 
-Most agents need more than one of these. A useful way to narrow down is to answer two questions about how the agent is invoked, then read the use cases that apply:
+AgentID management gives each agent a distinct identity that your systems can recognize, authenticate, authorize, and trace.
 
-- **Is the agent acting on its own, or on behalf of a user?** Acting on its own points to [Agent as Subject](../agent-as-subject) and the autonomous sections of [Internal Business Services](../internal-services). Acting for a user points to the delegated sections of [Invoking the Agent](../invoking-the-agent) and [Internal Business Services](../internal-services).
-- **If on behalf of a user, is the user present at the moment of the call?** A present user is handled by an interactive consent flow in [Invoking the Agent](../invoking-the-agent). An absent user is handled by backchannel (CIBA) approval, covered in [Multi-Agent Interactions](../multi-agent).
+Instead of treating an agent as an extension of another application or user, the identity layer registers the agent as its own principal. The agent gets credentials of its own, and its access can be controlled through the roles and permissions associated with that identity.
 
-Whichever patterns apply, [Managed Identity](../managed-agent-identity) underpins all of them.
+The agent schema defines the information your organization needs, such as the model provider each agent runs on. A configurable onboarding flow brings those fields into Console creation and controls the steps that collect and validate them. Teams can use a dedicated path for agents that act on their own or collect the extra settings needed to act for users.
 
-## Next Steps
+As requirements change, you can update the schema and onboarding flow. The required information is collected where the agent is registered, and the agent service validates the resulting record. See [Create and Manage Agents](../../../guides/agents/manage-agents#configure-agent-onboarding) for configuration.
 
-Read the use case that fits your agent, then see the patterns running against a working sample in **[Try It Out](../try-it-out)**.
+When the agent calls a protected API, it presents a token issued for that identity. Your services can then make authorization decisions based on what the token represents rather than trusting information supplied by the agent itself.
+
+<AgentSolutionArchitectureDiagram />
+
+The identity represented by the token depends on how the agent is acting.
+
+**When the agent acts on its own**, the agent is the subject of the token. The receiving service can determine that the request came from that specific agent and authorize it according to the agent's permissions.
+
+**When the agent acts on behalf of a user**, the token can represent the user as the subject while identifying the agent as the actor. This lets a service answer both questions at once:
+
+- **Who authorized the action?** The user.
+- **Who performed the action?** The agent.
+
+This distinction is important for both authorization and accountability. Your services can enforce the appropriate permissions while retaining a clear record of the agent involved in the operation.
+
+Each protected service can verify the token itself or rely on the identity layer to validate it, and then authorize the request based on the identity and permissions represented by the token.
+
+The result is an identity model where agents are no longer anonymous pieces of application logic. They become **manageable, independently identifiable principals** with controlled access and traceable actions.
+
+:::tip Not Your Pattern?
+- Your users sign in to a consumer application and no agent is involved: see [Secure Consumer Access to Your Application](../../b2c/).
+- You are protecting a Model Context Protocol (MCP) server rather than an agent: see [Securing MCP](../mcp-authorization/overview).
+- Your customers bring their own AI assistants to call your APIs: see [Let Customers Bring Their Own AI Assistant](../personal-assistants/overview).
+:::
+
+None of this is a proprietary protocol. It is standard [OAuth2 and OpenID Connect](../../../guides/protocols/oauth-oidc), so the token your services already know how to verify is the token an agent presents. By the end of this section you will have agents registered with their own credentials, roles that decide what each one may reach, and APIs that authorize every call against the token it presents.

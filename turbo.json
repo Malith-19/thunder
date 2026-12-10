@@ -3,12 +3,18 @@
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
+      "env": ["FRONTEND_BUILD_RUNTIME"],
       "outputs": ["dist/**", "build/**", "modules/**"]
     },
     "@thunderid/docs#build": {
       "dependsOn": ["^build"],
       "outputs": ["build/**"],
       "env": ["DOCUSAURUS_URL", "DOCUSAURUS_BASE_URL"]
+    },
+    "@thunderid/console#build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**"],
+      "inputs": ["$TURBO_DEFAULT$", "src/data/sample-bundles/**"]
     },
     "typecheck": {
       "dependsOn": ["^build"]
@@ -20,6 +26,12 @@
     "test": {
       "dependsOn": ["^build"],
       "passThroughEnv": ["PLAYWRIGHT_BROWSERS_PATH"]
+    },
+    "test:coverage": {
+      "dependsOn": ["^build"],
+      "env": ["FRONTEND_TEST_RUNTIME"],
+      "passThroughEnv": ["PLAYWRIGHT_BROWSERS_PATH", "CI"],
+      "outputs": ["coverage/**"]
     },
     "dev": {
       "cache": false,

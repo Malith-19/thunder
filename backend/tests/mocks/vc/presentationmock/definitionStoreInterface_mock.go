@@ -17,10 +17,19 @@ func newDefinitionStoreInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *definitionStoreInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &definitionStoreInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -36,6 +45,72 @@ type definitionStoreInterfaceMock_Expecter struct {
 
 func (_m *definitionStoreInterfaceMock) EXPECT() *definitionStoreInterfaceMock_Expecter {
 	return &definitionStoreInterfaceMock_Expecter{mock: &_m.Mock}
+}
+
+// CountPresentationDefinitionsByProject provides a mock function for the type definitionStoreInterfaceMock
+func (_mock *definitionStoreInterfaceMock) CountPresentationDefinitionsByProject(ctx context.Context, projectID string) (int, error) {
+	ret := _mock.Called(ctx, projectID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CountPresentationDefinitionsByProject")
+	}
+
+	var r0 int
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (int, error)); ok {
+		return returnFunc(ctx, projectID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) int); ok {
+		r0 = returnFunc(ctx, projectID)
+	} else {
+		r0 = ret.Get(0).(int)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, projectID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CountPresentationDefinitionsByProject'
+type definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call struct {
+	*mock.Call
+}
+
+// CountPresentationDefinitionsByProject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - projectID string
+func (_e *definitionStoreInterfaceMock_Expecter) CountPresentationDefinitionsByProject(ctx any, projectID any) *definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call {
+	return &definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call{Call: _e.mock.On("CountPresentationDefinitionsByProject", ctx, projectID)}
+}
+
+func (_c *definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call) Run(run func(ctx context.Context, projectID string)) *definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call) Return(n int, err error) *definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call {
+	_c.Call.Return(n, err)
+	return _c
+}
+
+func (_c *definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call) RunAndReturn(run func(ctx context.Context, projectID string) (int, error)) *definitionStoreInterfaceMock_CountPresentationDefinitionsByProject_Call {
+	_c.Call.Return(run)
+	return _c
 }
 
 // CreatePresentationDefinition provides a mock function for the type definitionStoreInterfaceMock
@@ -63,7 +138,7 @@ type definitionStoreInterfaceMock_CreatePresentationDefinition_Call struct {
 // CreatePresentationDefinition is a helper method to define mock.On call
 //   - ctx context.Context
 //   - dto presentation.PresentationDefinitionDTO
-func (_e *definitionStoreInterfaceMock_Expecter) CreatePresentationDefinition(ctx interface{}, dto interface{}) *definitionStoreInterfaceMock_CreatePresentationDefinition_Call {
+func (_e *definitionStoreInterfaceMock_Expecter) CreatePresentationDefinition(ctx any, dto any) *definitionStoreInterfaceMock_CreatePresentationDefinition_Call {
 	return &definitionStoreInterfaceMock_CreatePresentationDefinition_Call{Call: _e.mock.On("CreatePresentationDefinition", ctx, dto)}
 }
 
@@ -120,7 +195,7 @@ type definitionStoreInterfaceMock_DeletePresentationDefinition_Call struct {
 // DeletePresentationDefinition is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
-func (_e *definitionStoreInterfaceMock_Expecter) DeletePresentationDefinition(ctx interface{}, id interface{}) *definitionStoreInterfaceMock_DeletePresentationDefinition_Call {
+func (_e *definitionStoreInterfaceMock_Expecter) DeletePresentationDefinition(ctx any, id any) *definitionStoreInterfaceMock_DeletePresentationDefinition_Call {
 	return &definitionStoreInterfaceMock_DeletePresentationDefinition_Call{Call: _e.mock.On("DeletePresentationDefinition", ctx, id)}
 }
 
@@ -188,7 +263,7 @@ type definitionStoreInterfaceMock_GetPresentationDefinitionByHandle_Call struct 
 // GetPresentationDefinitionByHandle is a helper method to define mock.On call
 //   - ctx context.Context
 //   - handle string
-func (_e *definitionStoreInterfaceMock_Expecter) GetPresentationDefinitionByHandle(ctx interface{}, handle interface{}) *definitionStoreInterfaceMock_GetPresentationDefinitionByHandle_Call {
+func (_e *definitionStoreInterfaceMock_Expecter) GetPresentationDefinitionByHandle(ctx any, handle any) *definitionStoreInterfaceMock_GetPresentationDefinitionByHandle_Call {
 	return &definitionStoreInterfaceMock_GetPresentationDefinitionByHandle_Call{Call: _e.mock.On("GetPresentationDefinitionByHandle", ctx, handle)}
 }
 
@@ -256,7 +331,7 @@ type definitionStoreInterfaceMock_GetPresentationDefinitionByID_Call struct {
 // GetPresentationDefinitionByID is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
-func (_e *definitionStoreInterfaceMock_Expecter) GetPresentationDefinitionByID(ctx interface{}, id interface{}) *definitionStoreInterfaceMock_GetPresentationDefinitionByID_Call {
+func (_e *definitionStoreInterfaceMock_Expecter) GetPresentationDefinitionByID(ctx any, id any) *definitionStoreInterfaceMock_GetPresentationDefinitionByID_Call {
 	return &definitionStoreInterfaceMock_GetPresentationDefinitionByID_Call{Call: _e.mock.On("GetPresentationDefinitionByID", ctx, id)}
 }
 
@@ -322,7 +397,7 @@ type definitionStoreInterfaceMock_IsPresentationDefinitionDeclarative_Call struc
 // IsPresentationDefinitionDeclarative is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
-func (_e *definitionStoreInterfaceMock_Expecter) IsPresentationDefinitionDeclarative(ctx interface{}, id interface{}) *definitionStoreInterfaceMock_IsPresentationDefinitionDeclarative_Call {
+func (_e *definitionStoreInterfaceMock_Expecter) IsPresentationDefinitionDeclarative(ctx any, id any) *definitionStoreInterfaceMock_IsPresentationDefinitionDeclarative_Call {
 	return &definitionStoreInterfaceMock_IsPresentationDefinitionDeclarative_Call{Call: _e.mock.On("IsPresentationDefinitionDeclarative", ctx, id)}
 }
 
@@ -389,7 +464,7 @@ type definitionStoreInterfaceMock_ListPresentationDefinitionSummaries_Call struc
 
 // ListPresentationDefinitionSummaries is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *definitionStoreInterfaceMock_Expecter) ListPresentationDefinitionSummaries(ctx interface{}) *definitionStoreInterfaceMock_ListPresentationDefinitionSummaries_Call {
+func (_e *definitionStoreInterfaceMock_Expecter) ListPresentationDefinitionSummaries(ctx any) *definitionStoreInterfaceMock_ListPresentationDefinitionSummaries_Call {
 	return &definitionStoreInterfaceMock_ListPresentationDefinitionSummaries_Call{Call: _e.mock.On("ListPresentationDefinitionSummaries", ctx)}
 }
 
@@ -412,6 +487,142 @@ func (_c *definitionStoreInterfaceMock_ListPresentationDefinitionSummaries_Call)
 }
 
 func (_c *definitionStoreInterfaceMock_ListPresentationDefinitionSummaries_Call) RunAndReturn(run func(ctx context.Context) ([]presentation.PresentationDefinitionList, error)) *definitionStoreInterfaceMock_ListPresentationDefinitionSummaries_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListPresentationDefinitionSummariesByOUID provides a mock function for the type definitionStoreInterfaceMock
+func (_mock *definitionStoreInterfaceMock) ListPresentationDefinitionSummariesByOUID(ctx context.Context, ouID string) ([]presentation.PresentationDefinitionList, error) {
+	ret := _mock.Called(ctx, ouID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListPresentationDefinitionSummariesByOUID")
+	}
+
+	var r0 []presentation.PresentationDefinitionList
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) ([]presentation.PresentationDefinitionList, error)); ok {
+		return returnFunc(ctx, ouID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) []presentation.PresentationDefinitionList); ok {
+		r0 = returnFunc(ctx, ouID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]presentation.PresentationDefinitionList)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, ouID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListPresentationDefinitionSummariesByOUID'
+type definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call struct {
+	*mock.Call
+}
+
+// ListPresentationDefinitionSummariesByOUID is a helper method to define mock.On call
+//   - ctx context.Context
+//   - ouID string
+func (_e *definitionStoreInterfaceMock_Expecter) ListPresentationDefinitionSummariesByOUID(ctx any, ouID any) *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call {
+	return &definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call{Call: _e.mock.On("ListPresentationDefinitionSummariesByOUID", ctx, ouID)}
+}
+
+func (_c *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call) Run(run func(ctx context.Context, ouID string)) *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call) Return(presentationDefinitionLists []presentation.PresentationDefinitionList, err error) *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call {
+	_c.Call.Return(presentationDefinitionLists, err)
+	return _c
+}
+
+func (_c *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call) RunAndReturn(run func(ctx context.Context, ouID string) ([]presentation.PresentationDefinitionList, error)) *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByOUID_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListPresentationDefinitionSummariesByProject provides a mock function for the type definitionStoreInterfaceMock
+func (_mock *definitionStoreInterfaceMock) ListPresentationDefinitionSummariesByProject(ctx context.Context, projectID string) ([]presentation.PresentationDefinitionList, error) {
+	ret := _mock.Called(ctx, projectID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListPresentationDefinitionSummariesByProject")
+	}
+
+	var r0 []presentation.PresentationDefinitionList
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) ([]presentation.PresentationDefinitionList, error)); ok {
+		return returnFunc(ctx, projectID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) []presentation.PresentationDefinitionList); ok {
+		r0 = returnFunc(ctx, projectID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]presentation.PresentationDefinitionList)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, projectID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListPresentationDefinitionSummariesByProject'
+type definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call struct {
+	*mock.Call
+}
+
+// ListPresentationDefinitionSummariesByProject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - projectID string
+func (_e *definitionStoreInterfaceMock_Expecter) ListPresentationDefinitionSummariesByProject(ctx any, projectID any) *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call {
+	return &definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call{Call: _e.mock.On("ListPresentationDefinitionSummariesByProject", ctx, projectID)}
+}
+
+func (_c *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call) Run(run func(ctx context.Context, projectID string)) *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call) Return(presentationDefinitionLists []presentation.PresentationDefinitionList, err error) *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call {
+	_c.Call.Return(presentationDefinitionLists, err)
+	return _c
+}
+
+func (_c *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call) RunAndReturn(run func(ctx context.Context, projectID string) ([]presentation.PresentationDefinitionList, error)) *definitionStoreInterfaceMock_ListPresentationDefinitionSummariesByProject_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -451,7 +662,7 @@ type definitionStoreInterfaceMock_ListPresentationDefinitions_Call struct {
 
 // ListPresentationDefinitions is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *definitionStoreInterfaceMock_Expecter) ListPresentationDefinitions(ctx interface{}) *definitionStoreInterfaceMock_ListPresentationDefinitions_Call {
+func (_e *definitionStoreInterfaceMock_Expecter) ListPresentationDefinitions(ctx any) *definitionStoreInterfaceMock_ListPresentationDefinitions_Call {
 	return &definitionStoreInterfaceMock_ListPresentationDefinitions_Call{Call: _e.mock.On("ListPresentationDefinitions", ctx)}
 }
 
@@ -503,7 +714,7 @@ type definitionStoreInterfaceMock_UpdatePresentationDefinition_Call struct {
 // UpdatePresentationDefinition is a helper method to define mock.On call
 //   - ctx context.Context
 //   - dto presentation.PresentationDefinitionDTO
-func (_e *definitionStoreInterfaceMock_Expecter) UpdatePresentationDefinition(ctx interface{}, dto interface{}) *definitionStoreInterfaceMock_UpdatePresentationDefinition_Call {
+func (_e *definitionStoreInterfaceMock_Expecter) UpdatePresentationDefinition(ctx any, dto any) *definitionStoreInterfaceMock_UpdatePresentationDefinition_Call {
 	return &definitionStoreInterfaceMock_UpdatePresentationDefinition_Call{Call: _e.mock.On("UpdatePresentationDefinition", ctx, dto)}
 }
 

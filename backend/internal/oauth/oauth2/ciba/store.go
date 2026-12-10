@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ciba
 
@@ -25,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	oauth2const "github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -36,11 +22,11 @@ const cibaStateField = "State"
 type CIBARequestStoreInterface interface {
 	Add(ctx context.Context, request *CIBAAuthRequest) error
 	GetByID(ctx context.Context, authReqID string) (*CIBAAuthRequest, error)
-	MarkAuthenticated(ctx context.Context, authReqID, userID, authorizedScopes, attributeCacheID,
-		completedACR string, authTime time.Time) error
+	MarkAuthenticated(ctx context.Context, authReqID string, approval *CIBAApproval) error
 	MarkConsumed(ctx context.Context, authReqID string) (bool, error)
 	UpdateLastPolled(ctx context.Context, authReqID string, polledAt time.Time) error
 	UpdateState(ctx context.Context, authReqID string, state CIBARequestState) error
+	MarkFailed(ctx context.Context, authReqID string, state CIBARequestState, description string) error
 }
 
 // cibaStore adapts a runtime store provider to CIBA authentication request storage. Requests are
@@ -54,7 +40,8 @@ func newCIBAStore(store providers.RuntimeStoreProvider) CIBARequestStoreInterfac
 	return &cibaStore{store: store}
 }
 
-// Add inserts a new CIBA authentication request with a TTL derived from its expiry time.
+// Add inserts a new CIBA authentication request with a TTL covering its expiry time plus a retention
+// window for expired requests.
 // UserID is empty at creation — it is populated by MarkAuthenticated once the callback verifies
 // the assertion.
 func (s *cibaStore) Add(ctx context.Context, request *CIBAAuthRequest) error {
@@ -68,7 +55,9 @@ func (s *cibaStore) Add(ctx context.Context, request *CIBAAuthRequest) error {
 		return fmt.Errorf("CIBA request already expired")
 	}
 
-	return s.store.Put(ctx, providers.NamespaceCIBA, request.AuthReqID, data, int64(ttl.Seconds()))
+	ttlSeconds := int64(ttl.Seconds()) + oauth2const.CIBAExpiredRecordRetentionSeconds
+
+	return s.store.Put(ctx, providers.NamespaceCIBA, request.AuthReqID, data, ttlSeconds)
 }
 
 // GetByID retrieves a CIBA authentication request by ID. Returns ErrCIBARequestNotFound if absent.
@@ -92,11 +81,10 @@ func (s *cibaStore) GetByID(ctx context.Context, authReqID string) (*CIBAAuthReq
 	return &request, nil
 }
 
-// MarkAuthenticated transitions a pending request to authenticated and records the user ID (from
-// the assertion sub claim), authorized scopes, attribute cache ID, completed ACR, and authentication
-// time. The compare-and-swap on the State field prevents a double-callback race condition.
-func (s *cibaStore) MarkAuthenticated(ctx context.Context, authReqID, userID,
-	authorizedScopes, attributeCacheID, completedACR string, authTime time.Time) error {
+// MarkAuthenticated transitions a pending request to authenticated and records the approval and the
+// time of this transition. The compare-and-swap on the State field prevents a double-callback race
+// condition.
+func (s *cibaStore) MarkAuthenticated(ctx context.Context, authReqID string, approval *CIBAApproval) error {
 	record, err := s.GetByID(ctx, authReqID)
 	if err != nil {
 		return err
@@ -106,11 +94,17 @@ func (s *cibaStore) MarkAuthenticated(ctx context.Context, authReqID, userID,
 	}
 
 	record.State = CIBAStateAuthenticated
-	record.UserID = userID
-	record.AuthorizedScopes = authorizedScopes
-	record.AttributeCacheID = attributeCacheID
-	record.CompletedACR = completedACR
-	record.AuthTime = authTime
+	record.UserID = approval.UserID
+	record.SubjectID = approval.SubjectID
+	record.SubjectCategory = approval.SubjectCategory
+	record.AuthorizedScopes = approval.AuthorizedScopes
+	record.AttributeCacheID = approval.AttributeCacheID
+	record.CompletedACR = approval.CompletedACR
+	record.SessionID = approval.SessionID
+	record.TokenFamilyID = approval.TokenFamilyID
+	record.AuthTime = approval.AuthTime
+	record.AuthorizedAt = time.Now()
+	record.AuthorizationDetails = approval.AuthorizationDetails
 
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -158,14 +152,30 @@ func (s *cibaStore) MarkConsumed(ctx context.Context, authReqID string) (bool, e
 	return swapped, nil
 }
 
-// UpdateLastPolled updates the last polled timestamp of a CIBA authentication request.
+// UpdateLastPolled records the last polled timestamp of a pending CIBA authentication request. The
+// compare-and-swap on the State field keeps a poll from reverting a concurrent decision back to
+// pending. Once the request has left the pending state, nothing is written and no error is
+// returned; the next poll observes the new state.
 func (s *cibaStore) UpdateLastPolled(ctx context.Context, authReqID string, polledAt time.Time) error {
 	record, err := s.GetByID(ctx, authReqID)
 	if err != nil {
 		return err
 	}
+	if record.State != CIBAStatePending {
+		return nil
+	}
 	record.LastPolledAt = polledAt
-	return s.save(ctx, record)
+
+	data, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("failed to marshal CIBA request: %w", err)
+	}
+
+	if _, err := s.store.CompareFieldAndSwap(ctx, providers.NamespaceCIBA, authReqID,
+		cibaStateField, string(CIBAStatePending), data); err != nil {
+		return fmt.Errorf("failed to update CIBA last polled time: %w", err)
+	}
+	return nil
 }
 
 // UpdateState updates the state of a CIBA authentication request.
@@ -176,6 +186,37 @@ func (s *cibaStore) UpdateState(ctx context.Context, authReqID string, state CIB
 	}
 	record.State = state
 	return s.save(ctx, record)
+}
+
+// MarkFailed ends a pending request in a denied or failed state, recording why it was denied. The
+// compare-and-swap on the State field keeps it from overwriting a request that has already left the
+// pending state; it fails with ErrCIBARequestNotPending then.
+func (s *cibaStore) MarkFailed(ctx context.Context, authReqID string, state CIBARequestState,
+	description string) error {
+	record, err := s.GetByID(ctx, authReqID)
+	if err != nil {
+		return err
+	}
+	if record.State != CIBAStatePending {
+		return fmt.Errorf("CIBA request %s: %w", authReqID, ErrCIBARequestNotPending)
+	}
+	record.State = state
+	record.FailureDescription = description
+
+	data, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("failed to marshal CIBA request: %w", err)
+	}
+
+	swapped, err := s.store.CompareFieldAndSwap(ctx, providers.NamespaceCIBA, authReqID,
+		cibaStateField, string(CIBAStatePending), data)
+	if err != nil {
+		return fmt.Errorf("failed to mark CIBA request as failed: %w", err)
+	}
+	if !swapped {
+		return fmt.Errorf("CIBA request %s: %w", authReqID, ErrCIBARequestNotPending)
+	}
+	return nil
 }
 
 // save serializes and writes the record back to the store, preserving its TTL.

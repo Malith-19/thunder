@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
@@ -22,9 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
-	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -33,8 +19,19 @@ type resourceStoreInterface interface {
 	// Resource Server operations
 	CreateResourceServer(ctx context.Context, id string, rs providers.ResourceServer) error
 	GetResourceServer(ctx context.Context, id string) (providers.ResourceServer, error)
+	// GetResourceServersByIDs retrieves the resource servers with the given IDs in one read. An ID naming no
+	// resource server is left out.
+	GetResourceServersByIDs(ctx context.Context, ids []string) ([]providers.ResourceServer, error)
 	GetResourceServerList(ctx context.Context, limit, offset int) ([]providers.ResourceServer, error)
 	GetResourceServerListCount(ctx context.Context) (int, error)
+	GetResourceServerListOutsideProjects(ctx context.Context, limit, offset int) ([]providers.ResourceServer, error)
+	GetResourceServerListCountOutsideProjects(ctx context.Context) (int, error)
+	GetResourceServerListByOUID(ctx context.Context, ouID string, limit, offset int) ([]providers.ResourceServer, error)
+	GetResourceServerListCountByOUID(ctx context.Context, ouID string) (int, error)
+	GetResourceServerListByProject(
+		ctx context.Context, projectID, ouID string, limit, offset int,
+	) ([]providers.ResourceServer, error)
+	GetResourceServerListCountByProject(ctx context.Context, projectID, ouID string) (int, error)
 	UpdateResourceServer(ctx context.Context, id string, rs providers.ResourceServer) error
 	DeleteResourceServer(ctx context.Context, id string) error
 	CheckResourceServerNameExists(ctx context.Context, name string) (bool, error)
@@ -51,6 +48,7 @@ type resourceStoreInterface interface {
 		ctx context.Context, resServerID string, parentID *string, limit, offset int,
 	) ([]providers.Resource, error)
 	GetResourceListCount(ctx context.Context, resServerID string) (int, error)
+	GetDeclaredPermissions(ctx context.Context, resServerID string, roots []string, delimiter string) ([]string, error)
 	GetResourceListCountByParent(ctx context.Context, resServerID string, parentID *string) (int, error)
 	UpdateResource(ctx context.Context, id string, resServerID string, res providers.Resource) error
 	UpdateResourcePermission(ctx context.Context, id string, resServerID string, permission string) error
@@ -82,13 +80,14 @@ type resourceStoreInterface interface {
 
 // resourceStore is the default implementation of resourceStoreInterface.
 type resourceStore struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
 }
 
 // resourceServerProperties represents the JSON structure of PROPERTIES column.
 type resourceServerProperties struct {
-	Delimiter string `json:"delimiter"`
+	Delimiter               string                               `json:"delimiter"`
+	HierarchicalPermissions bool                                 `json:"hierarchicalPermissions,omitempty"`
+	AuthorizationEngine     *providers.AuthorizationEngineConfig `json:"authorizationEngine,omitempty"`
 }
 
 // actionProperties represents the JSON structure of the ACTION.PROPERTIES column.
@@ -104,9 +103,14 @@ func newResourceStore() (resourceStoreInterface, providers.Transactioner, error)
 		return nil, nil, err
 	}
 	return &resourceStore{
-		dbProvider:   dbProvider,
-		deploymentID: config.GetServerRuntime().Config.Server.Identifier,
+		dbProvider: dbProvider,
 	}, transactioner, nil
+}
+
+// scope returns the deployment id this request acts for, falling back to the configured
+// identifier for a context that never passed through the edge.
+func (s *resourceStore) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // CreateResourceServer creates a new resource server in the database.
@@ -117,12 +121,13 @@ func (s *resourceStore) CreateResourceServer(ctx context.Context, id string, rs 
 			queryCreateResourceServer,
 			id,
 			rs.OUID,
+			resolveNullableString(rs.ProjectID),
 			rs.Name,
 			rs.Description,
 			resolveNullableString(rs.Identifier),
 			resolveNullableString(string(rs.Type)),
 			buildPropertiesJSON(rs),
-			s.deploymentID,
+			s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to create resource server: %w", err)
@@ -136,7 +141,7 @@ func (s *resourceStore) CreateResourceServer(ctx context.Context, id string, rs 
 func (s *resourceStore) GetResourceServer(ctx context.Context, id string) (providers.ResourceServer, error) {
 	var rs providers.ResourceServer
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryGetResourceServerByID, id, s.deploymentID)
+		results, err := dbClient.QueryContext(ctx, queryGetResourceServerByID, id, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to get resource server: %w", err)
 		}
@@ -151,6 +156,39 @@ func (s *resourceStore) GetResourceServer(ctx context.Context, id string) (provi
 	return rs, err
 }
 
+// GetResourceServersByIDs retrieves the resource servers with the given IDs in one read.
+func (s *resourceStore) GetResourceServersByIDs(
+	ctx context.Context, ids []string,
+) ([]providers.ResourceServer, error) {
+	if len(ids) == 0 {
+		return []providers.ResourceServer{}, nil
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode resource server IDs: %w", err)
+	}
+	var resourceServers []providers.ResourceServer
+	err = s.withDBClient(func(dbClient provider.DBClientInterface) error {
+		results, err := dbClient.QueryContext(ctx, queryGetResourceServersByIDs, string(encoded), s.scope(ctx))
+		if err != nil {
+			return fmt.Errorf("failed to get resource servers by IDs: %w", err)
+		}
+		resourceServers = make([]providers.ResourceServer, 0, len(results))
+		for _, row := range results {
+			rs, err := buildResourceServerFromResultRow(row)
+			if err != nil {
+				return fmt.Errorf("failed to build resource server: %w", err)
+			}
+			resourceServers = append(resourceServers, rs)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resourceServers, nil
+}
+
 // GetResourceServerList retrieves a list of resource servers with pagination.
 func (s *resourceStore) GetResourceServerList(
 	ctx context.Context,
@@ -158,7 +196,7 @@ func (s *resourceStore) GetResourceServerList(
 ) ([]providers.ResourceServer, error) {
 	var resourceServers []providers.ResourceServer
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryGetResourceServerList, limit, offset, s.deploymentID)
+		results, err := dbClient.QueryContext(ctx, queryGetResourceServerList, limit, offset, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to get resource server list: %w", err)
 		}
@@ -184,9 +222,160 @@ func (s *resourceStore) GetResourceServerList(
 func (s *resourceStore) GetResourceServerListCount(ctx context.Context) (int, error) {
 	var count int
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryGetResourceServerListCount, s.deploymentID)
+		results, err := dbClient.QueryContext(ctx, queryGetResourceServerListCount, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to get resource server count: %w", err)
+		}
+
+		count, err = parseCountResult(results)
+		return err
+	})
+	return count, err
+}
+
+// GetResourceServerListOutsideProjects retrieves the resource servers that belong to no project with pagination.
+func (s *resourceStore) GetResourceServerListOutsideProjects(
+	ctx context.Context, limit, offset int,
+) ([]providers.ResourceServer, error) {
+	var resourceServers []providers.ResourceServer
+	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
+		results, err := dbClient.QueryContext(
+			ctx, queryGetResourceServerListOutsideProjects, limit, offset, s.scope(ctx))
+		if err != nil {
+			return fmt.Errorf("failed to get resource server list outside projects: %w", err)
+		}
+
+		resourceServers = make([]providers.ResourceServer, 0, len(results))
+		for _, row := range results {
+			rs, err := buildResourceServerFromResultRow(row)
+			if err != nil {
+				return fmt.Errorf("failed to build resource server: %w", err)
+			}
+			resourceServers = append(resourceServers, rs)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resourceServers, nil
+}
+
+// GetResourceServerListCountOutsideProjects retrieves the total count of resource servers that belong to no
+// project.
+func (s *resourceStore) GetResourceServerListCountOutsideProjects(ctx context.Context) (int, error) {
+	var count int
+	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
+		results, err := dbClient.QueryContext(ctx, queryGetResourceServerListCountOutsideProjects, s.scope(ctx))
+		if err != nil {
+			return fmt.Errorf("failed to get resource server count outside projects: %w", err)
+		}
+
+		count, err = parseCountResult(results)
+		return err
+	})
+	return count, err
+}
+
+// GetResourceServerListByOUID retrieves the resource servers owned by an organization unit with pagination.
+func (s *resourceStore) GetResourceServerListByOUID(
+	ctx context.Context, ouID string, limit, offset int,
+) ([]providers.ResourceServer, error) {
+	var resourceServers []providers.ResourceServer
+	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
+		results, err := dbClient.QueryContext(
+			ctx, queryGetResourceServerListByOUID, ouID, limit, offset, s.scope(ctx))
+		if err != nil {
+			return fmt.Errorf("failed to get resource server list by organization unit: %w", err)
+		}
+
+		resourceServers = make([]providers.ResourceServer, 0, len(results))
+		for _, row := range results {
+			rs, err := buildResourceServerFromResultRow(row)
+			if err != nil {
+				return fmt.Errorf("failed to build resource server: %w", err)
+			}
+			resourceServers = append(resourceServers, rs)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resourceServers, nil
+}
+
+// GetResourceServerListCountByOUID retrieves the total count of resource servers owned by an organization unit.
+func (s *resourceStore) GetResourceServerListCountByOUID(ctx context.Context, ouID string) (int, error) {
+	var count int
+	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
+		results, err := dbClient.QueryContext(ctx, queryGetResourceServerListCountByOUID, ouID, s.scope(ctx))
+		if err != nil {
+			return fmt.Errorf("failed to get resource server count by organization unit: %w", err)
+		}
+
+		count, err = parseCountResult(results)
+		return err
+	})
+	return count, err
+}
+
+// GetResourceServerListByProject retrieves the resource servers of a project with pagination, narrowed to
+// the ones an organization unit owns when ouID is set.
+func (s *resourceStore) GetResourceServerListByProject(
+	ctx context.Context, projectID, ouID string, limit, offset int,
+) ([]providers.ResourceServer, error) {
+	var resourceServers []providers.ResourceServer
+	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
+		var results []map[string]interface{}
+		var err error
+		if ouID == "" {
+			results, err = dbClient.QueryContext(
+				ctx, queryGetResourceServerListByProject, projectID, limit, offset, s.scope(ctx))
+		} else {
+			results, err = dbClient.QueryContext(ctx, queryGetResourceServerListByProjectAndOUID,
+				projectID, ouID, limit, offset, s.scope(ctx))
+		}
+		if err != nil {
+			return fmt.Errorf("failed to get resource server list by project: %w", err)
+		}
+
+		resourceServers = make([]providers.ResourceServer, 0, len(results))
+		for _, row := range results {
+			rs, err := buildResourceServerFromResultRow(row)
+			if err != nil {
+				return fmt.Errorf("failed to build resource server: %w", err)
+			}
+			resourceServers = append(resourceServers, rs)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resourceServers, nil
+}
+
+// GetResourceServerListCountByProject retrieves the total count of the resource servers of a project,
+// narrowed to the ones an organization unit owns when ouID is set.
+func (s *resourceStore) GetResourceServerListCountByProject(
+	ctx context.Context, projectID, ouID string,
+) (int, error) {
+	var count int
+	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
+		var results []map[string]interface{}
+		var err error
+		if ouID == "" {
+			results, err = dbClient.QueryContext(ctx, queryGetResourceServerListCountByProject, projectID, s.scope(ctx))
+		} else {
+			results, err = dbClient.QueryContext(ctx, queryGetResourceServerListCountByProjectAndOUID,
+				projectID, ouID, s.scope(ctx))
+		}
+		if err != nil {
+			return fmt.Errorf("failed to get resource server count by project: %w", err)
 		}
 
 		count, err = parseCountResult(results)
@@ -202,13 +391,14 @@ func (s *resourceStore) UpdateResourceServer(ctx context.Context, id string, rs 
 			ctx,
 			queryUpdateResourceServer,
 			rs.OUID,
+			resolveNullableString(rs.ProjectID),
 			rs.Name,
 			rs.Description,
 			resolveNullableString(rs.Identifier),
 			resolveNullableString(string(rs.Type)),
 			buildPropertiesJSON(rs),
 			id,
-			s.deploymentID,
+			s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to update resource server: %w", err)
@@ -221,7 +411,7 @@ func (s *resourceStore) UpdateResourceServer(ctx context.Context, id string, rs 
 // DeleteResourceServer deletes a resource server.
 func (s *resourceStore) DeleteResourceServer(ctx context.Context, id string) error {
 	return s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		_, err := dbClient.ExecuteContext(ctx, queryDeleteResourceServer, id, s.deploymentID)
+		_, err := dbClient.ExecuteContext(ctx, queryDeleteResourceServer, id, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to delete resource server: %w", err)
 		}
@@ -234,7 +424,7 @@ func (s *resourceStore) DeleteResourceServer(ctx context.Context, id string) err
 func (s *resourceStore) CheckResourceServerNameExists(ctx context.Context, name string) (bool, error) {
 	var exists bool
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryCheckResourceServerNameExists, name, s.deploymentID)
+		results, err := dbClient.QueryContext(ctx, queryCheckResourceServerNameExists, name, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to check resource server name: %w", err)
 		}
@@ -245,17 +435,29 @@ func (s *resourceStore) CheckResourceServerNameExists(ctx context.Context, name 
 	return exists, err
 }
 
-// CheckResourceServerIdentifierExists checks if a resource server identifier exists.
+// CheckResourceServerIdentifierExists checks if a resource server identifier equivalent to the given one exists.
 func (s *resourceStore) CheckResourceServerIdentifierExists(ctx context.Context, identifier string) (bool, error) {
 	var exists bool
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryCheckResourceServerIdentifierExists, identifier, s.deploymentID)
+		normalized := normalizeResourceIdentifier(identifier)
+		lowered := strings.ToLower(normalized)
+		results, err := dbClient.QueryContext(ctx, queryCheckResourceServerIdentifierExists,
+			identifier, lowered, strings.TrimSuffix(lowered, "/"), s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to check resource server identifier: %w", err)
 		}
 
-		exists, err = parseBoolFromCount(results)
-		return err
+		for _, row := range results {
+			existing, ok := row["identifier"].(string)
+			if !ok {
+				return fmt.Errorf("identifier field is missing or invalid")
+			}
+			if normalizeResourceIdentifier(existing) == normalized {
+				exists = true
+				return nil
+			}
+		}
+		return nil
 	})
 	return exists, err
 }
@@ -267,7 +469,7 @@ func (s *resourceStore) GetResourceServerByIdentifier(
 ) (providers.ResourceServer, error) {
 	var rs providers.ResourceServer
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryGetResourceServerByIdentifier, identifier, s.deploymentID)
+		results, err := dbClient.QueryContext(ctx, queryGetResourceServerByIdentifier, identifier, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to get resource server by identifier: %w", err)
 		}
@@ -287,7 +489,7 @@ func (s *resourceStore) CheckResourceServerHasDependencies(ctx context.Context, 
 	var hasDeps bool
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
 		results, err := dbClient.QueryContext(
-			ctx, queryCheckResourceServerHasDependencies, resServerID, s.deploymentID,
+			ctx, queryCheckResourceServerHasDependencies, resServerID, s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to check dependencies: %w", err)
@@ -327,7 +529,7 @@ func (s *resourceStore) CreateResource(
 			res.Permission,  // $6: PERMISSION
 			"{}",            // $7: PROPERTIES (empty JSON).
 			parentID,        // $8: PARENT_RESOURCE_ID (UUID FK or NULL)
-			s.deploymentID,  // $9: DEPLOYMENT_ID
+			s.scope(ctx),    // $9: DEPLOYMENT_ID
 		)
 		if err != nil {
 			return fmt.Errorf("failed to create resource: %w", err)
@@ -341,7 +543,7 @@ func (s *resourceStore) CreateResource(
 func (s *resourceStore) GetResource(ctx context.Context, id string, resServerID string) (providers.Resource, error) {
 	var res providers.Resource
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryGetResourceByID, id, resServerID, s.deploymentID)
+		results, err := dbClient.QueryContext(ctx, queryGetResourceByID, id, resServerID, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to get resource: %w", err)
 		}
@@ -363,7 +565,7 @@ func (s *resourceStore) GetResourceList(
 	var resources []providers.Resource
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
 		results, err := dbClient.QueryContext(
-			ctx, queryGetResourceList, resServerID, limit, offset, s.deploymentID,
+			ctx, queryGetResourceList, resServerID, limit, offset, s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to get resource list: %w", err)
@@ -399,12 +601,12 @@ func (s *resourceStore) GetResourceListByParent(
 		if parentID == nil {
 			results, err = dbClient.QueryContext(
 				ctx,
-				queryGetResourceListByNullParent, resServerID, limit, offset, s.deploymentID,
+				queryGetResourceListByNullParent, resServerID, limit, offset, s.scope(ctx),
 			)
 		} else {
 			results, err = dbClient.QueryContext(
 				ctx,
-				queryGetResourceListByParent, resServerID, *parentID, limit, offset, s.deploymentID,
+				queryGetResourceListByParent, resServerID, *parentID, limit, offset, s.scope(ctx),
 			)
 		}
 
@@ -433,7 +635,7 @@ func (s *resourceStore) GetResourceListByParent(
 func (s *resourceStore) GetResourceListCount(ctx context.Context, resServerID string) (int, error) {
 	var count int
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryGetResourceListCount, resServerID, s.deploymentID)
+		results, err := dbClient.QueryContext(ctx, queryGetResourceListCount, resServerID, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to get resource count: %w", err)
 		}
@@ -455,12 +657,12 @@ func (s *resourceStore) GetResourceListCountByParent(
 		// Treat nil parent ID as top-level resources
 		if parentID == nil {
 			results, err = dbClient.QueryContext(
-				ctx, queryGetResourceListCountByNullParent, resServerID, s.deploymentID,
+				ctx, queryGetResourceListCountByNullParent, resServerID, s.scope(ctx),
 			)
 		} else {
 			results, err = dbClient.QueryContext(
 				ctx,
-				queryGetResourceListCountByParent, resServerID, *parentID, s.deploymentID)
+				queryGetResourceListCountByParent, resServerID, *parentID, s.scope(ctx))
 		}
 
 		if err != nil {
@@ -489,7 +691,7 @@ func (s *resourceStore) UpdateResource(
 			"{}",            // $3: PROPERTIES (empty JSON).
 			id,              // $4: RESOURCE_ID
 			resServerID,     // $5: RESOURCE_SERVER_ID (UUID FK)
-			s.deploymentID,  // $6: DEPLOYMENT_ID
+			s.scope(ctx),    // $6: DEPLOYMENT_ID
 		)
 		if err != nil {
 			return fmt.Errorf("failed to update resource: %w", err)
@@ -510,7 +712,7 @@ func (s *resourceStore) UpdateResourcePermission(
 			permission,
 			id,
 			resServerID,
-			s.deploymentID,
+			s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to update resource permission: %w", err)
@@ -522,7 +724,7 @@ func (s *resourceStore) UpdateResourcePermission(
 // DeleteResource deletes a resource.
 func (s *resourceStore) DeleteResource(ctx context.Context, id string, resServerID string) error {
 	return s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		_, err := dbClient.ExecuteContext(ctx, queryDeleteResource, id, resServerID, s.deploymentID)
+		_, err := dbClient.ExecuteContext(ctx, queryDeleteResource, id, resServerID, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to delete resource: %w", err)
 		}
@@ -543,13 +745,13 @@ func (s *resourceStore) CheckResourceHandleExists(
 		if parentID == nil {
 			results, err = dbClient.QueryContext(
 				ctx,
-				queryCheckResourceHandleExistsUnderNullParent, resServerID, handle, s.deploymentID,
+				queryCheckResourceHandleExistsUnderNullParent, resServerID, handle, s.scope(ctx),
 			)
 		} else {
 			results, err = dbClient.QueryContext(
 				ctx,
 				queryCheckResourceHandleExistsUnderParent, resServerID, handle, *parentID,
-				s.deploymentID,
+				s.scope(ctx),
 			)
 		}
 
@@ -567,7 +769,7 @@ func (s *resourceStore) CheckResourceHandleExists(
 func (s *resourceStore) CheckResourceHasDependencies(ctx context.Context, resID string) (bool, error) {
 	var hasDeps bool
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
-		results, err := dbClient.QueryContext(ctx, queryCheckResourceHasDependencies, resID, s.deploymentID)
+		results, err := dbClient.QueryContext(ctx, queryCheckResourceHasDependencies, resID, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to check dependencies: %w", err)
 		}
@@ -583,7 +785,7 @@ func (s *resourceStore) CheckCircularDependency(ctx context.Context, resourceID,
 	var hasCircular bool
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
 		results, err := dbClient.QueryContext(
-			ctx, queryCheckCircularDependency, newParentID, resourceID, s.deploymentID,
+			ctx, queryCheckCircularDependency, newParentID, resourceID, s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to check circular dependency: %w", err)
@@ -617,7 +819,7 @@ func (s *resourceStore) CreateAction(
 			action.Description,                // $6: DESCRIPTION
 			action.Permission,                 // $7: PERMISSION
 			buildActionPropertiesJSON(action), // $8: PROPERTIES (NULL when kind empty).
-			s.deploymentID,                    // $9: DEPLOYMENT_ID
+			s.scope(ctx),                      // $9: DEPLOYMENT_ID
 		)
 		if err != nil {
 			return fmt.Errorf("failed to create action: %w", err)
@@ -637,7 +839,7 @@ func (s *resourceStore) GetAction(
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
 		// Single unified query handles both resource server and resource level via nullable parameter
 		results, err := dbClient.QueryContext(
-			ctx, queryGetActionByID, id, resServerID, resID, s.deploymentID,
+			ctx, queryGetActionByID, id, resServerID, resID, s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to get action: %w", err)
@@ -665,12 +867,12 @@ func (s *resourceStore) GetActionList(
 		if kind != "" {
 			results, err = dbClient.QueryContext(
 				ctx, queryGetActionListByKind, resServerID, resID, limit, offset,
-				string(kind), s.deploymentID,
+				string(kind), s.scope(ctx),
 			)
 		} else {
 			results, err = dbClient.QueryContext(
 				ctx, queryGetActionList, resServerID, resID, limit, offset,
-				s.deploymentID,
+				s.scope(ctx),
 			)
 		}
 		if err != nil {
@@ -704,11 +906,11 @@ func (s *resourceStore) GetActionListCount(
 		var err error
 		if kind != "" {
 			results, err = dbClient.QueryContext(
-				ctx, queryGetActionListCountByKind, resServerID, resID, string(kind), s.deploymentID,
+				ctx, queryGetActionListCountByKind, resServerID, resID, string(kind), s.scope(ctx),
 			)
 		} else {
 			results, err = dbClient.QueryContext(
-				ctx, queryGetActionListCount, resServerID, resID, s.deploymentID,
+				ctx, queryGetActionListCount, resServerID, resID, s.scope(ctx),
 			)
 		}
 		if err != nil {
@@ -736,7 +938,7 @@ func (s *resourceStore) UpdateAction(
 			id,                                // $4: ACTION_ID
 			resServerID,                       // $5: RESOURCE_SERVER_ID (UUID FK)
 			resID,                             // $6: RESOURCE_ID (UUID FK or NULL)
-			s.deploymentID,                    // $7: DEPLOYMENT_ID
+			s.scope(ctx),                      // $7: DEPLOYMENT_ID
 		)
 		if err != nil {
 			return fmt.Errorf("failed to update action: %w", err)
@@ -754,11 +956,11 @@ func (s *resourceStore) UpdateActionPermission(
 		_, err := dbClient.ExecuteContext(
 			ctx,
 			queryUpdateActionPermission,
-			permission,     // $1: PERMISSION
-			id,             // $2: ACTION_ID
-			resServerID,    // $3: RESOURCE_SERVER_ID
-			resID,          // $4: RESOURCE_ID (nullable)
-			s.deploymentID, // $5: DEPLOYMENT_ID
+			permission,   // $1: PERMISSION
+			id,           // $2: ACTION_ID
+			resServerID,  // $3: RESOURCE_SERVER_ID
+			resID,        // $4: RESOURCE_ID (nullable)
+			s.scope(ctx), // $5: DEPLOYMENT_ID
 		)
 		if err != nil {
 			return fmt.Errorf("failed to update action permission: %w", err)
@@ -775,10 +977,10 @@ func (s *resourceStore) DeleteAction(
 		_, err := dbClient.ExecuteContext(
 			ctx,
 			queryDeleteAction,
-			id,             // $1: ACTION_ID
-			resServerID,    // $2: RESOURCE_SERVER_ID (UUID FK)
-			resID,          // $3: RESOURCE_ID (UUID FK or NULL)
-			s.deploymentID, // $4: DEPLOYMENT_ID
+			id,           // $1: ACTION_ID
+			resServerID,  // $2: RESOURCE_SERVER_ID (UUID FK)
+			resID,        // $3: RESOURCE_ID (UUID FK or NULL)
+			s.scope(ctx), // $4: DEPLOYMENT_ID
 		)
 		if err != nil {
 			return fmt.Errorf("failed to delete action: %w", err)
@@ -795,7 +997,7 @@ func (s *resourceStore) IsActionExist(
 	var exists bool
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
 		results, err := dbClient.QueryContext(
-			ctx, queryCheckActionExists, id, resServerID, resID, s.deploymentID,
+			ctx, queryCheckActionExists, id, resServerID, resID, s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to check action existence: %w", err)
@@ -816,7 +1018,7 @@ func (s *resourceStore) CheckActionHandleExists(
 	err := s.withDBClient(func(dbClient provider.DBClientInterface) error {
 		results, err := dbClient.QueryContext(
 			ctx,
-			queryCheckActionHandleExists, resServerID, resID, handle, s.deploymentID,
+			queryCheckActionHandleExists, resServerID, resID, handle, s.scope(ctx),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to check action handle: %w", err)
@@ -826,6 +1028,39 @@ func (s *resourceStore) CheckActionHandleExists(
 		return err
 	})
 	return exists, err
+}
+
+// GetDeclaredPermissions retrieves covered resources and their actions in a single query.
+func (s *resourceStore) GetDeclaredPermissions(
+	ctx context.Context, resServerID string, roots []string, delimiter string,
+) ([]string, error) {
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(roots)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode permission roots: %w", err)
+	}
+	permissions := []string{}
+	err = s.withDBClient(func(client provider.DBClientInterface) error {
+		rows, queryErr := client.QueryContext(ctx, queryGetDeclaredPermissions,
+			resServerID, s.scope(ctx), string(encoded), delimiter)
+		if queryErr != nil {
+			return queryErr
+		}
+		for _, row := range rows {
+			permission, ok := row["permission"].(string)
+			if !ok {
+				return fmt.Errorf("permission field is missing or invalid in query result")
+			}
+			permissions = append(permissions, permission)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list declared permissions: %w", err)
+	}
+	return permissions, nil
 }
 
 // ValidatePermissions validates that permissions exist for a given resource server.
@@ -852,7 +1087,7 @@ func (s *resourceStore) ValidatePermissions(
 			ctx,
 			queryValidatePermissions,
 			resServerID,
-			s.deploymentID,
+			s.scope(ctx),
 			string(permissionsJSON),
 		)
 		if err != nil {
@@ -943,6 +1178,11 @@ func parseBoolFromCount(results []map[string]interface{}) (bool, error) {
 
 // resolveProperties extracts and sets the properties from the PROPERTIES column.
 func resolveProperties(row map[string]interface{}, rs *providers.ResourceServer) {
+	defer func() {
+		if rs.AuthorizationEngine.Type == "" {
+			rs.AuthorizationEngine.Type = providers.AuthorizationEngineTypeRBAC
+		}
+	}()
 	if propsVal, ok := row["properties"]; ok && propsVal != nil {
 		var props resourceServerProperties
 		var propsBytes []byte
@@ -957,6 +1197,10 @@ func resolveProperties(row map[string]interface{}, rs *providers.ResourceServer)
 		if len(propsBytes) > 0 {
 			if err := json.Unmarshal(propsBytes, &props); err == nil {
 				rs.Delimiter = props.Delimiter
+				rs.HierarchicalPermissions = props.HierarchicalPermissions
+				if props.AuthorizationEngine != nil {
+					rs.AuthorizationEngine = *props.AuthorizationEngine
+				}
 			}
 		}
 	}
@@ -964,7 +1208,13 @@ func resolveProperties(row map[string]interface{}, rs *providers.ResourceServer)
 
 // buildPropertiesJSON builds the PROPERTIES JSON for a providers.ResourceServer.
 func buildPropertiesJSON(rs providers.ResourceServer) interface{} {
-	properties := resourceServerProperties{Delimiter: rs.Delimiter}
+	properties := resourceServerProperties{
+		Delimiter:               rs.Delimiter,
+		HierarchicalPermissions: rs.HierarchicalPermissions,
+	}
+	if rs.AuthorizationEngine.Type != "" || rs.AuthorizationEngine.Properties.PDPConnectionID != "" {
+		properties.AuthorizationEngine = &rs.AuthorizationEngine
+	}
 	if propsJSON, err := json.Marshal(properties); err == nil {
 		return propsJSON
 	}
@@ -1017,6 +1267,10 @@ func buildResourceServerFromResultRow(row map[string]interface{}) (providers.Res
 		rs.OUID = ouID
 	} else {
 		return rs, fmt.Errorf("ou_id field is missing or invalid")
+	}
+
+	if projectID, ok := row["project_id"].(string); ok {
+		rs.ProjectID = projectID
 	}
 
 	if name, ok := row["name"].(string); ok {

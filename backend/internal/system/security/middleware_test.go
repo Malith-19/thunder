@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package security
 
@@ -27,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/thunder-id/thunderid/internal/system/error/apierror"
+	"github.com/thunder-id/thunderid/tests/mocks/jose/jwtmock"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
@@ -312,6 +298,53 @@ func (suite *MiddlewareTestSuite) TestMiddleware_ErrorHandling_EdgeCases() {
 	assert.Nil(suite.T(), suite.testCtx)
 }
 
+// Test SCIM authentication failure with invalid token sets the RFC 6750 invalid_token challenge.
+func (suite *MiddlewareTestSuite) TestMiddleware_SCIM_AuthenticationFailure_InvalidToken() {
+	req := httptest.NewRequest(http.MethodGet, "/scim/v2/Users", nil)
+	w := httptest.NewRecorder()
+
+	suite.mockService.EXPECT().Process(req).Return(context.Background(), errInvalidToken)
+
+	handler := suite.middleware(suite.testHandler)
+	handler.ServeHTTP(w, req)
+
+	assert.Equal(suite.T(), http.StatusUnauthorized, w.Code)
+	assert.Equal(suite.T(),
+		`Bearer error="invalid_token", error_description="The access token is invalid, expired, or malformed"`,
+		w.Header().Get("WWW-Authenticate"))
+	assert.Nil(suite.T(), suite.testCtx)
+}
+
+// Test SCIM authentication failure with no handler found sets the bare Bearer challenge.
+func (suite *MiddlewareTestSuite) TestMiddleware_SCIM_AuthenticationFailure_NoHandlerFound() {
+	req := httptest.NewRequest(http.MethodGet, "/scim/v2/Users", nil)
+	w := httptest.NewRecorder()
+
+	suite.mockService.EXPECT().Process(req).Return(context.Background(), errNoHandlerFound)
+
+	handler := suite.middleware(suite.testHandler)
+	handler.ServeHTTP(w, req)
+
+	assert.Equal(suite.T(), http.StatusUnauthorized, w.Code)
+	assert.Equal(suite.T(), "Bearer", w.Header().Get("WWW-Authenticate"))
+	assert.Nil(suite.T(), suite.testCtx)
+}
+
+// Test SCIM authorization failure with forbidden error omits the WWW-Authenticate header.
+func (suite *MiddlewareTestSuite) TestMiddleware_SCIM_AuthorizationFailure_Forbidden() {
+	req := httptest.NewRequest(http.MethodGet, "/scim/v2/Users", nil)
+	w := httptest.NewRecorder()
+
+	suite.mockService.EXPECT().Process(req).Return(context.Background(), errForbidden)
+
+	handler := suite.middleware(suite.testHandler)
+	handler.ServeHTTP(w, req)
+
+	assert.Equal(suite.T(), http.StatusForbidden, w.Code)
+	assert.Empty(suite.T(), w.Header().Get("WWW-Authenticate"))
+	assert.Nil(suite.T(), suite.testCtx)
+}
+
 // Helper method to assert unauthorized response
 func (suite *MiddlewareTestSuite) assertUnauthorizedResponse(w *httptest.ResponseRecorder) {
 	assert.Equal(suite.T(), http.StatusUnauthorized, w.Code)
@@ -424,6 +457,30 @@ func TestWriteSecurityError(t *testing.T) {
 			assert.Equal(t, tc.expectedErrResp.Description.DefaultValue, response.Description.DefaultValue)
 		})
 	}
+}
+
+// An unauthenticated browser redirect to the organization-unit-scoped authorize endpoint passes the real
+// security middleware as a public request; a path beside it under the same prefix is still refused.
+func (suite *MiddlewareTestSuite) TestMiddleware_OUScopedAuthorizeIsPublic() {
+	securityMiddleware, err := Initialize(jwtmock.NewJWTServiceInterfaceMock(suite.T()),
+		NewRevocationEnforcerInterfaceMock(suite.T()), "", "")
+	suite.Require().NoError(err)
+	handler := securityMiddleware(suite.testHandler)
+
+	authorize := httptest.NewRecorder()
+	handler.ServeHTTP(authorize, httptest.NewRequest(http.MethodGet,
+		"/ou/customer-a/oauth2/authorize?client_id=test-client&response_type=code", nil))
+
+	suite.Equal(http.StatusOK, authorize.Code)
+	suite.Require().NotNil(suite.testCtx)
+	suite.True(IsRuntimeContext(suite.testCtx), "the request continues as a public, unauthenticated one")
+
+	suite.testCtx = nil
+	introspect := httptest.NewRecorder()
+	handler.ServeHTTP(introspect, httptest.NewRequest(http.MethodPost, "/ou/customer-a/oauth2/introspect", nil))
+
+	suite.Equal(http.StatusUnauthorized, introspect.Code)
+	suite.Nil(suite.testCtx, "a non-public path never reaches the handler")
 }
 
 // Test middleware creation with nil service (edge case)

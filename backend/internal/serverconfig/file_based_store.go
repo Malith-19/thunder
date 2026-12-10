@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package serverconfig
 
@@ -85,4 +70,9 @@ func (s *fileBasedStore) GetServerConfig(_ context.Context, name ConfigName) (st
 // UpsertServerConfig is rejected: the declarative layer is read-only.
 func (s *fileBasedStore) UpsertServerConfig(_ context.Context, _ ServerConfig) error {
 	return errors.New("serverconfig: declarative store is read-only")
+}
+
+// ReplaceServerConfigIf is rejected: the declarative layer is read-only.
+func (s *fileBasedStore) ReplaceServerConfigIf(_ context.Context, _ ServerConfig, _ json.RawMessage) (bool, error) {
+	return false, errors.New("serverconfig: declarative store is read-only")
 }

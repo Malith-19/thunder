@@ -1,29 +1,17 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {SettingsCard} from '@thunderid/components';
 import {useResolveDisplayName} from '@thunderid/hooks';
 import type {User} from '@thunderid/types';
+import {orderAttributes} from '@thunderid/utils';
 import {Box, Chip, CircularProgress, Stack, Typography} from '@wso2/oxygen-ui';
 import type {JSX} from 'react';
 import {useTranslation} from 'react-i18next';
+import VerificationStatus from './VerificationStatus';
 import useGetUserType from '../../api/useGetUserType';
 import useGetUserTypes from '../../api/useGetUserTypes';
+import getVerifiableAttributes from '../../utils/getVerifiableAttributes';
 
 interface AttributesSummarySectionProps {
   user: User;
@@ -46,10 +34,18 @@ export default function AttributesSummarySection({user}: AttributesSummarySectio
   const {resolveDisplayName} = useResolveDisplayName({handlers: {t}});
 
   const {data: userTypeList} = useGetUserTypes();
-  const matchedSchema = userTypeList?.types?.find((s) => s.name === user.type);
+  const matchedSchema = userTypeList?.types?.find((s) => s.handle === user.type);
   const {data: userTypeDetails, isLoading} = useGetUserType(matchedSchema?.id);
 
   const attributes = user.attributes ?? {};
+  // Attributes follow the schema order. Any not in the schema keep their place after them.
+  const schemaOrder = orderAttributes(userTypeDetails?.schema ?? {}).map(([name]) => name);
+  const position = (key: string): number => {
+    const index = schemaOrder.indexOf(key);
+    return index >= 0 ? index : schemaOrder.length;
+  };
+  const orderedAttributes = Object.entries(attributes).sort(([a], [b]) => position(a) - position(b));
+  const verifiable = getVerifiableAttributes(user, userTypeDetails?.schema);
 
   const labelFor = (key: string): string => {
     const fieldDef = userTypeDetails?.schema?.[key];
@@ -59,9 +55,16 @@ export default function AttributesSummarySection({user}: AttributesSummarySectio
     return key;
   };
 
+  // The label stays the value's sibling unless a status sits beside it.
+  const labelOf = (key: string): JSX.Element => (
+    <Typography variant="caption" color="text.secondary">
+      {labelFor(key)}
+    </Typography>
+  );
+
   return (
     <SettingsCard
-      title={t('users:manageUser.sections.attributes.title', 'User Attributes')}
+      title={t('users:manageUser.sections.attributes.title', 'User attributes')}
       description={t(
         'users:manageUser.sections.attributes.summaryDescription',
         "A preview of this user's attribute values. Manage them from the Attributes tab.",
@@ -73,11 +76,16 @@ export default function AttributesSummarySection({user}: AttributesSummarySectio
         </Box>
       ) : Object.keys(attributes).length > 0 ? (
         <Stack spacing={2}>
-          {Object.entries(attributes).map(([key, value]) => (
+          {orderedAttributes.map(([key, value]) => (
             <Box key={key}>
-              <Typography variant="caption" color="text.secondary">
-                {labelFor(key)}
-              </Typography>
+              {verifiable.has(key) ? (
+                <Stack direction="row" alignItems="center" spacing={1} sx={{mb: 0.5}}>
+                  {labelOf(key)}
+                  <VerificationStatus verifiedAt={verifiable.get(key)} />
+                </Stack>
+              ) : (
+                labelOf(key)
+              )}
               {typeof value === 'boolean' ? (
                 <Box>
                   <Chip

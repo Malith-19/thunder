@@ -1,24 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
 import (
+	"context"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -35,6 +22,7 @@ import (
 	"github.com/thunder-id/thunderid/tests/mocks/authnprovider/managermock"
 	"github.com/thunder-id/thunderid/tests/mocks/entityprovidermock"
 	"github.com/thunder-id/thunderid/tests/mocks/flow/coremock"
+	"github.com/thunder-id/thunderid/tests/mocks/identitygovernanceprovidermock"
 )
 
 const testOTPUserID = "user-abc-123"
@@ -87,7 +75,7 @@ func (suite *OTPExecutorTestSuite) SetupTest() {
 		defaultInputs, prerequisites, mock.Anything).Return(suite.mockBaseExec)
 
 	suite.executor = newOTPExecutor(suite.mockFlowFactory, suite.mockOTPService,
-		suite.mockAuthnProvider, suite.mockEntityProvider)
+		suite.mockAuthnProvider, suite.mockEntityProvider, newAccessGuard(admitAllAccess(suite.T())))
 	suite.executor.Executor = suite.mockBaseExec
 }
 
@@ -134,10 +122,11 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_UserInputRequired_WhenNod
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Success_UserIdentifiedAndOTPGenerated() {
 	userID := testOTPUserID
-	suite.mockEntityProvider.On("IdentifyEntity", mock.MatchedBy(func(attrs map[string]interface{}) bool {
-		_, hasMobile := attrs[common.AttributeMobileNumber]
-		return hasMobile
-	})).Return(&userID, nil)
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything,
+		mock.MatchedBy(func(attrs map[string]interface{}) bool {
+			_, hasMobile := attrs[common.AttributeMobileNumber]
+			return hasMobile
+		})).Return(&userID, nil)
 
 	suite.mockOTPService.On("GenerateOTP",
 		mock.Anything, userID, authnprovidercm.UserAttributeUserID,
@@ -156,7 +145,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Success_UserIdentifiedAnd
 		UserInputs: map[string]string{
 			common.AttributeMobileNumber: "+1234567890",
 		},
-		RuntimeData: map[string]string{},
+		RuntimeData: map[string]string{common.RuntimeKeyOTPFailedVerifyCount: "2"},
 	}
 
 	resp, err := suite.executor.Execute(ctx)
@@ -165,18 +154,214 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Success_UserIdentifiedAnd
 	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
 	assert.Equal(suite.T(), "session-tok-1", resp.RuntimeData[common.RuntimeKeyOTPSessionToken])
 	assert.Equal(suite.T(), "1", resp.RuntimeData[common.RuntimeKeyOTPAttemptCount])
+	failedCount, reset := resp.RuntimeData[common.RuntimeKeyOTPFailedVerifyCount]
+	assert.True(suite.T(), reset, "a new code must reset the wrong-code count")
+	assert.Equal(suite.T(), "", failedCount)
+	assert.Equal(suite.T(), "6", resp.AdditionalData[common.DataOTPLength])
+	assert.Equal(suite.T(), "true", resp.AdditionalData[common.DataOTPNumericOnly])
 	fwdData, ok := resp.ForwardedData[common.ForwardedDataKeyTemplateData].(map[string]interface{})
 	assert.True(suite.T(), ok)
 	assert.Equal(suite.T(), "654321", fwdData[common.ForwardedDataKeyOTPCode])
+	assert.Equal(suite.T(), "5 minutes", fwdData[common.ForwardedDataKeyExpiryTime])
+}
+
+// heldOTPGenerate runs a generate step for a user the flow already resolved, as in a second factor,
+// under the given governance answer.
+func (suite *OTPExecutorTestSuite) heldOTPGenerate(governance providers.IdentityGovernanceProvider,
+	runtime map[string]string) (*providers.ExecutorResponse, error) {
+	suite.executor.accessGuard = newAccessGuard(governance)
+	runtime[userAttributeUserID] = testOTPUserID
+	return suite.executor.Execute(&providers.NodeContext{
+		ExecutionID:  "exec-held",
+		FlowType:     providers.FlowTypeAuthentication,
+		ExecutorMode: ExecutorModeGenerate,
+		UserInputs:   map[string]string{},
+		RuntimeData:  runtime,
+	})
+}
+
+// dispatchDecision expects one dispatch check of the resolved user's one-time password.
+func (suite *OTPExecutorTestSuite) dispatchDecision(decision providers.AccessDecision,
+	fault *tidcommon.ServiceError) providers.IdentityGovernanceProvider {
+	return expectAccess(suite.T(), testOTPUserID, providers.AccessPlaneDispatch, providers.AuthenticationMethodOTP,
+		decision, fault)
+}
+
+// A withheld code is generated but not delivered, so the step answers as a sent code does.
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_HeldSkipsDelivery() {
+	suite.mockOTPService.On("GenerateOTP", mock.Anything, testOTPUserID, authnprovidercm.UserAttributeUserID,
+		mock.Anything).Return("session-tok-1", "654321", int64(300), (*tidcommon.ServiceError)(nil)).Once()
+
+	resp, err := suite.heldOTPGenerate(suite.dispatchDecision(providers.AccessDecision{}, nil),
+		map[string]string{})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Nil(resp.Error)
+	suite.Equal("session-tok-1", resp.RuntimeData[common.RuntimeKeyOTPSessionToken])
+	suite.Equal(dataValueTrue, resp.RuntimeData[common.RuntimeKeySkipDelivery])
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_HeldStatesTheHold() {
+	resp, err := suite.heldOTPGenerate(suite.dispatchDecision(
+		providers.AccessDecision{Reason: providers.AccessRefusalReasonSuspended}, nil), map[string]string{})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecFailure, resp.Status)
+	suite.Equal(ErrAccountSuspended.Code, resp.Error.Code)
+	suite.mockOTPService.AssertNotCalled(suite.T(), "GenerateOTP",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_GovernanceFaultIsAnError() {
+	resp, err := suite.heldOTPGenerate(suite.dispatchDecision(providers.AccessDecision{},
+		&tidcommon.InternalServerError), map[string]string{})
+
+	suite.Error(err)
+	suite.Nil(resp)
+	suite.mockOTPService.AssertNotCalled(suite.T(), "GenerateOTP",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+// A recovery flow checks the code at the recovery plane, where a lock gives way, so it is delivered.
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_RecoveryFlowChecksTheRecoveryPlane() {
+	suite.executor.accessGuard = newAccessGuard(expectAccess(suite.T(), testOTPUserID,
+		providers.AccessPlaneRecovery, providers.AuthenticationMethodOTP,
+		providers.AccessDecision{Admitted: true}, nil))
+	suite.mockOTPService.On("GenerateOTP", mock.Anything, testOTPUserID, authnprovidercm.UserAttributeUserID,
+		mock.Anything).Return("session-tok-3", "654321", int64(300), (*tidcommon.ServiceError)(nil)).Once()
+
+	resp, err := suite.executor.Execute(&providers.NodeContext{
+		ExecutionID:  "exec-recovery",
+		FlowType:     providers.FlowTypeRecovery,
+		ExecutorMode: ExecutorModeGenerate,
+		UserInputs:   map[string]string{},
+		RuntimeData:  map[string]string{userAttributeUserID: testOTPUserID},
+	})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Equal("session-tok-3", resp.RuntimeData[common.RuntimeKeyOTPSessionToken])
+	suite.NotEqual(dataValueTrue, resp.RuntimeData[common.RuntimeKeySkipDelivery])
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_ResendAfterHoldLiftsDelivers() {
+	suite.mockOTPService.On("GenerateOTP", mock.Anything, testOTPUserID, authnprovidercm.UserAttributeUserID,
+		mock.Anything).Return("session-tok-2", "654321", int64(300), (*tidcommon.ServiceError)(nil)).Once()
+
+	resp, err := suite.heldOTPGenerate(admitAllAccess(suite.T()),
+		map[string]string{common.RuntimeKeySkipDelivery: dataValueTrue})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Equal("", resp.RuntimeData[common.RuntimeKeySkipDelivery])
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_PublishesConfiguredOTPLength() {
+	userID := testOTPUserID
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).Return(&userID, nil)
+
+	suite.mockOTPService.On("GenerateOTP",
+		mock.Anything, userID, authnprovidercm.UserAttributeUserID,
+		mock.Anything).
+		Return("session-tok-len-8", "12345678", int64(300), (*tidcommon.ServiceError)(nil))
+
+	ctx := &providers.NodeContext{
+		ExecutionID:  "exec-otp-len-8",
+		FlowType:     providers.FlowTypeAuthentication,
+		ExecutorMode: ExecutorModeGenerate,
+		NodeInputs: []providers.Input{
+			{Ref: "mobile_input", Identifier: common.AttributeMobileNumber,
+				Type: providers.InputTypePhone, Required: true},
+		},
+		NodeProperties: map[string]interface{}{propertyKeyOTPLength: 8},
+		UserInputs: map[string]string{
+			common.AttributeMobileNumber: "+1234567890",
+		},
+		RuntimeData: map[string]string{},
+	}
+
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
+	assert.Equal(suite.T(), "8", resp.AdditionalData[common.DataOTPLength])
+}
+
+// The otpLength property is clamped by the OTP service and falls back to the server default when
+// out of range, so the published length must come from the generated value rather than the property.
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_PublishedLengthFollowsGeneratedValue() {
+	userID := testOTPUserID
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).Return(&userID, nil)
+
+	suite.mockOTPService.On("GenerateOTP",
+		mock.Anything, userID, authnprovidercm.UserAttributeUserID,
+		mock.Anything).
+		Return("session-tok-clamped", "654321", int64(300), (*tidcommon.ServiceError)(nil))
+
+	ctx := &providers.NodeContext{
+		ExecutionID:  "exec-otp-len-clamped",
+		FlowType:     providers.FlowTypeAuthentication,
+		ExecutorMode: ExecutorModeGenerate,
+		NodeInputs: []providers.Input{
+			{Ref: "mobile_input", Identifier: common.AttributeMobileNumber,
+				Type: providers.InputTypePhone, Required: true},
+		},
+		NodeProperties: map[string]interface{}{propertyKeyOTPLength: 99},
+		UserInputs: map[string]string{
+			common.AttributeMobileNumber: "+1234567890",
+		},
+		RuntimeData: map[string]string{},
+	}
+
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "6", resp.AdditionalData[common.DataOTPLength])
+}
+
+// The otpUseNumericOnly property is merged with the server default inside the OTP service, so the
+// published flag must come from the generated value rather than the property.
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_PublishesNumericOnlyFalseForAlphanumericOTP() {
+	userID := testOTPUserID
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).Return(&userID, nil)
+
+	suite.mockOTPService.On("GenerateOTP",
+		mock.Anything, userID, authnprovidercm.UserAttributeUserID,
+		mock.Anything).
+		Return("session-tok-alnum", "K7GX2M", int64(300), (*tidcommon.ServiceError)(nil))
+
+	ctx := &providers.NodeContext{
+		ExecutionID:  "exec-otp-alnum",
+		FlowType:     providers.FlowTypeAuthentication,
+		ExecutorMode: ExecutorModeGenerate,
+		NodeInputs: []providers.Input{
+			{Ref: "mobile_input", Identifier: common.AttributeMobileNumber,
+				Type: providers.InputTypePhone, Required: true},
+		},
+		NodeProperties: map[string]interface{}{propertyKeyOTPUseNumericOnly: false},
+		UserInputs: map[string]string{
+			common.AttributeMobileNumber: "+1234567890",
+		},
+		RuntimeData: map[string]string{},
+	}
+
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecComplete, resp.Status)
+	assert.Equal(suite.T(), "6", resp.AdditionalData[common.DataOTPLength])
+	assert.Equal(suite.T(), "false", resp.AdditionalData[common.DataOTPNumericOnly])
 }
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MultipleInputs_IdentifiesUserByAllAttrs() {
 	userID := testOTPUserID
-	suite.mockEntityProvider.On("IdentifyEntity", mock.MatchedBy(func(attrs map[string]interface{}) bool {
-		_, hasMobile := attrs[common.AttributeMobileNumber]
-		_, hasEmail := attrs["email"]
-		return hasMobile && hasEmail
-	})).Return(&userID, nil)
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything,
+		mock.MatchedBy(func(attrs map[string]interface{}) bool {
+			_, hasMobile := attrs[common.AttributeMobileNumber]
+			_, hasEmail := attrs["email"]
+			return hasMobile && hasEmail
+		})).Return(&userID, nil)
 
 	suite.mockOTPService.On("GenerateOTP",
 		mock.Anything, userID, authnprovidercm.UserAttributeUserID,
@@ -208,7 +393,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MultipleInputs_Identifies
 }
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_UserNotFound_ReturnsFailure() {
-	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything).
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).
 		Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
 
 	ctx := &providers.NodeContext{
@@ -230,14 +415,19 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_UserNotFound_ReturnsFailu
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecFailure, resp.Status)
 	assert.NotNil(suite.T(), resp.Error)
-	assert.Equal(suite.T(), ErrUserNotFound.Code, resp.Error.Code)
+	assert.Equal(suite.T(), ErrEntityNotFound.Code, resp.Error.Code)
+	assert.NotContains(suite.T(), resp.AdditionalData, common.DataOTPLength)
 }
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Registration_UserNotFound_UsesMobileDestValue() {
-	suite.mockEntityProvider.On("IdentifyEntity", mock.MatchedBy(func(attrs map[string]interface{}) bool {
-		_, hasMobile := attrs[common.AttributeMobileNumber]
-		return hasMobile
-	})).Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
+	// A recipient that is not an entity ID is never checked.
+	unchecked := identitygovernanceprovidermock.NewIdentityGovernanceProviderMock(suite.T())
+	suite.executor.accessGuard = newAccessGuard(unchecked)
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything,
+		mock.MatchedBy(func(attrs map[string]interface{}) bool {
+			_, hasMobile := attrs[common.AttributeMobileNumber]
+			return hasMobile
+		})).Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
 
 	suite.mockOTPService.On("GenerateOTP",
 		mock.Anything, "+1234567890",
@@ -267,13 +457,15 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Registration_UserNotFound
 	fwdData, ok := resp.ForwardedData[common.ForwardedDataKeyTemplateData].(map[string]interface{})
 	assert.True(suite.T(), ok)
 	assert.Equal(suite.T(), "777888", fwdData[common.ForwardedDataKeyOTPCode])
+	assert.Equal(suite.T(), "5 minutes", fwdData[common.ForwardedDataKeyExpiryTime])
 }
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Registration_UserNotFound_NoPhoneValue_ReturnsInputRequired() {
-	suite.mockEntityProvider.On("IdentifyEntity", mock.MatchedBy(func(attrs map[string]interface{}) bool {
-		_, hasUsername := attrs["username"]
-		return hasUsername
-	})).Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything,
+		mock.MatchedBy(func(attrs map[string]interface{}) bool {
+			_, hasUsername := attrs["username"]
+			return hasUsername
+		})).Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
 
 	ctx := &providers.NodeContext{
 		ExecutionID:  "exec-reg-2",
@@ -312,6 +504,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsReached_Return
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecFailure, resp.Status)
 	assert.NotNil(suite.T(), resp.Error)
+	assert.NotContains(suite.T(), resp.AdditionalData, common.DataOTPLength)
 }
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsFromNodeProperties() {
@@ -320,7 +513,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsFromNodeProper
 		FlowType:     providers.FlowTypeAuthentication,
 		ExecutorMode: ExecutorModeGenerate,
 		NodeProperties: map[string]interface{}{
-			propertyKeyMaxOTPAttempts: "2",
+			common.NodePropertyMaxAttempts: "2",
 		},
 		UserInputs: map[string]string{},
 		RuntimeData: map[string]string{
@@ -407,36 +600,47 @@ func (suite *OTPExecutorTestSuite) TestExecuteVerify_Success() {
 	assert.Equal(suite.T(), userID, resp.RuntimeData[userAttributeUserID])
 }
 
-func (suite *OTPExecutorTestSuite) TestExecuteVerify_InvalidOTP_ReturnsUserInputRequired() {
-	suite.mockAuthnProvider.On("AuthenticateUser",
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(
-			providers.AuthUser{},
-			providers.AuthenticatedClaims(nil),
-			&authnprovidermgr.ErrorAuthenticationFailed,
-		)
-
-	ctx := &providers.NodeContext{
-		ExecutionID:  "exec-8",
-		FlowType:     providers.FlowTypeAuthentication,
-		ExecutorMode: ExecutorModeVerify,
-		UserInputs: map[string]string{
-			userInputOTP: "000000",
-		},
-		RuntimeData: map[string]string{
-			common.RuntimeKeyOTPSessionToken: "session-tok-1",
-		},
+// Every refusal re-prompts; only a stated hold replaces the wrong-code error.
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_RefusalsRepromptWithTheirError() {
+	cases := []struct {
+		name     string
+		svcErr   *tidcommon.ServiceError
+		wantCode string
+	}{
+		{name: "wrong code", svcErr: &authnprovidermgr.ErrorAuthenticationFailed, wantCode: ErrInvalidOTP.Code},
+		{name: "invalid request", svcErr: &authnprovidermgr.ErrorInvalidRequest, wantCode: ErrInvalidOTP.Code},
+		{name: "stated lock", svcErr: &authnprovidermgr.ErrorAccountLocked, wantCode: ErrAccountLocked.Code},
+		{name: "stated suspension", svcErr: &authnprovidermgr.ErrorAccountSuspended,
+			wantCode: ErrAccountSuspended.Code},
 	}
 
-	resp, err := suite.executor.Execute(ctx)
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			suite.mockAuthnProvider.On("AuthenticateUser",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+				mock.Anything).
+				Return(providers.AuthUser{}, providers.AuthenticatedClaims(nil), tc.svcErr)
 
-	assert.NoError(suite.T(), err)
-	assert.Equal(suite.T(), providers.ExecUserInputRequired, resp.Status)
-	assert.NotNil(suite.T(), resp.Error)
-	assert.Equal(suite.T(), ErrInvalidOTP.Code, resp.Error.Code)
+			resp, err := suite.executor.Execute(&providers.NodeContext{
+				ExecutionID:  "exec-8",
+				FlowType:     providers.FlowTypeAuthentication,
+				ExecutorMode: ExecutorModeVerify,
+				UserInputs:   map[string]string{userInputOTP: "000000"},
+				RuntimeData: map[string]string{
+					common.RuntimeKeyOTPSessionToken: "session-tok-1",
+				},
+			})
+
+			assert.NoError(suite.T(), err)
+			assert.Equal(suite.T(), providers.ExecUserInputRequired, resp.Status)
+			assert.NotNil(suite.T(), resp.Error)
+			assert.Equal(suite.T(), tc.wantCode, resp.Error.Code)
+		})
+	}
 }
 
-func (suite *OTPExecutorTestSuite) TestExecuteVerify_MissingSessionToken_ReturnsError() {
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_MissingSessionToken_AsksForTheCodeAgain() {
 	ctx := &providers.NodeContext{
 		ExecutionID:  "exec-9",
 		FlowType:     providers.FlowTypeAuthentication,
@@ -449,8 +653,12 @@ func (suite *OTPExecutorTestSuite) TestExecuteVerify_MissingSessionToken_Returns
 
 	resp, err := suite.executor.Execute(ctx)
 
-	assert.Error(suite.T(), err)
-	assert.NotNil(suite.T(), resp)
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecUserInputRequired, resp.Status)
+	suite.Require().NotNil(resp.Error)
+	suite.Equal(ErrInvalidOTP.Code, resp.Error.Code)
+	suite.mockAuthnProvider.AssertNotCalled(suite.T(), "AuthenticateUser", mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
 
 func (suite *OTPExecutorTestSuite) TestExecuteVerify_PrerequisiteNotMet_ReturnsFailure() {
@@ -633,10 +841,11 @@ func (suite *OTPExecutorTestSuite) TestResolveUserID_AuthenticatedUser_EntityRef
 	suite.mockAuthnProvider.On("GetEntityReference", mock.Anything, mock.Anything).
 		Return(providers.AuthUser{}, (*providers.EntityReference)(nil), &tidcommon.InternalServerError)
 
-	suite.mockEntityProvider.On("IdentifyEntity", mock.MatchedBy(func(attrs map[string]interface{}) bool {
-		_, hasMobile := attrs[common.AttributeMobileNumber]
-		return hasMobile
-	})).Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything,
+		mock.MatchedBy(func(attrs map[string]interface{}) bool {
+			_, hasMobile := attrs[common.AttributeMobileNumber]
+			return hasMobile
+		})).Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
 
 	ctx := &providers.NodeContext{
 		ExecutionID:  "exec-auth-err",
@@ -655,14 +864,52 @@ func (suite *OTPExecutorTestSuite) TestResolveUserID_AuthenticatedUser_EntityRef
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecFailure, resp.Status)
-	assert.Equal(suite.T(), ErrUserNotFound.Code, resp.Error.Code)
+	assert.Equal(suite.T(), ErrEntityNotFound.Code, resp.Error.Code)
+}
+
+// A federated identity with no local user yet resolves to no reference and no error, so the user is
+// identified from the inputs instead.
+func (suite *OTPExecutorTestSuite) TestResolveUserID_AuthenticatedUser_UnresolvedEntityRef_FallsThrough() {
+	authUser := providers.AuthUser{}
+	authUser.SetStateFor("default", providers.AuthState{
+		EntityReferenceToken: "pending-federated-identity",
+		Attributes:           &providers.AttributesResponse{},
+	})
+
+	suite.mockAuthnProvider.On("GetEntityReference", mock.Anything, mock.Anything).
+		Return(authUser, (*providers.EntityReference)(nil), (*tidcommon.ServiceError)(nil))
+
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything,
+		mock.MatchedBy(func(attrs map[string]interface{}) bool {
+			_, hasMobile := attrs[common.AttributeMobileNumber]
+			return hasMobile
+		})).Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
+
+	ctx := &providers.NodeContext{
+		ExecutionID:  "exec-auth-unresolved",
+		FlowType:     providers.FlowTypeAuthentication,
+		ExecutorMode: ExecutorModeGenerate,
+		AuthUser:     authUser,
+		NodeInputs: []providers.Input{
+			{Ref: "mobile_input", Identifier: common.AttributeMobileNumber,
+				Type: providers.InputTypePhone, Required: true},
+		},
+		UserInputs:  map[string]string{common.AttributeMobileNumber: "+1234567890"},
+		RuntimeData: map[string]string{},
+	}
+
+	resp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecFailure, resp.Status)
+	assert.Equal(suite.T(), ErrEntityNotFound.Code, resp.Error.Code)
 }
 
 // resolveUserID: IdentifyEntity returns non-nil pointer to empty string
 
 func (suite *OTPExecutorTestSuite) TestResolveUserID_IdentifyEntityReturnsEmptyString_ReturnsFailure() {
 	emptyID := ""
-	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything).Return(&emptyID, nil)
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).Return(&emptyID, nil)
 
 	ctx := &providers.NodeContext{
 		ExecutionID:  "exec-empty-id",
@@ -680,7 +927,7 @@ func (suite *OTPExecutorTestSuite) TestResolveUserID_IdentifyEntityReturnsEmptyS
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecFailure, resp.Status)
-	assert.Equal(suite.T(), ErrUserNotFound.Code, resp.Error.Code)
+	assert.Equal(suite.T(), ErrEntityNotFound.Code, resp.Error.Code)
 }
 
 // buildSearchAttributes: ForwardedData fallback path
@@ -706,7 +953,7 @@ func (suite *OTPExecutorTestSuite) TestBuildSearchAttributes_FallsBackToForwarde
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_GenerateOTPError_ReturnsError() {
 	userID := testOTPUserID
-	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything).Return(&userID, nil)
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).Return(&userID, nil)
 
 	svcErr := tidcommon.ServiceError{
 		Code:             "OTP-ERR",
@@ -760,7 +1007,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsFromNodeProper
 		FlowType:     providers.FlowTypeAuthentication,
 		ExecutorMode: ExecutorModeGenerate,
 		NodeProperties: map[string]interface{}{
-			propertyKeyMaxOTPAttempts: 1,
+			common.NodePropertyMaxAttempts: 1,
 		},
 		UserInputs: map[string]string{},
 		RuntimeData: map[string]string{
@@ -780,7 +1027,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsFromNodeProper
 		FlowType:     providers.FlowTypeAuthentication,
 		ExecutorMode: ExecutorModeGenerate,
 		NodeProperties: map[string]interface{}{
-			propertyKeyMaxOTPAttempts: float64(1),
+			common.NodePropertyMaxAttempts: float64(1),
 		},
 		UserInputs: map[string]string{},
 		RuntimeData: map[string]string{
@@ -796,7 +1043,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsFromNodeProper
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsFromNodeProperties_InvalidStringFallsBack() {
 	userID := testOTPUserID
-	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything).Return(&userID, nil)
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).Return(&userID, nil)
 	suite.mockOTPService.On("GenerateOTP",
 		mock.Anything, userID, authnprovidercm.UserAttributeUserID,
 		mock.Anything).
@@ -807,7 +1054,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsFromNodeProper
 		FlowType:     providers.FlowTypeAuthentication,
 		ExecutorMode: ExecutorModeGenerate,
 		NodeProperties: map[string]interface{}{
-			propertyKeyMaxOTPAttempts: "not-a-number",
+			common.NodePropertyMaxAttempts: "not-a-number",
 		},
 		NodeInputs: []providers.Input{
 			{Ref: "mobile_input", Identifier: common.AttributeMobileNumber,
@@ -826,7 +1073,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_MaxAttemptsFromNodeProper
 // resolveOTPDestination: RuntimeData and ForwardedData paths
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Registration_DestinationFromRuntimeData() {
-	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything).
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).
 		Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
 
 	suite.mockOTPService.On("GenerateOTP",
@@ -856,7 +1103,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Registration_DestinationF
 }
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_Registration_DestinationFromForwardedData() {
-	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything).
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).
 		Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound})
 
 	suite.mockOTPService.On("GenerateOTP",
@@ -918,7 +1165,7 @@ func (suite *OTPExecutorTestSuite) TestExecuteGenerate_UserIDAlreadyInRuntimeDat
 // resolveUserID: non-EntityNotFound provider error propagates up
 
 func (suite *OTPExecutorTestSuite) TestExecuteGenerate_IdentifyEntitySystemError_ReturnsError() {
-	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything).
+	suite.mockEntityProvider.On("IdentifyEntity", mock.Anything, mock.Anything).
 		Return((*string)(nil), &entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeSystemError})
 
 	ctx := &providers.NodeContext{
@@ -1170,4 +1417,375 @@ func (suite *OTPExecutorTestSuite) TestResolveOTPProperties_FractionalValidity()
 	cfg := suite.executor.resolveOTPProperties(ctx)
 
 	suite.Nil(cfg)
+}
+
+// --- pinned contact tests ---
+
+// signedInUser is an AuthUser a CALLed sign-in left on the flow.
+func signedInUser() providers.AuthUser {
+	authUser := providers.AuthUser{}
+	authUser.SetStateFor("default", providers.AuthState{
+		EntityReference: &providers.EntityReference{EntityID: "someone-else"},
+		Attributes:      &providers.AttributesResponse{},
+	})
+	return authUser
+}
+
+func (suite *OTPExecutorTestSuite) decodedOTPEvidence(resp *providers.ExecutorResponse) *verificationEvidence {
+	return evidenceIn(suite.T(), resp.SharedRuntimeData)
+}
+
+// A new code for a pinned contact must be passed again: a pass of an earlier code no longer counts,
+// and a proof not yet passed is left as it is.
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_PinnedContactResetsAPassedProof() {
+	for name, test := range map[string]struct {
+		passed bool
+		want   *verificationEvidence
+	}{
+		"passed":     {true, &verificationEvidence{Pin: emailPin()}},
+		"not passed": {false, nil},
+	} {
+		suite.Run(name, func() {
+			suite.SetupTest()
+			suite.mockOTPService.On("GenerateOTP", mock.Anything, testOTPUserID,
+				authnprovidercm.UserAttributeUserID, mock.Anything).
+				Return("session-new", "221100", int64(300), (*tidcommon.ServiceError)(nil)).Once()
+
+			resp, err := suite.executor.Execute(&providers.NodeContext{
+				Context:           context.Background(),
+				ExecutionID:       "exec-pin-generate",
+				FlowType:          providers.FlowTypeSelf,
+				ExecutorMode:      ExecutorModeGenerate,
+				UserInputs:        map[string]string{},
+				RuntimeData:       map[string]string{userAttributeUserID: testOTPUserID},
+				SharedRuntimeData: pinnedEmailEvidence(suite.T(), test.passed),
+			})
+
+			suite.Require().NoError(err)
+			suite.Equal(providers.ExecComplete, resp.Status)
+			suite.Equal("session-new", resp.RuntimeData[common.RuntimeKeyOTPSessionToken])
+			if test.want == nil {
+				suite.Nil(resp.SharedRuntimeData)
+				return
+			}
+			suite.Equal(test.want, suite.decodedOTPEvidence(resp))
+		})
+	}
+}
+
+// A pinned contact's code is checked at the verification plane, where a lock on the one-time password
+// gives way, so a locked user still receives it.
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_PinnedContactIsCheckedAtTheVerificationPlane() {
+	suite.executor.accessGuard = newAccessGuard(expectAccess(suite.T(), testOTPUserID,
+		providers.AccessPlaneVerification, providers.AuthenticationMethodOTP,
+		providers.AccessDecision{Admitted: true}, nil))
+	suite.mockOTPService.On("GenerateOTP", mock.Anything, testOTPUserID,
+		authnprovidercm.UserAttributeUserID, mock.Anything).
+		Return("session-new", "221100", int64(300), (*tidcommon.ServiceError)(nil)).Once()
+
+	resp, err := suite.executor.Execute(&providers.NodeContext{
+		Context:           context.Background(),
+		ExecutionID:       "exec-pin-locked",
+		FlowType:          providers.FlowTypeSelf,
+		ExecutorMode:      ExecutorModeGenerate,
+		UserInputs:        map[string]string{},
+		RuntimeData:       map[string]string{userAttributeUserID: testOTPUserID},
+		SharedRuntimeData: pinnedEmailEvidence(suite.T(), false),
+	})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Equal("session-new", resp.RuntimeData[common.RuntimeKeyOTPSessionToken])
+	suite.NotEqual(dataValueTrue, resp.RuntimeData[common.RuntimeKeySkipDelivery])
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_PinnedContactOfASuspendedUserIsRefused() {
+	suite.executor.accessGuard = newAccessGuard(expectAccess(suite.T(), testOTPUserID,
+		providers.AccessPlaneVerification, providers.AuthenticationMethodOTP,
+		providers.AccessDecision{Reason: providers.AccessRefusalReasonSuspended}, nil))
+
+	resp, err := suite.executor.Execute(&providers.NodeContext{
+		Context:           context.Background(),
+		ExecutionID:       "exec-pin-suspended",
+		FlowType:          providers.FlowTypeSelf,
+		ExecutorMode:      ExecutorModeGenerate,
+		UserInputs:        map[string]string{},
+		RuntimeData:       map[string]string{userAttributeUserID: testOTPUserID},
+		SharedRuntimeData: pinnedEmailEvidence(suite.T(), true),
+	})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecFailure, resp.Status)
+	suite.Equal(ErrAccountSuspended.Code, resp.Error.Code)
+	suite.Empty(resp.SharedRuntimeData)
+	suite.mockOTPService.AssertNotCalled(suite.T(), "GenerateOTP",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_WithoutPinWritesNoEvidence() {
+	suite.mockOTPService.On("GenerateOTP", mock.Anything, testOTPUserID,
+		authnprovidercm.UserAttributeUserID, mock.Anything).
+		Return("session-1", "221100", int64(300), (*tidcommon.ServiceError)(nil)).Once()
+
+	resp, err := suite.executor.Execute(&providers.NodeContext{
+		Context:      context.Background(),
+		ExecutionID:  "exec-no-pin-generate",
+		FlowType:     providers.FlowTypeAuthentication,
+		ExecutorMode: ExecutorModeGenerate,
+		UserInputs:   map[string]string{},
+		RuntimeData:  map[string]string{userAttributeUserID: testOTPUserID},
+	})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Empty(resp.SharedRuntimeData)
+}
+
+func (suite *OTPExecutorTestSuite) TestExecute_CorruptEvidenceIsAnError() {
+	for _, mode := range []string{ExecutorModeGenerate, ExecutorModeVerify} {
+		suite.Run(mode, func() {
+			suite.SetupTest()
+			_, err := suite.executor.Execute(&providers.NodeContext{
+				Context:      context.Background(),
+				ExecutionID:  "exec-corrupt",
+				FlowType:     providers.FlowTypeSelf,
+				ExecutorMode: mode,
+				UserInputs:   map[string]string{userInputOTP: "654321"},
+				RuntimeData: map[string]string{userAttributeUserID: testOTPUserID,
+					common.RuntimeKeyOTPSessionToken: "session-1"},
+				SharedRuntimeData: map[string]string{common.RuntimeKeyAttributeVerificationEvidence: "{"},
+			})
+
+			suite.Error(err)
+		})
+	}
+}
+
+// A pinned contact's code is checked as a contact proof: it passes the proof, and it neither signs
+// anyone in nor adds the authenticated claims, even when a CALLed sign-in left a user on the flow.
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_PinnedContactPassesWithoutSigningIn() {
+	for _, flowType := range []providers.FlowType{providers.FlowTypeSelf, providers.FlowTypeAuthentication} {
+		suite.Run(string(flowType), func() {
+			suite.SetupTest()
+			flowUser := signedInUser()
+			suite.mockAuthnProvider.On("AuthenticateUser",
+				mock.MatchedBy(authnprovidercm.IsContactProof), mock.Anything,
+				map[string]interface{}{authnprovidercm.CredentialTypeOTP: map[string]interface{}{
+					"sessionToken": "session-1", "otp": "654321"}},
+				mock.Anything, mock.Anything, flowUser).
+				Return(providers.AuthUser{}, providers.AuthenticatedClaims{userAttributeUserID: testOTPUserID},
+					(*tidcommon.ServiceError)(nil)).Once()
+
+			resp, err := suite.executor.Execute(&providers.NodeContext{
+				Context:           context.Background(),
+				ExecutionID:       "exec-pin-verify",
+				FlowType:          flowType,
+				ExecutorMode:      ExecutorModeVerify,
+				AuthUser:          flowUser,
+				UserInputs:        map[string]string{userInputOTP: "654321"},
+				RuntimeData:       map[string]string{common.RuntimeKeyOTPSessionToken: "session-1"},
+				SharedRuntimeData: pinnedEmailEvidence(suite.T(), false),
+			})
+
+			suite.Require().NoError(err)
+			suite.Equal(providers.ExecComplete, resp.Status)
+			suite.Equal(flowUser, resp.AuthUser, "a contact proof must not change the flow's user")
+			suite.NotContains(resp.RuntimeData, userAttributeUserID)
+			suite.Equal("", resp.RuntimeData[common.RuntimeKeyOTPSessionToken])
+			suite.Equal(&verificationEvidence{Pin: emailPin(), Passed: true}, suite.decodedOTPEvidence(resp))
+		})
+	}
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_PinnedContactWrongCodeDoesNotPass() {
+	suite.mockAuthnProvider.On("AuthenticateUser",
+		mock.MatchedBy(authnprovidercm.IsContactProof), mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything).
+		Return(providers.AuthUser{}, providers.AuthenticatedClaims(nil),
+			&authnprovidermgr.ErrorAuthenticationFailed).Once()
+
+	resp, err := suite.executor.Execute(&providers.NodeContext{
+		Context:           context.Background(),
+		ExecutionID:       "exec-pin-wrong",
+		FlowType:          providers.FlowTypeSelf,
+		ExecutorMode:      ExecutorModeVerify,
+		UserInputs:        map[string]string{userInputOTP: "000000"},
+		RuntimeData:       map[string]string{common.RuntimeKeyOTPSessionToken: "session-1"},
+		SharedRuntimeData: pinnedEmailEvidence(suite.T(), false),
+	})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecUserInputRequired, resp.Status)
+	suite.Equal(ErrInvalidOTP.Code, resp.Error.Code)
+	suite.Empty(resp.SharedRuntimeData)
+}
+
+// With maxAttempts on the verify node, a wrong code is counted, and the one that reaches the cap answers
+// that the code is void.
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_WrongCodesAreCountedUpToMaxAttempts() {
+	for failures, wantCode := range map[int]string{0: ErrInvalidOTP.Code, 1: ErrInvalidOTP.Code,
+		2: ErrMaxOTPAttemptsReached.Code} {
+		suite.Run(strconv.Itoa(failures), func() {
+			suite.SetupTest()
+			suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
+				mock.Anything, mock.Anything, mock.Anything).
+				Return(providers.AuthUser{}, providers.AuthenticatedClaims(nil),
+					&authnprovidermgr.ErrorAuthenticationFailed).Once()
+
+			resp, err := suite.executor.Execute(cappedVerifyContext("000000", 3, strconv.Itoa(failures)))
+
+			suite.Require().NoError(err)
+			suite.Equal(providers.ExecUserInputRequired, resp.Status)
+			suite.Equal(wantCode, resp.Error.Code)
+			suite.Equal(strconv.Itoa(failures+1), resp.RuntimeData[common.RuntimeKeyOTPFailedVerifyCount])
+		})
+	}
+}
+
+// After the cap, the code is no longer checked, even when it is right, until a new code is generated.
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_VoidCodeIsNotChecked() {
+	resp, err := suite.executor.Execute(cappedVerifyContext("654321", 3, "3"))
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecUserInputRequired, resp.Status)
+	suite.Equal(ErrMaxOTPAttemptsReached.Code, resp.Error.Code)
+	suite.mockAuthnProvider.AssertNotCalled(suite.T(), "AuthenticateUser",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+// Without maxAttempts on the verify node, wrong codes are neither counted nor capped.
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_WithoutMaxAttemptsWrongCodesAreNotCounted() {
+	suite.mockAuthnProvider.On("AuthenticateUser", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything, mock.Anything).
+		Return(providers.AuthUser{}, providers.AuthenticatedClaims(nil),
+			&authnprovidermgr.ErrorAuthenticationFailed).Once()
+
+	resp, err := suite.executor.Execute(cappedVerifyContext("000000", 0, "7"))
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecUserInputRequired, resp.Status)
+	suite.Equal(ErrInvalidOTP.Code, resp.Error.Code)
+	suite.NotContains(resp.RuntimeData, common.RuntimeKeyOTPFailedVerifyCount)
+}
+
+// A request without a code asks for it and counts nothing.
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_MissingCodeIsNotCounted() {
+	resp, err := suite.executor.Execute(cappedVerifyContext("", 3, "1"))
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecUserInputRequired, resp.Status)
+	suite.NotContains(resp.RuntimeData, common.RuntimeKeyOTPFailedVerifyCount)
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_UnreadableWrongCodeCountIsAnError() {
+	_, err := suite.executor.Execute(cappedVerifyContext("000000", 3, "many"))
+
+	suite.Error(err)
+}
+
+// cappedVerifyContext returns a sign-in verify request with the code, maxAttempts on the node (none when
+// zero) and the wrong codes already entered for the current code.
+func cappedVerifyContext(code string, maxAttempts int, failures string) *providers.NodeContext {
+	inputs := map[string]string{}
+	if code != "" {
+		inputs[userInputOTP] = code
+	}
+	properties := map[string]interface{}{}
+	if maxAttempts > 0 {
+		properties[common.NodePropertyMaxAttempts] = maxAttempts
+	}
+
+	return &providers.NodeContext{
+		Context:        context.Background(),
+		ExecutionID:    "exec-capped",
+		FlowType:       providers.FlowTypeAuthentication,
+		ExecutorMode:   ExecutorModeVerify,
+		NodeProperties: properties,
+		UserInputs:     inputs,
+		RuntimeData: map[string]string{common.RuntimeKeyOTPSessionToken: "session-1",
+			common.RuntimeKeyOTPFailedVerifyCount: failures},
+	}
+}
+
+// Without a pin a self flow generates and checks a code as any other flow does: the code is a
+// sign-in and no evidence is written.
+func (suite *OTPExecutorTestSuite) TestExecute_SelfFlowWithoutPinBehavesAsBefore() {
+	suite.mockOTPService.On("GenerateOTP", mock.Anything, testOTPUserID,
+		authnprovidercm.UserAttributeUserID, mock.Anything).
+		Return("session-1", "221100", int64(300), (*tidcommon.ServiceError)(nil)).Once()
+	signedIn := signedInUser()
+	suite.mockAuthnProvider.On("AuthenticateUser",
+		mock.MatchedBy(func(ctx context.Context) bool { return !authnprovidercm.IsContactProof(ctx) }),
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(signedIn, providers.AuthenticatedClaims{}, (*tidcommon.ServiceError)(nil)).Once()
+	ctx := &providers.NodeContext{
+		Context:      context.Background(),
+		ExecutionID:  "exec-no-pin",
+		FlowType:     providers.FlowTypeSelf,
+		ExecutorMode: ExecutorModeGenerate,
+		UserInputs:   map[string]string{},
+		RuntimeData:  map[string]string{userAttributeUserID: testOTPUserID},
+	}
+
+	resp, err := suite.executor.Execute(ctx)
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Empty(resp.SharedRuntimeData)
+
+	ctx.ExecutorMode = ExecutorModeVerify
+	ctx.UserInputs = map[string]string{userInputOTP: "221100"}
+	ctx.RuntimeData[common.RuntimeKeyOTPSessionToken] = "session-1"
+	resp, err = suite.executor.Execute(ctx)
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Equal(signedIn, resp.AuthUser)
+	suite.Empty(resp.SharedRuntimeData)
+}
+
+func (suite *OTPExecutorTestSuite) TestExecuteGenerate_PinnedContactGenerateErrorLeavesEvidence() {
+	suite.mockOTPService.On("GenerateOTP", mock.Anything, testOTPUserID,
+		authnprovidercm.UserAttributeUserID, mock.Anything).
+		Return("", "", int64(0), &tidcommon.InternalServerError).Once()
+
+	resp, err := suite.executor.Execute(&providers.NodeContext{
+		Context:           context.Background(),
+		ExecutionID:       "exec-pin-generate-error",
+		FlowType:          providers.FlowTypeSelf,
+		ExecutorMode:      ExecutorModeGenerate,
+		UserInputs:        map[string]string{},
+		RuntimeData:       map[string]string{userAttributeUserID: testOTPUserID},
+		SharedRuntimeData: pinnedEmailEvidence(suite.T(), true),
+	})
+
+	suite.Require().Error(err)
+	suite.Empty(resp.SharedRuntimeData)
+	suite.Empty(resp.RuntimeData[common.RuntimeKeyOTPSessionToken])
+}
+
+// A code in another flow type is a sign-in as before: no contact marker, the user is signed in and
+// the claims are kept.
+func (suite *OTPExecutorTestSuite) TestExecuteVerify_SignInIsNotAContactProof() {
+	signedIn := signedInUser()
+	suite.mockAuthnProvider.On("AuthenticateUser",
+		mock.MatchedBy(func(ctx context.Context) bool { return !authnprovidercm.IsContactProof(ctx) }),
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(signedIn, providers.AuthenticatedClaims{userAttributeUserID: testOTPUserID},
+			(*tidcommon.ServiceError)(nil)).Once()
+
+	resp, err := suite.executor.Execute(&providers.NodeContext{
+		Context:      context.Background(),
+		ExecutionID:  "exec-sign-in",
+		FlowType:     providers.FlowTypeAuthentication,
+		ExecutorMode: ExecutorModeVerify,
+		UserInputs:   map[string]string{userInputOTP: "654321"},
+		RuntimeData:  map[string]string{common.RuntimeKeyOTPSessionToken: "session-1"},
+	})
+
+	suite.Require().NoError(err)
+	suite.Equal(providers.ExecComplete, resp.Status)
+	suite.Equal(signedIn, resp.AuthUser)
+	suite.Equal(testOTPUserID, resp.RuntimeData[userAttributeUserID])
+	suite.Empty(resp.SharedRuntimeData)
 }

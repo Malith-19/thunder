@@ -1,24 +1,10 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
@@ -43,6 +29,7 @@ type otpExecutor struct {
 	entityProvider entityprovider.EntityProviderInterface
 	otpService     otp.OTPAuthnServiceInterface
 	authnProvider  providers.AuthnProviderManager
+	accessGuard    *accessGuard
 	logger         *log.Logger
 }
 
@@ -52,6 +39,7 @@ func newOTPExecutor(
 	otpService otp.OTPAuthnServiceInterface,
 	authnProvider providers.AuthnProviderManager,
 	entityProvider entityprovider.EntityProviderInterface,
+	accessGuard *accessGuard,
 ) *otpExecutor {
 	defaultInputs := []providers.Input{
 		{
@@ -81,7 +69,7 @@ func newOTPExecutor(
 				ExecutorModeVerify,
 			},
 			SupportedProperties: []providers.ExecutorSupportedProperties{
-				{Property: propertyKeyMaxOTPAttempts},
+				{Property: common.NodePropertyMaxAttempts},
 				{Property: propertyKeyOTPLength},
 				{Property: propertyKeyOTPUseNumericOnly},
 				{Property: propertyKeyOTPValidityPeriodSeconds},
@@ -93,6 +81,7 @@ func newOTPExecutor(
 		entityProvider: entityProvider,
 		otpService:     otpService,
 		authnProvider:  authnProvider,
+		accessGuard:    accessGuard,
 		logger:         logger,
 	}
 }
@@ -129,6 +118,11 @@ func (e *otpExecutor) executeGenerate(ctx *providers.NodeContext,
 	execResp *providers.ExecutorResponse) (*providers.ExecutorResponse, error) {
 	logger := e.logger.With(log.String(log.LoggerKeyExecutionID, ctx.ExecutionID))
 
+	proof, err := pinnedVerificationEvidence(ctx)
+	if err != nil {
+		return execResp, err
+	}
+
 	attemptCount, err := e.validateAttempts(ctx, execResp, logger)
 	if err != nil {
 		return execResp, err
@@ -146,7 +140,7 @@ func (e *otpExecutor) executeGenerate(ctx *providers.NodeContext,
 	recipientAttr := authnprovidercm.UserAttributeUserID
 
 	if recipient == "" && execResp.Status == providers.ExecFailure {
-		if ctx.FlowType != providers.FlowTypeRegistration {
+		if !isRegistrationFlow(ctx) {
 			logger.Debug(ctx.Context, "OTP generate: user not found, non-registration flow — aborting")
 			return execResp, nil
 		}
@@ -170,6 +164,29 @@ func (e *otpExecutor) executeGenerate(ctx *providers.NodeContext,
 		return execResp, nil
 	}
 
+	// A refusal that names no hold generates a code but skips delivery, so the step answers as a sent
+	// code does.
+	skipDelivery := false
+	if recipientAttr == authnprovidercm.UserAttributeUserID {
+		plane := dispatchPlaneFor(ctx.FlowType)
+		// A pinned contact's code is a contact proof, which an automatic lock does not hold.
+		if proof != nil {
+			plane = providers.AccessPlaneVerification
+		}
+
+		withheld, stated, fault := e.accessGuard.heldAt(ctx.Context, recipient, plane,
+			providers.AuthenticationMethodOTP, logger)
+		if fault != nil {
+			return nil, fault
+		}
+		if withheld && stated != nil {
+			execResp.Status = providers.ExecFailure
+			execResp.Error = stated
+			return execResp, nil
+		}
+		skipDelivery = withheld
+	}
+
 	otpCfg := e.resolveOTPProperties(ctx)
 	sessionToken, otpValue, expirySeconds, svcErr :=
 		e.otpService.GenerateOTP(ctx.Context, recipient, recipientAttr, otpCfg)
@@ -177,11 +194,33 @@ func (e *otpExecutor) executeGenerate(ctx *providers.NodeContext,
 		return execResp, fmt.Errorf("failed to generate OTP: %s", svcErr.ErrorDescription.DefaultValue)
 	}
 
+	// A pinned contact must pass this new code.
+	if proof != nil && proof.Passed {
+		proof.Passed = false
+		shared, err := sharedVerificationEvidence(*proof)
+		if err != nil {
+			return nil, err
+		}
+
+		execResp.SharedRuntimeData = shared
+	}
+
 	execResp.RuntimeData[common.RuntimeKeyOTPSessionToken] = sessionToken
 	execResp.RuntimeData[common.RuntimeKeyOTPAttemptCount] = strconv.Itoa(attemptCount + 1)
+	execResp.RuntimeData[common.RuntimeKeyOTPFailedVerifyCount] = ""
+	if skipDelivery {
+		execResp.RuntimeData[common.RuntimeKeySkipDelivery] = dataValueTrue
+	} else if ctx.RuntimeData[common.RuntimeKeySkipDelivery] == dataValueTrue {
+		// A resend after the hold lifted is delivered.
+		execResp.RuntimeData[common.RuntimeKeySkipDelivery] = ""
+	}
+	// Published from the generated value rather than the configured otpLength property, since the
+	// property is clamped and may fall back to the server default.
+	execResp.AdditionalData[common.DataOTPLength] = strconv.Itoa(len(otpValue))
+	execResp.AdditionalData[common.DataOTPNumericOnly] = strconv.FormatBool(isNumericOTP(otpValue))
 	execResp.ForwardedData[common.ForwardedDataKeyTemplateData] = map[string]interface{}{
-		common.ForwardedDataKeyOTPCode:       otpValue,
-		common.ForwardedDataKeyExpiryMinutes: systemutils.SecondsToMinutes(expirySeconds),
+		common.ForwardedDataKeyOTPCode:    otpValue,
+		common.ForwardedDataKeyExpiryTime: systemutils.FormatExpiryDuration(expirySeconds),
 	}
 	execResp.Status = providers.ExecComplete
 
@@ -192,15 +231,88 @@ func (e *otpExecutor) executeGenerate(ctx *providers.NodeContext,
 // executeVerify validates the OTP code supplied by the user and authenticates them.
 func (e *otpExecutor) executeVerify(ctx *providers.NodeContext,
 	execResp *providers.ExecutorResponse) (*providers.ExecutorResponse, error) {
+	proof, err := pinnedVerificationEvidence(ctx)
+	if err != nil {
+		return execResp, err
+	}
+
 	if !e.ValidatePrerequisites(ctx, execResp, e.authnProvider) {
 		return execResp, nil
 	}
 
-	if err := e.getAuthenticatedUser(ctx, execResp); err != nil {
+	maxFailures, capped := e.maxAttemptsProperty(ctx)
+	failures, err := e.failedVerifyCount(ctx)
+	if err != nil {
 		return execResp, err
 	}
+	// A code is void once its wrong codes reach the node's cap; a new code resets the count.
+	if capped && failures >= maxFailures {
+		e.rejectVoidCode(ctx, execResp, maxFailures)
+		return execResp, nil
+	}
 
+	authnCtx := ctx.Context
+	if proof != nil {
+		authnCtx = authnprovidercm.WithContactProof(authnCtx)
+	}
+
+	authUser, claims, err := e.getAuthenticatedUser(authnCtx, ctx, execResp)
+	if err != nil {
+		return execResp, err
+	}
+	if execResp.Status != providers.ExecComplete {
+		if capped && ctx.UserInputs[userInputOTP] != "" && execResp.Error != nil &&
+			execResp.Error.Code == ErrInvalidOTP.Code {
+			failures++
+			execResp.RuntimeData[common.RuntimeKeyOTPFailedVerifyCount] = strconv.Itoa(failures)
+			if failures >= maxFailures {
+				e.rejectVoidCode(ctx, execResp, maxFailures)
+			}
+		}
+		return execResp, nil
+	}
+
+	// A pinned contact's code is a contact proof, never a sign-in, even after a CALL returns.
+	if proof != nil {
+		proof.Passed = true
+		shared, err := sharedVerificationEvidence(*proof)
+		if err != nil {
+			return nil, err
+		}
+
+		execResp.SharedRuntimeData = shared
+		return execResp, nil
+	}
+
+	execResp.AuthUser = authUser
+	for key, value := range claims {
+		execResp.RuntimeData[key] = systemutils.ConvertInterfaceValueToString(value)
+	}
 	return execResp, nil
+}
+
+// rejectVoidCode asks for the code again without checking it, stating the cap.
+func (e *otpExecutor) rejectVoidCode(ctx *providers.NodeContext, execResp *providers.ExecutorResponse,
+	maxFailures int) {
+	e.logger.Debug(ctx.Context, "Maximum OTP verification attempts reached",
+		log.String(log.LoggerKeyExecutionID, ctx.ExecutionID))
+	execResp.Status = providers.ExecUserInputRequired
+	execResp.Inputs = e.GetRequiredInputs(ctx)
+	execResp.Error = errMaxOTPAttemptsReachedFor(maxFailures)
+}
+
+// failedVerifyCount returns the wrong codes entered for the current code.
+func (e *otpExecutor) failedVerifyCount(ctx *providers.NodeContext) (int, error) {
+	countStr := ctx.RuntimeData[common.RuntimeKeyOTPFailedVerifyCount]
+	if countStr == "" {
+		return 0, nil
+	}
+
+	count, err := strconv.Atoi(countStr)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse failed verification count: %w", err)
+	}
+	return count, nil
 }
 
 // resolveUserID identifies the user from the declared node inputs.
@@ -215,7 +327,7 @@ func (e *otpExecutor) resolveUserID(ctx *providers.NodeContext,
 	if e.authnProvider != nil && ctx.AuthUser.IsAuthenticated() {
 		authUser, entityRef, err := e.authnProvider.GetEntityReference(ctx.Context, ctx.AuthUser)
 		execResp.AuthUser = authUser
-		if err == nil && entityRef.EntityID != "" {
+		if err == nil && entityRef != nil && entityRef.EntityID != "" {
 			execResp.RuntimeData[userAttributeUserID] = entityRef.EntityID
 			return entityRef.EntityID, nil
 		}
@@ -228,18 +340,18 @@ func (e *otpExecutor) resolveUserID(ctx *providers.NodeContext,
 		return "", nil
 	}
 
-	identifiedUserID, providerErr := e.entityProvider.IdentifyEntity(searchAttrs)
+	identifiedUserID, providerErr := e.entityProvider.IdentifyEntity(ctx.Context, searchAttrs)
 	if providerErr != nil {
 		if providerErr.Code == entityprovider.ErrorCodeEntityNotFound {
 			execResp.Status = providers.ExecFailure
-			execResp.Error = &ErrUserNotFound
+			execResp.Error = errForEntityCategory(ErrEntityNotFound, categoryUnscoped)
 			return "", nil
 		}
 		return "", fmt.Errorf("failed to identify user: %s", providerErr.Error())
 	}
 	if identifiedUserID == nil || *identifiedUserID == "" {
 		execResp.Status = providers.ExecFailure
-		execResp.Error = &ErrUserNotFound
+		execResp.Error = errForEntityCategory(ErrEntityNotFound, categoryUnscoped)
 		return "", nil
 	}
 
@@ -257,6 +369,7 @@ func (e *otpExecutor) buildSearchAttributes(ctx *providers.NodeContext) map[stri
 		inputs = e.getGenerateInputs(ctx)
 	}
 
+	extIdentity := core.GetExternalIdentity(ctx.RuntimeData)
 	for _, input := range inputs {
 		if input.Identifier == userInputOTP || !isSearchableIdentifier(input.Identifier) {
 			continue
@@ -266,6 +379,11 @@ func (e *otpExecutor) buildSearchAttributes(ctx *providers.NodeContext) map[stri
 			continue
 		}
 		if v, ok := ctx.RuntimeData[input.Identifier]; ok && v != "" {
+			attrs[input.Identifier] = v
+			continue
+		}
+		// External claims are only a fallback and must never take priority over runtime data.
+		if v, ok := extIdentity.Claim(input.Identifier); ok && v != "" {
 			attrs[input.Identifier] = v
 			continue
 		}
@@ -279,10 +397,11 @@ func (e *otpExecutor) buildSearchAttributes(ctx *providers.NodeContext) map[stri
 	return attrs
 }
 
-// getAuthenticatedUser verifies the OTP code via the authn provider and populates execResp.AuthUser
-// so that downstream executors (e.g. AuthAssertExecutor) can resolve the entity reference.
-func (e *otpExecutor) getAuthenticatedUser(ctx *providers.NodeContext,
-	execResp *providers.ExecutorResponse) error {
+// getAuthenticatedUser verifies the OTP code via the authn provider under authnCtx and returns the
+// authenticated user and claims, which let downstream executors (e.g. AuthAssertExecutor) resolve the
+// entity reference.
+func (e *otpExecutor) getAuthenticatedUser(authnCtx context.Context, ctx *providers.NodeContext,
+	execResp *providers.ExecutorResponse) (providers.AuthUser, providers.AuthenticatedClaims, error) {
 	logger := e.logger.With(log.String(log.LoggerKeyExecutionID, ctx.ExecutionID))
 
 	providedOTP := ctx.UserInputs[userInputOTP]
@@ -290,47 +409,58 @@ func (e *otpExecutor) getAuthenticatedUser(ctx *providers.NodeContext,
 		execResp.Status = providers.ExecUserInputRequired
 		execResp.Inputs = e.GetRequiredInputs(ctx)
 		execResp.Error = &ErrInvalidOTP
-		return nil
+		return providers.AuthUser{}, nil, nil
 	}
 
+	// No session token means no live code, as when a later code or a pin voided it.
 	sessionToken := ctx.RuntimeData[common.RuntimeKeyOTPSessionToken]
 	if sessionToken == "" {
-		return fmt.Errorf("no OTP session token found in runtime data")
+		logger.Debug(ctx.Context, "No OTP session token to verify the code against")
+		execResp.Status = providers.ExecUserInputRequired
+		execResp.Inputs = e.GetRequiredInputs(ctx)
+		execResp.Error = &ErrInvalidOTP
+		return providers.AuthUser{}, nil, nil
 	}
 
 	credentials := map[string]interface{}{
-		"otp": map[string]interface{}{
+		authnprovidercm.CredentialTypeOTP: map[string]interface{}{
 			"sessionToken": sessionToken,
 			"otp":          providedOTP,
 		},
 	}
 	authUser, authenticatedClaims, svcErr := e.authnProvider.AuthenticateUser(
-		ctx.Context, nil, credentials, nil, nil, execResp.AuthUser)
+		authnCtx, nil, credentials, nil, nil, execResp.AuthUser)
 	if svcErr != nil {
+		// A stated hold re-prompts with its own message.
+		if stated := statedHold(svcErr); stated != nil {
+			logger.Debug(ctx.Context, "OTP verification refused by a stated hold",
+				log.String("errorCode", stated.Code))
+			execResp.Status = providers.ExecUserInputRequired
+			execResp.Inputs = e.GetRequiredInputs(ctx)
+			execResp.Error = stated
+			return providers.AuthUser{}, nil, nil
+		}
 		if svcErr.Code == authnprovidermgr.ErrorAuthenticationFailed.Code ||
 			svcErr.Code == authnprovidermgr.ErrorInvalidRequest.Code {
 			logger.Debug(ctx.Context, "OTP verification failed")
 			execResp.Status = providers.ExecUserInputRequired
 			execResp.Inputs = e.GetRequiredInputs(ctx)
 			execResp.Error = &ErrInvalidOTP
-			return nil
+			return providers.AuthUser{}, nil, nil
 		}
-		return fmt.Errorf("failed to verify OTP: %s", svcErr.ErrorDescription.DefaultValue)
+		return providers.AuthUser{}, nil, fmt.Errorf("failed to verify OTP: %s", svcErr.ErrorDescription.DefaultValue)
 	}
 
-	execResp.AuthUser = authUser
 	execResp.RuntimeData[common.RuntimeKeyOTPSessionToken] = ""
-	for key, value := range authenticatedClaims {
-		execResp.RuntimeData[key] = systemutils.ConvertInterfaceValueToString(value)
-	}
 	execResp.Status = providers.ExecComplete
-	return nil
+	return authUser, authenticatedClaims, nil
 }
 
 // resolveOTPDestination returns the identifier and value of the first phone or email node input.
 // Channel is determined by input type or, as a fallback, by the well-known identifier names
 // (mobile_number, email), so flows that use TEXT_INPUT for these attributes work correctly.
 func (e *otpExecutor) resolveOTPDestination(ctx *providers.NodeContext) (attrName, attrValue string) {
+	extIdentity := core.GetExternalIdentity(ctx.RuntimeData)
 	for _, input := range ctx.NodeInputs {
 		isPhone := input.Type == providers.InputTypePhone || input.Identifier == common.AttributeMobileNumber
 		isEmail := input.Type == providers.InputTypeEmail || input.Identifier == common.AttributeEmail
@@ -341,6 +471,10 @@ func (e *otpExecutor) resolveOTPDestination(ctx *providers.NodeContext) (attrNam
 			return input.Identifier, val
 		}
 		if val, ok := ctx.RuntimeData[input.Identifier]; ok && val != "" {
+			return input.Identifier, val
+		}
+		// External claims are only a fallback and must never take priority over runtime data.
+		if val, ok := extIdentity.Claim(input.Identifier); ok && val != "" {
 			return input.Identifier, val
 		}
 		if val, ok := ctx.ForwardedData[input.Identifier]; ok {
@@ -424,23 +558,42 @@ func (e *otpExecutor) resolveOTPProperties(ctx *providers.NodeContext) *notifcom
 	return &cfg
 }
 
+// isNumericOTP reports whether the OTP consists solely of ASCII digits.
+func isNumericOTP(otpValue string) bool {
+	for _, r := range otpValue {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // getMaxOTPAttempts returns the maximum OTP generation attempts from NodeProperties,
 // falling back to 3 if not set or invalid.
 func (e *otpExecutor) getMaxOTPAttempts(ctx *providers.NodeContext) int {
 	const defaultMaxAttempts = 3
-	switch v := ctx.NodeProperties[propertyKeyMaxOTPAttempts].(type) {
+	if n, ok := e.maxAttemptsProperty(ctx); ok {
+		return n
+	}
+	return defaultMaxAttempts
+}
+
+// maxAttemptsProperty returns the node's positive maxAttempts property, or false when it is unset or
+// not positive.
+func (e *otpExecutor) maxAttemptsProperty(ctx *providers.NodeContext) (int, bool) {
+	switch v := ctx.NodeProperties[common.NodePropertyMaxAttempts].(type) {
 	case string:
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
+			return n, true
 		}
 	case int:
 		if v > 0 {
-			return v
+			return v, true
 		}
 	case float64:
 		if n := int(v); n > 0 {
-			return n
+			return n, true
 		}
 	}
-	return defaultMaxAttempts
+	return 0, false
 }

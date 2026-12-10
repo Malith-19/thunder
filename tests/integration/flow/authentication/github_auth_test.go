@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -25,9 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/suite"
 	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
-	"github.com/stretchr/testify/suite"
 )
 
 var (
@@ -76,7 +61,7 @@ var (
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
 		AllowedUserTypes:          []string{"github_auth_user"},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 )
@@ -90,12 +75,9 @@ var (
 	}
 )
 
-const (
-	mockGithubFlowPort = 8092
-)
-
 var githubEntityType = testutils.UserType{
-	Name: "github_auth_user",
+	Handle:      "github_auth_user",
+	DisplayName: "Github Auth User",
 	Schema: map[string]interface{}{
 		"username": map[string]interface{}{
 			"type": "string",
@@ -103,9 +85,6 @@ var githubEntityType = testutils.UserType{
 		"password": map[string]interface{}{
 			"type":       "string",
 			"credential": true,
-		},
-		"sub": map[string]interface{}{
-			"type": "string",
 		},
 		"email": map[string]interface{}{
 			"type": "string",
@@ -136,8 +115,9 @@ func (ts *GithubAuthFlowTestSuite) SetupSuite() {
 	ts.config = &common.TestSuiteConfig{}
 
 	// Start mock GitHub server
-	ts.mockGithubServer = testutils.NewMockGithubOAuthServer(mockGithubFlowPort,
-		"test_github_client", "test_github_secret")
+	var err error
+	ts.mockGithubServer, err = testutils.NewMockGithubOAuthServer("github_auth_flow_client", "github_auth_flow_secret")
+	ts.Require().NoError(err, "Failed to create mock GitHub server")
 
 	email := "testuser@github.com"
 	ts.mockGithubServer.AddUser(&testutils.GithubUserInfo{
@@ -158,9 +138,6 @@ func (ts *GithubAuthFlowTestSuite) SetupSuite() {
 		},
 	})
 
-	err := ts.mockGithubServer.Start()
-	ts.Require().NoError(err, "Failed to start mock GitHub server")
-
 	// Create test organization unit for GitHub auth tests
 	ouID, err := testutils.CreateOrganizationUnit(githubAuthTestOU)
 	if err != nil {
@@ -178,7 +155,6 @@ func (ts *GithubAuthFlowTestSuite) SetupSuite() {
 	userAttributes := map[string]interface{}{
 		"username":   "githubflowuser",
 		"password":   "Test@1234",
-		"sub":        "12345",
 		"email":      "testuser@github.com",
 		"givenName":  "Test",
 		"familyName": "User",
@@ -189,7 +165,7 @@ func (ts *GithubAuthFlowTestSuite) SetupSuite() {
 
 	// Create user in the pre-configured OU from database scripts
 	user := testutils.User{
-		Type:       githubEntityType.Name,
+		Type:       githubEntityType.Handle,
 		OUID:       githubEntityType.OUID,
 		Attributes: json.RawMessage(attributesJSON),
 	}
@@ -206,12 +182,12 @@ func (ts *GithubAuthFlowTestSuite) SetupSuite() {
 		Properties: []testutils.IDPProperty{
 			{
 				Name:     "client_id",
-				Value:    "test_github_client",
+				Value:    "github_auth_flow_client",
 				IsSecret: false,
 			},
 			{
 				Name:     "client_secret",
-				Value:    "test_github_secret",
+				Value:    "github_auth_flow_secret",
 				IsSecret: true,
 			},
 			{
@@ -225,11 +201,27 @@ func (ts *GithubAuthFlowTestSuite) SetupSuite() {
 				IsSecret: false,
 			},
 		},
+		// Link on email so SetupSuite can record the link below.
+		AttributeConfiguration: &testutils.AttributeConfiguration{
+			AccountLinking: &testutils.AccountLinking{Attributes: []string{"email"}},
+		},
 	}
 
 	idpID, err := testutils.CreateIDP(githubIDP)
 	ts.Require().NoError(err, "Failed to create GitHub IDP")
 	ts.config.CreatedIdpIDs = append(ts.config.CreatedIdpIDs, idpID)
+
+	// Record the link the federated sign-ins below resolve through.
+	err = common.LinkAccount(common.LinkRequest{
+		Handle:       "github-flow-link",
+		ExecutorName: "GithubOAuthExecutor",
+		IDPID:        idpID,
+		OUID:         githubAuthTestOU.ID,
+		UserType:     githubEntityType.Handle,
+		Username:     "githubflowuser",
+		Password:     "Test@1234",
+	})
+	ts.Require().NoError(err, "Failed to record the federated link for the existing user")
 
 	// Update flow definition with created IDP ID
 	nodes := githubAuthFlow.Nodes.([]map[string]interface{})
@@ -380,7 +372,7 @@ func (ts *GithubAuthFlowTestSuite) TestGithubAuthFlowCompleteSuccess() {
 	jwtClaims, err := testutils.ValidateJWTAssertionFields(
 		completeFlowStep.Assertion,
 		githubAuthTestAppID,
-		githubEntityType.Name,
+		githubEntityType.Handle,
 		githubAuthTestOU.ID,
 		githubAuthTestOU.Name,
 		githubAuthTestOU.Handle,

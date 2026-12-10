@@ -1,24 +1,12 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package cors
 
-import "encoding/json"
+import (
+	"context"
+	"encoding/json"
+)
 
 // OriginConfig is the cors server-config section value.
 type OriginConfig struct {
@@ -44,7 +32,7 @@ func (OriginHandler) Decode(raw json.RawMessage) (any, error) {
 }
 
 // Validate checks that incoming carries a valid set of origin entries.
-func (OriginHandler) Validate(incoming, _, _ any) error {
+func (OriginHandler) Validate(_ context.Context, incoming, _, _ any) error {
 	cfg, _ := incoming.(OriginConfig)
 	return Validate(cfg.AllowedOrigins)
 }
@@ -65,4 +53,14 @@ func (OriginHandler) Merge(readOnly, writable any) any {
 		}
 	}
 	return OriginConfig{AllowedOrigins: out}
+}
+
+// Default returns nil: the section has no default.
+func (OriginHandler) Default() any {
+	return nil
+}
+
+// IsReadOnly returns false: a declarative document adds origins and leaves the section writable.
+func (OriginHandler) IsReadOnly(_ any) bool {
+	return false
 }

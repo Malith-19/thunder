@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource_test
 
@@ -75,6 +60,21 @@ func (suite *DefaultAwareProviderTestSuite) TestExplicitIdentifier_PropagatesBas
 
 	assert.Nil(suite.T(), resolved)
 	assert.Same(suite.T(), svcErr, err)
+}
+
+// Whether an organization unit may use a resource server is the wrapped service's answer.
+func (suite *DefaultAwareProviderTestSuite) TestIsResourceServerAvailableInOU_DelegatesToTheService() {
+	suite.base.On("IsResourceServerAvailableInOU", mock.Anything, "rs-1", "ou-1").Return(true, nil)
+
+	checker, ok := suite.subject.(interface {
+		IsResourceServerAvailableInOU(ctx context.Context, resourceServerID, ouID string) (
+			bool, *tidcommon.ServiceError)
+	})
+	suite.Require().True(ok, "the runtime provider tells what an organization unit may use")
+	available, err := checker.IsResourceServerAvailableInOU(context.Background(), "rs-1", "ou-1")
+
+	assert.Nil(suite.T(), err)
+	assert.True(suite.T(), available)
 }
 
 // An empty identifier resolves the configured default resource server through the wrapped provider.

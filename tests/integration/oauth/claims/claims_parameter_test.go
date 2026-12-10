@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package claims
 
@@ -35,7 +20,6 @@ import (
 )
 
 const (
-	testServerURL      = "https://localhost:8095"
 	clientID           = "claims_test_client_123"
 	clientSecret       = "claims_test_secret_123"
 	appName            = "ClaimsParameterTestApp"
@@ -43,9 +27,12 @@ const (
 	claimsTestResource = "https://claims-test.example.com"
 )
 
+var testServerURL = testutils.TestServerURL
+
 var (
 	testUserType = testutils.UserType{
-		Name: "claims-test-person",
+		Handle:      "claims-test-person",
+		DisplayName: "Claims Test Person",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -151,16 +138,16 @@ func (ts *ClaimsParameterTestSuite) TearDownSuite() {
 		testutils.DeleteUser(ts.userID)
 	}
 
-	// Clean up organization unit
-	if ts.ouID != "" {
-		testutils.DeleteOrganizationUnit(ts.ouID)
-	}
-
 	// Clean up user type
 	if ts.entityTypeID != "" {
 		if err := testutils.DeleteUserType(ts.entityTypeID); err != nil {
 			ts.T().Logf("Failed to delete user type during teardown: %v", err)
 		}
+	}
+
+	// Clean up organization unit
+	if ts.ouID != "" {
+		testutils.DeleteOrganizationUnit(ts.ouID)
 	}
 }
 

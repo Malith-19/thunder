@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package inmemory
 
@@ -175,6 +160,35 @@ func (s *inMemoryStore) CompareFieldAndSwap(_ context.Context, namespace provide
 		return false, fmt.Errorf("failed to unmarshal stored value: %w", err)
 	}
 
+	var current string
+	if err := json.Unmarshal(doc[field], &current); err != nil || current != expected {
+		return false, nil
+	}
+
+	s.data[fk] = &entry{value: newValue, expiresAt: e.expiresAt}
+	return true, nil
+}
+
+// CompareFieldAndSwapBeforeExpiry updates a value only when its JSON field matches and the
+// supplied application-level expiry has not passed.
+func (s *inMemoryStore) CompareFieldAndSwapBeforeExpiry(_ context.Context,
+	namespace providers.RuntimeStoreNamespace, key, field, expected string, expiresAt time.Time,
+	newValue []byte,
+) (bool, error) {
+	fk := s.getFormattedKey(namespace, key)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	e, ok := s.data[fk]
+	if !ok || e.isExpired() || !time.Now().Before(expiresAt) {
+		return false, nil
+	}
+
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(e.value, &doc); err != nil {
+		return false, fmt.Errorf("failed to unmarshal stored value: %w", err)
+	}
 	var current string
 	if err := json.Unmarshal(doc[field], &current); err != nil || current != expected {
 		return false, nil

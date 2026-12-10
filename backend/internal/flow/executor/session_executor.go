@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -23,12 +8,14 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/internal/flow/core"
 	"github.com/thunder-id/thunderid/internal/flow/session"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -46,6 +33,7 @@ type sessionExecutor struct {
 	providers.Executor
 	sso           session.Service
 	authnProvider providers.AuthnProviderManager
+	accessGuard   *accessGuard
 	logger        *log.Logger
 }
 
@@ -55,7 +43,8 @@ var _ providers.Executor = (*sessionExecutor)(nil)
 // persistence; the authn provider resolves the subject's entity reference when saving and is the
 // contract downstream nodes use to read the subject reconstructed on the SSO load path.
 func newSessionExecutor(flowFactory core.FlowFactoryInterface, sso session.Service,
-	authnProvider providers.AuthnProviderManager) *sessionExecutor {
+	authnProvider providers.AuthnProviderManager,
+	accessGuard *accessGuard) *sessionExecutor {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "SessionExecutor"),
 		log.String(log.LoggerKeyExecutorName, ExecutorNameSession))
 
@@ -68,6 +57,7 @@ func newSessionExecutor(flowFactory core.FlowFactoryInterface, sso session.Servi
 		Executor:      base,
 		sso:           sso,
 		authnProvider: authnProvider,
+		accessGuard:   accessGuard,
 		logger:        logger,
 	}
 }
@@ -103,17 +93,56 @@ func (e *sessionExecutor) Execute(ctx *providers.NodeContext) (*providers.Execut
 		return execResp, nil
 	}
 
-	if err := e.saveCheckpoint(ctx, execResp, checkpoint, logger); err != nil {
+	// Checked before the save, which logs and drops its errors.
+	entityRef, refErr := e.resolveEntityReference(ctx)
+	svcErr, fault := e.refuseHeldSubject(ctx, entityRef, logger)
+	if fault != nil {
+		return nil, fault
+	}
+	if svcErr != nil {
+		execResp.Status = providers.ExecFailure
+		execResp.Error = svcErr
+		return execResp, nil
+	}
+
+	tokenFamilyID, err := generateTokenFamilyID()
+	if err != nil {
+		return nil, err
+	}
+	if err = e.saveCheckpoint(ctx, execResp, checkpoint, tokenFamilyID, entityRef, refErr, logger); err != nil {
 		logger.Error(ctx.Context, "Failed to save SSO checkpoint; continuing without SSO", log.Error(err))
 	}
 	return execResp, nil
 }
 
+// resolveEntityReference resolves the authenticated user's entity reference, or nil when there is none.
+func (e *sessionExecutor) resolveEntityReference(ctx *providers.NodeContext) (
+	*providers.EntityReference, *tidcommon.ServiceError) {
+	if e.authnProvider == nil || !ctx.AuthUser.IsAuthenticated() {
+		return nil, nil
+	}
+	_, entityRef, svcErr := e.authnProvider.GetEntityReference(ctx.Context, ctx.AuthUser)
+	return entityRef, svcErr
+}
+
+// refuseHeldSubject returns the refusal for a held subject about to be saved into a session. An
+// unresolved reference is left to the save.
+func (e *sessionExecutor) refuseHeldSubject(ctx *providers.NodeContext, entityRef *providers.EntityReference,
+	logger *log.Logger) (*tidcommon.ServiceError, error) {
+	if entityRef == nil {
+		logger.Debug(ctx.Context, "No resolved subject at the session join; nothing to check")
+		return nil, nil
+	}
+
+	return e.accessGuard.refuseIfHeld(ctx.Context, entityRef.EntityID, providers.AccessPlaneSession, "", logger)
+}
+
 // saveCheckpoint resolves the authenticated subject, builds the snapshot from this join's runtime
 // state, and hands it to the SSO session service to attach to the flow execution's session. It emits
-// the handle for the transport layer to set only when the service minted a new session.
+// the session's handle for the transport layer, whether the service minted the session or attached to one.
 func (e *sessionExecutor) saveCheckpoint(ctx *providers.NodeContext, execResp *providers.ExecutorResponse,
-	checkpoint string, logger *log.Logger) error {
+	checkpoint, tokenFamilyID string, entityRef *providers.EntityReference, refErr *tidcommon.ServiceError,
+	logger *log.Logger) error {
 	// Always preserve the already-authenticated user; this executor does not change it on the save
 	// path, but it is an authentication-type executor so it must echo the AuthUser back to keep the
 	// engine's authenticated subject.
@@ -124,28 +153,30 @@ func (e *sessionExecutor) saveCheckpoint(ctx *providers.NodeContext, execResp *p
 		return nil
 	}
 
-	// Mint (or reuse) this execution's token family id and publish it so the auth-assertion node
-	// stamps it onto the grant's tokens. Set it before the idempotency return so a re-executed join
-	// still carries it.
-	tokenFamilyID := e.resolveTokenFamilyID(ctx, logger)
-	if tokenFamilyID != "" {
+	// Publish the generated family unless an earlier Session node did, so the grant has one if the save fails.
+	if ctx.RuntimeData[common.RuntimeKeyTokenFamilyID] == "" {
 		execResp.RuntimeData[common.RuntimeKeyTokenFamilyID] = tokenFamilyID
+	}
+
+	// Re-publish a session id resolved earlier in this execution, since a re-executed join returns at
+	// the idempotency guard below without calling the service.
+	if sessionID := ctx.RuntimeData[common.RuntimeKeySSOSessionID]; sessionID != "" {
+		execResp.RuntimeData[common.RuntimeKeySSOSessionID] = sessionID
 	}
 
 	// Idempotency: if this checkpoint was already saved in this flow execution, re-emit its handle
 	// instead of saving again.
 	savedKey := common.SSOCheckpointKey(common.RuntimeKeySSOSessionSaved, checkpoint)
 	if existing := ctx.RuntimeData[savedKey]; existing != "" {
-		setHandleOut(execResp, existing)
+		setHandleOut(execResp, existing, ctx.RuntimeData[common.RuntimeKeySSOSessionExpiresAt])
 		return nil
 	}
 
-	// Resolve the subject's entity reference — authn is this executor's responsibility. Its entity id
-	// keys the session and drives the cross-checkpoint subject-consistency check. The AuthUser is
-	// snapshotted as-is below; this executor does not materialize attributes or otherwise change it.
-	_, entityRef, svcErr := e.authnProvider.GetEntityReference(ctx.Context, ctx.AuthUser)
-	if svcErr != nil {
-		return fmt.Errorf("failed to resolve subject entity reference: %s", svcErr.ErrorDescription.DefaultValue)
+	// The subject's entity reference, resolved in Execute. Its entity id keys the session and drives the
+	// cross-checkpoint subject-consistency check. The AuthUser is snapshotted as-is below; this executor
+	// does not materialize attributes or otherwise change it.
+	if refErr != nil {
+		return fmt.Errorf("failed to resolve subject entity reference: %s", refErr.ErrorDescription.DefaultValue)
 	}
 	if entityRef == nil || entityRef.EntityID == "" {
 		logger.Debug(ctx.Context, "No resolved subject id; skipping checkpoint save")
@@ -163,65 +194,140 @@ func (e *sessionExecutor) saveCheckpoint(ctx *providers.NodeContext, execResp *p
 
 	ssoIn := session.SSOInputsFrom(ctx.Context)
 	result, err := e.sso.SaveCheckpoint(ctx.Context, session.SaveCheckpointInput{
-		SubjectID:      entityRef.EntityID,
-		FlowID:         ssoIn.FlowID,
-		FlowVersion:    ssoIn.FlowVersion,
-		ExecutionID:    ctx.ExecutionID,
-		HandleHint:     ctx.RuntimeData[common.RuntimeKeySSOSessionHandle],
-		Checkpoint:     checkpoint,
-		AuthUser:       authUserJSON,
-		RuntimeData:    sanitizeSnapshotRuntimeData(ctx.RuntimeData),
-		CompletedSteps: buildCompletedSteps(ctx.ExecutionHistory),
-		AppID:          ctx.Application.ID,
-		TokenFamilyID:  tokenFamilyID,
+		SubjectID:       entityRef.EntityID,
+		SubjectCategory: providers.EntityCategory(entityRef.EntityCategory),
+		FlowID:          ssoIn.FlowID,
+		FlowVersion:     ssoIn.FlowVersion,
+		ExecutionID:     ctx.ExecutionID,
+		HandleHint:      ctx.RuntimeData[common.RuntimeKeySSOSessionHandle],
+		Checkpoint:      checkpoint,
+		AuthUser:        authUserJSON,
+		RuntimeData:     sanitizeSnapshotRuntimeData(ctx.RuntimeData),
+		CompletedSteps:  buildCompletedSteps(ctx.ExecutionHistory),
+		AppID:           ctx.Application.ID,
+		TokenFamilyID:   tokenFamilyID,
+		ClientInfo:      sessionClientInfo(ctx),
 	})
 	if err != nil {
 		return err
 	}
 	// The service declined the save because the freshly authenticated subject conflicts with the
-	// existing session's subject; degrade SSO without failing authentication.
+	// existing session's subject; degrade SSO without failing authentication. A session id carried
+	// from an earlier node belongs to that other subject's session, so clear it. Setting it empty is
+	// what clears it, because the engine merges RuntimeData by overwriting.
 	if result.Skipped {
+		execResp.RuntimeData[common.RuntimeKeySSOSessionID] = ""
 		return nil
+	}
+	// The session ended before this join: drop its id and the family carried from it, which its end may have revoked.
+	if result.Ended {
+		execResp.RuntimeData[common.RuntimeKeySSOSessionID] = ""
+		execResp.RuntimeData[common.RuntimeKeyTokenFamilyID] = tokenFamilyID
+		return nil
+	}
+
+	// The grant carries the participant's family, shared by the application's grants in this session.
+	if result.TokenFamilyID != "" {
+		execResp.RuntimeData[common.RuntimeKeyTokenFamilyID] = result.TokenFamilyID
+	}
+
+	// Publish the session's authentication time so the assertion reads auth_time from the session
+	// on this path too. Without it resolveAuthTime falls back to the clock, which drifts past the
+	// session's AuthenticatedAt whenever the two land either side of a second boundary, and a later
+	// authorization that correctly reuses the session then reports an earlier auth_time than the
+	// login that created it.
+	if !result.AuthenticatedAt.IsZero() {
+		execResp.RuntimeData[common.RuntimeKeyAuthTime] =
+			strconv.FormatInt(result.AuthenticatedAt.Unix(), 10)
+		// The time is this sign-in's only when the session recorded it; when refreshing an existing session's
+		// time failed it names an earlier authentication, so max_age is checked strictly against it.
+		inExecution := ""
+		if result.AuthenticatedAtRefreshed {
+			inExecution = dataValueTrue
+		}
+		execResp.RuntimeData[common.RuntimeKeyAuthenticatedInExecution] = inExecution
 	}
 
 	execResp.RuntimeData[savedKey] = result.Handle
 	// Publish the session handle as the shared hint so later joins in this execution attach to the
 	// same session directly.
 	execResp.RuntimeData[common.RuntimeKeySSOSessionHandle] = result.Handle
-	// Emit the cookie only when this call minted the session, and only now that its first checkpoint
-	// is durably saved — so a context-write failure never leaves a cookie for an empty session.
-	if result.Created {
-		setHandleOut(execResp, result.Handle)
+	// Publish the session id so the auth-assertion node stamps it as the sid claim. Unlike the handle
+	// this never leaves the server as a credential; it only names the session for logout.
+	if result.SessionID != "" {
+		execResp.RuntimeData[common.RuntimeKeySSOSessionID] = result.SessionID
 	}
+	expiresAt := formatSessionExpiry(result.AbsoluteExpiresAt)
+	if expiresAt != "" {
+		execResp.RuntimeData[common.RuntimeKeySSOSessionExpiresAt] = expiresAt
+	}
+	// Emit the handle only now that the checkpoint is durably saved, so a context-write failure never
+	// leaves a credential for an empty session.
+	setHandleOut(execResp, result.Handle, expiresAt)
 	logger.Debug(ctx.Context, "Saved SSO checkpoint", log.String("checkpoint", checkpoint))
 	return nil
 }
 
-// resolveTokenFamilyID returns the token family id for this flow execution: the one an earlier
-// Session node already minted (kept stable across a flow's checkpoints), or a freshly minted UUIDv7.
-// A mint failure degrades gracefully — the grant's tokens simply carry no tfid.
-func (e *sessionExecutor) resolveTokenFamilyID(ctx *providers.NodeContext, logger *log.Logger) string {
-	if existing := ctx.RuntimeData[common.RuntimeKeyTokenFamilyID]; existing != "" {
-		return existing
-	}
+// generateTokenFamilyID generates the token family id a join offers its participant.
+func generateTokenFamilyID() (string, error) {
 	tokenFamilyID, err := sysutils.GenerateUUIDv7()
 	if err != nil {
-		logger.Warn(ctx.Context, "Failed to mint token family id; grant tokens will carry no tfid",
-			log.Error(err))
-		return ""
+		return "", fmt.Errorf("failed to generate token family id: %w", err)
 	}
-	return tokenFamilyID
+	return tokenFamilyID, nil
 }
 
-// setHandleOut records a minted session handle on the response's EngineData channel — engine-only
-// output that the flow engine lifts onto the flow step for the transport layer to set the per-flow
-// cookie. EngineData is never returned to the client, so the handle does not leak into the response,
-// and using a generic channel (not a dedicated field) keeps SSO concepts off the engine contract.
-func setHandleOut(execResp *providers.ExecutorResponse, handle string) {
+// setHandleOut records the session handle, and the session's end when known, on the response's
+// EngineData channel — engine-only output that the flow engine lifts onto the flow step. Using a generic
+// channel (not a dedicated field) keeps SSO concepts off the engine contract.
+func setHandleOut(execResp *providers.ExecutorResponse, handle, expiresAt string) {
 	if execResp.EngineData == nil {
 		execResp.EngineData = make(map[string]string)
 	}
 	execResp.EngineData[common.RuntimeKeySSOSessionHandle] = handle
+	if expiresAt != "" {
+		execResp.EngineData[common.RuntimeKeySSOSessionExpiresAt] = expiresAt
+	}
+}
+
+// formatSessionExpiry renders a session's end as Unix seconds for the RuntimeData and EngineData channels,
+// or "" when the session records none.
+func formatSessionExpiry(expiresAt time.Time) string {
+	if expiresAt.IsZero() {
+		return ""
+	}
+	return strconv.FormatInt(expiresAt.Unix(), 10)
+}
+
+// sessionClientInfo returns the client to record on the session: the one that started the sign-in when
+// the flow names it (CIBA and the Device Grant), otherwise the client of the current request.
+func sessionClientInfo(ctx *providers.NodeContext) session.ClientInfo {
+	if userAgent, ok := runtimeDataOrSharedValue(ctx, common.RuntimeKeyInitiatorUserAgent); ok {
+		ip, _ := runtimeDataOrSharedValue(ctx, common.RuntimeKeyInitiatorClientIP)
+		return session.ClientInfo{IP: ip, UserAgent: userAgent}
+	}
+	return session.ClientInfoFrom(ctx.Context)
+}
+
+// runtimeDataOrSharedValue reads key from RuntimeData, then SharedRuntimeData, and reports whether it was set.
+func runtimeDataOrSharedValue(ctx *providers.NodeContext, key string) (string, bool) {
+	if value, ok := ctx.RuntimeData[key]; ok {
+		return value, true
+	}
+	value, ok := ctx.SharedRuntimeData[key]
+	return value, ok
+}
+
+// readForwardedSSOData returns the session and checkpoint context the paired SSO-Check node read and
+// forwarded, or nils when this node was not reached directly from it. The service re-reads whatever it
+// is not given, so a missing or partial handover costs a query rather than correctness.
+func readForwardedSSOData(ctx *providers.NodeContext) (*session.Session, *session.SessionContext) {
+	if ctx.ForwardedData == nil {
+		return nil, nil
+	}
+	forwardedSession, _ := ctx.ForwardedData[common.ForwardedDataKeySSOSession].(*session.Session)
+	forwardedContext, _ := ctx.ForwardedData[common.ForwardedDataKeySSOSessionContext].(*session.SessionContext)
+	return forwardedSession, forwardedContext
 }
 
 // loadCheckpoint loads a checkpoint's saved flow state into the execution context so downstream
@@ -231,40 +337,64 @@ func setHandleOut(execResp *providers.ExecutorResponse, handle string) {
 func (e *sessionExecutor) loadCheckpoint(ctx *providers.NodeContext, execResp *providers.ExecutorResponse,
 	checkpoint string, logger *log.Logger) error {
 	handle := ctx.RuntimeData[common.RuntimeKeySSOSessionHandle]
-	// An SSO reuse still issues a fresh grant, so mint a new token family id and record it against the
-	// joining participant. It is published onto RuntimeData after the snapshot replay below.
-	tokenFamilyID := e.resolveTokenFamilyID(ctx, logger)
-	sess, sc, err := e.sso.LoadCheckpoint(ctx.Context, handle, checkpoint, ctx.Application.ID, tokenFamilyID)
+	// An SSO reuse still issues a grant, so offer the joining participant a token family id.
+	tokenFamilyID, err := generateTokenFamilyID()
 	if err != nil {
 		return err
 	}
+	forwardedSession, forwardedContext := readForwardedSSOData(ctx)
+	loaded, err := e.sso.LoadCheckpoint(ctx.Context, session.LoadCheckpointInput{
+		Handle:        handle,
+		Checkpoint:    checkpoint,
+		AppID:         ctx.Application.ID,
+		TokenFamilyID: tokenFamilyID,
+		Session:       forwardedSession,
+		Context:       forwardedContext,
+		ClientInfo:    sessionClientInfo(ctx),
+	})
+	if err != nil {
+		return err
+	}
+	ssoSession, snapshot := loaded.Session, loaded.Context
 
 	// Rehydrate the AuthUser from the snapshot verbatim — it was stored as-is — so downstream nodes
 	// continue with the same subject and attributes this session resolved when the checkpoint was saved.
 	var authUser providers.AuthUser
-	if err := json.Unmarshal(sc.AuthUser, &authUser); err != nil {
+	if err := json.Unmarshal(snapshot.AuthUser, &authUser); err != nil {
 		return fmt.Errorf("failed to rehydrate subject reference from snapshot: %w", err)
 	}
 	execResp.AuthUser = authUser
 
 	// Replay the snapshotted RuntimeData (the effective attribute set captured at save) so downstream
 	// nodes see the same attributes the fresh path produced.
-	for k, v := range sc.RuntimeData {
+	for k, v := range snapshot.RuntimeData {
 		execResp.RuntimeData[k] = v
 	}
 	// auth_time comes from the lean session, not the context. Set it after the RuntimeData replay so
 	// the live, session-derived value wins over any stale snapshot copy.
-	if !sess.AuthenticatedAt.IsZero() {
-		execResp.RuntimeData[common.RuntimeKeyAuthTime] = strconv.FormatInt(sess.AuthenticatedAt.Unix(), 10)
+	if !ssoSession.AuthenticatedAt.IsZero() {
+		execResp.RuntimeData[common.RuntimeKeyAuthTime] =
+			strconv.FormatInt(ssoSession.AuthenticatedAt.Unix(), 10)
 	}
-	// Publish the freshly minted token family id after the snapshot replay so it is never shadowed by
-	// a stale copy (the tfid is excluded from the snapshot, so this is the only source).
-	if tokenFamilyID != "" {
-		execResp.RuntimeData[common.RuntimeKeyTokenFamilyID] = tokenFamilyID
+	// The subject did not sign in during this execution, so max_age is checked strictly against the
+	// session's auth_time. Setting the key empty is what clears it, because the engine merges by overwriting.
+	execResp.RuntimeData[common.RuntimeKeyAuthenticatedInExecution] = ""
+	// Publish the participant's token family after the snapshot replay, so a stale copy never shadows it.
+	if loaded.TokenFamilyID != "" {
+		execResp.RuntimeData[common.RuntimeKeyTokenFamilyID] = loaded.TokenFamilyID
+	}
+	// Same for the session id: it comes from the session now in force, not from the replayed snapshot,
+	// so the sid claim always names the session this grant actually belongs to.
+	if ssoSession.SessionID != "" {
+		execResp.RuntimeData[common.RuntimeKeySSOSessionID] = ssoSession.SessionID
+	}
+	// The reused session's handle is emitted as a new one's is, with the session's end.
+	if handle != "" {
+		setHandleOut(execResp, handle, formatSessionExpiry(ssoSession.AbsoluteExpiresAt))
 	}
 
 	logger.Debug(ctx.Context, "Loaded SSO checkpoint",
-		log.String("flowId", session.SSOInputsFrom(ctx.Context).FlowID),
+		log.String("flowID", session.SSOInputsFrom(ctx.Context).FlowID),
 		log.String("checkpoint", checkpoint))
 	return nil
 }
@@ -276,24 +406,54 @@ func (e *sessionExecutor) loadCheckpoint(ctx *providers.NodeContext, execResp *p
 // observed to break attribute release; it should move to a central place when the flow-context data
 // classification is implemented.
 var requestScopedSnapshotDenyList = map[string]struct{}{
-	common.RuntimeKeyRequestedPermissions:        {},
-	common.RuntimeKeyResourceServerIdentifier:    {},
-	common.RuntimeKeyRequiredEssentialAttributes: {},
-	common.RuntimeKeyRequiredOptionalAttributes:  {},
-	common.RuntimeKeyRequiredLocales:             {},
-	common.RuntimeKeyClientID:                    {},
-	common.RuntimeKeyAuthorizationRequestID:      {},
-	// The token family id is minted fresh per flow execution, so it must not ride a reused snapshot.
+	common.RuntimeKeyRequestedPermissions:          {},
+	common.RuntimeKeyResourceServerIdentifier:      {},
+	common.RuntimeKeyResourceServerID:              {},
+	common.RuntimeKeyRequiredEssentialAttributes:   {},
+	common.RuntimeKeyRequiredOptionalAttributes:    {},
+	common.RuntimeKeyUserAttributesCacheTTLSeconds: {},
+	common.RuntimeKeyRequiredLocales:               {},
+	common.RuntimeKeyClientID:                      {},
+	common.RuntimeKeyAuthorizationRequestID:        {},
+	// The client and redirect hosts name the establishing client; a replayed copy would show them for
+	// another client at its consent.
+	common.RuntimeKeyClientIDHost:    {},
+	common.RuntimeKeyRedirectURIHost: {},
+	// The token family id comes from the joining participant, so it must not ride a reused snapshot.
 	common.RuntimeKeyTokenFamilyID: {},
+	// The SSO session id is resolved fresh per flow execution; a replayed copy could name another session.
+	common.RuntimeKeySSOSessionID: {},
+	// Same for the session's end, which comes from the session now in force.
+	common.RuntimeKeySSOSessionExpiresAt: {},
+	// The initiating client is a fact of this sign-in only; a later join comes from its own client.
+	common.RuntimeKeyInitiatorClientIP:  {},
+	common.RuntimeKeyInitiatorUserAgent: {},
+	// force_reauth and max_age state what the establishing app's authorization request demanded of
+	// this authentication. Replaying either onto a later join would impose that demand on an app that
+	// never asked: a stale force_reauth re-prompts every reuse, and a stale max_age fails the
+	// assurance check once auth_time is sourced from the session rather than the current time.
+	common.RuntimeKeyForceReauth:    {},
+	common.RuntimeKeyMaxAge:         {},
+	common.RuntimeKeySilentAuthOnly: {},
+	// Whether the subject signed in during an execution answers that execution only.
+	common.RuntimeKeyAuthenticatedInExecution: {},
+	// Authorization details and the consent prompt belong to the establishing authorization request.
+	common.RuntimeKeyRequestedAuthorizationDetails: {},
+	common.RuntimeKeyConsentedAuthorizationDetails: {},
+	common.RuntimeKeyConsentSessionToken:           {},
 	// applicationId has no shared constant (set as a raw literal in enrichRuntimeData).
 	"applicationId": {},
+	// failureReasonJSON is the engine's pending error for the next prompt in this execution (raw
+	// literal in the task execution node); a replayed copy would show it to another app.
+	"failureReasonJSON": {},
 }
 
 // sanitizeSnapshotRuntimeData copies RuntimeData for the durable snapshot, dropping the transient SSO
 // control keys (the per-checkpoint present/saved flags and the shared handle hint) and the
 // request-scoped keys in requestScopedSnapshotDenyList. Persisting the control keys would let a
 // reused snapshot reinject a prior run's control state when its RuntimeData is replayed on load;
-// persisting the request-scoped keys would override a joining app's own request. RuntimeData is
+// persisting the request-scoped keys would override a joining app's own request. Extension data and
+// attempt counts are dropped too, since they answer this application's flow only. RuntimeData is
 // otherwise persisted in full pending the flow-context data-classification revisit. Returns nil when
 // nothing durable remains.
 func sanitizeSnapshotRuntimeData(rd map[string]string) map[string]string {
@@ -307,7 +467,9 @@ func sanitizeSnapshotRuntimeData(rd map[string]string) map[string]string {
 		}
 		if k == common.RuntimeKeySSOSessionHandle ||
 			strings.HasPrefix(k, common.RuntimeKeySSOSessionPresent+":") ||
-			strings.HasPrefix(k, common.RuntimeKeySSOSessionSaved+":") {
+			strings.HasPrefix(k, common.RuntimeKeySSOSessionSaved+":") ||
+			strings.HasPrefix(k, common.ExtensionDataKeyPrefix) ||
+			strings.HasPrefix(k, common.RuntimeKeyExtensionAttemptCount+":") {
 			continue
 		}
 		out[k] = v

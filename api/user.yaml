@@ -24,6 +24,8 @@ tags:
     description: Self-service operations that the authenticated user performs on their own profile.
   - name: User Types
     description: Manage user type schemas that define the attribute structure for different user categories.
+  - name: User Sharing
+    description: Share a user into other organization units without copying it, and resolve where it is visible.
 
 security:
   - OAuth2: [system]
@@ -34,10 +36,17 @@ paths:
       tags:
         - Users
       summary: List users
+      description: |
+        A caller confined to one organization unit, such as a Data Plane token holding `org` or
+        `org:user:view`, lists what that unit sees when no `ouId` filter is given: the users it owns,
+        then the ones shared into it, each marked with `isOwnedByOU`. A list narrowed by other
+        conditions holds the users the unit owns only.
       parameters:
         - $ref: '#/components/parameters/limitQueryParam'
         - $ref: '#/components/parameters/offsetQueryParam'
-        - $ref: '#/components/parameters/filterParam'
+        - $ref: '#/components/parameters/userFilterParam'
+        - $ref: '#/components/parameters/userProjectIdQueryParam'
+        - $ref: '#/components/parameters/userIncludeAllQueryParam'
         - $ref: '#/components/parameters/includeQueryParam'
       responses:
         "200":
@@ -54,6 +63,9 @@ paths:
                   - id: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
                     ouId: "456e8400-e29b-41d4-a716-446655440001"
                     type: "customer"
+                    verifiedAttributes:
+                      email:
+                        verifiedAt: "2026-10-14T09:00:00Z"
                     attributes:
                       age: 24
                       email: "jane.doe@example.com"
@@ -64,9 +76,11 @@ paths:
                       contactPreferences:
                         - email
                         - sms
+                    isOwnedByOU: true
                   - id: "039bda67-a80d-4b7b-ac0f-36db85332089"
                     ouId: "456e8400-e29b-41d4-a716-446655440001"
                     type: "customer"
+                    verifiedAttributes: {}
                     attributes:
                       age: 31
                       email: "john.smith@example.com"
@@ -76,15 +90,18 @@ paths:
                         zip: "94301"
                       contactPreferences:
                         - sms
+                    isOwnedByOU: true
                   - id: "e1b6ba6c-deb2-4d24-87b0-bbf79fa4487c"
                     ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
                     type: "employee"
+                    verifiedAttributes: {}
                     attributes:
                       username: "alice.wu"
                       firstname: "Alice"
                       lastname: "Wu"
                       department: "Engineering"
                       email: "alice.wu@company.inc"
+                    isOwnedByOU: true
                 links:
                   - href: "users?offset=3&limit=3"
                     rel: "next"
@@ -125,6 +142,16 @@ paths:
                     description:
                       key: "error.userservice.invalid_filter_parameter_description"
                       defaultValue: "The filter format is invalid"
+                invalid-include-all:
+                  summary: An includeAll value that is not a boolean
+                  value:
+                    code: "USR-1050"
+                    message:
+                      key: "error.userservice.invalid_include_all_parameter"
+                      defaultValue: "Invalid includeAll parameter"
+                    description:
+                      key: "error.userservice.invalid_include_all_parameter_description"
+                      defaultValue: "The includeAll parameter must be true or false"
         "500":
           description: Internal server error
     post:
@@ -161,6 +188,7 @@ paths:
                 id: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
                 ouId: "456e8400-e29b-41d4-a716-446655440001"
                 type: "customer"
+                verifiedAttributes: {}
                 attributes:
                   age: 24
                   email: "jane.doe@example.com"
@@ -238,6 +266,26 @@ paths:
                     description:
                       key: "error.userservice.organization_unit_mismatch_description"
                       defaultValue: "The organization unit does not match the user type configuration"
+                invalid-project:
+                  summary: The project does not exist
+                  value:
+                    code: "USR-1042"
+                    message:
+                      key: "error.userservice.invalid_project"
+                      defaultValue: "Invalid project"
+                    description:
+                      key: "error.userservice.invalid_project_description"
+                      defaultValue: "No project exists with the given project ID"
+                ou-not-in-project:
+                  summary: The organization unit is outside the project
+                  value:
+                    code: "USR-1043"
+                    message:
+                      key: "error.userservice.ou_not_in_project"
+                      defaultValue: "Organization unit not in project"
+                    description:
+                      key: "error.userservice.ou_not_in_project_description"
+                      defaultValue: "A user in a project must be in the system organization unit or in an organization unit of the project"
                 invalid-credential:
                   summary: Invalid credential fields
                   value:
@@ -273,6 +321,15 @@ paths:
       tags:
         - Users
       summary: Get a user by id
+      description: |
+        With `ouId`, the user is read as that organization unit sees it: one the unit owns, or one
+        shared into it. A shared user is returned under the unit it is shared into, and
+        `isOwnedByOU` says which of the two it is. The caller needs to be able to read users in that
+        unit, and a user the unit can't see answers `404`.
+
+        Without `ouId`, the user is read in the organization unit that owns it. A caller confined to
+        one organization unit, such as a Data Plane token holding `org` or `org:user:view`, also reads
+        a user shared into its unit, returned as it is with `ouId`. `isOwnedByOU` is always present.
       parameters:
         - in: path
           name: id
@@ -281,6 +338,14 @@ paths:
             type: string
             format: uuid
           example: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
+        - in: query
+          name: ouId
+          required: false
+          description: The organization unit to read the user in.
+          schema:
+            type: string
+            format: uuid
+          example: "456e8400-e29b-41d4-a716-446655440001"
         - $ref: '#/components/parameters/includeQueryParam'
       responses:
         "200":
@@ -289,22 +354,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/User'
-              example:
-                id: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
-                ouId: "456e8400-e29b-41d4-a716-446655440001"
-                type: "customer"
-                attributes:
-                  age: 24
-                  email: "jane.doe@example.com"
-                  mobile: "+1-650-555-1234"
-                  address:
-                    city: "Mountain View"
-                    zip: "94040"
-                  contactPreferences:
-                    - email
-                    - sms
+              examples:
+                ownedUser:
+                  summary: A user read with ouId in the organization unit that owns it
+                  value:
+                    id: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
+                    ouId: "456e8400-e29b-41d4-a716-446655440001"
+                    type: "customer"
+                    verifiedAttributes:
+                      email:
+                        verifiedAt: "2026-10-14T09:00:00Z"
+                    attributes:
+                      age: 24
+                      email: "jane.doe@example.com"
+                      mobile: "+1-650-555-1234"
+                      address:
+                        city: "Mountain View"
+                        zip: "94040"
+                      contactPreferences:
+                        - email
+                        - sms
+                    isOwnedByOU: true
+                sharedIntoOU:
+                  summary: A user read with ouId in an organization unit it is shared into
+                  value:
+                    id: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
+                    ouId: "afc77cfd-620b-4cf0-a31c-7377b0ea8902"
+                    type: "customer"
+                    attributes:
+                      age: 24
+                      email: "jane.doe@example.com"
+                      mobile: "+1-650-555-1234"
+                      address:
+                        city: "Mountain View"
+                        zip: "94040"
+                      contactPreferences:
+                        - email
+                        - sms
+                    isOwnedByOU: false
+        "403":
+          description: The caller may not read the user, or with ouId, users in that organization unit
         "404":
-          description: User not found
+          description: User not found, or with ouId, not owned by or shared into that organization unit
         "500":
           description: Internal server error
     put:
@@ -339,7 +430,7 @@ paths:
                   - email
       responses:
         "200":
-          description: User updated
+          description: User updated, with its `status`
           content:
             application/json:
               schema:
@@ -348,6 +439,9 @@ paths:
                 id: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
                 ouId: "456e8400-e29b-41d4-a716-446655440001"
                 type: "customer"
+                verifiedAttributes:
+                  email:
+                    verifiedAt: "2026-10-14T09:00:00Z"
                 attributes:
                   age: 25
                   email: "jane.doe@example.com"
@@ -424,6 +518,26 @@ paths:
                     description:
                       key: "error.userservice.organization_unit_mismatch_description"
                       defaultValue: "The organization unit does not match the user type configuration"
+                invalid-project:
+                  summary: The project does not exist
+                  value:
+                    code: "USR-1042"
+                    message:
+                      key: "error.userservice.invalid_project"
+                      defaultValue: "Invalid project"
+                    description:
+                      key: "error.userservice.invalid_project_description"
+                      defaultValue: "No project exists with the given project ID"
+                ou-not-in-project:
+                  summary: The organization unit is outside the project
+                  value:
+                    code: "USR-1043"
+                    message:
+                      key: "error.userservice.ou_not_in_project"
+                      defaultValue: "Organization unit not in project"
+                    description:
+                      key: "error.userservice.ou_not_in_project_description"
+                      defaultValue: "A user in a project must be in the system organization unit or in an organization unit of the project"
                 invalid-credential:
                   summary: Invalid credential fields
                   value:
@@ -461,6 +575,18 @@ paths:
                     description:
                       key: "error.userservice.attribute_conflict_description"
                       defaultValue: "A user with the same unique attribute value already exists"
+                shared-user-move:
+                  summary: Moving a user with sharing policies to another organization unit or project
+                  value:
+                    code: "USR-1038"
+                    message:
+                      key: "error.userservice.shared_user_cannot_move"
+                      defaultValue: "User with sharing policies cannot be moved"
+                    description:
+                      key: "error.userservice.shared_user_cannot_move_description"
+                      defaultValue: "The user is shared into other organization units. Delete its sharing policies before moving it to another organization unit or project"
+        "403":
+          $ref: '#/components/responses/SharedUserReadOnly'
         "404":
           description: User not found
           content:
@@ -509,6 +635,8 @@ paths:
                     description:
                       key: "error.userservice.cannot_modify_declarative_resource_description"
                       defaultValue: "The user is declarative and cannot be modified or deleted"
+        "403":
+          $ref: '#/components/responses/SharedUserReadOnly'
         "404":
           description: User not found
         "500":
@@ -583,6 +711,8 @@ paths:
                     description:
                       key: "error.userservice.cannot_modify_declarative_resource_description"
                       defaultValue: "The user is declarative and cannot be modified or deleted"
+        "403":
+          $ref: '#/components/responses/SharedUserReadOnly'
         "404":
           description: User not found
           content:
@@ -725,12 +855,13 @@ paths:
       summary: Get user usages
       description: |
         Returns the resources that reference this user, aggregated across all resource types.
-        For example, agents that list this user as their owner. This endpoint is informational
-        only — it drives the pre-delete confirmation dialog in the UI and does not gate deletion
-        on the server.
+        For example, agents that list this user as their owner. It drives the pre-delete
+        confirmation dialog in the UI.
 
         Each usage entry includes a `behaviorOnDelete` field describing what happens to the
         referencing resource if the user is deleted:
+        - `restrict`: the user cannot be deleted while the reference exists. An agent the user
+          owns restricts the deletion, except a personal agent created at runtime.
         - `fallback`: the reference is kept as-is.
         - `cascade`: the resource is permanently deleted along with the user.
 
@@ -762,11 +893,11 @@ paths:
                   - resourceType: agent
                     id: "a1b2c3d4-0000-0000-0000-000000000001"
                     displayName: "Support Agent"
-                    behaviorOnDelete: fallback
+                    behaviorOnDelete: restrict
                   - resourceType: agent
                     id: "a1b2c3d4-0000-0000-0000-000000000002"
-                    displayName: "Billing Agent"
-                    behaviorOnDelete: fallback
+                    displayName: "Calendar Assistant"
+                    behaviorOnDelete: cascade
         "404":
           description: User not found
           content:
@@ -796,11 +927,523 @@ paths:
                   key: "error.internal_server_error_description"
                   defaultValue: "An unexpected error occurred while processing the request"
 
+  /users/{id}/ous:
+    get:
+      tags:
+        - Users
+      summary: List the organization units a user can access
+      description: |
+        Lists the organization units the user can access: the one the user lives in, first, then
+        every one the user is shared into, directly or through a reshare, ordered by ID. A unit
+        deleted since it was shared is left out. It is the list `GET /users/me/ous` gives the user,
+        without `current` and `scope`, which are relative to the caller's own token.
+
+        Requires the **root system permission**, the one named by
+        `server.security.system_permission_prefix` plus `system` (so `system` by default). A user
+        permission is not enough, wherever it is held.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "The unique identifier of the user"
+          example: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
+        - $ref: '#/components/parameters/limitQueryParam'
+        - $ref: '#/components/parameters/offsetQueryParam'
+      responses:
+        "200":
+          description: Organization units the user can access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserOrganizationUnitListResponse'
+              example:
+                totalResults: 3
+                startIndex: 1
+                count: 2
+                organizationUnits:
+                  - id: "4f3c2a1b-0d9e-4c8b-9a7f-6e5d4c3b2a10"
+                    handle: "customers"
+                    name: "Customers"
+                  - id: "7b6a5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d"
+                    handle: "acme-ou-1"
+                    name: "Acme OU 1"
+                links:
+                  - href: "/users/9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3/ous?offset=2&limit=2"
+                    rel: "next"
+                  - href: "/users/9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3/ous?offset=2&limit=2"
+                    rel: "last"
+        "400":
+          description: Invalid pagination parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid-limit:
+                  summary: A limit outside its bounds
+                  value:
+                    code: "USR-1011"
+                    message:
+                      key: "error.userservice.invalid_limit_parameter"
+                      defaultValue: "Invalid pagination parameter"
+                    description:
+                      key: "error.userservice.invalid_limit_parameter_description"
+                      defaultValue: "The limit parameter must be a positive integer"
+                invalid-offset:
+                  summary: A negative offset
+                  value:
+                    code: "USR-1012"
+                    message:
+                      key: "error.userservice.invalid_offset_parameter"
+                      defaultValue: "Invalid pagination parameter"
+                    description:
+                      key: "error.userservice.invalid_offset_parameter_description"
+                      defaultValue: "The offset parameter must be a non-negative integer"
+        "401":
+          description: Unauthorized - missing or invalid authentication token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AUTH-4010"
+                message:
+                  key: "error.unauthorized"
+                  defaultValue: "Unauthorized"
+                description:
+                  key: "error.unauthorized_description"
+                  defaultValue: "Authentication is required to access this resource"
+        "403":
+          description: The caller's token does not hold the root system permission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AUTH-4030"
+                message:
+                  key: "error.auth.forbidden"
+                  defaultValue: "Forbidden"
+                description:
+                  key: "error.auth.forbidden_description"
+                  defaultValue: "You do not have sufficient permissions to access this resource"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "USR-1003"
+                message:
+                  key: "error.userservice.user_not_found"
+                  defaultValue: "User not found"
+                description:
+                  key: "error.userservice.user_not_found_description"
+                  defaultValue: "The user with the specified id does not exist"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "USR-5000"
+                message:
+                  key: "error.internal_server_error"
+                  defaultValue: "Internal server error"
+                description:
+                  key: "error.internal_server_error_description"
+                  defaultValue: "An unexpected error occurred while processing the request"
+
+  /users/{id}/sharing-policies:
+    parameters:
+      - $ref: '#/components/parameters/userIdPathParam'
+    post:
+      tags:
+        - User Sharing
+      summary: Create a sharing policy
+      description: |
+        Records one organization unit's decision about which other organization units this user is
+        shared into. The user is not copied: the same identity becomes visible in the organization
+        units the policy reaches, and keeps living in its own. Exactly one policy exists per user per
+        initiating organization unit; a second create is refused.
+
+        The caller must be allowed to update users in the initiating organization unit: the user's
+        own unit for a share, or, for a reshare, a unit the user was already shared into. A user
+        cannot share itself.
+
+        A user declared in a resource file declares its owner's policy there too, so this endpoint
+        refuses one for it. An organization unit the declared policy shares with can still record
+        its own reshare here, unless users are configured to load from resource files only: then all
+        of their sharing, reshares included, is declared, and this endpoint refuses every policy.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserSharingPolicyRequest'
+            examples:
+              allChildUnits:
+                summary: Every organization unit beneath the issuer
+                value:
+                  childUnits:
+                    mode: all
+              allChildUnitsWithExclusion:
+                summary: Every organization unit beneath the issuer except one branch
+                value:
+                  childUnits:
+                    mode: all
+                    excludedOuIds: ["acme-trial-customers"]
+              selectedChildUnits:
+                summary: Named children, one at a time
+                value:
+                  childUnits:
+                    mode: selected
+                    units:
+                      - ouId: "acme-customer-a"
+                        reach: unit
+                      - ouId: "acme-customer-b"
+                        reach: unit
+              childAndItsSubtree:
+                summary: One direct child and everything beneath it
+                value:
+                  childUnits:
+                    mode: selected
+                    units:
+                      - ouId: "acme-customer-a"
+                        reach: subtree
+              selectedRoots:
+                summary: Named roots of other trees, owner only
+                value:
+                  otherTreeRoots:
+                    mode: selected
+                    units:
+                      - ouId: "partner-root"
+              childUnitsAndRoots:
+                summary: Child units and roots of other trees together, owner only
+                value:
+                  childUnits:
+                    mode: all
+                  otherTreeRoots:
+                    mode: selected
+                    units:
+                      - ouId: "partner-root"
+              reshare:
+                summary: A reshare issued by a sharee
+                value:
+                  initiatingOuId: "acme-customer-a"
+                  childUnits:
+                    mode: selected
+                    units:
+                      - ouId: "acme-customer-a-eu"
+                        reach: unit
+      responses:
+        "201":
+          description: Sharing policy created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserSharingPolicy'
+              example:
+                id: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                initiatingOuId: "acme-root"
+                stage: share
+                isReadOnly: false
+                version: 1
+                childUnits:
+                  mode: all
+                  excludedOuIds: ["acme-trial-customers"]
+        "400":
+          $ref: '#/components/responses/UserSharingPolicyCreateBadRequest'
+        "404":
+          $ref: '#/components/responses/SharingUserNotFound'
+        "409":
+          $ref: '#/components/responses/UserSharingPolicyConflict'
+        "403":
+          $ref: '#/components/responses/SharingForbidden'
+        "500":
+          $ref: '#/components/responses/UserSharingServerError'
+
+    get:
+      tags:
+        - User Sharing
+      summary: List sharing policies
+      description: |
+        Returns the user's sharing policies. A caller allowed to read users in the user's own
+        organization unit sees every policy; any other caller sees only the policies its own
+        organization units issued.
+      parameters:
+        - $ref: '#/components/parameters/limitQueryParam'
+        - $ref: '#/components/parameters/offsetQueryParam'
+      responses:
+        "200":
+          description: Sharing policies
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserSharingPolicyListResponse'
+              example:
+                totalResults: 2
+                startIndex: 1
+                count: 2
+                policies:
+                  # The owner's decision: customer A on its own, and customer B with
+                  # everything beneath it.
+                  - id: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                    initiatingOuId: "acme-root"
+                    stage: share
+                    isReadOnly: false
+                    version: 2
+                    childUnits:
+                      mode: selected
+                      units:
+                        - ouId: "acme-customer-a"
+                          reach: unit
+                        - ouId: "acme-customer-b"
+                          reach: subtree
+                  # Customer A carrying the user one hop further, which only a unit the
+                  # owner's grant stops at may do. It names the policy that reached it.
+                  - id: "0195a2c0-7b41-7c66-8f03-9d1e6a2b4c57"
+                    initiatingOuId: "acme-customer-a"
+                    stage: reshare
+                    parentPolicyId: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                    isReadOnly: false
+                    version: 1
+                    childUnits:
+                      mode: selected
+                      units:
+                        - ouId: "acme-customer-a-eu"
+                          reach: unit
+        "400":
+          $ref: '#/components/responses/UserSharingPolicyListBadRequest'
+        "404":
+          $ref: '#/components/responses/SharingUserNotFound'
+        "403":
+          $ref: '#/components/responses/SharingForbidden'
+        "500":
+          $ref: '#/components/responses/UserSharingServerError'
+
+
+  /users/{id}/sharing-policies/{policyId}:
+    parameters:
+      - $ref: '#/components/parameters/userIdPathParam'
+      - $ref: '#/components/parameters/userSharingPolicyIdPathParam'
+    get:
+      tags:
+        - User Sharing
+      summary: Get a sharing policy
+      responses:
+        "200":
+          description: Sharing policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserSharingPolicy'
+              example:
+                id: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                initiatingOuId: "acme-root"
+                stage: share
+                isReadOnly: false
+                version: 2
+                childUnits:
+                  mode: all
+                  excludedOuIds: ["acme-trial-customers"]
+        "404":
+          $ref: '#/components/responses/UserSharingPolicyNotFound'
+        "403":
+          $ref: '#/components/responses/SharingForbidden'
+        "500":
+          $ref: '#/components/responses/UserSharingServerError'
+
+    put:
+      tags:
+        - User Sharing
+      summary: Replace a sharing policy
+      description: |
+        Replaces the policy's sections. The request carries the `version` the caller believes it is
+        editing; an edit against a stale version is refused rather than silently flattening another
+        write.
+
+        Each section is held to the rule on its own. A section that reaches a whole group (`mode:
+        all`, or `allUnits`) keeps that reach: its exclusions can be added or removed, but it cannot
+        be dropped or turned into one that names units. A section that names units may add or drop
+        them or change their `reach`, and cannot become one that reaches a whole group. No edit may
+        reach past an organization unit that has already shared the user on.
+
+        This holds for `allUnits` and for `otherTreeRoots` with `mode: all` too, which a create may
+        not state. A policy that was imported with one keeps it: restate the section here and
+        rewrite its `excludedOuIds` to withhold units from it or hand them back. Editing a narrower
+        policy into one of those is refused, so the edit cannot reach where the create could not.
+
+        An edit that takes the user away from an organization unit revokes the tokens issued to the
+        user there, and one that stops mandating a role in a unit the user keeps revokes the role's
+        permissions from the user's tokens issued there. If revoking before the change fails, the policy is left as it was. If revoking after it fails, the change is
+        saved but the request returns an error.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserSharingPolicyUpdateRequest'
+            examples:
+              addAnExclusion:
+                summary: Exclude one organization unit from every child unit
+                value:
+                  version: 1
+                  childUnits:
+                    mode: all
+                    excludedOuIds: ["acme-trial-customers"]
+              widenANamedUnit:
+                summary: Carry the user on beneath a named child
+                value:
+                  version: 1
+                  childUnits:
+                    mode: selected
+                    units:
+                      - ouId: "acme-customer-a"
+                        reach: subtree
+              excludeFromAllUnits:
+                summary: Rewrite the exclusions on an imported deployment-wide policy
+                description: |
+                  The section is restated, which is what lets its exclusions move. A create may not
+                  state `allUnits`, and an edit may not introduce it.
+                value:
+                  version: 2
+                  allUnits:
+                    excludedOuIds: ["acme-trial-customers", "partner-sandbox"]
+      responses:
+        "200":
+          description: Sharing policy replaced
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserSharingPolicy'
+              example:
+                id: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                initiatingOuId: "acme-root"
+                stage: share
+                isReadOnly: false
+                version: 2
+                childUnits:
+                  mode: all
+                  excludedOuIds: ["acme-trial-customers"]
+        "400":
+          $ref: '#/components/responses/UserSharingPolicyUpdateBadRequest'
+        "404":
+          $ref: '#/components/responses/UserSharingPolicyNotFound'
+        "409":
+          $ref: '#/components/responses/UserSharingPolicyConflict'
+        "403":
+          $ref: '#/components/responses/SharingForbidden'
+        "500":
+          $ref: '#/components/responses/UserSharingServerError'
+
+    delete:
+      tags:
+        - User Sharing
+      summary: Delete a sharing policy
+      description: |
+        Removes the policy and everything that depended on it: the policies its sharees issued, and
+        the per-organization-unit state of every unit that loses sight of the user. The tokens issued
+        to the user in each of those units are revoked. If revoking before the change fails, the policy is left as it was. If revoking after it fails, the change is
+        saved but the request returns an error.
+
+        A declared policy cannot be deleted here. Its existence belongs to the resource file that
+        declares it, so it goes away by being removed from that file.
+      responses:
+        "204":
+          description: |
+            Sharing policy deleted, or the user holds no policy under that id.
+        "400":
+          $ref: '#/components/responses/UserSharingPolicyDeleteBadRequest'
+        "404":
+          $ref: '#/components/responses/SharingUserNotFound'
+        "409":
+          $ref: '#/components/responses/UserSharingPolicyDeleteConflict'
+        "403":
+          $ref: '#/components/responses/SharingForbidden'
+        "500":
+          $ref: '#/components/responses/UserSharingServerError'
+
+
+  /users/{id}/overlay-rules:
+    parameters:
+      - $ref: '#/components/parameters/userIdPathParam'
+    get:
+      tags:
+        - User Sharing
+      summary: Overlay rules for an organization unit
+      description: |
+        Answers for one organization unit, named in the `ouId` query parameter: whether it owns the
+        user, which policies reached it, and the `roles` rule when a share mandates roles for the
+        user there.
+
+        An organization unit no policy reaches answers `404`, because the user is not
+        available there and so has no terms to resolve.
+      parameters:
+        - in: query
+          name: ouId
+          required: true
+          description: The organization unit to resolve for.
+          schema:
+            type: string
+          example: "acme-customer-a"
+      responses:
+        "200":
+          description: Resolved overlay
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResolvedOverlay'
+              examples:
+                reached:
+                  summary: An organization unit a policy reached
+                  value:
+                    ouId: "acme-customer-a"
+                    isOwnedByOU: false
+                    visible: true
+                    policyIds: ["0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"]
+                    rules: {}
+                mandatedRoles:
+                  summary: An organization unit a share mandates roles in
+                  value:
+                    ouId: "acme-customer-a"
+                    isOwnedByOU: false
+                    visible: true
+                    policyIds: ["0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"]
+                    rules:
+                      roles:
+                        editable: false
+                        value: ["0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a11"]
+                owner:
+                  summary: The organization unit that owns the user
+                  value:
+                    ouId: "acme-root"
+                    isOwnedByOU: true
+                    visible: true
+                    policyIds: []
+                    rules: {}
+        "400":
+          $ref: '#/components/responses/UserOverlayRulesBadRequest'
+        "404":
+          $ref: '#/components/responses/UserOverlayNotResolvable'
+        "403":
+          $ref: '#/components/responses/SharingForbidden'
+        "500":
+          $ref: '#/components/responses/UserSharingServerError'
+
   /users/tree/{path}:
     get:
       tags:
         - users-by-path
       summary: List users in organization unit specified by handle path
+      description: |
+        Lists the users the organization unit owns, followed by the users shared into it. Each
+        listed user's `isOwnedByOU` field says which of the two it is.
       parameters:
         - in: path
           name: path
@@ -817,7 +1460,6 @@ paths:
           example: "engineering/frontend"
         - $ref: '#/components/parameters/limitQueryParam'
         - $ref: '#/components/parameters/offsetQueryParam'
-        - $ref: '#/components/parameters/filterParam'
         - $ref: '#/components/parameters/includeQueryParam'
       responses:
         "200":
@@ -832,7 +1474,19 @@ paths:
                 count: 2
                 users:
                   - id: "7a4b1f8e-5c69-4b60-9232-2b0aaf65ef3c"
+                    ouId: "b2c5e8f1-4a7d-4c3e-9f60-1d8a2e5b7c94"
+                    type: "employee"
+                    attributes:
+                      username: "maya.perera"
+                      email: "maya.perera@company.inc"
+                    isOwnedByOU: true
                   - id: "9f1e47d3-0347-4464-9f02-e0bfae02e896"
+                    ouId: "b2c5e8f1-4a7d-4c3e-9f60-1d8a2e5b7c94"
+                    type: "employee"
+                    attributes:
+                      username: "ravi.kumar"
+                      email: "ravi.kumar@company.inc"
+                    isOwnedByOU: false
                 links:
                   - href: "users/tree/engineering/frontend?offset=10&limit=10"
                     rel: "next"
@@ -873,6 +1527,23 @@ paths:
                     description:
                       key: "error.userservice.invalid_filter_parameter_description"
                       defaultValue: "The filter format is invalid"
+        "403":
+          description: |
+            The caller may not read the organization unit the path names. Listing users by path
+            first resolves that organization unit, which needs the `system:ou:view` permission in
+            addition to the permission to read users.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "SSE-4030"
+                message:
+                  key: "error.unauthorized"
+                  defaultValue: "Unauthorized"
+                description:
+                  key: "error.unauthorized_description"
+                  defaultValue: "The caller is not authorized to perform this operation"
         "404":
           description: Organization unit not found
           content:
@@ -952,6 +1623,7 @@ paths:
                 id: "7a4b1f8e-5c69-4b60-9232-2b0aaf65ef3c"
                 ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                 type: "employee"
+                verifiedAttributes: {}
                 attributes:
                   username: "john.doe"
                   firstname: "John"
@@ -975,16 +1647,6 @@ paths:
                     description:
                       key: "error.userservice.invalid_request_format_description"
                       defaultValue: "The request body is malformed, contains invalid data, or required fields are missing/empty"
-                invalid-group-id:
-                  summary: Invalid group ID
-                  value:
-                    code: "USR-1007"
-                    message:
-                      key: "error.userservice.invalid_group_id"
-                      defaultValue: "Invalid group ID"
-                    description:
-                      key: "error.userservice.invalid_group_id_description"
-                      defaultValue: "One or more group IDs in the request do not exist"
                 schema-validation-failed:
                   summary: Schema validation failed
                   value:
@@ -1069,16 +1731,6 @@ paths:
                     description:
                       key: "error.userservice.attribute_conflict_description"
                       defaultValue: "A user with the same unique attribute value already exists"
-                email-conflict:
-                  summary: Email already exists
-                  value:
-                    code: "USR-1015"
-                    message:
-                      key: "error.userservice.email_conflict"
-                      defaultValue: "Email conflict"
-                    description:
-                      key: "error.userservice.email_conflict_description"
-                      defaultValue: "A user with the same email already exists"
         "500":
           description: Internal server error
           content:
@@ -1105,6 +1757,9 @@ paths:
                 id: "e1b6ba6c-deb2-4d24-87b0-bbf79fa4487c"
                 ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
                 type: "employee"
+                verifiedAttributes:
+                  email:
+                    verifiedAt: "2026-10-14T09:00:00Z"
                 attributes:
                   username: "alice.wu"
                   firstname: "Alice"
@@ -1156,6 +1811,10 @@ paths:
       tags:
         - Self
       summary: Update self user profile
+      description: |
+        Replaces the signed-in user's attributes. Adding, changing or removing a top-level attribute of type `email`
+        or `mobile` needs a sign-in within the server's maximum authentication age
+        (`user.self_service.max_authentication_age_seconds`, 180 seconds by default); other attributes do not.
       security:
         - OAuth2: []
       requestBody:
@@ -1172,7 +1831,7 @@ paths:
                 email: "alice.wu@company.io"
       responses:
         "200":
-          description: User updated
+          description: User updated, with its `status`
           content:
             application/json:
               schema:
@@ -1181,6 +1840,7 @@ paths:
                 id: "e1b6ba6c-deb2-4d24-87b0-bbf79fa4487c"
                 ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
                 type: "employee"
+                verifiedAttributes: {}
                 attributes:
                   username: "alice.wu"
                   firstname: "Alice"
@@ -1224,19 +1884,44 @@ paths:
                       key: "error.userservice.user_type_not_found_description"
                       defaultValue: "The specified user type does not exist"
         "401":
-          description: Unauthorized - missing or invalid authentication token
+          description: >
+            Missing or invalid authentication token, or a change to an attribute of type `email` or `mobile` whose sign-in
+            is older than the maximum authentication age, or whose token has no `auth_time` (`AUTH-4011`)
+          headers:
+            WWW-Authenticate:
+              description: >
+                `Bearer error="insufficient_user_authentication"` with `max_age` when the sign-in is too old
+                (RFC 9470). The client signs the user in again with `max_age` and retries.
+              schema:
+                type: string
+              example: 'Bearer error="insufficient_user_authentication", error_description="A more recent authentication is required", max_age="180"'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              example:
-                code: "AUTH-4010"
-                message:
-                  key: "error.unauthorized"
-                  defaultValue: "Unauthorized"
-                description:
-                  key: "error.unauthorized_description"
-                  defaultValue: "Authentication is required to access this resource"
+              examples:
+                unauthorized:
+                  summary: Missing or invalid token
+                  value:
+                    code: "AUTH-4010"
+                    message:
+                      key: "error.unauthorized"
+                      defaultValue: "Unauthorized"
+                    description:
+                      key: "error.unauthorized_description"
+                      defaultValue: "Authentication is required to access this resource"
+                recent-authentication-required:
+                  summary: Sign-in older than the maximum authentication age
+                  value:
+                    code: "AUTH-4011"
+                    message:
+                      key: "error.security.recent_authentication_required"
+                      defaultValue: "Recent authentication required"
+                    description:
+                      key: "error.security.recent_authentication_required_description"
+                      defaultValue: "Authenticate again: this change needs an authentication within the last 180 seconds"
+                      params:
+                        maxAge: "180"
         "404":
           description: Authenticated user not found
           content:
@@ -1280,42 +1965,38 @@ paths:
                   key: "error.internal_server_error_description"
                   defaultValue: "An unexpected error occurred while processing the request"
 
-  /users/me/update-credentials:
-    post:
+  /users/me/meta:
+    get:
       tags:
         - Self
-      summary: Update self user credentials
+      summary: Get self user schema metadata
       security:
         - OAuth2: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/UpdateSelfUserRequest'
-            example:
-              attributes:
-                password: "n3wP@ssword!"
       responses:
-        "204":
-          description: Credentials updated
+        "200":
+          description: Schema metadata for the caller's user type
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema]
+                properties:
+                  schema:
+                    $ref: '#/components/schemas/UserType/properties/schema'
         "400":
-          description: Bad request
+          description: User type schema missing or not found
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              examples:
-                missing-credentials:
-                  summary: Missing credentials
-                  value:
-                    code: "USR-1017"
-                    message:
-                      key: "error.userservice.missing_credentials"
-                      defaultValue: "Missing credentials"
-                    description:
-                      key: "error.userservice.missing_credentials_description"
-                      defaultValue: "At least one credential field must be provided"
+              example:
+                code: "USR-1021"
+                message:
+                  key: "error.userservice.user_type_not_found"
+                  defaultValue: "User type not found"
+                description:
+                  key: "error.userservice.user_type_not_found_description"
+                  defaultValue: "The specified user type does not exist"
         "401":
           description: Unauthorized - missing or invalid authentication token
           content:
@@ -1330,6 +2011,957 @@ paths:
                 description:
                   key: "error.unauthorized_description"
                   defaultValue: "Authentication is required to access this resource"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "USR-1003"
+                message:
+                  key: "error.userservice.user_not_found"
+                  defaultValue: "User not found"
+                description:
+                  key: "error.userservice.user_not_found_description"
+                  defaultValue: "The user with the specified id does not exist"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "USR-5000"
+                message:
+                  key: "error.internal_server_error"
+                  defaultValue: "Internal server error"
+                description:
+                  key: "error.internal_server_error_description"
+                  defaultValue: "An unexpected error occurred while processing the request"
+
+  /users/me/ous:
+    get:
+      tags:
+        - Self
+      summary: List the organization units the caller can access
+      description: |
+        Lists the organization units the signed-in user can access: the one the user lives in and
+        every one the user is shared into, directly or through a reshare.
+
+        `current` is the organization unit the list is relative to: the one the caller's token was
+        issued for, or the user's own when the token names none. It is returned whatever the scope
+        or page, because the units a scope selects may not include it.
+      security:
+        - OAuth2: []
+      parameters:
+        - in: query
+          name: scope
+          required: false
+          description: |
+            Narrows the list, relative to `current`. When omitted, every accessible organization unit
+            is listed.
+            - `siblings`: `current` and the accessible units that share its parent. The parent itself
+              is not listed. When `current` is a top-level unit, its siblings are the other accessible
+              top-level units.
+          schema:
+            type: string
+            enum: [siblings]
+        - $ref: '#/components/parameters/limitQueryParam'
+        - $ref: '#/components/parameters/offsetQueryParam'
+      responses:
+        "200":
+          description: Organization units the caller can access
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessibleOrganizationUnitListResponse'
+              examples:
+                every-unit:
+                  summary: No scope; the user lives in the Customers unit, signed in for Acme OU 1
+                  value:
+                    current: "7b6a5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d"
+                    totalResults: 3
+                    startIndex: 1
+                    count: 3
+                    organizationUnits:
+                      - id: "4f3c2a1b-0d9e-4c8b-9a7f-6e5d4c3b2a10"
+                        handle: "customers"
+                        name: "Customers"
+                      - id: "7b6a5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d"
+                        handle: "acme-ou-1"
+                        name: "Acme OU 1"
+                      - id: "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b"
+                        handle: "acme-ou-2"
+                        name: "Acme OU 2"
+                    links: []
+                siblings:
+                  summary: scope=siblings, for the same user and token
+                  value:
+                    current: "7b6a5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d"
+                    totalResults: 2
+                    startIndex: 1
+                    count: 2
+                    organizationUnits:
+                      - id: "7b6a5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d"
+                        handle: "acme-ou-1"
+                        name: "Acme OU 1"
+                      - id: "9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b"
+                        handle: "acme-ou-2"
+                        name: "Acme OU 2"
+                    links: []
+        "400":
+          description: Invalid scope or pagination parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                invalid-scope:
+                  summary: A scope this endpoint does not offer
+                  value:
+                    code: "USR-1036"
+                    message:
+                      key: "error.userservice.invalid_scope_parameter"
+                      defaultValue: "Invalid scope parameter"
+                    description:
+                      key: "error.userservice.invalid_scope_parameter_description"
+                      defaultValue: "The scope parameter, when given, must be siblings"
+                invalid-limit:
+                  summary: A limit outside its bounds
+                  value:
+                    code: "USR-1011"
+                    message:
+                      key: "error.userservice.invalid_limit_parameter"
+                      defaultValue: "Invalid pagination parameter"
+                    description:
+                      key: "error.userservice.invalid_limit_parameter_description"
+                      defaultValue: "The limit parameter must be a positive integer"
+        "401":
+          description: Unauthorized - missing or invalid authentication token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AUTH-4010"
+                message:
+                  key: "error.unauthorized"
+                  defaultValue: "Unauthorized"
+                description:
+                  key: "error.unauthorized_description"
+                  defaultValue: "Authentication is required to access this resource"
+        "404":
+          description: |
+            Authenticated user not found. A token issued to an application or an agent rather than a
+            user is answered this way too.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "USR-1003"
+                message:
+                  key: "error.userservice.user_not_found"
+                  defaultValue: "User not found"
+                description:
+                  key: "error.userservice.user_not_found_description"
+                  defaultValue: "The user with the specified id does not exist"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "USR-5000"
+                message:
+                  key: "error.internal_server_error"
+                  defaultValue: "Internal server error"
+                description:
+                  key: "error.internal_server_error_description"
+                  defaultValue: "An unexpected error occurred while processing the request"
+
+  /users/me/agents:
+    get:
+      tags:
+        - Self
+      summary: List the agents the caller owns
+      description: |
+        Lists the agents the signed-in user owns in the organization unit the access token names (its `ouId`
+        claim), with the same summary `GET /agents` returns for each agent. A token that names no organization
+        unit lists none. `kind` narrows the list to agents of one kind; without it, every
+        agent the caller owns is listed. Any agent listed can be read; only personal agents can be updated or
+        deleted here. The token must be the user's own: a delegated token is refused.
+      security:
+        - OAuth2: []
+      parameters:
+        - $ref: '#/components/parameters/limitQueryParam'
+        - $ref: '#/components/parameters/offsetQueryParam'
+        - in: query
+          name: kind
+          required: false
+          schema:
+            type: string
+            enum: [personal-assistant]
+          description: Lists only the agents of this kind.
+          example: "personal-assistant"
+      responses:
+        "200":
+          description: The agents the caller owns
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnedAgentListResponse'
+        "400":
+          description: Invalid pagination parameters, or a kind that is not known
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1057"
+                message:
+                  key: "error.agentservice.invalid_kind"
+                  defaultValue: "Invalid kind"
+                description:
+                  key: "error.agentservice.invalid_kind_description"
+                  defaultValue: "The agent kind is not a known kind"
+        "401":
+          description: No user access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1060"
+                message:
+                  key: "error.agentservice.authentication_required"
+                  defaultValue: "Authentication required"
+                description:
+                  key: "error.agentservice.authentication_required_description"
+                  defaultValue: "The request needs a user access token"
+        "403":
+          description: |
+            A delegated token, one issued to a client acting for the user (it carries an `act` claim),
+            such as an agent's own token for its owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1061"
+                message:
+                  key: "error.agentservice.delegated_token_not_allowed"
+                  defaultValue: "Delegated token not allowed"
+                description:
+                  key: "error.agentservice.delegated_token_not_allowed_description"
+                  defaultValue: "A token issued to a client acting for the user cannot manage the user's agents"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "SSE-5000"
+                message:
+                  key: "error.internal_server_error"
+                  defaultValue: "Internal server error"
+                description:
+                  key: "error.internal_server_error_description"
+                  defaultValue: "An unexpected error occurred while processing the request"
+
+  /users/me/agents/{id}:
+    get:
+      tags:
+        - Self
+      summary: Read one of the caller's agents
+      description: |
+        Returns an agent of any kind that the signed-in user owns, as the same object `GET /agents/{id}`
+        returns. An agent that does not exist, belongs to someone else, or is outside the organization unit the
+        access token names is not found. The token must be the user's own: a delegated token is refused.
+      security:
+        - OAuth2: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "The agent ID"
+        - $ref: '#/components/parameters/includeQueryParam'
+      responses:
+        "200":
+          description: The agent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnedAgentDetails'
+        "401":
+          description: No user access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1060"
+                message:
+                  key: "error.agentservice.authentication_required"
+                  defaultValue: "Authentication required"
+                description:
+                  key: "error.agentservice.authentication_required_description"
+                  defaultValue: "The request needs a user access token"
+        "403":
+          description: |
+            A delegated token, one issued to a client acting for the user (it carries an `act` claim),
+            such as an agent's own token for its owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1061"
+                message:
+                  key: "error.agentservice.delegated_token_not_allowed"
+                  defaultValue: "Delegated token not allowed"
+                description:
+                  key: "error.agentservice.delegated_token_not_allowed_description"
+                  defaultValue: "A token issued to a client acting for the user cannot manage the user's agents"
+        "404":
+          description: Not one of the caller's agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1004"
+                message:
+                  key: "error.agentservice.agent_not_found"
+                  defaultValue: "Agent not found"
+                description:
+                  key: "error.agentservice.agent_not_found_description"
+                  defaultValue: "The agent with the specified id does not exist"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "SSE-5000"
+                message:
+                  key: "error.internal_server_error"
+                  defaultValue: "Internal server error"
+                description:
+                  key: "error.internal_server_error_description"
+                  defaultValue: "An unexpected error occurred while processing the request"
+
+    put:
+      tags:
+        - Self
+      summary: Update one of the caller's personal agents
+      description: |
+        Replaces the part of a personal agent its owner may change, in the organization unit the access token
+        names: the description, the schema attributes (including the name), the grant types and the redirect
+        URIs. `attributes`, `grantTypes` and
+        `redirectUris` are required; a `description` left out is cleared. Any other field is refused, so no flow
+        setting, owner or OAuth client credential can be changed here. An attribute the agent's type
+        marks as a credential is refused (`AGT-1068`); the owner sets one with
+        `POST /users/me/agents/{id}/update-credentials`. Read the agent first and send these fields back with the
+        changes.
+
+        Grant types must be a subset of `authorization_code`, `urn:openid:params:grant-type:ciba`,
+        `urn:ietf:params:oauth:grant-type:device_code` and `refresh_token`. The device code grant needs the Device
+        Grant flow an administrator assigned, so it is refused on an agent that has none (`AGT-1065`), and removing
+        the grant removes the flow. An empty list removes every grant, so the agent gets no tokens until one is
+        added.
+        With `authorization_code`, the agent uses response type `code` and PKCE, and needs at least one redirect
+        URI; without it, both are removed. A grant the owner removes is refused from then on, including for
+        outstanding refresh tokens.
+      security:
+        - OAuth2: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "The agent ID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OwnedAgentUpdateRequest'
+            example:
+              description: "Answers questions about my spending"
+              attributes:
+                name: "Spending assistant"
+              grantTypes: ["authorization_code", "refresh_token"]
+              redirectUris: ["https://assistant.example.com/callback"]
+      responses:
+        "200":
+          description: The updated agent, as the same object `PUT /agents/{id}` returns
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnedAgentUpdateResponse'
+        "400":
+          description: |
+            A required field missing, a field outside the editable set, a grant type outside the personal set, or a
+            combination the OAuth client rules refuse (for example the authorization code grant without a
+            redirect URI).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1056"
+                message:
+                  key: "error.agentservice.grant_type_not_allowed_for_personal_agent"
+                  defaultValue: "Grant type not allowed"
+                description:
+                  key: "error.agentservice.grant_type_not_allowed_for_personal_agent_description"
+                  defaultValue: "A personal agent can only use the authorization code, CIBA, device code, and refresh token grants"
+        "401":
+          description: No user access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1060"
+                message:
+                  key: "error.agentservice.authentication_required"
+                  defaultValue: "Authentication required"
+                description:
+                  key: "error.agentservice.authentication_required_description"
+                  defaultValue: "The request needs a user access token"
+        "403":
+          description: |
+            A delegated token (one carrying an `act` claim, such as an agent's own token for its owner), or a
+            declarative agent, which cannot be changed at runtime.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                delegated-token:
+                  summary: A delegated token
+                  value:
+                    code: "AGT-1061"
+                    message:
+                      key: "error.agentservice.delegated_token_not_allowed"
+                      defaultValue: "Delegated token not allowed"
+                    description:
+                      key: "error.agentservice.delegated_token_not_allowed_description"
+                      defaultValue: "A token issued to a client acting for the user cannot manage the user's agents"
+                declarative-agent:
+                  summary: A declarative agent
+                  value:
+                    code: "AGT-1027"
+                    message:
+                      key: "error.agentservice.cannot_modify_declarative_resource"
+                      defaultValue: "Cannot modify declarative resource"
+                    description:
+                      key: "error.agentservice.cannot_modify_declarative_resource_description"
+                      defaultValue: "Declaratively managed agents cannot be modified via the API"
+        "404":
+          description: Not one of the caller's personal agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1004"
+                message:
+                  key: "error.agentservice.agent_not_found"
+                  defaultValue: "Agent not found"
+                description:
+                  key: "error.agentservice.agent_not_found_description"
+                  defaultValue: "The agent with the specified id does not exist"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "SSE-5000"
+                message:
+                  key: "error.internal_server_error"
+                  defaultValue: "Internal server error"
+                description:
+                  key: "error.internal_server_error_description"
+                  defaultValue: "An unexpected error occurred while processing the request"
+    delete:
+      tags:
+        - Self
+      summary: Delete one of the caller's personal agents
+      description: |
+        Deletes a personal agent the signed-in user owns, in the organization unit the access token names. An
+        agent that does not exist, is not a personal agent, belongs to someone else, or is outside that
+        organization unit is not found. The token must be the user's own: a delegated token is refused.
+
+        When token revocation is on (`oauth.token_revocation.enabled`, the default), the tokens issued
+        to the agent and those issued through its client ID are revoked, and its sessions end.
+      security:
+        - OAuth2: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "The agent ID"
+      responses:
+        "204":
+          description: The agent was deleted
+        "401":
+          description: No user access token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1060"
+                message:
+                  key: "error.agentservice.authentication_required"
+                  defaultValue: "Authentication required"
+                description:
+                  key: "error.agentservice.authentication_required_description"
+                  defaultValue: "The request needs a user access token"
+        "403":
+          description: |
+            A delegated token (one carrying an `act` claim, such as an agent's own token for its owner), or a
+            declarative agent, which cannot be changed at runtime.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                delegated-token:
+                  summary: A delegated token
+                  value:
+                    code: "AGT-1061"
+                    message:
+                      key: "error.agentservice.delegated_token_not_allowed"
+                      defaultValue: "Delegated token not allowed"
+                    description:
+                      key: "error.agentservice.delegated_token_not_allowed_description"
+                      defaultValue: "A token issued to a client acting for the user cannot manage the user's agents"
+                declarative-agent:
+                  summary: A declarative agent
+                  value:
+                    code: "AGT-1027"
+                    message:
+                      key: "error.agentservice.cannot_modify_declarative_resource"
+                      defaultValue: "Cannot modify declarative resource"
+                    description:
+                      key: "error.agentservice.cannot_modify_declarative_resource_description"
+                      defaultValue: "Declaratively managed agents cannot be modified via the API"
+        "404":
+          description: Not one of the caller's personal agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "AGT-1004"
+                message:
+                  key: "error.agentservice.agent_not_found"
+                  defaultValue: "Agent not found"
+                description:
+                  key: "error.agentservice.agent_not_found_description"
+                  defaultValue: "The agent with the specified id does not exist"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "SSE-5000"
+                message:
+                  key: "error.internal_server_error"
+                  defaultValue: "Internal server error"
+                description:
+                  key: "error.internal_server_error_description"
+                  defaultValue: "An unexpected error occurred while processing the request"
+
+  /users/me/agents/suspend:
+    post:
+      tags:
+        - Self
+      summary: Suspend all of the caller's personal agents
+      description: |
+        Suspends every personal agent of the caller, in the organization unit the access token names, that the
+        caller has not already suspended, after revoking the tokens issued to each agent's client. A token that
+        names no organization unit suspends none. An agent the organization suspended is suspended by the caller
+        too: the two suspensions are independent.
+      security:
+        - OAuth2: []
+      responses:
+        "200":
+          description: The caller's agents are suspended
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  suspendedCount:
+                    type: integer
+                    description: |
+                      How many agents this request suspended. Agents already suspended by the caller
+                      are not counted.
+                    example: 2
+        "401":
+          description: No user access token (`AGT-1060`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "403":
+          description: |
+            A delegated token (`AGT-1061`): one carrying an `act` claim, such as an agent's own token for its
+            owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /users/me/agents/{id}/suspend:
+    post:
+      tags:
+        - Self
+      summary: Suspend one of the caller's personal agents
+      description: |
+        Revokes the tokens issued to the agent's client, then suspends the agent until the caller lifts the
+        suspension. The agent's credentials and settings are kept. Suspending an agent the caller already
+        suspended changes nothing. The suspension is the caller's own: it is independent of a suspension by the
+        organization, which the caller cannot lift. The agent must be one of the caller's personal agents in the
+        organization unit the access token names; any other is not found.
+      security:
+        - OAuth2: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "The agent ID"
+      responses:
+        "204":
+          description: The agent is suspended by the caller
+        "401":
+          description: No user access token (`AGT-1060`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "403":
+          description: |
+            A delegated token (`AGT-1061`): one carrying an `act` claim, such as an agent's own token for its
+            owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "404":
+          description: Not one of the caller's personal agents (`AGT-1004`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /users/me/agents/{id}/unsuspend:
+    post:
+      tags:
+        - Self
+      summary: Lift the caller's suspension of one of their personal agents
+      description: |
+        Lifts the suspension the caller placed. A suspension by the organization stays in force, and the agent
+        stays suspended until an administrator lifts it. Lifting when the caller has not suspended the agent
+        changes nothing. The agent must be one of the caller's personal agents in the organization unit the access
+        token names; any other is not found.
+      security:
+        - OAuth2: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "The agent ID"
+      responses:
+        "204":
+          description: The caller's suspension is lifted
+        "401":
+          description: No user access token (`AGT-1060`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "403":
+          description: |
+            A delegated token (`AGT-1061`): one carrying an `act` claim, such as an agent's own token for its
+            owner.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "404":
+          description: Not one of the caller's personal agents (`AGT-1004`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /users/me/agents/{id}/update-credentials:
+    post:
+      tags:
+        - Self
+      summary: Update the credentials of one of the caller's personal agents
+      description: |
+        Sets new values for credentials the agent type's schema declares, such as a password, on a personal agent
+        the signed-in user owns. Only the credentials present in the request body are updated, and the others
+        keep their value. The values are stored hashed and no read returns them. Replacing a credential the agent
+        already holds revokes the tokens
+        issued with the agent as their subject and ends its sessions, as a user's credential update does, up to the
+        change and again once it is written; setting one the agent does not hold yet revokes nothing. Sending the
+        value the agent already holds still revokes. If the revocation before the write fails, the credential is
+        not changed. If the one after the write fails, the credential is stored but the request returns an error,
+        and setting it again revokes what is left. The client secret is not a credential attribute, and this
+        request cannot change it.
+
+        The caller must own the agent, hold every permission the agent holds, and be in the organization unit the
+        access token names; an agent that is not the caller's personal agent is not found. The token must be the
+        user's own: a delegated token is refused. An agent declared in a file, and one a control plane deployed,
+        are refused. An administrator cannot set a personal agent's credentials, and an update of the agent
+        through `PUT /agents/{id}` or `PUT /users/me/agents/{id}` that names a credential is refused (`AGT-1068`).
+
+        The owner sets the credentials without their current values, so the request needs a sign-in within the
+        server's maximum authentication age (`user.self_service.max_authentication_age_seconds`, 180 seconds by
+        default).
+      security:
+        - OAuth2: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: "The agent ID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSelfUserRequest'
+            example:
+              attributes:
+                password: "n3wP@ssword!"
+      responses:
+        "204":
+          description: Credentials updated
+        "400":
+          description: >
+            Bad request. The body has no credentials (`AGT-1001`), names one the agent type does not
+            declare or gives it an empty value (`AGT-1016`), or gives one a value its schema refuses (`AGT-1015`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "401":
+          description: >
+            No user access token (`AGT-1060`), or a sign-in older than the maximum authentication age, or a token
+            with no `auth_time` (`AUTH-4011`)
+          headers:
+            WWW-Authenticate:
+              description: >
+                `Bearer error="insufficient_user_authentication"` with `max_age` when the sign-in is too old
+                (RFC 9470). The client signs the user in again with `max_age` and retries.
+              schema:
+                type: string
+              example: 'Bearer error="insufficient_user_authentication", error_description="A more recent authentication is required", max_age="180"'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "403":
+          description: |
+            A delegated token (`AGT-1061`), such as an agent's own token for its owner; the caller does not hold
+            every permission the agent holds; or the agent is declared in a file (`AGT-1027`) or deployed by a
+            control plane (`AGT-1063`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "404":
+          description: Not one of the caller's personal agents (`AGT-1004`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /users/me/update-credentials:
+    post:
+      tags:
+        - Self
+      summary: Update a self user credential
+      description: |
+        Sets one of the signed-in user's credentials that the user type's schema declares, such as a password.
+        Passkeys have their own registration and are refused here.
+
+        - When the user holds the credential, `currentValue` must match it. A wrong value is not counted for
+          account lockout, and a lock does not refuse the change, so limit request volume on this route with
+          rate limiting.
+        - When the user does not hold it yet, `currentValue` is not used, and the request needs a sign-in within
+          the server's maximum authentication age (`user.self_service.max_authentication_age_seconds`, 180 seconds
+          by default).
+
+        Replacing a credential the user holds revokes the tokens issued to the user and ends their sessions,
+        including the token that made the request.
+      security:
+        - OAuth2: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSelfUserCredentialRequest'
+            example:
+              name: "password"
+              currentValue: "0ldP@ssword!"
+              newValue: "n3wP@ssword!"
+      responses:
+        "204":
+          description: Credential updated
+        "400":
+          description: >
+            Bad request. The body has no `name` or `newValue` (`USR-1049`), names a credential the user type does not
+            declare or a passkey, or gives a value its schema refuses; or the user holds the credential and
+            `currentValue` is missing (`USR-1047`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                missing-credential-change:
+                  summary: No name or new value, as in the earlier body
+                  value:
+                    code: "USR-1049"
+                    message:
+                      key: "error.userservice.missing_credential_change"
+                      defaultValue: "Missing credential change"
+                    description:
+                      key: "error.userservice.missing_credential_change_description"
+                      defaultValue: "A credential change needs the name and newValue fields"
+                current-credential-required:
+                  summary: Current value missing for a credential the user holds
+                  value:
+                    code: "USR-1047"
+                    message:
+                      key: "error.userservice.current_credential_required"
+                      defaultValue: "Current credential required"
+                    description:
+                      key: "error.userservice.current_credential_required_description"
+                      defaultValue: "Give the credential's current value to change it"
+        "401":
+          description: >
+            Missing or invalid authentication token, or, for a credential the user does not hold yet, a sign-in
+            older than the maximum authentication age or a token with no `auth_time` (`AUTH-4011`)
+          headers:
+            WWW-Authenticate:
+              description: >
+                `Bearer error="insufficient_user_authentication"` with `max_age` when the sign-in is too old
+                (RFC 9470). The client signs the user in again with `max_age` and retries.
+              schema:
+                type: string
+              example: 'Bearer error="insufficient_user_authentication", error_description="A more recent authentication is required", max_age="180"'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  summary: Missing or invalid token
+                  value:
+                    code: "AUTH-4010"
+                    message:
+                      key: "error.unauthorized"
+                      defaultValue: "Unauthorized"
+                    description:
+                      key: "error.unauthorized_description"
+                      defaultValue: "Authentication is required to access this resource"
+                recent-authentication-required:
+                  summary: Sign-in older than the maximum authentication age
+                  value:
+                    code: "AUTH-4011"
+                    message:
+                      key: "error.security.recent_authentication_required"
+                      defaultValue: "Recent authentication required"
+                    description:
+                      key: "error.security.recent_authentication_required_description"
+                      defaultValue: "Authenticate again: this change needs an authentication within the last 180 seconds"
+                      params:
+                        maxAge: "180"
+        "403":
+          description: >
+            A delegated token (`USR-1046`); a `currentValue` that does not match (`USR-1048`); or a user shared
+            into this organization unit, which only the owning organization unit can change (`USR-1045`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                delegated-token:
+                  summary: Delegated token
+                  value:
+                    code: "USR-1046"
+                    message:
+                      key: "error.userservice.delegated_token_not_allowed"
+                      defaultValue: "Delegated token not allowed"
+                    description:
+                      key: "error.userservice.delegated_token_not_allowed_description"
+                      defaultValue: "Credentials cannot be changed with a delegated token"
+                invalid-current-credential:
+                  summary: Current value does not match
+                  value:
+                    code: "USR-1048"
+                    message:
+                      key: "error.userservice.invalid_current_credential"
+                      defaultValue: "Invalid current credential"
+                    description:
+                      key: "error.userservice.invalid_current_credential_description"
+                      defaultValue: "The current value does not match the credential"
         "404":
           description: Authenticated user not found
           content:
@@ -1384,19 +3016,22 @@ paths:
                 count: 3
                 types:
                   - id: "660e8400-e29b-41d4-a716-446655440001"
-                    name: "employee"
+                    handle: "employee"
+                    displayName: "Employee"
                     ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                     allowSelfRegistration: false
                     systemAttributes:
                       display: "username"
                   - id: "550e8400-e29b-41d4-a716-446655440000"
-                    name: "customer"
+                    handle: "customer"
+                    displayName: "Customer"
                     ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
                     allowSelfRegistration: true
                     systemAttributes:
                       display: "email"
                   - id: "770e8400-e29b-41d4-a716-446655440002"
-                    name: "partner"
+                    handle: "partner"
+                    displayName: "Partner"
                     ouId: "770e8400-e29b-41d4-a716-446655440002"
                     allowSelfRegistration: false
                     systemAttributes:
@@ -1445,7 +3080,8 @@ paths:
             schema:
               $ref: '#/components/schemas/CreateUserTypeRequest'
             example:
-              name: "partner"
+              handle: "partner"
+              displayName: "Partner"
               ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
               allowSelfRegistration: false
               systemAttributes:
@@ -1482,7 +3118,8 @@ paths:
                 $ref: '#/components/schemas/UserType'
               example:
                 id: "880e8400-e29b-41d4-a716-446655440003"
-                name: "partner"
+                handle: "partner"
+                displayName: "Partner"
                 ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
                 allowSelfRegistration: false
                 systemAttributes:
@@ -1537,6 +3174,16 @@ paths:
                     description:
                       key: "error.entitytypeservice.invalid_user_type_request_description"
                       defaultValue: "One or more attribute definitions are invalid"
+                invalid-handle:
+                  summary: Invalid handle
+                  value:
+                    code: "USRS-1016"
+                    message:
+                      key: "error.entitytypeservice.invalid_entity_type_handle"
+                      defaultValue: "Invalid entity type handle"
+                    description:
+                      key: "error.entitytypeservice.invalid_entity_type_handle_description"
+                      defaultValue: "The handle must contain only lowercase letters, numbers, hyphens and underscores, and must start and end with a letter or a number"
         "409":
           description: Conflict
           content:
@@ -1546,11 +3193,11 @@ paths:
               example:
                 code: "USRS-1003"
                 message:
-                  key: "error.entitytypeservice.user_type_name_conflict"
-                  defaultValue: "User type name conflict"
+                  key: "error.entitytypeservice.user_type_handle_conflict"
+                  defaultValue: "User type handle conflict"
                 description:
-                  key: "error.entitytypeservice.user_type_name_conflict_description"
-                  defaultValue: "A user type with the same name already exists"
+                  key: "error.entitytypeservice.user_type_handle_conflict_description"
+                  defaultValue: "A user type with the same handle already exists"
         "500":
           description: Internal server error
 
@@ -1582,7 +3229,8 @@ paths:
                   summary: Employee schema with simple attributes
                   value:
                     id: "660e8400-e29b-41d4-a716-446655440001"
-                    name: "employee"
+                    handle: "employee"
+                    displayName: "Employee"
                     ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                     allowSelfRegistration: false
                     systemAttributes:
@@ -1614,7 +3262,8 @@ paths:
                   summary: Customer schema with complex attributes
                   value:
                     id: "550e8400-e29b-41d4-a716-446655440000"
-                    name: "customer"
+                    handle: "customer"
+                    displayName: "Customer"
                     ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
                     allowSelfRegistration: true
                     systemAttributes:
@@ -1671,6 +3320,8 @@ paths:
       description: |
         Updates an existing user type schema with new attribute definitions.
         This operation replaces the entire schema definition.
+        The handle is optional. When provided, it must match the existing handle of the user type.
+        The display name can be changed at any time.
       parameters:
         - in: path
           name: id
@@ -1686,7 +3337,8 @@ paths:
             schema:
               $ref: '#/components/schemas/UpdateUserTypeRequest'
             example:
-              name: "customer"
+              handle: "customer"
+              displayName: "Customer"
               ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
               allowSelfRegistration: true
               systemAttributes:
@@ -1719,7 +3371,8 @@ paths:
                 $ref: '#/components/schemas/UserType'
               example:
                 id: "550e8400-e29b-41d4-a716-446655440000"
-                name: "customer"
+                handle: "customer"
+                displayName: "Customer"
                 ouId: "26eec421-f1bb-4deb-a5d3-9ab6554c2ae6"
                 allowSelfRegistration: true
                 systemAttributes:
@@ -1770,6 +3423,16 @@ paths:
                     description:
                       key: "error.entitytypeservice.invalid_user_type_request_description"
                       defaultValue: "One or more attribute definitions are invalid"
+                handle-update-not-allowed:
+                  summary: Handle cannot be changed
+                  value:
+                    code: "USRS-1017"
+                    message:
+                      key: "error.entitytypeservice.entity_type_handle_update_not_allowed"
+                      defaultValue: "Entity type handle cannot be changed"
+                    description:
+                      key: "error.entitytypeservice.entity_type_handle_update_not_allowed_description"
+                      defaultValue: "The handle of an entity type cannot be changed once it is created"
         "404":
           description: User type not found
           content:
@@ -1784,20 +3447,6 @@ paths:
                 description:
                   key: "error.entitytypeservice.user_type_not_found_description"
                   defaultValue: "The user type with the specified id does not exist"
-        "409":
-          description: User type name already exists
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-              example:
-                code: "USRS-1003"
-                message:
-                  key: "error.entitytypeservice.user_type_name_conflict"
-                  defaultValue: "User type name conflict"
-                description:
-                  key: "error.entitytypeservice.user_type_name_conflict_description"
-                  defaultValue: "A user type with the same name already exists"
         "500":
           description: Internal server error
 
@@ -1883,7 +3532,28 @@ components:
           - display
       description: |
         Optional parameter to include additional display information in the response. The exact fields included depend on the endpoint. See each endpoint's response schema for details on which fields are enriched.
-    filterParam:
+    userIncludeAllQueryParam:
+      in: query
+      name: includeAll
+      required: false
+      description: |
+        Without `projectId`, a Control Plane lists only the users that belong to no project when the caller
+        can list the users of every organization unit. An `ouId` filter, or a caller limited to some
+        organization units, lists the users of those units, project users included. Set to `true` to list the
+        users of every project as well. A Data Plane always lists every one, so it ignores this parameter.
+      schema:
+        type: boolean
+        default: false
+    userProjectIdQueryParam:
+      in: query
+      name: projectId
+      required: false
+      description: |
+        Lists the users of the project. A project that does not exist has no users.
+      schema:
+        type: string
+      example: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+    userFilterParam:
       in: query
       name: filter
       required: false
@@ -1895,9 +3565,15 @@ components:
         - `username eq "john.doe"` - Users with username = "john.doe"'
         - `age eq 25` - Users with age = 25
         - `address.city eq "Mountain View"` - Users with address.city = "Mountain View"
+        - `ouId eq "456e8400-e29b-41d4-a716-446655440001"` - Users the organization unit owns,
+          followed by the users shared into it. With `projectId`, only the project's users that
+          organization unit owns, and no other filter.
       schema:
         type: string
       examples:
+        organization-unit:
+          summary: Users owned by or shared into an organization unit
+          value: 'ouId eq "456e8400-e29b-41d4-a716-446655440001"'
         simple-string:
           summary: Simple string filter
           value: 'username eq "john.doe"'
@@ -1907,6 +3583,513 @@ components:
         complex:
           summary: Complex filtering
           value: 'address.city eq "Mountain View"'
+    userIdPathParam:
+      in: path
+      name: id
+      required: true
+      description: User ID
+      schema:
+        type: string
+        format: uuid
+      example: "9a475e1e-b0cb-4b29-8df5-2e5b24fb0ed3"
+    userSharingPolicyIdPathParam:
+      in: path
+      name: policyId
+      required: true
+      description: Sharing policy ID
+      schema:
+        type: string
+      example: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+
+  responses:
+    SharedUserReadOnly:
+      description: |
+        The caller may not change the user. A caller confined to an organization unit the user is shared
+        into gets `USR-1045`: only the organization unit that owns the user can change or delete it. Any
+        other caller without access gets the generic forbidden error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: "USR-1045"
+            message:
+              key: "error.userservice.shared_user_read_only"
+              defaultValue: "Shared user is read only"
+            description:
+              key: "error.userservice.shared_user_read_only_description"
+              defaultValue: "Only the organization unit that owns the user can change or delete it"
+    UserSharingPolicyCreateBadRequest:
+      description: |
+        The policy is not one the issuing organization unit may write. The code says which kind of
+        mistake it is, and the description says what is wrong with this request in particular.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            declaredUser:
+              summary: The owner's policy of a user declared in a resource file
+              value:
+                code: "USR-1025"
+                message:
+                  key: "error.userservice.cannot_modify_declarative_resource"
+                  defaultValue: "Cannot modify declarative resource"
+                description:
+                  key: "error.userservice.cannot_modify_declarative_resource_description"
+                  defaultValue: "The user is declarative and cannot be modified or deleted"
+            deployedUser:
+              summary: The owner's policy of a user a Control Plane deployed, on a Data Plane
+              value:
+                code: "USR-1044"
+                message:
+                  key: "error.userservice.managed_user"
+                  defaultValue: "Cannot modify a user deployed by the control plane"
+                description:
+                  key: "error.userservice.managed_user_description"
+                  defaultValue: "The user was deployed by the control plane and can only be changed there"
+            noSection:
+              summary: No section stated
+              value:
+                code: "USR-1029"
+                message:
+                  key: "error.userservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_request_format_description"
+                  defaultValue: "The request body is malformed, reaches no organization unit, or states a section with fields its mode does not take: the policy reaches no organization unit"
+            fieldTheModeDoesNotTake:
+              summary: A section carrying a field its mode does not take
+              value:
+                code: "USR-1029"
+                message:
+                  key: "error.userservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_request_format_description"
+                  defaultValue: "The request body is malformed, reaches no organization unit, or states a section with fields its mode does not take: childUnits with mode all takes no units"
+            unitNamedTwice:
+              summary: An organization unit named twice, or one the issuer may not name
+              value:
+                code: "USR-1029"
+                message:
+                  key: "error.userservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_target_ou_description"
+                  defaultValue: "The target organization unit does not satisfy the policy's constraints: acme-customer-a is named more than once"
+            rolesNotOnNamedUnit:
+              summary: A roles rule anywhere but on a named child unit with reach unit
+              value:
+                code: "USR-1039"
+                message:
+                  key: "error.userservice.roles_not_on_named_unit"
+                  defaultValue: "Roles can be mandated only on named child units"
+                description:
+                  key: "error.userservice.roles_not_on_named_unit_description"
+                  defaultValue: "Set the roles rule on a unit listed under childUnits in selected mode with reach unit, not on a subtree or on a section that reaches every unit"
+            rolesRuleNotFixed:
+              summary: A roles rule that lists no role, or carries excludedValues
+              value:
+                code: "USR-1040"
+                message:
+                  key: "error.userservice.roles_rule_not_fixed"
+                  defaultValue: "Invalid roles rule"
+                description:
+                  key: "error.userservice.roles_rule_not_fixed_description"
+                  defaultValue: "A roles rule must list at least one role in value, without excludedValues"
+            mandatedRolesNotSupported:
+              summary: Roles mandated while roles load only from resource files
+              value:
+                code: "ROL-1038"
+                message:
+                  key: "error.roleservice.mandated_roles_not_supported"
+                  defaultValue: "Mandated roles are not supported"
+                description:
+                  key: "error.roleservice.mandated_roles_not_supported_description"
+                  defaultValue: "Roles load only from declarative resource files, so a sharing policy cannot mandate them. Use the mutable or composite role store"
+            mandatedRoleNotInOU:
+              summary: A mandated role the organization unit neither owns nor has shared with it
+              value:
+                code: "ROL-1035"
+                message:
+                  key: "error.roleservice.mandated_role_not_in_ou"
+                  defaultValue: "Role is not available in the organization unit"
+                description:
+                  key: "error.roleservice.mandated_role_not_in_ou_description"
+                  defaultValue: "A sharing policy can only mandate a role in an organization unit that owns the role or has it shared with it"
+            deploymentWideReach:
+              summary: A reach this endpoint may not create
+              value:
+                code: "USR-1037"
+                message:
+                  key: "error.userservice.deployment_wide_sharing_not_allowed"
+                  defaultValue: "Deployment-wide sharing is not allowed"
+                description:
+                  key: "error.userservice.deployment_wide_sharing_not_allowed_description"
+                  defaultValue: "A policy reaching all organization units or the roots of all other trees can only be created from a declarative resource file or an import"
+
+    UserSharingPolicyListBadRequest:
+      description: The page the listing asked for is not one it can return.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            invalidPage:
+              summary: A limit or offset outside its bounds, or not a number at all
+              description: |
+                A value this endpoint cannot parse and one the sharing framework refuses answer the
+                same way, so a caller sees one error for one mistake.
+              value:
+                code: "USR-1011"
+                message:
+                  key: "error.userservice.invalid_limit_parameter"
+                  defaultValue: "Invalid pagination parameter"
+                description:
+                  key: "error.userservice.invalid_limit_parameter_description"
+                  defaultValue: "The limit parameter must be a positive integer"
+
+    UserSharingPolicyUpdateBadRequest:
+      description: |
+        The replacement is not one this policy may become. Alongside the mistakes a create can
+        make, an edit answers for the reach the policy already has.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            noSection:
+              summary: No section stated
+              value:
+                code: "USR-1029"
+                message:
+                  key: "error.userservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_request_format_description"
+                  defaultValue: "The request body is malformed, reaches no organization unit, or states a section with fields its mode does not take: the policy reaches no organization unit"
+            fieldTheModeDoesNotTake:
+              summary: A section carrying a field its mode does not take
+              value:
+                code: "USR-1029"
+                message:
+                  key: "error.userservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_request_format_description"
+                  defaultValue: "The request body is malformed, reaches no organization unit, or states a section with fields its mode does not take: childUnits with mode all takes no units"
+            unitNamedTwice:
+              summary: An organization unit named twice, or one the issuer may not name
+              value:
+                code: "USR-1029"
+                message:
+                  key: "error.userservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_target_ou_description"
+                  defaultValue: "The target organization unit does not satisfy the policy's constraints: acme-customer-a is named more than once"
+            rolesNotOnNamedUnit:
+              summary: A roles rule anywhere but on a named child unit with reach unit
+              value:
+                code: "USR-1039"
+                message:
+                  key: "error.userservice.roles_not_on_named_unit"
+                  defaultValue: "Roles can be mandated only on named child units"
+                description:
+                  key: "error.userservice.roles_not_on_named_unit_description"
+                  defaultValue: "Set the roles rule on a unit listed under childUnits in selected mode with reach unit, not on a subtree or on a section that reaches every unit"
+            rolesRuleNotFixed:
+              summary: A roles rule that lists no role, or carries excludedValues
+              value:
+                code: "USR-1040"
+                message:
+                  key: "error.userservice.roles_rule_not_fixed"
+                  defaultValue: "Invalid roles rule"
+                description:
+                  key: "error.userservice.roles_rule_not_fixed_description"
+                  defaultValue: "A roles rule must list at least one role in value, without excludedValues"
+            mandatedRolesNotSupported:
+              summary: Roles mandated while roles load only from resource files
+              value:
+                code: "ROL-1038"
+                message:
+                  key: "error.roleservice.mandated_roles_not_supported"
+                  defaultValue: "Mandated roles are not supported"
+                description:
+                  key: "error.roleservice.mandated_roles_not_supported_description"
+                  defaultValue: "Roles load only from declarative resource files, so a sharing policy cannot mandate them. Use the mutable or composite role store"
+            mandatedRoleNotInOU:
+              summary: A mandated role the organization unit neither owns nor has shared with it
+              value:
+                code: "ROL-1035"
+                message:
+                  key: "error.roleservice.mandated_role_not_in_ou"
+                  defaultValue: "Role is not available in the organization unit"
+                description:
+                  key: "error.roleservice.mandated_role_not_in_ou_description"
+                  defaultValue: "A sharing policy can only mandate a role in an organization unit that owns the role or has it shared with it"
+            sectionKindChange:
+              summary: An edit that turns a section naming units into one reaching a whole group, or the reverse
+              value:
+                code: "USR-1029"
+                message:
+                  key: "error.userservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.scope_family_change_description"
+                  defaultValue: "A section naming organization units individually cannot become one reaching a whole family, or the reverse; delete the policy and issue the one you want instead"
+            declaredPolicy:
+              summary: An edit aimed at a policy a resource file declares
+              value:
+                code: "USR-1033"
+                message:
+                  key: "error.userservice.sharing_policy_declared"
+                  defaultValue: "Sharing policy is declared"
+                description:
+                  key: "error.userservice.sharing_policy_declared_description"
+                  defaultValue: "The sharing policy is declared in a resource file and cannot be changed through the API"
+            declarativeStore:
+              summary: An edit while users are in the declarative store mode
+              value:
+                code: "USR-1025"
+                message:
+                  key: "error.userservice.cannot_modify_declarative_resource"
+                  defaultValue: "Cannot modify declarative resource"
+                description:
+                  key: "error.userservice.cannot_modify_declarative_resource_description"
+                  defaultValue: "The user is declarative and cannot be modified or deleted"
+            deployedUser:
+              summary: An edit of the owner's policy of a user a Control Plane deployed, on a Data Plane
+              value:
+                code: "USR-1044"
+                message:
+                  key: "error.userservice.managed_user"
+                  defaultValue: "Cannot modify a user deployed by the control plane"
+                description:
+                  key: "error.userservice.managed_user_description"
+                  defaultValue: "The user was deployed by the control plane and can only be changed there"
+
+    UserSharingPolicyDeleteBadRequest:
+      description: |
+        The policy exists but cannot be removed here: a resource file or a Control Plane owns it, the
+        store is declarative, or revoking its tokens needs more criteria than one change may record. A
+        policy that is simply absent answers 204, because a delete says what the state should be afterwards.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            declaredPolicy:
+              summary: A delete aimed at a policy a resource file declares
+              value:
+                code: "USR-1033"
+                message:
+                  key: "error.userservice.sharing_policy_declared"
+                  defaultValue: "Sharing policy is declared"
+                description:
+                  key: "error.userservice.sharing_policy_declared_description"
+                  defaultValue: "The sharing policy is declared in a resource file and cannot be changed through the API"
+            declarativeStore:
+              summary: A delete while users are in the declarative store mode
+              value:
+                code: "USR-1025"
+                message:
+                  key: "error.userservice.cannot_modify_declarative_resource"
+                  defaultValue: "Cannot modify declarative resource"
+                description:
+                  key: "error.userservice.cannot_modify_declarative_resource_description"
+                  defaultValue: "The user is declarative and cannot be modified or deleted"
+            deployedUser:
+              summary: A delete of the owner's policy of a user a Control Plane deployed, on a Data Plane
+              value:
+                code: "USR-1044"
+                message:
+                  key: "error.userservice.managed_user"
+                  defaultValue: "Cannot modify a user deployed by the control plane"
+                description:
+                  key: "error.userservice.managed_user_description"
+                  defaultValue: "The user was deployed by the control plane and can only be changed there"
+            entryLimit:
+              summary: A delete whose token revocation would need more criteria than one change may record
+              value:
+                code: "USR-1029"
+                message:
+                  key: "error.userservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.revocationservice.entry_limit_exceeded_description"
+                  defaultValue: "The change would record 10001 revocation entries, more than the 10000 allowed for one change"
+
+    UserOverlayRulesBadRequest:
+      description: The request does not say which organization unit to resolve for.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            missingOuId:
+              summary: The ouId query parameter is absent or empty
+              value:
+                code: "USR-1035"
+                message:
+                  key: "error.userservice.missing_ou_id_parameter"
+                  defaultValue: "Missing required parameter"
+                description:
+                  key: "error.userservice.missing_ou_id_parameter_description"
+                  defaultValue: "The 'ouId' query parameter is required"
+
+    SharingUserNotFound:
+      description: No such user
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: "USR-1003"
+            message:
+              key: "error.userservice.user_not_found"
+              defaultValue: "User not found"
+            description:
+              key: "error.userservice.user_not_found_description"
+              defaultValue: "The user with the specified id does not exist"
+
+    UserOverlayNotResolvable:
+      description: |
+        No such user, or no sharing policy reaches the organization unit, so the user
+        is not available there and has no terms to resolve.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            notShared:
+              summary: An organization unit no policy reaches
+              value:
+                code: "USR-1034"
+                message:
+                  key: "error.userservice.user_not_shared_to_ou"
+                  defaultValue: "User is not shared to the organization unit"
+                description:
+                  key: "error.userservice.user_not_shared_to_ou_description"
+                  defaultValue: "No sharing policy reaches the specified organization unit, so the user is not available there"
+            noSuchUser:
+              summary: No such user
+              value:
+                code: "USR-1003"
+                message:
+                  key: "error.userservice.user_not_found"
+                  defaultValue: "User not found"
+                description:
+                  key: "error.userservice.user_not_found_description"
+                  defaultValue: "The user with the specified id does not exist"
+
+    UserSharingPolicyNotFound:
+      description: No such sharing policy on this user
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: "USR-1030"
+            message:
+              key: "error.userservice.sharing_policy_not_found"
+              defaultValue: "Sharing policy not found"
+            description:
+              key: "error.userservice.sharing_policy_not_found_description"
+              defaultValue: "The user has no sharing policy with the specified id"
+
+    UserSharingPolicyConflict:
+      description: |
+        The organization unit already holds a policy for this user, or the policy moved
+        since it was read.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            alreadyExists:
+              summary: A second policy for the same organization unit
+              value:
+                code: "USR-1031"
+                message:
+                  key: "error.userservice.sharing_policy_exists"
+                  defaultValue: "Sharing policy already exists"
+                description:
+                  key: "error.userservice.sharing_policy_exists_description"
+                  defaultValue: "This organization unit already has a sharing policy for the user; edit it instead"
+            staleVersion:
+              summary: An edit against a stale version
+              value:
+                code: "USR-1032"
+                message:
+                  key: "error.userservice.sharing_policy_version_mismatch"
+                  defaultValue: "Sharing policy version mismatch"
+                description:
+                  key: "error.userservice.sharing_policy_version_mismatch_description"
+                  defaultValue: "The sharing policy changed since it was read; read it again and retry the edit"
+
+    UserSharingPolicyDeleteConflict:
+      description: The user's sharing changed while its tokens were being revoked. Retry the delete.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: "USR-1032"
+            message:
+              key: "error.userservice.sharing_policy_version_mismatch"
+              defaultValue: "Sharing policy version mismatch"
+            description:
+              key: "error.sharingservice.sharing_changed_during_revocation_description"
+              defaultValue: "The resource's sharing changed while access was being revoked; retry the change"
+
+    UserSharingServerError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: "USR-5000"
+            message:
+              key: "error.internal_server_error"
+              defaultValue: "Internal server error"
+            description:
+              key: "error.internal_server_error_description"
+              defaultValue: "An unexpected error occurred while processing the request"
+
+    SharingForbidden:
+      description: |
+        The caller may not act for the organization unit the request concerns: the initiating
+        organization unit for a create, edit, or delete, and the user's own unit or the policy's
+        initiating unit for a read.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            unauthorized:
+              summary: The caller may not act for the organization unit
+              value:
+                code: "SSE-4030"
+                message:
+                  key: "error.unauthorized"
+                  defaultValue: "Unauthorized"
+                description:
+                  key: "error.unauthorized_description"
+                  defaultValue: "The caller is not authorized to perform this operation"
+            grantNotPermitted:
+              summary: A share mandating a role the caller may not grant
+              value:
+                code: "SAZ-4030"
+                message:
+                  key: "error.sysauthz.grant_not_permitted"
+                  defaultValue: "Insufficient privileges to grant these permissions"
+                description:
+                  key: "error.sysauthz.grant_not_permitted_description"
+                  defaultValue: "The operation would grant permissions that the caller does not hold"
+
   schemas:
     ResourceUsage:
       type: object
@@ -1935,10 +4118,11 @@ components:
           type: string
           description: |
             What happens to this resource when the target resource is deleted.
+            - `restrict`: the target cannot be deleted while the reference exists.
             - `fallback`: the reference is kept as-is.
-            - `cascade`: the resource is permanently deleted.
-          enum: [fallback, cascade]
-          example: fallback
+            - `cascade`: the resource is permanently deleted with the target.
+          enum: [restrict, fallback, cascade]
+          example: restrict
 
     ResourceUsagesSummary:
       type: object
@@ -1955,7 +4139,8 @@ components:
       type: object
       description: |
         Resources that reference a target resource, aggregated across all resource types.
-        Drives pre-delete confirmation dialogs; informational only.
+        Drives pre-delete confirmation dialogs. A usage whose `behaviorOnDelete` is `restrict` blocks the
+        deletion.
       properties:
         totalResults:
           type: integer
@@ -1989,8 +4174,23 @@ components:
           type: string
           readOnly: true
           description: "Human-readable handle of the organization unit (only included when include=display query parameter is used)."
+        projectId:
+          type: string
+          description: "ID of the project this user belongs to. Absent when the user belongs to the organization."
         type:
           type: string
+        verifiedAttributes:
+          type: object
+          readOnly: true
+          description: Verification timestamps, one for each recorded verification of the user's attributes. Empty when none is verified. Omitted from a listing that returns identifiers only, and when the verification state could not be read. Set by the server and never accepted on a write.
+          additionalProperties:
+            type: object
+            required: [verifiedAt]
+            properties:
+              verifiedAt:
+                type: string
+                format: date-time
+                readOnly: true
         attributes:
           type: object
           additionalProperties: true
@@ -2002,6 +4202,625 @@ components:
           type: boolean
           readOnly: true
           description: "Whether the user is declarative and cannot be modified or deleted by clients."
+        isOwnedByOU:
+          type: boolean
+          readOnly: true
+          description: |
+            Whether the organization unit the user is listed or read under (its `ouId`) owns the user
+            rather than being shared it. Present in user lists and when a user is read by id.
+        status:
+          $ref: '#/components/schemas/UserAccessStatus'
+        lastLoginAt:
+          type: string
+          format: date-time
+          readOnly: true
+          description: |
+            When the user last signed in, including session reuse. Set by the server and never
+            accepted on a write.
+
+            Absent until recorded. Recording is off for users unless
+            `accountAccess.user.recordLastLogin` is enabled, and the value can lag the latest
+            sign-in by up to `accountAccess.user.lastLoginResolutionSeconds` (one hour by default).
+            Use it to find inactive accounts, not to audit individual sign-ins.
+          example: "2026-09-09T18:22:04Z"
+
+    UserAccessStatus:
+      type: object
+      readOnly: true
+      description: |
+        The user's effective access status and the reason for it. Computed when the user is read
+        or updated, and never accepted on a write.
+      properties:
+        value:
+          type: string
+          readOnly: true
+          enum: [ACTIVE, LOCKED, SUSPENDED]
+          description: |
+            `ACTIVE`, `LOCKED` or `SUSPENDED`. When the user is both suspended and locked,
+            `SUSPENDED` is reported.
+
+            `SUSPENDED` is an administrative hold placed by the suspend flow. While suspended, the
+            user cannot authenticate, use existing sessions, get new or refreshed tokens, or recover
+            the account, but the record can still be updated. The unsuspend flow removes the
+            suspension and leaves the user `LOCKED` until self-service recovery or the unlock flow
+            clears the lock.
+
+            `LOCKED` is a hold after repeated failed sign-ins or after a suspension is released.
+            The suspension release lock does not expire, even when automatic locking is disabled.
+            An automatic lock does not expire when its duration is `0` or it forms at
+            `maxConsecutiveFailures`; other automatic locks expire on their own. Self-service
+            recovery with an unlock step or the administration unlock flow clears a lock earlier.
+          example: "ACTIVE"
+        details:
+          type: object
+          readOnly: true
+          description: |
+            Why the status applies and how it is cleared. Absent for `ACTIVE`.
+
+            An authentication refusal states only that the account is locked or suspended. The
+            locked methods, expiry times, and operator note are returned only here, to callers
+            allowed to read the user.
+          properties:
+            reason:
+              type: string
+              readOnly: true
+              enum: [FAILED_ATTEMPTS, SUSPENSION_RELEASE_LOCK, ADMINISTRATIVE_SUSPENSION]
+              description: |
+                What caused the status. `FAILED_ATTEMPTS` is an automatic lock after repeated failed
+                sign-ins. `SUSPENSION_RELEASE_LOCK` is the account-wide lock the unsuspend flow
+                leaves, which does not expire. `ADMINISTRATIVE_SUSPENSION` is a suspension placed by
+                an operator.
+
+                One reason covers every entry in `lockedMethods`. A suspension release lock is never
+                reported together with authentication method locks.
+              example: "FAILED_ATTEMPTS"
+            appliedBy:
+              type: array
+              readOnly: true
+              items:
+                type: string
+                enum: [organization]
+              description: |
+                Every party holding the user suspended. Always `organization` for a user. Present only
+                when the status is `SUSPENDED`.
+              example: ["organization"]
+            since:
+              type: string
+              format: date-time
+              readOnly: true
+              description: When the operator placed the hold. Absent for an automatic lock.
+            operatorNote:
+              type: string
+              readOnly: true
+              maxLength: 100
+              description: |
+                The note the operator entered when placing the hold. Absent when none was entered.
+                Never included in an authentication refusal or in `/users/me` responses.
+              example: "Credential exposure reported by the security team"
+            lockedMethods:
+              type: array
+              readOnly: true
+              description: |
+                The automatic locks currently in force, in a stable order. Absent unless the status
+                is `LOCKED`.
+
+                With `lockGranularity` set to `authentication_method`, each method locks separately,
+                so several entries can be present, each with its own expiry. An account-wide lock is
+                reported as a single entry with the method `account`.
+              items:
+                type: object
+                properties:
+                  method:
+                    type: string
+                    readOnly: true
+                    description: |
+                      The locked authentication method, such as `credential`, or `account` when every
+                      method is locked.
+                    example: "credential"
+                  expiresAt:
+                    type: string
+                    format: date-time
+                    readOnly: true
+                    description: |
+                      When the lock expires. **Absent when it does not expire**: self-service
+                      recovery or the unlock flow clears it.
+                    example: "2026-09-08T10:15:00Z"
+
+    AccessibleOrganizationUnit:
+      type: object
+      required: [id, handle, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        handle:
+          type: string
+        name:
+          type: string
+        logoUrl:
+          type: string
+          format: uri
+
+    AccessibleOrganizationUnitListResponse:
+      type: object
+      required: [current, totalResults, startIndex, count, organizationUnits, links]
+      properties:
+        current:
+          type: string
+          format: uuid
+          description: The organization unit the list is relative to.
+        totalResults:
+          type: integer
+          description: "Number of results that match the listing operation."
+        startIndex:
+          type: integer
+          description: "Index of the first element of the page, which will be equal to offset + 1."
+        count:
+          type: integer
+          description: "Number of elements in the returned page."
+        organizationUnits:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccessibleOrganizationUnit'
+        links:
+          type: array
+          items:
+            $ref: '#/components/schemas/Link'
+
+    UserOrganizationUnitListResponse:
+      type: object
+      required: [totalResults, startIndex, count, organizationUnits, links]
+      properties:
+        totalResults:
+          type: integer
+          description: "Number of results that match the listing operation."
+        startIndex:
+          type: integer
+          description: "Index of the first element of the page, which will be equal to offset + 1."
+        count:
+          type: integer
+          description: "Number of elements in the returned page."
+        organizationUnits:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccessibleOrganizationUnit'
+        links:
+          type: array
+          items:
+            $ref: '#/components/schemas/Link'
+
+    OwnedAgentOwner:
+      type: object
+      description: The agent's owner, always the caller, a local user.
+      required: [id]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: The caller's user ID.
+          example: "e1b6ba6c-deb2-4d24-87b0-bbf79fa4487c"
+        idType:
+          type: string
+          enum: [uuid]
+          example: "uuid"
+        isLocal:
+          type: boolean
+          enum: [true]
+          example: true
+
+    OwnedAgentLifespan:
+      type: object
+      readOnly: true
+      description: Where the agent stands in its lifespan, derived from `validUntil` on every read.
+      properties:
+        phase:
+          type: string
+          enum: [UNBOUNDED, ACTIVE, EXPIRED]
+          description: |
+            `UNBOUNDED` when the agent does not expire, `ACTIVE` while `validUntil` is ahead, and
+            `EXPIRED` from `validUntil` onward.
+          example: "ACTIVE"
+
+    OwnedAgentSummary:
+      type: object
+      required: [id]
+      description: |
+        An agent in the caller's list: the same summary `GET /agents` returns for each agent. Never includes a
+        client secret.
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-0000-0000-0000-000000000001"
+        ouId:
+          type: string
+          format: uuid
+        ouHandle:
+          type: string
+          readOnly: true
+        type:
+          type: string
+          example: "default"
+        description:
+          type: string
+          example: "Answers questions about my spending"
+        logoUrl:
+          type: string
+        clientId:
+          type: string
+          example: "pa_7f3e9c2a"
+        owner:
+          $ref: '#/components/schemas/OwnedAgentOwner'
+        projectId:
+          type: string
+          readOnly: true
+          description: The ID of the project this agent belongs to, if any.
+          example: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        validUntil:
+          type: string
+          format: date-time
+          readOnly: true
+          description: RFC 3339 instant at which the agent's lifespan ends. Omitted when the agent does not expire.
+          example: "2027-03-31T00:00:00Z"
+        lifespan:
+          $ref: '#/components/schemas/OwnedAgentLifespan'
+        isOwnedByOU:
+          type: boolean
+          readOnly: true
+          description: Always true, since the list holds only the agents in the access token's organization unit.
+        kind:
+          type: string
+          readOnly: true
+          example: "personal-assistant"
+        attributes:
+          type: object
+          additionalProperties: true
+          description: The agent's schema attributes, including its name.
+          example:
+            name: "Spending assistant"
+            software: "assistant-x"
+        isReadOnly:
+          type: boolean
+          readOnly: true
+          description: Whether the agent is declarative, so it cannot be changed or deleted at runtime.
+          example: false
+        status:
+          type: object
+          readOnly: true
+          additionalProperties: true
+          description: The agent's effective access status, as in `GET /agents`.
+        lastLoginAt:
+          type: string
+          format: date-time
+          readOnly: true
+    OwnedAgentDetails:
+      type: object
+      description: |
+        An agent as its owner reads it: the same object `GET /agents/{id}` returns. Never includes a client
+        secret.
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-0000-0000-0000-000000000001"
+        ouId:
+          type: string
+          format: uuid
+        ouHandle:
+          type: string
+          readOnly: true
+          description: Populated only when `include=display` is used.
+        type:
+          type: string
+          example: "default"
+        display:
+          type: string
+          readOnly: true
+          description: The agent's display label. Populated only when `include=display` is used.
+        description:
+          type: string
+          example: "Answers questions about my spending"
+        logoUrl:
+          type: string
+        clientId:
+          type: string
+          example: "pa_7f3e9c2a"
+        owner:
+          $ref: '#/components/schemas/OwnedAgentOwner'
+        projectId:
+          type: string
+          readOnly: true
+          description: The ID of the project this agent belongs to, if any.
+          example: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        validUntil:
+          type: string
+          format: date-time
+          readOnly: true
+          description: RFC 3339 instant at which the agent's lifespan ends. Omitted when the agent does not expire.
+          example: "2027-03-31T00:00:00Z"
+        lifespan:
+          $ref: '#/components/schemas/OwnedAgentLifespan'
+        kind:
+          type: string
+          readOnly: true
+          example: "personal-assistant"
+        attributes:
+          type: object
+          additionalProperties: true
+          description: The agent's schema attributes, including its name.
+          example:
+            name: "Spending assistant"
+            software: "assistant-x"
+        authFlowId:
+          type: string
+        registrationFlowId:
+          type: string
+        isRegistrationFlowEnabled:
+          type: boolean
+        themeId:
+          type: string
+          format: uuid
+        layoutId:
+          type: string
+          format: uuid
+        assertion:
+          type: object
+          additionalProperties: true
+          description: The agent's assertion settings, as in `GET /agents/{id}`.
+        loginConsent:
+          type: object
+          additionalProperties: true
+          description: The agent's login consent settings, as in `GET /agents/{id}`.
+        allowedUserTypes:
+          type: array
+          items:
+            type: string
+        allowedAgentTypes:
+          type: array
+          items:
+            type: string
+        inboundAuthConfig:
+          type: array
+          description: The agent's OAuth settings, as in `GET /agents/{id}`, without secrets.
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                enum: [oauth2]
+              config:
+                type: object
+                additionalProperties: true
+                properties:
+                  clientId:
+                    type: string
+                  grantTypes:
+                    type: array
+                    items:
+                      type: string
+                    example: ["authorization_code"]
+                  redirectUris:
+                    type: array
+                    items:
+                      type: string
+                    example: ["https://assistant.example.com/callback"]
+                  tokenEndpointAuthMethod:
+                    type: string
+                    example: "private_key_jwt"
+        status:
+          type: object
+          readOnly: true
+          description: The agent's effective access status, as in `GET /agents/{id}`.
+          properties:
+            value:
+              type: string
+              enum: [ACTIVE, LOCKED, SUSPENDED, EXPIRED]
+            details:
+              type: object
+              description: Why the status applies. Absent for `ACTIVE`.
+              properties:
+                reason:
+                  type: string
+                  enum: [FAILED_ATTEMPTS, ADMINISTRATIVE_SUSPENSION, OWNER_SUSPENSION, CASCADED_SUSPENSION,
+                    LIFESPAN_ENDED]
+                  description: |
+                    `ADMINISTRATIVE_SUSPENSION` when the organization holds the agent suspended, otherwise
+                    `OWNER_SUSPENSION` for the owner's own suspension, or `CASCADED_SUSPENSION` while the owner's
+                    account is suspended. `LIFESPAN_ENDED` for an agent whose `validUntil` has passed.
+                appliedBy:
+                  type: array
+                  items:
+                    type: string
+                    enum: [organization, owner, cascade]
+                  description: |
+                    Every party holding the agent suspended: the organization, the owner, or `cascade` while the
+                    owner's account is suspended. Each is independent, and the owner can lift only their own.
+                  example: ["owner"]
+                since:
+                  type: string
+                  format: date-time
+                  description: When the suspension that `reason` describes was placed, or when the lifespan ended.
+                operatorNote:
+                  type: string
+                  description: The note the operator entered when placing the hold, if any.
+                lockedMethods:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      method:
+                        type: string
+                      expiresAt:
+                        type: string
+                        format: date-time
+        lastLoginAt:
+          type: string
+          format: date-time
+          readOnly: true
+    OwnedAgentUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [attributes, grantTypes, redirectUris]
+      description: The whole part of a personal agent its owner may change.
+      properties:
+        description:
+          type: string
+          description: Left out or empty clears the description.
+        attributes:
+          type: object
+          additionalProperties: true
+          description: |
+            The agent's schema attributes, including its name. A credential attribute the agent's type declares
+            is stored hashed and never returned.
+        grantTypes:
+          type: array
+          items:
+            type: string
+          description: |
+            For a personal agent, a subset of `authorization_code`, `urn:openid:params:grant-type:ciba`,
+            `urn:ietf:params:oauth:grant-type:device_code` and `refresh_token`. The device code grant needs the Device
+            Grant flow an administrator assigned, so it is refused on an agent that has none, and removing the grant
+            removes the flow. An empty list removes every grant, so the agent gets no tokens until one is added.
+        redirectUris:
+          type: array
+          items:
+            type: string
+          description: At least one when `grantTypes` holds `authorization_code`.
+    OwnedAgentUpdateResponse:
+      type: object
+      description: |
+        A personal agent after its owner's update: the same object `PUT /agents/{id}` returns. The owner's
+        update never issues a client secret, so none is included.
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: "a1b2c3d4-0000-0000-0000-000000000001"
+        ouId:
+          type: string
+          format: uuid
+        ouHandle:
+          type: string
+          readOnly: true
+        type:
+          type: string
+          example: "default"
+        description:
+          type: string
+          example: "Answers questions about my spending"
+        logoUrl:
+          type: string
+        owner:
+          $ref: '#/components/schemas/OwnedAgentOwner'
+        projectId:
+          type: string
+          readOnly: true
+          description: The ID of the project this agent belongs to, if any.
+          example: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        validUntil:
+          type: string
+          format: date-time
+          readOnly: true
+          description: RFC 3339 instant at which the agent's lifespan ends. Omitted when the agent does not expire.
+          example: "2027-03-31T00:00:00Z"
+        lifespan:
+          $ref: '#/components/schemas/OwnedAgentLifespan'
+        kind:
+          type: string
+          readOnly: true
+          example: "personal-assistant"
+        attributes:
+          type: object
+          additionalProperties: true
+          description: The agent's schema attributes, including its name.
+          example:
+            name: "Spending assistant"
+            software: "assistant-x"
+        status:
+          type: object
+          readOnly: true
+          additionalProperties: true
+          description: The agent's effective access status after the update, as in `PUT /agents/{id}`.
+        lastLoginAt:
+          type: string
+          format: date-time
+          readOnly: true
+        authFlowId:
+          type: string
+        registrationFlowId:
+          type: string
+        isRegistrationFlowEnabled:
+          type: boolean
+        themeId:
+          type: string
+          format: uuid
+        layoutId:
+          type: string
+          format: uuid
+        assertion:
+          type: object
+          additionalProperties: true
+          description: The agent's assertion settings, as in `PUT /agents/{id}`.
+        loginConsent:
+          type: object
+          additionalProperties: true
+          description: The agent's login consent settings, as in `PUT /agents/{id}`.
+        allowedUserTypes:
+          type: array
+          items:
+            type: string
+        allowedAgentTypes:
+          type: array
+          items:
+            type: string
+        inboundAuthConfig:
+          type: array
+          description: The agent's OAuth settings, as in `PUT /agents/{id}`, without secrets.
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                enum: [oauth2]
+              config:
+                type: object
+                additionalProperties: true
+                properties:
+                  clientId:
+                    type: string
+                  grantTypes:
+                    type: array
+                    items:
+                      type: string
+                    example: ["authorization_code"]
+                  redirectUris:
+                    type: array
+                    items:
+                      type: string
+                    example: ["https://assistant.example.com/callback"]
+                  tokenEndpointAuthMethod:
+                    type: string
+                    example: "private_key_jwt"
+    OwnedAgentListResponse:
+      type: object
+      properties:
+        totalResults:
+          type: integer
+          example: 1
+        startIndex:
+          type: integer
+          example: 1
+        count:
+          type: integer
+          example: 1
+        agents:
+          type: array
+          items:
+            $ref: '#/components/schemas/OwnedAgentSummary'
+        links:
+          type: array
+          items:
+            $ref: '#/components/schemas/Link'
 
     Link:
       type: object
@@ -2083,7 +4902,7 @@ components:
       properties:
         type:
           type: string
-          description: "The type of user"
+          description: "The handle of the user type"
           example: "employee"
         attributes:
           type: object
@@ -2098,15 +4917,18 @@ components:
 
     CreateUserRequest:
       type: object
-      required: [ouId, type]
+      required: [type]
       properties:
         ouId:
           type: string
           format: uuid
-          description: "The organization unit ID where the user will be created"
+          description: "The organization unit ID where the user will be created. Required unless projectId is given, which places the user in the system organization unit when ouId is left out."
+        projectId:
+          type: string
+          description: "ID of the project the user belongs to. Leave it out for a user of the organization. A user in a project must be in the system organization unit or in an organization unit of the project."
         type:
           type: string
-          description: "The type of user"
+          description: "The handle of the user type"
           example: "customer"
         attributes:
           type: object
@@ -2120,9 +4942,12 @@ components:
           type: string
           format: uuid
           description: "The organization unit ID where the user belongs"
+        projectId:
+          type: string
+          description: "ID of the project the user belongs to. An update that leaves it out keeps the user's project."
         type:
           type: string
-          description: "The type of user"
+          description: "The handle of the user type"
         attributes:
           type: object
           description: "User attributes"
@@ -2136,6 +4961,20 @@ components:
           description: "User attributes"
           additionalProperties: true
 
+    UpdateSelfUserCredentialRequest:
+      type: object
+      required: [name, newValue]
+      properties:
+        name:
+          type: string
+          description: "The credential attribute the user type's schema declares, such as `password`."
+        currentValue:
+          type: string
+          description: "The credential's current value. Required when the user holds the credential."
+        newValue:
+          type: string
+          description: "The value to set."
+
     UpdateUserCredentialsRequest:
       type: object
       required: [credentials]
@@ -2148,15 +4987,33 @@ components:
 
     UserType:
       type: object
-      required: [id, name, ouId, schema]
+      required: [id, handle, displayName, ouId, schema]
       properties:
+        isReadOnly:
+          type: boolean
+          readOnly: true
+          description: |
+            Whether the user type is read only: declared in a resource file, or deployed by a control
+            plane, which only a later deploy from the control plane changes.
+          example: false
         id:
           type: string
           format: uuid
           description: "The unique identifier of the user type"
-        name:
+        handle:
           type: string
-          description: "The user type this schema defines"
+          description: |
+            Unique handle of the user type (lowercase letters, numbers, hyphens, and underscores only).
+            The handle is unique among user types. Once set, the handle cannot be changed.
+          pattern: '^[a-z0-9][a-z0-9_-]*[a-z0-9]$|^[a-z0-9]$'
+          maxLength: 100
+          example: "customer"
+        displayName:
+          type: string
+          description: "Human-readable name of the user type. It does not need to be unique and can be changed at any time."
+          minLength: 1
+          maxLength: 100
+          example: "Customer"
         ouId:
           type: string
           format: uuid
@@ -2176,6 +5033,12 @@ components:
             display:
               type: string
               description: "The schema attribute to use as the human-readable display name for users of this type"
+            primaryEmail:
+              type: string
+              description: "Top-level email attribute used as the primary contact. Defaults to the only top-level email attribute; stays unset when there are several and none is selected. Must reference an email type."
+            primaryMobile:
+              type: string
+              description: "Top-level mobile attribute used as the primary contact. Defaults to the only top-level mobile attribute; stays unset when there are several and none is selected. Must reference a mobile type."
           additionalProperties: false
         schema:
           type: object
@@ -2183,17 +5046,19 @@ components:
           additionalProperties:
             oneOf:
               - type: object
-                description: "Leaf property - string or number"
+                description: "Leaf property - string, email, mobile, or number"
                 required: [type]
                 properties:
                   type:
                     type: string
-                    enum: ["string", "number"]
+                    enum: ["string", "email", "mobile", "number"]
                     description: "Data type of the property"
                   required:
                     type: boolean
                     default: false
                     description: "Whether this attribute must be provided for the user type"
+                  display:
+                    $ref: "#/components/schemas/UserTypeAttributeDisplay"
                   unique:
                     type: boolean
                     default: false
@@ -2201,12 +5066,12 @@ components:
                   credential:
                     type: boolean
                     default: false
-                    description: "Whether this property should be treated as a credential attribute"
+                    description: "Whether this property should be treated as a credential attribute. Not supported for email or mobile types."
                   enum:
                     type: array
                     items:
                       type: string
-                    description: "List of allowed values for this property"
+                    description: "List of allowed values for this property. Not supported for email or mobile types."
                   regex:
                     type: string
                     description: "Regular expression pattern for validating the property value"
@@ -2223,6 +5088,8 @@ components:
                     type: boolean
                     default: false
                     description: "Whether this attribute must be provided for the user type"
+                  display:
+                    $ref: "#/components/schemas/UserTypeAttributeDisplay"
                 additionalProperties: false
               - type: object
                 description: "Object property definition"
@@ -2236,11 +5103,13 @@ components:
                     type: boolean
                     default: false
                     description: "Whether this attribute must be provided for the user type"
+                  display:
+                    $ref: "#/components/schemas/UserTypeAttributeDisplay"
                   properties:
                     type: object
                     description: "Nested properties of the object"
                     additionalProperties:
-                      $ref: "#/components/schemas/UserType/properties/schema/additionalProperties"
+                      $ref: "#/components/schemas/UserTypeNestedProperty"
                 additionalProperties: false
               - type: object
                 description: "Array property definition"
@@ -2254,19 +5123,25 @@ components:
                     type: boolean
                     default: false
                     description: "Whether this attribute must be provided for the user type"
+                  display:
+                    $ref: "#/components/schemas/UserTypeAttributeDisplay"
                   items:
                     oneOf:
                       - type: object
-                        description: "Array of strings or numbers"
+                        description: "Array of strings, emails, mobiles, or numbers"
                         required: [type]
                         properties:
                           type:
                             type: string
-                            enum: ["string", "number"]
+                            enum: ["string", "email", "mobile", "number"]
                           enum:
                             type: array
                             items:
                               type: string
+                            description: "List of allowed values. Not supported for email or mobile types."
+                          regex:
+                            type: string
+                            description: "Custom validation pattern. Contact types use their default when omitted or empty."
                         additionalProperties: false
                       - type: object
                         description: "Array of booleans"
@@ -2286,7 +5161,7 @@ components:
                           properties:
                             type: object
                             additionalProperties:
-                              $ref: "#/components/schemas/UserType/properties/schema/additionalProperties"
+                              $ref: "#/components/schemas/UserTypeNestedProperty"
                         additionalProperties: false
                 additionalProperties: false
           example:
@@ -2328,6 +5203,140 @@ components:
                 type: "string"
                 enum: ["vip", "premium", "standard"]
 
+    UserTypeNestedProperty:
+      description: "A property nested in an object or an array of objects. Same as a top-level user type property, without display settings."
+      oneOf:
+        - type: object
+          description: "Leaf property - string, email, mobile, or number"
+          required: [type]
+          properties:
+            type:
+              type: string
+              enum: ["string", "email", "mobile", "number"]
+              description: "Data type of the property"
+            required:
+              type: boolean
+              default: false
+              description: "Whether this attribute must be provided for the user type"
+            unique:
+              type: boolean
+              default: false
+              description: "Whether this property must be unique across all users"
+            credential:
+              type: boolean
+              default: false
+              description: "Whether this property should be treated as a credential attribute. Not supported for email or mobile types."
+            enum:
+              type: array
+              items:
+                type: string
+              description: "List of allowed values for this property. Not supported for email or mobile types."
+            regex:
+              type: string
+              description: "Regular expression pattern for validating the property value"
+          additionalProperties: false
+        - type: object
+          description: "Leaf property - boolean"
+          required: [type]
+          properties:
+            type:
+              type: string
+              enum: ["boolean"]
+              description: "Data type of the property"
+            required:
+              type: boolean
+              default: false
+              description: "Whether this attribute must be provided for the user type"
+          additionalProperties: false
+        - type: object
+          description: "Object property definition"
+          required: [type, properties]
+          properties:
+            type:
+              type: string
+              enum: ["object"]
+              description: "Data type (object)"
+            required:
+              type: boolean
+              default: false
+              description: "Whether this attribute must be provided for the user type"
+            properties:
+              type: object
+              description: "Nested properties of the object"
+              additionalProperties:
+                $ref: "#/components/schemas/UserTypeNestedProperty"
+          additionalProperties: false
+        - type: object
+          description: "Array property definition"
+          required: [type, items]
+          properties:
+            type:
+              type: string
+              enum: ["array"]
+              description: "Data type (array)"
+            required:
+              type: boolean
+              default: false
+              description: "Whether this attribute must be provided for the user type"
+            items:
+              oneOf:
+                - type: object
+                  description: "Array of strings, emails, mobiles, or numbers"
+                  required: [type]
+                  properties:
+                    type:
+                      type: string
+                      enum: ["string", "email", "mobile", "number"]
+                    enum:
+                      type: array
+                      items:
+                        type: string
+                      description: "List of allowed values. Not supported for email or mobile types."
+                    regex:
+                      type: string
+                      description: "Custom validation pattern. Contact types use their default when omitted or empty."
+                  additionalProperties: false
+                - type: object
+                  description: "Array of booleans"
+                  required: [type]
+                  properties:
+                    type:
+                      type: string
+                      enum: ["boolean"]
+                  additionalProperties: false
+                - type: object
+                  description: "Array of objects"
+                  required: [type, properties]
+                  properties:
+                    type:
+                      type: string
+                      enum: ["object"]
+                    properties:
+                      type: object
+                      additionalProperties:
+                        $ref: "#/components/schemas/UserTypeNestedProperty"
+                  additionalProperties: false
+          additionalProperties: false
+
+    UserTypeAttributeDisplay:
+      type: object
+      description: "How a top-level attribute is presented when attributes are listed or collected. Nested properties don't accept it."
+      properties:
+        order:
+          type: integer
+          minimum: 0
+          description: "Position of the attribute when user attributes are listed or collected, lowest first, and by attribute name for the same order. Attributes without one follow the ordered ones."
+        onCreate:
+          type: object
+          description: "Settings for when a user account is created."
+          properties:
+            hidden:
+              type: boolean
+              default: false
+              description: "Whether an optional attribute is left out when a user account is created. A flow asks for optional attributes only when its Provisioning step enables includeOptional, or includeOptionalCredentials for optional credentials, and asks for an attribute the step declares in its own inputs even when it's hidden. Required attributes are always asked for."
+          additionalProperties: false
+      additionalProperties: false
+
     UserTypeListResponse:
       type: object
       properties:
@@ -2347,15 +5356,16 @@ components:
           type: array
           items:
             type: object
-            required: [id, name, ouId]
+            required: [id, handle, displayName, ouId]
             properties:
               id:
                 type: string
                 format: uuid
                 description: "The unique identifier of the user type"
-              name:
-                type: string
-                description: "The user type this schema defines"
+              handle:
+                $ref: "#/components/schemas/UserType/properties/handle"
+              displayName:
+                $ref: "#/components/schemas/UserType/properties/displayName"
               ouId:
                 type: string
                 format: uuid
@@ -2375,7 +5385,17 @@ components:
                   display:
                     type: string
                     description: "The schema attribute to use as the human-readable display name for users of this type"
+                  primaryEmail:
+                    type: string
+                    description: "Top-level email attribute used as the primary contact. Defaults to the only top-level email attribute; stays unset when there are several and none is selected. Must reference an email type."
+                  primaryMobile:
+                    type: string
+                    description: "Top-level mobile attribute used as the primary contact. Defaults to the only top-level mobile attribute; stays unset when there are several and none is selected. Must reference a mobile type."
                 additionalProperties: false
+              isReadOnly:
+                type: boolean
+                readOnly: true
+                description: "Indicates whether the user type is defined declaratively and cannot be modified through the API"
         links:
           type: array
           items:
@@ -2383,11 +5403,22 @@ components:
 
     CreateUserTypeRequest:
       type: object
-      required: [name, ouId, schema]
+      required: [handle, displayName, ouId, schema]
       properties:
-        name:
+        handle:
           type: string
-          description: "The user type this schema will define"
+          description: |
+            Unique handle for the user type (lowercase letters, numbers, hyphens, and underscores only).
+            The handle must be unique among user types. Once set, the handle cannot be changed.
+          pattern: '^[a-z0-9][a-z0-9_-]*[a-z0-9]$|^[a-z0-9]$'
+          maxLength: 100
+          example: "partner"
+        displayName:
+          type: string
+          description: "Human-readable name of the user type. It does not need to be unique."
+          minLength: 1
+          maxLength: 100
+          example: "Partner"
         ouId:
           type: string
           format: uuid
@@ -2406,11 +5437,22 @@ components:
 
     UpdateUserTypeRequest:
       type: object
-      required: [name, ouId, schema]
+      required: [displayName, ouId, schema]
       properties:
-        name:
+        handle:
           type: string
-          description: "The user type this schema defines"
+          description: |
+            Optional. The handle cannot be changed, so when provided it must match the handle the user
+            type was created with. When omitted, the existing handle is kept.
+          pattern: '^[a-z0-9][a-z0-9_-]*[a-z0-9]$|^[a-z0-9]$'
+          maxLength: 100
+          example: "customer"
+        displayName:
+          type: string
+          description: "Human-readable name of the user type. It does not need to be unique."
+          minLength: 1
+          maxLength: 100
+          example: "Customer"
         ouId:
           type: string
           format: uuid
@@ -2426,6 +5468,384 @@ components:
           description: "JSON Schema definition for the user type"
           additionalProperties:
             $ref: "#/components/schemas/UserType/properties/schema/additionalProperties"
+
+    UserSharingPolicyRequest:
+      type: object
+      additionalProperties: false
+      description: |
+        One organization unit's decision about this user. A policy states up to two
+        sections through this endpoint, and at least one: `childUnits` for the organization units
+        beneath the issuer, and `otherTreeRoots` for the roots of other trees. Each section either
+        reaches a whole group or names the organization units it reaches, never both.
+
+        A user shared with nobody has no policy at all.
+      anyOf:
+        - required: [childUnits]
+        - required: [otherTreeRoots]
+      properties:
+        initiatingOuId:
+          type: string
+          description: |
+            The organization unit whose decision this is. Omitted means the user's owner. A
+            unit other than the owner may only issue a policy where the user already reached
+            it and stopped there, and such a policy may state `childUnits` only.
+          example: "acme-root"
+        childUnits:
+          $ref: '#/components/schemas/UserChildUnits'
+        otherTreeRoots:
+          $ref: '#/components/schemas/UserOtherTreeRootsSelected'
+        version:
+          type: integer
+          description: |
+            The policy version the caller believes it is editing. Required on an edit, ignored on a
+            create.
+          example: 1
+
+    UserSharingPolicyUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      description: |
+        A replacement for a policy's sections. Whose decision the policy is cannot change, so an
+        edit names no `initiatingOuId`. It is held to the rules of a create, with these differences.
+
+        Each section keeps its kind. A section that reaches a whole group (`mode: all`, or
+        `allUnits`) stays one: its `excludedOuIds` can be added to or removed from, but the section
+        cannot be dropped or turned into one that names units. That is also how a policy that
+        already reaches every organization unit, or the root of every other tree, keeps that reach
+        here although a create may not state it. A section that names units may add or drop units,
+        change a unit's `reach`, or be removed, but cannot become one that reaches a whole group.
+
+        An edit cannot reach past an organization unit that has already shared the user on. Widening
+        that unit from `unit` to `subtree` is refused until the policy it issued is removed.
+      anyOf:
+        - required: [allUnits]
+        - required: [childUnits]
+        - required: [otherTreeRoots]
+      properties:
+        allUnits:
+          $ref: '#/components/schemas/UserAllUnits'
+        childUnits:
+          $ref: '#/components/schemas/UserChildUnits'
+        otherTreeRoots:
+          $ref: '#/components/schemas/UserOtherTreeRoots'
+        version:
+          type: integer
+          description: |
+            The policy version the caller believes it is editing. An edit against any other version
+            is refused, so a caller that has not seen the current one cannot overwrite it.
+          example: 1
+
+    UserAllUnits:
+      type: object
+      additionalProperties: false
+      description: |
+        Every organization unit in the deployment, at any depth, including units created later. It
+        stands alone: a policy that states it states neither `childUnits` nor `otherTreeRoots`.
+
+        A reach not bounded by the issuer's own position in the tree is a deployment decision, so
+        it is written where such decisions are reviewed: a resource file, or a document imported
+        from one. A create through this API may not state it. A policy written that way still
+        reads back through these endpoints, and an edit restates it to rewrite its exclusions.
+      properties:
+        excludedOuIds:
+          type: array
+          description: |
+            Organization units withheld from the section, each taking everything beneath it out of
+            reach as well. Any organization unit may be excluded.
+          items:
+            type: string
+          example: ["acme-trial-customers"]
+
+    UserChildUnits:
+      description: |
+        The organization units beneath the issuer. Exactly one of the two shapes below, chosen by
+        `mode`.
+      oneOf:
+        - $ref: '#/components/schemas/UserChildUnitsAll'
+        - $ref: '#/components/schemas/UserChildUnitsSelected'
+      discriminator:
+        propertyName: mode
+        mapping:
+          all: '#/components/schemas/UserChildUnitsAll'
+          selected: '#/components/schemas/UserChildUnitsSelected'
+
+    UserChildUnitsAll:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      description: Everything beneath the issuing organization unit, at any depth, including units created later.
+      properties:
+        mode:
+          type: string
+          enum: [all]
+        excludedOuIds:
+          type: array
+          description: |
+            Organization units withheld from the section, each taking everything beneath it out of
+            reach as well. Only organization units directly beneath the issuer may be excluded.
+          items:
+            type: string
+          example: ["acme-trial-customers"]
+
+    UserChildUnitsSelected:
+      type: object
+      additionalProperties: false
+      required: [mode, units]
+      description: |
+        Named organization units directly beneath the issuer. It takes no `excludedOuIds`: an
+        organization unit is withheld by leaving it out of `units`.
+      properties:
+        mode:
+          type: string
+          enum: [selected]
+        units:
+          type: array
+          minItems: 1
+          description: The organization units reached. An organization unit is listed only once in a policy.
+          items:
+            $ref: '#/components/schemas/UserChildUnit'
+
+    UserChildUnit:
+      type: object
+      additionalProperties: false
+      required: [ouId, reach]
+      properties:
+        ouId:
+          type: string
+          description: A direct child of the issuing organization unit.
+          example: "acme-customer-a"
+        reach:
+          type: string
+          enum: [unit, subtree]
+          description: |
+            How far the user carries from the named organization unit. `unit` reaches it and
+            nothing below it, which leaves it free to pass the user on itself. `subtree`
+            reaches it and everything below it at any depth.
+          example: unit
+        overlayRules:
+          $ref: '#/components/schemas/UserOverlayRules'
+
+    UserOverlayRules:
+      type: object
+      additionalProperties: false
+      description: |
+        The terms the organization unit holds the user on. A user declares one field, `roles`: the
+        roles the share mandates for the user in that organization unit. A rule is accepted only on
+        a unit named under `childUnits` in `selected` mode with `reach: unit`.
+      properties:
+        roles:
+          $ref: '#/components/schemas/UserRolesRule'
+
+    UserRolesRule:
+      type: object
+      additionalProperties: false
+      required: [editable, value]
+      description: |
+        The roles mandated for the user in the organization unit. Writing the share writes one
+        mandated role assignment for each role, in that organization unit. Updating the share brings
+        the assignments in line with the new list, and deleting the share removes them.
+
+        The rule is fixed: `editable` is `false` and `value` lists at least one role ID.
+
+        Each role must be owned by, or shared with, the organization unit, and the caller must be
+        allowed to grant it, by the same check as a direct assignment. A reshare from a mandated
+        unit can carry only roles from its own mandate.
+      properties:
+        editable:
+          type: boolean
+          enum: [false]
+          example: false
+        value:
+          type: array
+          minItems: 1
+          description: The IDs of the roles to mandate.
+          items:
+            type: string
+          example: ["0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a11"]
+
+    UserOtherTreeRoots:
+      description: |
+        The root organization units of other trees, as a policy carries them. Every shape a create
+        may send, plus the one that only a resource file or an imported document may introduce.
+
+        An edit sends this shape rather than the create's, because a policy that already reaches
+        the root of every other tree has to be able to restate that to rewrite its exclusions.
+      oneOf:
+        - $ref: '#/components/schemas/UserOtherTreeRootsSelected'
+        - $ref: '#/components/schemas/UserOtherTreeRootsAll'
+      discriminator:
+        propertyName: mode
+        mapping:
+          selected: '#/components/schemas/UserOtherTreeRootsSelected'
+          all: '#/components/schemas/UserOtherTreeRootsAll'
+
+    UserOtherTreeRootsSelected:
+      type: object
+      additionalProperties: false
+      required: [mode, units]
+      description: |
+        Named root organization units of other trees, and nothing below them. Owner only. Another
+        tree is reached at its root alone; that root passes the user on within its own tree.
+        The root of the owner's own tree is not another tree and cannot be named.
+
+        When the owner sits below a root, this additionally requires
+        `resource_sharing.allow_child_ou_cross_tree_sharing`.
+      properties:
+        mode:
+          type: string
+          enum: [selected]
+        units:
+          type: array
+          minItems: 1
+          description: The root organization units reached. An organization unit is listed only once in a policy.
+          items:
+            $ref: '#/components/schemas/UserRootUnit'
+
+    UserOtherTreeRootsAll:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      description: |
+        The root organization unit of every other tree, including trees created later. Only a
+        resource file or an imported document may introduce it, so a create never sends it.
+      properties:
+        mode:
+          type: string
+          enum: [all]
+        excludedOuIds:
+          type: array
+          description: Root organization units withheld from the section, and with them their trees.
+          items:
+            type: string
+          example: ["partner-root"]
+
+    UserRootUnit:
+      type: object
+      additionalProperties: false
+      required: [ouId]
+      properties:
+        ouId:
+          type: string
+          description: The root organization unit of another tree.
+          example: "partner-root"
+
+    UserSharingPolicy:
+      type: object
+      description: |
+        A recorded sharing policy. Its sections come back in the shape a request states them in, so
+        an edit copies them, with `version`, into a `UserSharingPolicyUpdateRequest`. The other fields
+        are set by the server and are refused in a request body. A section the policy does not state
+        is left out.
+      properties:
+        id:
+          type: string
+          description: The policy's own identifier.
+          example: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+        initiatingOuId:
+          type: string
+          description: |
+            The organization unit whose decision this policy is. The owning organization unit is
+            not repeated here: it belongs to the user, which this path already names.
+          example: "acme-root"
+        stage:
+          type: string
+          enum: [share, reshare]
+          description: "`share` when the owner issued it, `reshare` when a sharee did."
+        parentPolicyId:
+          type: string
+          description: The policy that made this one's issuer able to see the user. Empty for an owner-issued policy.
+        isReadOnly:
+          type: boolean
+          readOnly: true
+          description: Indicates if the policy is defined in declarative configuration and cannot be modified.
+        version:
+          type: integer
+          description: Bumped on every edit, and carried back on the next one.
+          example: 1
+        allUnits:
+          $ref: '#/components/schemas/UserAllUnits'
+        childUnits:
+          $ref: '#/components/schemas/UserChildUnits'
+        otherTreeRoots:
+          $ref: '#/components/schemas/UserOtherTreeRoots'
+
+    UserSharingPolicyListResponse:
+      type: object
+      properties:
+        totalResults:
+          type: integer
+          description: How many policies the user has, not how many this page holds.
+          example: 2
+        startIndex:
+          type: integer
+          description: The one-based position of the first policy in this page.
+          example: 1
+        count:
+          type: integer
+          description: How many policies this page holds.
+          example: 2
+        policies:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserSharingPolicy'
+        links:
+          type: array
+          description: Links to the first, previous, next and last pages, where they exist.
+          items:
+            $ref: '#/components/schemas/Link'
+          example:
+            - href: "/users/0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10/sharing-policies?offset=30&limit=30"
+              rel: "next"
+
+    UserResolvedOverlay:
+      type: object
+      description: What one organization unit may do with the user.
+      properties:
+        ouId:
+          type: string
+          example: "acme-customer-a"
+        isOwnedByOU:
+          type: boolean
+          description: Whether the organization unit owns the user rather than being shared it.
+        visible:
+          type: boolean
+          description: |
+            Whether the organization unit can see the user at all. This is what decides
+            whether it may be named as the accessing organization unit on a token request.
+        policyIds:
+          type: array
+          description: Every policy that contributed, so an answer is traceable to its inputs.
+          items:
+            type: string
+        rules:
+          type: object
+          description: |
+            The effective rule per templated field: which of the user's fields the
+            organization unit may override, and on what terms. A user declares one field, `roles`,
+            which is present when a user share mandates roles in the organization unit and is
+            otherwise left out, so the map is empty for most organization units.
+          additionalProperties:
+            $ref: '#/components/schemas/UserOverlayRule'
+
+    UserOverlayRule:
+      type: object
+      description: What a reached organization unit may do with one field.
+      properties:
+        editable:
+          type: boolean
+        value:
+          type: array
+          items:
+            type: string
+        allowedValues:
+          type: array
+          items:
+            type: string
+        excludedValues:
+          type: array
+          items:
+            type: string
 
     Error:
       type: object
@@ -2453,3 +5873,8 @@ components:
         defaultValue:
           type: string
           description: Default message in English (fallback).
+        params:
+          type: object
+          description: Values substituted for the `{{param(name)}}` placeholders in the message.
+          additionalProperties:
+            type: string

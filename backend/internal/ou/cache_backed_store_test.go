@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -22,9 +7,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -38,11 +23,11 @@ import (
 type CacheBackedOUStoreTestSuite struct {
 	suite.Suite
 	mockStore             *organizationUnitStoreInterfaceMock
-	ouByIDCache           *cachemock.CacheInterfaceMock[*providers.OrganizationUnit]
-	ouByHandleParentCache *cachemock.CacheInterfaceMock[*providers.OrganizationUnit]
+	ouByIDCache           *cachemock.CacheInterfaceMock[*OrganizationUnit]
+	ouByHandleParentCache *cachemock.CacheInterfaceMock[*OrganizationUnit]
 	cachedStore           *cacheBackedOUStore
-	ouByIDData            map[string]*providers.OrganizationUnit
-	ouByHandleParentData  map[string]*providers.OrganizationUnit
+	ouByIDData            map[string]*OrganizationUnit
+	ouByHandleParentData  map[string]*OrganizationUnit
 }
 
 func TestCacheBackedOUStoreTestSuite(t *testing.T) {
@@ -51,11 +36,11 @@ func TestCacheBackedOUStoreTestSuite(t *testing.T) {
 
 func (s *CacheBackedOUStoreTestSuite) SetupTest() {
 	s.mockStore = newOrganizationUnitStoreInterfaceMock(s.T())
-	s.ouByIDData = make(map[string]*providers.OrganizationUnit)
-	s.ouByHandleParentData = make(map[string]*providers.OrganizationUnit)
+	s.ouByIDData = make(map[string]*OrganizationUnit)
+	s.ouByHandleParentData = make(map[string]*OrganizationUnit)
 
-	s.ouByIDCache = cachemock.NewCacheInterfaceMock[*providers.OrganizationUnit](s.T())
-	s.ouByHandleParentCache = cachemock.NewCacheInterfaceMock[*providers.OrganizationUnit](s.T())
+	s.ouByIDCache = cachemock.NewCacheInterfaceMock[*OrganizationUnit](s.T())
+	s.ouByHandleParentCache = cachemock.NewCacheInterfaceMock[*OrganizationUnit](s.T())
 
 	setupOUCacheMock(s.ouByIDCache, s.ouByIDData)
 	setupOUCacheMock(s.ouByHandleParentCache, s.ouByHandleParentData)
@@ -109,8 +94,8 @@ func setupOUCacheMock[T any](
 	mockCache.EXPECT().CleanupExpired().Maybe()
 }
 
-func (s *CacheBackedOUStoreTestSuite) makeOU(handle string, parent *string) providers.OrganizationUnit {
-	return providers.OrganizationUnit{
+func (s *CacheBackedOUStoreTestSuite) makeOU(handle string, parent *string) OrganizationUnit {
+	return OrganizationUnit{
 		ID:     cacheTestOUID,
 		Handle: handle,
 		Name:   "Test OU " + handle,
@@ -149,7 +134,7 @@ func (s *CacheBackedOUStoreTestSuite) TestGetOrganizationUnit_CacheMiss() {
 func (s *CacheBackedOUStoreTestSuite) TestGetOrganizationUnit_StoreError() {
 	storeErr := errors.New("db error")
 	s.mockStore.On("GetOrganizationUnit", mock.Anything, "bad-id").
-		Return(providers.OrganizationUnit{}, storeErr).Once()
+		Return(OrganizationUnit{}, storeErr).Once()
 
 	_, err := s.cachedStore.GetOrganizationUnit(context.Background(), "bad-id")
 	s.Equal(storeErr, err)
@@ -211,7 +196,7 @@ func (s *CacheBackedOUStoreTestSuite) TestGetOrganizationUnitByHandle_CacheMiss(
 func (s *CacheBackedOUStoreTestSuite) TestGetOrganizationUnitByHandle_StoreError() {
 	storeErr := errors.New("db error")
 	s.mockStore.On("GetOrganizationUnitByHandle", mock.Anything, "bad-handle",
-		(*string)(nil)).Return(providers.OrganizationUnit{}, storeErr).Once()
+		(*string)(nil)).Return(OrganizationUnit{}, storeErr).Once()
 
 	_, err := s.cachedStore.GetOrganizationUnitByHandle(
 		context.Background(), "bad-handle", nil)
@@ -417,19 +402,43 @@ func (s *CacheBackedOUStoreTestSuite) TestPassThroughMethods() {
 	s.Equal(5, count)
 
 	s.mockStore.On("GetOrganizationUnitList", mock.Anything, 10, 0,
-		(*tidcommon.FilterGroup)(nil)).Return([]providers.OrganizationUnitBasic{}, nil).Once()
+		(*tidcommon.FilterGroup)(nil)).Return([]OrganizationUnitBasic{}, nil).Once()
 	list, err := s.cachedStore.GetOrganizationUnitList(ctx, 10, 0, nil)
 	s.Nil(err)
 	s.Empty(list)
 
+	s.mockStore.On("GetOrganizationUnitListCountByProject", mock.Anything, "project-1",
+		(*tidcommon.FilterGroup)(nil)).Return(2, nil).Once()
+	projectCount, err := s.cachedStore.GetOrganizationUnitListCountByProject(ctx, "project-1", nil)
+	s.Nil(err)
+	s.Equal(2, projectCount)
+
+	s.mockStore.On("GetOrganizationUnitListByProject", mock.Anything, "project-1", 10, 0,
+		(*tidcommon.FilterGroup)(nil)).Return([]OrganizationUnitBasic{}, nil).Once()
+	projectList, err := s.cachedStore.GetOrganizationUnitListByProject(ctx, "project-1", 10, 0, nil)
+	s.Nil(err)
+	s.Empty(projectList)
+
+	s.mockStore.On("GetOrganizationUnitChildrenCountInProject", mock.Anything, "parent-1", "project-1").
+		Return(1, nil).Once()
+	projectChildCount, err := s.cachedStore.GetOrganizationUnitChildrenCountInProject(ctx, "parent-1", "project-1")
+	s.Nil(err)
+	s.Equal(1, projectChildCount)
+
+	s.mockStore.On("GetOrganizationUnitChildrenListInProject", mock.Anything, "parent-1", "project-1", 10, 0).
+		Return([]OrganizationUnitBasic{}, nil).Once()
+	projectChildren, err := s.cachedStore.GetOrganizationUnitChildrenListInProject(ctx, "parent-1", "project-1", 10, 0)
+	s.Nil(err)
+	s.Empty(projectChildren)
+
 	s.mockStore.On("GetOrganizationUnitsByIDs", mock.Anything,
-		[]string{"id-1"}).Return([]providers.OrganizationUnitBasic{}, nil).Once()
+		[]string{"id-1"}).Return([]OrganizationUnitBasic{}, nil).Once()
 	byIDs, err := s.cachedStore.GetOrganizationUnitsByIDs(ctx, []string{"id-1"})
 	s.Nil(err)
 	s.Empty(byIDs)
 
 	s.mockStore.On("GetOrganizationUnitByPath", mock.Anything,
-		[]string{"root", "child"}).Return(providers.OrganizationUnit{ID: "path-ou"}, nil).Once()
+		[]string{"root", "child"}).Return(OrganizationUnit{ID: "path-ou"}, nil).Once()
 	byPath, err := s.cachedStore.GetOrganizationUnitByPath(ctx, []string{"root", "child"})
 	s.Nil(err)
 	s.Equal("path-ou", byPath.ID)
@@ -457,7 +466,7 @@ func (s *CacheBackedOUStoreTestSuite) TestPassThroughMethods() {
 	s.Equal(3, childCount)
 
 	s.mockStore.On("GetOrganizationUnitChildrenList", mock.Anything, "ou-1", 10, 0,
-		(*tidcommon.FilterGroup)(nil)).Return([]providers.OrganizationUnitBasic{}, nil).Once()
+		(*tidcommon.FilterGroup)(nil)).Return([]OrganizationUnitBasic{}, nil).Once()
 	children, err := s.cachedStore.GetOrganizationUnitChildrenList(ctx, "ou-1", 10, 0, nil)
 	s.Nil(err)
 	s.Empty(children)
@@ -490,7 +499,7 @@ func (s *CacheBackedOUStoreTestSuite) TestIsOrganizationUnitExists_CacheMiss_Del
 // --- Cache error handling tests ---
 
 func (s *CacheBackedOUStoreTestSuite) TestCacheSetError_DoesNotPropagateOnGetEntity() {
-	failingIDCache := cachemock.NewCacheInterfaceMock[*providers.OrganizationUnit](s.T())
+	failingIDCache := cachemock.NewCacheInterfaceMock[*OrganizationUnit](s.T())
 	failingIDCache.EXPECT().Get(mock.Anything, mock.Anything).
 		Return(nil, false).Once()
 	failingIDCache.EXPECT().Set(mock.Anything, mock.Anything, mock.Anything).
@@ -517,7 +526,7 @@ func (s *CacheBackedOUStoreTestSuite) TestCacheSetError_DoesNotPropagateOnGetEnt
 }
 
 func (s *CacheBackedOUStoreTestSuite) TestCacheSetError_DoesNotPropagateOnGetByHandle() {
-	failingHandleCache := cachemock.NewCacheInterfaceMock[*providers.OrganizationUnit](s.T())
+	failingHandleCache := cachemock.NewCacheInterfaceMock[*OrganizationUnit](s.T())
 	failingHandleCache.EXPECT().Get(mock.Anything, mock.Anything).
 		Return(nil, false).Once()
 	failingHandleCache.EXPECT().Set(mock.Anything, mock.Anything, mock.Anything).
@@ -545,7 +554,7 @@ func (s *CacheBackedOUStoreTestSuite) TestCacheSetError_DoesNotPropagateOnGetByH
 }
 
 func (s *CacheBackedOUStoreTestSuite) TestCacheDeleteError_DoesNotPropagateOnDelete() {
-	failingIDCache := cachemock.NewCacheInterfaceMock[*providers.OrganizationUnit](s.T())
+	failingIDCache := cachemock.NewCacheInterfaceMock[*OrganizationUnit](s.T())
 	failingIDCache.EXPECT().Get(mock.Anything, mock.Anything).Return(nil, false).Maybe()
 	failingIDCache.EXPECT().Set(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	failingIDCache.EXPECT().Delete(mock.Anything, mock.Anything).
@@ -577,7 +586,7 @@ func (s *CacheBackedOUStoreTestSuite) TestDeleteOrganizationUnit_HandleParentInv
 	// OU is NOT in cache, and store.GetOrganizationUnit fails — handle+parent cache should
 	// remain (graceful degradation), but DeleteOrganizationUnit should still succeed.
 	s.mockStore.On("GetOrganizationUnit", mock.Anything, cacheTestOUID).
-		Return(providers.OrganizationUnit{}, errors.New("fetch error")).Once()
+		Return(OrganizationUnit{}, errors.New("fetch error")).Once()
 	s.mockStore.On("DeleteOrganizationUnit", mock.Anything, cacheTestOUID).
 		Return(nil).Once()
 
@@ -620,4 +629,35 @@ func (s *CacheBackedOUStoreTestSuite) TestWrapWithCache_WithCacheManager() {
 
 	_, ok := result.(*cacheBackedOUStore)
 	s.True(ok)
+}
+
+// A move to another project drops the moved units from both caches instead of caching their new values, so a
+// transaction that rolls back the move leaves nothing stale behind.
+func (s *CacheBackedOUStoreTestSuite) TestUpdateOrganizationUnitsProject_InvalidatesCaches() {
+	ou := s.makeOU("marketing", nil)
+	s.ouByIDData[ou.ID] = &ou
+	key := handleParentCacheKey("marketing", nil)
+	s.ouByHandleParentData[key] = &ou
+	updatedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s.mockStore.On("UpdateOrganizationUnitsProject", mock.Anything, []string{ou.ID}, "project-1", updatedAt).
+		Return(nil).Once()
+
+	s.Nil(s.cachedStore.UpdateOrganizationUnitsProject(context.Background(), []string{ou.ID}, "project-1",
+		updatedAt))
+
+	s.NotContains(s.ouByIDData, ou.ID)
+	s.NotContains(s.ouByHandleParentData, key)
+}
+
+func (s *CacheBackedOUStoreTestSuite) TestUpdateOrganizationUnitsProject_StoreError() {
+	ou := s.makeOU("marketing", nil)
+	s.ouByIDData[ou.ID] = &ou
+	updatedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s.mockStore.On("UpdateOrganizationUnitsProject", mock.Anything, []string{ou.ID}, "project-1", updatedAt).
+		Return(errors.New("db error")).Once()
+
+	s.NotNil(s.cachedStore.UpdateOrganizationUnitsProject(context.Background(), []string{ou.ID}, "project-1",
+		updatedAt))
+
+	s.Contains(s.ouByIDData, ou.ID)
 }

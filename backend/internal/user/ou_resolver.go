@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package user
 
 import (
 	"context"
+	"slices"
 
 	"github.com/thunder-id/thunderid/internal/entity"
 	"github.com/thunder-id/thunderid/internal/entitytype"
@@ -46,22 +32,18 @@ func newOUUserResolver(
 	return &ouUserResolverAdapter{entityService: entityService, entityTypeService: entityTypeService}
 }
 
-// GetUserCountByOUID returns the count of users belonging to the given organization unit.
-func (a *ouUserResolverAdapter) GetUserCountByOUID(ctx context.Context, ouID string) (int, error) {
-	return a.entityService.GetEntityListCountByOUIDs(ctx, providers.EntityCategoryUser, []string{ouID}, nil)
-}
-
-// GetUserListByOUID returns a paginated list of users belonging to the given organization unit.
-// When includeDisplay is true, display names are resolved from user attributes using the schema service.
+// GetUserListByOUID returns one page of the users an organization unit owns, followed by the ones shared
+// into it, and the total across every page. When includeDisplay is true, display names are resolved
+// from user attributes using the schema service.
 func (a *ouUserResolverAdapter) GetUserListByOUID(
 	ctx context.Context, ouID string, limit, offset int, includeDisplay bool,
-) ([]oupkg.User, error) {
-	entities, err := a.entityService.GetEntityListByOUIDs(
-		ctx, providers.EntityCategoryUser, []string{ouID}, limit, offset, nil)
+) ([]oupkg.User, int, error) {
+	page, err := a.entityService.GetEntityPageInOU(
+		ctx, providers.EntityCategoryUser, ouID, entity.OUEntityScopeAll, limit, offset, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	users := entitiesToUsers(entities)
+	users := entitiesToUsers(slices.Concat(page.Owned, page.Shared))
 
 	var displayAttrPaths map[string]string
 	if includeDisplay {
@@ -70,13 +52,13 @@ func (a *ouUserResolverAdapter) GetUserListByOUID(
 
 	result := make([]oupkg.User, len(users))
 	for i, u := range users {
-		result[i] = oupkg.User{ID: u.ID, Type: u.Type}
+		result[i] = oupkg.User{ID: u.ID, Type: u.Type, IsOwnedByOU: i < len(page.Owned)}
 		if includeDisplay {
 			result[i].Display = utils.ResolveDisplay(u.ID, u.Type, u.Attributes, displayAttrPaths)
 		}
 	}
 
-	return result, nil
+	return result, page.TotalResults, nil
 }
 
 // GetResourceDependencies implements resourcedependency.Provider. It reports the users that belong
@@ -89,13 +71,14 @@ func (a *ouUserResolverAdapter) GetResourceDependencies(
 		return []resourcedependency.ResourceDependency{}, nil
 	}
 
-	users, err := a.GetUserListByOUID(ctx, id, serverconst.MaxCompositeStoreRecords, 0, false)
+	entities, err := a.entityService.GetEntityListByOUIDs(
+		ctx, providers.EntityCategoryUser, []string{id}, serverconst.MaxCompositeStoreRecords, 0, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	deps := make([]resourcedependency.ResourceDependency, 0, len(users))
-	for _, u := range users {
+	deps := make([]resourcedependency.ResourceDependency, 0, len(entities))
+	for _, u := range entities {
 		deps = append(deps, resourcedependency.ResourceDependency{
 			ResourceType:     resourcedependency.ResourceTypeUser,
 			ID:               u.ID,
@@ -107,7 +90,7 @@ func (a *ouUserResolverAdapter) GetResourceDependencies(
 
 // resolveOUUserDisplayPaths collects user types and resolves their display attribute paths.
 func resolveOUUserDisplayPaths(
-	ctx context.Context, users []User, schemaService entitytype.EntityTypeServiceInterface,
+	ctx context.Context, users []providers.User, schemaService entitytype.EntityTypeServiceInterface,
 ) map[string]string {
 	userTypes := make([]string, 0, len(users))
 	for _, u := range users {
@@ -115,5 +98,5 @@ func resolveOUUserDisplayPaths(
 	}
 
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "OUUserResolver"))
-	return ResolveDisplayAttributePaths(ctx, userTypes, schemaService, logger)
+	return entitytype.ResolveDisplayAttributePaths(ctx, entitytype.TypeCategoryUser, userTypes, schemaService, logger)
 }

@@ -1,28 +1,16 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import Link from '@docusaurus/Link';
+import type {PropSidebarItem} from '@docusaurus/plugin-content-docs';
+import {isActiveSidebarItem} from '@docusaurus/plugin-content-docs/client';
 import {Collapsible} from '@docusaurus/theme-common';
 import type {Props} from '@theme/DocSidebarItem/Category';
 import DocSidebarItems from '@theme/DocSidebarItems';
 import OriginalDocSidebarItemCategory from '@theme-original/DocSidebarItem/Category';
 import {Box} from '@wso2/oxygen-ui';
-import {Bot, MonitorSmartphone, Server} from '@wso2/oxygen-ui-icons-react';
-import React from 'react';
+import {Bot, ChevronDown, MonitorSmartphone, Server} from '@wso2/oxygen-ui-icons-react';
+import React, {useId, useRef, useState} from 'react';
 import {ConnectType, applyConnectType, useConnectType} from '@site/src/utils/connectType';
 
 type OriginalProps = Props;
@@ -56,12 +44,14 @@ const cardSx = {
   fontSize: '0.9rem',
   fontWeight: 600,
   gap: '0.65rem',
-  margin: '0.1rem var(--ifm-menu-link-padding-horizontal, 0.75rem) 0.5rem',
+  margin: '0.1rem 0 0.5rem var(--ifm-menu-link-padding-horizontal, 0.75rem)',
   padding: '0.65rem 0.75rem',
   textAlign: 'left',
+  textDecoration: 'none',
   transition: 'border-color 0.2s ease, box-shadow 0.2s ease',
-  width: 'calc(100% - 2 * var(--ifm-menu-link-padding-horizontal, 0.75rem))',
+  width: 'calc(100% - var(--ifm-menu-link-padding-horizontal, 0.75rem))',
   '&:hover': {
+    textDecoration: 'none',
     borderColor: 'color-mix(in srgb, var(--ifm-color-primary) 55%, transparent)',
     boxShadow: '0 0 0 3px color-mix(in srgb, var(--ifm-color-primary) 10%, transparent)',
   },
@@ -112,38 +102,167 @@ const badgeSx = {
   textTransform: 'uppercase',
 };
 
+const chevronSx = {
+  color: 'var(--ifm-color-content-secondary)',
+  display: 'inline-flex',
+  flexShrink: 0,
+  transition: 'transform 0.2s ease',
+};
+
+const tabListSx = {
+  display: 'flex',
+  gap: '0.25rem',
+  margin: '0 0 0.4rem 1.5rem',
+  padding: '0.2rem',
+  background: 'rgba(255, 255, 255, 0.05)',
+  border: '1px solid rgba(255, 255, 255, 0.12)',
+  borderRadius: '8px',
+  '[data-theme="light"] &': {
+    background: 'rgba(0, 0, 0, 0.03)',
+    borderColor: 'rgba(0, 0, 0, 0.1)',
+  },
+};
+
+const tabSx = {
+  background: 'transparent',
+  border: 'none',
+  borderRadius: '6px',
+  color: 'var(--ifm-color-content-secondary)',
+  cursor: 'pointer',
+  flex: 1,
+  fontSize: '0.8rem',
+  fontWeight: 600,
+  padding: '0.3rem 0.5rem',
+  transition: 'background 0.2s ease, color 0.2s ease',
+  '&:hover': {color: 'var(--ifm-font-color-base)'},
+};
+
+const tabActiveSx = {
+  background: 'color-mix(in srgb, var(--ifm-color-primary) 18%, transparent)',
+  color: 'var(--ifm-color-primary)',
+  '&:hover': {color: 'var(--ifm-color-primary)'},
+};
+
+type SidebarCategory = Extract<PropSidebarItem, {type: 'category'}>;
+
+// A connect card whose children are categories marked `connect-app-tab` (B2C and B2B under
+// Applications) shows them as horizontal tabs, and lists the quickstarts of the selected tab.
+function tabsOf(items: PropSidebarItem[]): SidebarCategory[] {
+  return items.filter(
+    (i): i is SidebarCategory => i.type === 'category' && !!i.className?.includes('connect-app-tab'),
+  );
+}
+
 function ConnectSection({item, ...rest}: OriginalProps): React.ReactElement {
-  const {items, label, className} = item;
+  const {items, label, className, href} = item;
   const type = connectTypeFromClassName(className)!;
   const {Icon, comingSoon} = SECTIONS[type];
   const active = useConnectType();
   const expanded = !comingSoon && active === type;
 
+  const tabs = tabsOf(items);
+  const activeTabIndex = tabs.findIndex(tab => isActiveSidebarItem(tab, rest.activePath));
+  const [selectedTab, setSelectedTab] = useState(Math.max(activeTabIndex, 0));
+  // Follow navigation: opening a quickstart selects the tab that holds it, even after the other tab
+  // was picked by hand.
+  const [lastActivePath, setLastActivePath] = useState(rest.activePath);
+  if (rest.activePath !== lastActivePath) {
+    setLastActivePath(rest.activePath);
+    if (activeTabIndex >= 0) setSelectedTab(activeTabIndex);
+  }
+  const tabIdPrefix = useId();
+  const panelId = `${tabIdPrefix}-panel`;
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  // Arrow keys, Home and End move between the tabs and select the one they land on.
+  const onTabKeyDown = (event: React.KeyboardEvent, index: number): void => {
+    const last = tabs.length - 1;
+    const next = {
+      ArrowRight: index === last ? 0 : index + 1,
+      ArrowLeft: index === 0 ? last : index - 1,
+      Home: 0,
+      End: last,
+    }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    setSelectedTab(next);
+    tabRefs.current[next]?.focus();
+  };
+  const listItems = tabs.length > 0 ? tabs[selectedTab].items : items;
+  const list = (
+    <DocSidebarItems
+      items={listItems}
+      tabIndex={expanded ? 0 : -1}
+      activePath={rest.activePath}
+      onItemClick={rest.onItemClick}
+      level={rest.level + 1}
+    />
+  );
+
   return (
-    <li className="menu__list-item">
+    <li className={`menu__list-item connect-section connect-section--${type}`}>
       <Box
-        component={comingSoon ? 'div' : 'button'}
-        type={comingSoon ? undefined : 'button'}
+        component={comingSoon ? 'div' : href ? Link : 'button'}
+        to={comingSoon ? undefined : href}
+        type={comingSoon || href ? undefined : 'button'}
         aria-expanded={comingSoon ? undefined : expanded}
-        onClick={comingSoon ? undefined : () => applyConnectType(type)}
+        onClick={comingSoon ? undefined : () => {
+          applyConnectType(href ? type : expanded ? null : type);
+          if (href) rest.onItemClick?.(item);
+        }}
         sx={{...cardSx, ...(expanded ? cardActiveSx : {}), ...(comingSoon ? cardDisabledSx : {})}}
       >
         <Box className="cts-opt-icon" component="span" sx={iconBoxSx}>
           <Icon aria-hidden size={20} />
         </Box>
         <Box component="span" sx={{flex: 1}}>{label}</Box>
-        {comingSoon && <Box component="span" sx={badgeSx}>Soon</Box>}
+        {comingSoon ? (
+          <Box component="span" sx={badgeSx}>Soon</Box>
+        ) : (
+          <Box component="span" sx={{...chevronSx, transform: expanded ? 'rotate(180deg)' : 'none'}}>
+            <ChevronDown aria-hidden size={14} />
+          </Box>
+        )}
       </Box>
 
-      {!comingSoon && (
+      {!comingSoon && tabs.length === 0 && (
         <Collapsible lazy as="ul" className="menu__list" collapsed={!expanded}>
-          <DocSidebarItems
-            items={items}
-            tabIndex={expanded ? 0 : -1}
-            activePath={rest.activePath}
-            onItemClick={rest.onItemClick}
-            level={rest.level + 1}
-          />
+          {list}
+        </Collapsible>
+      )}
+
+      {!comingSoon && tabs.length > 0 && (
+        <Collapsible lazy as="div" className="connect-section__panel" collapsed={!expanded}>
+          <Box role="tablist" aria-label={label} sx={tabListSx}>
+            {tabs.map((tab, index) => (
+              <Box
+                key={tab.label}
+                ref={(element: HTMLButtonElement | null) => {
+                  tabRefs.current[index] = element;
+                }}
+                id={`${tabIdPrefix}-tab-${index}`}
+                component="button"
+                type="button"
+                role="tab"
+                aria-selected={index === selectedTab}
+                aria-controls={panelId}
+                tabIndex={expanded && index === selectedTab ? 0 : -1}
+                onClick={() => setSelectedTab(index)}
+                onKeyDown={(event: React.KeyboardEvent) => onTabKeyDown(event, index)}
+                sx={{...tabSx, ...(index === selectedTab ? tabActiveSx : {})}}
+              >
+                {tab.label}
+              </Box>
+            ))}
+          </Box>
+          <Box
+            component="ul"
+            className="menu__list"
+            role="tabpanel"
+            id={panelId}
+            aria-labelledby={`${tabIdPrefix}-tab-${selectedTab}`}
+          >
+            {list}
+          </Box>
         </Collapsible>
       )}
     </li>

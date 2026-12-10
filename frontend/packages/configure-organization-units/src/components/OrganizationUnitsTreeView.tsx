@@ -1,39 +1,13 @@
-/**
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {useQueryClient} from '@tanstack/react-query';
-import {PageLoadingAnimation, ResourceAvatar} from '@thunderid/components';
-import {useConfig} from '@thunderid/contexts';
+import {EditOrViewAction, PageLoadingAnimation, QueryErrorNotice, ResourceAvatar} from '@thunderid/components';
+import {useCapabilitiesContext, useConfig, useProjectScope} from '@thunderid/contexts';
 import {useLogger} from '@thunderid/logger/react';
 import {useThunderID} from '@thunderid/react';
-import {
-  Box,
-  IconButton,
-  Typography,
-  CircularProgress,
-  TreeView,
-  Snackbar,
-  Alert,
-  useTheme,
-  Avatar,
-  Tooltip,
-} from '@wso2/oxygen-ui';
-import {Eye, Pencil, Plus, Trash2} from '@wso2/oxygen-ui-icons-react';
+import {Box, IconButton, Typography, CircularProgress, TreeView, useTheme, Avatar, Tooltip} from '@wso2/oxygen-ui';
+import {Eye, Plus, Trash2} from '@wso2/oxygen-ui-icons-react';
 import {useState, useCallback, useEffect, useRef, useMemo} from 'react';
 import type {ReactNode, MouseEvent, KeyboardEvent, SyntheticEvent, JSX} from 'react';
 import {useTranslation} from 'react-i18next';
@@ -78,6 +52,7 @@ interface CustomTreeItemProps extends TreeView.TreeItemProps {
   addChildTooltip?: string;
   addChildButtonText?: string;
   editTooltip?: string;
+  viewTooltip?: string;
   deleteTooltip?: string;
   loadingItems?: Set<string>;
   loadMoreLoadingItems?: Set<string>;
@@ -93,6 +68,7 @@ function CustomTreeItem(allProps: CustomTreeItemProps): JSX.Element {
     addChildTooltip = '',
     addChildButtonText = '',
     editTooltip = '',
+    viewTooltip = '',
     deleteTooltip = '',
     loadingItems: loadingItemsProp,
     loadMoreLoadingItems: loadMoreLoadingItemsProp,
@@ -103,6 +79,7 @@ function CustomTreeItem(allProps: CustomTreeItemProps): JSX.Element {
   } = allProps;
   const treeItemProps = {itemId, label, ...restProps};
   const theme = useTheme();
+  const {can} = useCapabilitiesContext();
   const {t} = useTranslation();
   const labelStr = typeof label === 'string' ? label : '';
   const itemData = itemMapProp?.get(itemId);
@@ -319,54 +296,60 @@ function CustomTreeItem(allProps: CustomTreeItemProps): JSX.Element {
             )}
           </Box>
           {itemData?.isReadOnly ? (
-            <Tooltip title={t('common:status.readOnly', 'Read Only')}>
-              <IconButton size="small" disableRipple sx={{cursor: 'default'}}>
+            <Tooltip title={viewTooltip}>
+              <IconButton
+                size="small"
+                aria-label={viewTooltip}
+                onClick={(e: MouseEvent<HTMLButtonElement>) => {
+                  e.stopPropagation();
+                  onEdit?.(e as unknown as MouseEvent<HTMLElement>, {id: itemId, name: labelStr});
+                }}
+              >
                 <Eye size={16} />
               </IconButton>
             </Tooltip>
           ) : (
             <>
-              <Tooltip title={addChildTooltip}>
-                <IconButton
-                  size="small"
-                  aria-label={addChildTooltip}
-                  onClick={(e: MouseEvent<HTMLButtonElement>) => {
-                    e.stopPropagation();
-                    onAddChild?.(e as unknown as MouseEvent<HTMLElement>, {
-                      id: itemId,
-                      name: labelStr,
-                      handle: itemData?.handle ?? '',
-                    });
-                  }}
-                >
-                  <Plus size={16} />
-                </IconButton>
-              </Tooltip>
-              <Tooltip title={editTooltip}>
-                <IconButton
-                  size="small"
-                  aria-label={editTooltip}
-                  onClick={(e: MouseEvent<HTMLButtonElement>) => {
-                    e.stopPropagation();
-                    onEdit?.(e as unknown as MouseEvent<HTMLElement>, {id: itemId, name: labelStr});
-                  }}
-                >
-                  <Pencil size={16} />
-                </IconButton>
-              </Tooltip>
-              <Tooltip title={deleteTooltip}>
-                <IconButton
-                  size="small"
-                  color="error"
-                  aria-label={deleteTooltip}
-                  onClick={(e: MouseEvent<HTMLButtonElement>) => {
-                    e.stopPropagation();
-                    onDelete?.(e as unknown as MouseEvent<HTMLElement>, {id: itemId, name: labelStr});
-                  }}
-                >
-                  <Trash2 size={16} />
-                </IconButton>
-              </Tooltip>
+              {can('ou', 'create') && onAddChild && (
+                <Tooltip title={addChildTooltip}>
+                  <IconButton
+                    size="small"
+                    aria-label={addChildTooltip}
+                    onClick={(e: MouseEvent<HTMLButtonElement>) => {
+                      e.stopPropagation();
+                      onAddChild?.(e as unknown as MouseEvent<HTMLElement>, {
+                        id: itemId,
+                        name: labelStr,
+                        handle: itemData?.handle ?? '',
+                      });
+                    }}
+                  >
+                    <Plus size={16} />
+                  </IconButton>
+                </Tooltip>
+              )}
+              <EditOrViewAction
+                canEdit={can('ou', 'update')}
+                editLabel={editTooltip}
+                onClick={(e: MouseEvent<HTMLButtonElement>) =>
+                  onEdit?.(e as unknown as MouseEvent<HTMLElement>, {id: itemId, name: labelStr})
+                }
+              />
+              {can('ou', 'delete') && (
+                <Tooltip title={deleteTooltip}>
+                  <IconButton
+                    size="small"
+                    color="error"
+                    aria-label={deleteTooltip}
+                    onClick={(e: MouseEvent<HTMLButtonElement>) => {
+                      e.stopPropagation();
+                      onDelete?.(e as unknown as MouseEvent<HTMLElement>, {id: itemId, name: labelStr});
+                    }}
+                  >
+                    <Trash2 size={16} />
+                  </IconButton>
+                </Tooltip>
+              )}
             </>
           )}
         </Box>
@@ -375,7 +358,20 @@ function CustomTreeItem(allProps: CustomTreeItemProps): JSX.Element {
   );
 }
 
-export default function OrganizationUnitsTreeView(): JSX.Element {
+/**
+ * Props for the {@link OrganizationUnitsTreeView} component.
+ */
+export interface OrganizationUnitsTreeViewProps {
+  /**
+   * Offer to create organization units only inside a project, on a deployment that places every organization
+   * unit but the system one in a project.
+   */
+  createInProjectsOnly?: boolean;
+}
+
+export default function OrganizationUnitsTreeView({
+  createInProjectsOnly = false,
+}: OrganizationUnitsTreeViewProps): JSX.Element {
   const theme = useTheme();
   const navigate = useNavigate();
   const routes = useOrganizationUnitRoutes();
@@ -383,8 +379,12 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
   const logger = useLogger('OrganizationUnitsTreeView');
   const {http} = useThunderID();
   const {getServerUrl} = useConfig();
+  const {can} = useCapabilitiesContext();
   const queryClient = useQueryClient();
-  const {data, isLoading, error} = useGetOrganizationUnits();
+  // Inside a project, only its organization units are listed.
+  const {projectId} = useProjectScope();
+  const {data, isLoading, error, refetch} = useGetOrganizationUnits({projectId});
+  const canCreate = can('ou', 'create') && (!createInProjectsOnly || Boolean(projectId));
   const {treeItems, setTreeItems, expandedItems, setExpandedItems, loadedItems, setLoadedItems, resetTreeState} =
     useOrganizationUnit();
 
@@ -407,11 +407,6 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
   const builtFromDataRef = useRef<unknown>(null);
   const [selectedOU, setSelectedOU] = useState<{id: string; name: string} | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState<boolean>(false);
-  const [snackbar, setSnackbar] = useState<{open: boolean; message: string; severity: 'success' | 'error'}>({
-    open: false,
-    message: '',
-    severity: 'success',
-  });
 
   const fetchChildPage = useCallback(
     async (parentId: string, offset: number): Promise<OrganizationUnitListResponse> =>
@@ -439,7 +434,7 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
       const childOUs = result.organizationUnits;
       const parentItem = findTreeItem(treeItemsRef.current, parentId);
       const addChildItem = buildAddChildItem(parentId, parentItem?.label ?? '', parentItem?.handle ?? '');
-      const items = childOUs.length > 0 ? [addChildItem, ...buildTreeItems(childOUs)] : [addChildItem];
+      const items = [...(canCreate ? [addChildItem] : []), ...buildTreeItems(childOUs)];
 
       if (childOUs.length < result.totalResults) {
         items.push({
@@ -452,7 +447,7 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
 
       return items;
     },
-    [fetchChildPage],
+    [canCreate, fetchChildPage],
   );
 
   // Fetch and update state for user-triggered node expansion
@@ -504,12 +499,13 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
       const result = await queryClient.fetchQuery<OrganizationUnitListResponse>({
         queryKey: [
           OrganizationUnitQueryKeys.ORGANIZATION_UNITS,
-          {limit: OrganizationUnitTreeConstants.PAGE_SIZE, offset: rootOffset},
+          {limit: OrganizationUnitTreeConstants.PAGE_SIZE, offset: rootOffset, ...(projectId ? {projectId} : {})},
         ],
         queryFn: async (): Promise<OrganizationUnitListResponse> =>
           fetchOrganizationUnits(http, getServerUrl(), {
             limit: OrganizationUnitTreeConstants.PAGE_SIZE,
             offset: rootOffset,
+            projectId,
           }),
         staleTime: 0,
       });
@@ -537,7 +533,7 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
     } finally {
       setRootLoadMoreLoading(false);
     }
-  }, [rootOffset, getServerUrl, queryClient, http, setTreeItems, logger]);
+  }, [rootOffset, projectId, getServerUrl, queryClient, http, setTreeItems, logger]);
 
   const handleLoadMore = useCallback(
     async (parentId: string): Promise<void> => {
@@ -756,17 +752,9 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
   };
 
   const handleDeleteSuccess = useCallback((): void => {
+    // useDeleteOrganizationUnit's own onSuccess already toasts the success message.
     resetTreeState();
-    setSnackbar({
-      open: true,
-      message: t('organizationUnits:edit.general.dangerZone.delete.success'),
-      severity: 'success',
-    });
-  }, [resetTreeState, t]);
-
-  const handleDeleteError = useCallback((message: string): void => {
-    setSnackbar({open: true, message, severity: 'error'});
-  }, []);
+  }, [resetTreeState]);
 
   const handleAddChildClick = useCallback(
     (_event: MouseEvent<HTMLElement>, ou: {id: string; name: string; handle: string}): void => {
@@ -819,14 +807,15 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
 
   if (error) {
     return (
-      <Box sx={{textAlign: 'center', py: 8}}>
-        <Typography variant="h6" color="error" gutterBottom>
-          {t('organizationUnits:listing.error.title')}
-        </Typography>
-        <Typography variant="body2" color="text.secondary">
-          {error.message ?? t('organizationUnits:listing.error.unknown')}
-        </Typography>
-      </Box>
+      <QueryErrorNotice
+        error={error}
+        t={(key, options) => t(key.includes(':') ? key : `organizationUnits:${key}`, options)}
+        variant="block"
+        title={t('organizationUnits:listing.error.title', 'Failed to load organization units')}
+        fallbackKey="organizationUnits:listing.error.unknown"
+        fallbackDefaultValue="An unknown error occurred"
+        onRetry={() => void refetch()}
+      />
     );
   }
 
@@ -842,6 +831,75 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
           <Typography variant="body2" color="text.secondary" sx={{mb: 2}}>
             {t('organizationUnits:listing.treeView.empty')}
           </Typography>
+          {canCreate && (
+            <Box
+              role="button"
+              tabIndex={0}
+              onClick={handleAddRootClick}
+              onKeyDown={(e: KeyboardEvent) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  handleAddRootClick();
+                }
+              }}
+              sx={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 1.5,
+                border: '1px dashed',
+                borderColor: theme.vars?.palette.primary.main,
+                borderRadius: 1,
+                py: 1,
+                px: 2,
+                cursor: 'pointer',
+                transition: 'all 0.15s ease-in-out',
+                '&:hover': {
+                  backgroundColor: theme.vars?.palette.primary.main,
+                  '& .add-root-avatar': {
+                    backgroundColor: theme.vars?.palette.primary.contrastText,
+                    color: theme.vars?.palette.primary.main,
+                  },
+                  '& .add-root-text': {
+                    color: theme.vars?.palette.primary.contrastText,
+                  },
+                },
+              }}
+            >
+              <Avatar
+                className="add-root-avatar"
+                sx={{
+                  p: 0.5,
+                  backgroundColor: theme.vars?.palette.primary.main,
+                  color: theme.vars?.palette.primary.contrastText,
+                  width: 32,
+                  height: 32,
+                  fontSize: '0.875rem',
+                  transition: 'all 0.15s ease-in-out',
+                }}
+              >
+                <Plus size={14} />
+              </Avatar>
+              <Typography
+                className="add-root-text"
+                variant="body2"
+                sx={{fontWeight: 500, transition: 'color 0.15s ease-in-out'}}
+              >
+                {t('organizationUnits:listing.addRootOrganizationUnit')}
+              </Typography>
+            </Box>
+          )}
+        </Box>
+      );
+    }
+
+    // Still loading tree items
+    return <PageLoadingAnimation />;
+  }
+
+  return (
+    <>
+      <Box sx={{width: '100%', minHeight: 400}}>
+        {canCreate && (
           <Box
             role="button"
             tabIndex={0}
@@ -853,14 +911,16 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
               }
             }}
             sx={{
-              display: 'inline-flex',
+              display: 'flex',
               alignItems: 'center',
               gap: 1.5,
               border: '1px dashed',
               borderColor: theme.vars?.palette.primary.main,
               borderRadius: 1,
               py: 1,
-              px: 2,
+              pl: 5,
+              pr: 1.5,
+              mb: 0.75,
               cursor: 'pointer',
               transition: 'all 0.15s ease-in-out',
               '&:hover': {
@@ -897,74 +957,7 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
               {t('organizationUnits:listing.addRootOrganizationUnit')}
             </Typography>
           </Box>
-        </Box>
-      );
-    }
-
-    // Still loading tree items
-    return <PageLoadingAnimation />;
-  }
-
-  return (
-    <>
-      <Box sx={{width: '100%', minHeight: 400}}>
-        <Box
-          role="button"
-          tabIndex={0}
-          onClick={handleAddRootClick}
-          onKeyDown={(e: KeyboardEvent) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              handleAddRootClick();
-            }
-          }}
-          sx={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 1.5,
-            border: '1px dashed',
-            borderColor: theme.vars?.palette.primary.main,
-            borderRadius: 1,
-            py: 1,
-            pl: 5,
-            pr: 1.5,
-            mb: 0.75,
-            cursor: 'pointer',
-            transition: 'all 0.15s ease-in-out',
-            '&:hover': {
-              backgroundColor: theme.vars?.palette.primary.main,
-              '& .add-root-avatar': {
-                backgroundColor: theme.vars?.palette.primary.contrastText,
-                color: theme.vars?.palette.primary.main,
-              },
-              '& .add-root-text': {
-                color: theme.vars?.palette.primary.contrastText,
-              },
-            },
-          }}
-        >
-          <Avatar
-            className="add-root-avatar"
-            sx={{
-              p: 0.5,
-              backgroundColor: theme.vars?.palette.primary.main,
-              color: theme.vars?.palette.primary.contrastText,
-              width: 32,
-              height: 32,
-              fontSize: '0.875rem',
-              transition: 'all 0.15s ease-in-out',
-            }}
-          >
-            <Plus size={14} />
-          </Avatar>
-          <Typography
-            className="add-root-text"
-            variant="body2"
-            sx={{fontWeight: 500, transition: 'color 0.15s ease-in-out'}}
-          >
-            {t('organizationUnits:listing.addRootOrganizationUnit')}
-          </Typography>
-        </Box>
+        )}
         <TreeView.RichTreeView
           items={treeItems}
           expandedItems={expandedItems}
@@ -976,11 +969,12 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
             item: {
               onEdit: handleEditClick,
               onDelete: handleDeleteClick,
-              onAddChild: handleAddChildClick,
+              onAddChild: canCreate ? handleAddChildClick : undefined,
               onLoadMore: handleLoadMoreWithErrorLogging,
               addChildTooltip: t('organizationUnits:listing.treeView.addChild'),
               addChildButtonText: t('organizationUnits:listing.treeView.addChildOrganizationUnit'),
               editTooltip: t('common:actions.edit'),
+              viewTooltip: t('common:actions.view', 'View'),
               deleteTooltip: t('common:actions.delete'),
               loadingItems,
               loadMoreLoadingItems: combinedLoadMoreLoadingItems,
@@ -1025,23 +1019,7 @@ export default function OrganizationUnitsTreeView(): JSX.Element {
         organizationUnitId={selectedOU?.id ?? null}
         onClose={handleDeleteDialogClose}
         onSuccess={handleDeleteSuccess}
-        onError={handleDeleteError}
       />
-
-      <Snackbar
-        open={snackbar.open}
-        autoHideDuration={6000}
-        onClose={() => setSnackbar((prev) => ({...prev, open: false}))}
-        anchorOrigin={{vertical: 'bottom', horizontal: 'right'}}
-      >
-        <Alert
-          onClose={() => setSnackbar((prev) => ({...prev, open: false}))}
-          severity={snackbar.severity}
-          sx={{width: '100%'}}
-        >
-          {snackbar.message}
-        </Alert>
-      </Snackbar>
     </>
   );
 }

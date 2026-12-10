@@ -17,10 +17,19 @@ func NewRegistryMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *RegistryMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &RegistryMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -73,7 +82,7 @@ type RegistryMock_CascadeDelete_Call struct {
 //   - ctx context.Context
 //   - resourceType string
 //   - id string
-func (_e *RegistryMock_Expecter) CascadeDelete(ctx interface{}, resourceType interface{}, id interface{}) *RegistryMock_CascadeDelete_Call {
+func (_e *RegistryMock_Expecter) CascadeDelete(ctx any, resourceType any, id any) *RegistryMock_CascadeDelete_Call {
 	return &RegistryMock_CascadeDelete_Call{Call: _e.mock.On("CascadeDelete", ctx, resourceType, id)}
 }
 
@@ -147,7 +156,7 @@ type RegistryMock_GetDependencies_Call struct {
 //   - ctx context.Context
 //   - resourceType string
 //   - id string
-func (_e *RegistryMock_Expecter) GetDependencies(ctx interface{}, resourceType interface{}, id interface{}) *RegistryMock_GetDependencies_Call {
+func (_e *RegistryMock_Expecter) GetDependencies(ctx any, resourceType any, id any) *RegistryMock_GetDependencies_Call {
 	return &RegistryMock_GetDependencies_Call{Call: _e.mock.On("GetDependencies", ctx, resourceType, id)}
 }
 
@@ -184,6 +193,84 @@ func (_c *RegistryMock_GetDependencies_Call) RunAndReturn(run func(ctx context.C
 	return _c
 }
 
+// HasDependenciesInOU provides a mock function for the type RegistryMock
+func (_mock *RegistryMock) HasDependenciesInOU(ctx context.Context, resourceType string, id string, ouID string) (bool, error) {
+	ret := _mock.Called(ctx, resourceType, id, ouID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for HasDependenciesInOU")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) (bool, error)); ok {
+		return returnFunc(ctx, resourceType, id, ouID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) bool); ok {
+		r0 = returnFunc(ctx, resourceType, id, ouID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string) error); ok {
+		r1 = returnFunc(ctx, resourceType, id, ouID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// RegistryMock_HasDependenciesInOU_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'HasDependenciesInOU'
+type RegistryMock_HasDependenciesInOU_Call struct {
+	*mock.Call
+}
+
+// HasDependenciesInOU is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceType string
+//   - id string
+//   - ouID string
+func (_e *RegistryMock_Expecter) HasDependenciesInOU(ctx any, resourceType any, id any, ouID any) *RegistryMock_HasDependenciesInOU_Call {
+	return &RegistryMock_HasDependenciesInOU_Call{Call: _e.mock.On("HasDependenciesInOU", ctx, resourceType, id, ouID)}
+}
+
+func (_c *RegistryMock_HasDependenciesInOU_Call) Run(run func(ctx context.Context, resourceType string, id string, ouID string)) *RegistryMock_HasDependenciesInOU_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *RegistryMock_HasDependenciesInOU_Call) Return(b bool, err error) *RegistryMock_HasDependenciesInOU_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *RegistryMock_HasDependenciesInOU_Call) RunAndReturn(run func(ctx context.Context, resourceType string, id string, ouID string) (bool, error)) *RegistryMock_HasDependenciesInOU_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // RegisterProvider provides a mock function for the type RegistryMock
 func (_mock *RegistryMock) RegisterProvider(p Provider) {
 	_mock.Called(p)
@@ -197,7 +284,7 @@ type RegistryMock_RegisterProvider_Call struct {
 
 // RegisterProvider is a helper method to define mock.On call
 //   - p Provider
-func (_e *RegistryMock_Expecter) RegisterProvider(p interface{}) *RegistryMock_RegisterProvider_Call {
+func (_e *RegistryMock_Expecter) RegisterProvider(p any) *RegistryMock_RegisterProvider_Call {
 	return &RegistryMock_RegisterProvider_Call{Call: _e.mock.On("RegisterProvider", p)}
 }
 
@@ -221,6 +308,80 @@ func (_c *RegistryMock_RegisterProvider_Call) Return() *RegistryMock_RegisterPro
 
 func (_c *RegistryMock_RegisterProvider_Call) RunAndReturn(run func(p Provider)) *RegistryMock_RegisterProvider_Call {
 	_c.Run(run)
+	return _c
+}
+
+// SuspensionDependents provides a mock function for the type RegistryMock
+func (_mock *RegistryMock) SuspensionDependents(ctx context.Context, resourceType string, id string) ([]string, error) {
+	ret := _mock.Called(ctx, resourceType, id)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SuspensionDependents")
+	}
+
+	var r0 []string
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) ([]string, error)); ok {
+		return returnFunc(ctx, resourceType, id)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) []string); ok {
+		r0 = returnFunc(ctx, resourceType, id)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
+		r1 = returnFunc(ctx, resourceType, id)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// RegistryMock_SuspensionDependents_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SuspensionDependents'
+type RegistryMock_SuspensionDependents_Call struct {
+	*mock.Call
+}
+
+// SuspensionDependents is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceType string
+//   - id string
+func (_e *RegistryMock_Expecter) SuspensionDependents(ctx any, resourceType any, id any) *RegistryMock_SuspensionDependents_Call {
+	return &RegistryMock_SuspensionDependents_Call{Call: _e.mock.On("SuspensionDependents", ctx, resourceType, id)}
+}
+
+func (_c *RegistryMock_SuspensionDependents_Call) Run(run func(ctx context.Context, resourceType string, id string)) *RegistryMock_SuspensionDependents_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *RegistryMock_SuspensionDependents_Call) Return(strings []string, err error) *RegistryMock_SuspensionDependents_Call {
+	_c.Call.Return(strings, err)
+	return _c
+}
+
+func (_c *RegistryMock_SuspensionDependents_Call) RunAndReturn(run func(ctx context.Context, resourceType string, id string) ([]string, error)) *RegistryMock_SuspensionDependents_Call {
+	_c.Call.Return(run)
 	return _c
 }
 
@@ -252,7 +413,7 @@ type RegistryMock_ValidateReferenceUpdate_Call struct {
 //   - ctx context.Context
 //   - resourceType string
 //   - id string
-func (_e *RegistryMock_Expecter) ValidateReferenceUpdate(ctx interface{}, resourceType interface{}, id interface{}) *RegistryMock_ValidateReferenceUpdate_Call {
+func (_e *RegistryMock_Expecter) ValidateReferenceUpdate(ctx any, resourceType any, id any) *RegistryMock_ValidateReferenceUpdate_Call {
 	return &RegistryMock_ValidateReferenceUpdate_Call{Call: _e.mock.On("ValidateReferenceUpdate", ctx, resourceType, id)}
 }
 

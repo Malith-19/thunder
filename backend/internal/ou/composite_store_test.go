@@ -1,31 +1,18 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
 import (
 	"context"
-
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
-
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
+
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/declarative_resource/entity"
 
 	"github.com/stretchr/testify/mock"
@@ -62,7 +49,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_GetOrganizationUnit() {
 		ouID           string
 		setupFileStore func()
 		setupDBStore   func()
-		want           providers.OrganizationUnit
+		want           OrganizationUnit
 		wantErr        bool
 	}{
 		{
@@ -73,14 +60,14 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_GetOrganizationUnit() {
 			},
 			setupDBStore: func() {
 				suite.dbStoreMock.On("GetOrganizationUnit", mock.Anything, "db-ou-1").
-					Return(providers.OrganizationUnit{
+					Return(OrganizationUnit{
 						ID:     "db-ou-1",
 						Handle: "db-handle",
 						Name:   "DB OU",
 					}, nil).
 					Once()
 			},
-			want: providers.OrganizationUnit{
+			want: OrganizationUnit{
 				ID:     "db-ou-1",
 				Handle: "db-handle",
 				Name:   "DB OU",
@@ -91,7 +78,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_GetOrganizationUnit() {
 			ouID: "file-ou-1",
 			setupFileStore: func() {
 				// Add OU to file store
-				err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+				err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 					ID:     "file-ou-1",
 					Handle: "file-handle",
 					Name:   "File OU",
@@ -100,10 +87,10 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_GetOrganizationUnit() {
 			},
 			setupDBStore: func() {
 				suite.dbStoreMock.On("GetOrganizationUnit", mock.Anything, "file-ou-1").
-					Return(providers.OrganizationUnit{}, ErrOrganizationUnitNotFound).
+					Return(OrganizationUnit{}, ErrOrganizationUnitNotFound).
 					Once()
 			},
-			want: providers.OrganizationUnit{
+			want: OrganizationUnit{
 				ID:     "file-ou-1",
 				Handle: "file-handle",
 				Name:   "File OU",
@@ -117,7 +104,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_GetOrganizationUnit() {
 			},
 			setupDBStore: func() {
 				suite.dbStoreMock.On("GetOrganizationUnit", mock.Anything, "nonexistent").
-					Return(providers.OrganizationUnit{}, ErrOrganizationUnitNotFound).
+					Return(OrganizationUnit{}, ErrOrganizationUnitNotFound).
 					Once()
 			},
 			wantErr: true,
@@ -148,7 +135,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_GetOrganizationUnit() {
 // TestCompositeStore_CreateOrganizationUnit tests creating OUs.
 func (suite *CompositeStoreTestSuite) TestCompositeStore_CreateOrganizationUnit() {
 	suite.Run("creates in DB store", func() {
-		ou := providers.OrganizationUnit{
+		ou := OrganizationUnit{
 			ID:     "new-ou-1",
 			Handle: "new-handle",
 			Name:   "New OU",
@@ -166,7 +153,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_CreateOrganizationUnit(
 // TestCompositeStore_UpdateOrganizationUnit tests updating OUs.
 func (suite *CompositeStoreTestSuite) TestCompositeStore_UpdateOrganizationUnit() {
 	suite.Run("updates DB OU successfully", func() {
-		ou := providers.OrganizationUnit{
+		ou := OrganizationUnit{
 			ID:     "db-ou-1",
 			Handle: "updated-handle",
 			Name:   "Updated OU",
@@ -208,7 +195,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_IsOrganizationUnitExist
 
 	suite.Run("exists in file store", func() {
 		// Add OU to file store
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     "file-ou-1",
 			Handle: "file-handle",
 			Name:   "File OU",
@@ -247,7 +234,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_ConflictChecks() {
 
 	suite.Run("detects name conflict in file store", func() {
 		// Add OU to file store
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     "file-ou-1",
 			Handle: "file-handle",
 			Name:   "Conflict Name",
@@ -282,20 +269,23 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_ConflictChecks() {
 func (suite *CompositeStoreTestSuite) TestCompositeStore_ChildrenOperations() {
 	suite.Run("counts children from both stores", func() {
 		suite.SetupTest() // Fresh setup
-		parentID := "parent-ou"
+		parentID := testCoverageParentOUID
 
 		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, parentID, mock.Anything).
 			Return(2, nil).
 			Once()
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, []string{"file-child-1"}).
+			Return([]OrganizationUnitBasic{}, nil).
+			Once()
 
 		// Add parent and child to file store
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     parentID,
 			Handle: "parent",
 			Name:   "Parent",
 		})
 		suite.NoError(err)
-		err = suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err = suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     "file-child-1",
 			Handle: "child1",
 			Name:   "Child 1",
@@ -313,15 +303,17 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_ChildrenOperations() {
 func (suite *CompositeStoreTestSuite) TestCompositeStore_ListOperations() {
 	suite.Run("GetOrganizationUnitListCount returns count from both stores", func() {
 		// Add OUs to file store
-		_ = suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		_ = suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID: "file-ou-1", Handle: "file-1", Name: "File OU 1",
 		})
-		_ = suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		_ = suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID: "file-ou-2", Handle: "file-2", Name: "File OU 2",
 		})
 
 		// Mock DB store count - CompositeMergeCountHelper calls dbStore.GetOrganizationUnitListCount once
 		suite.dbStoreMock.On("GetOrganizationUnitListCount", mock.Anything, mock.Anything).Return(3, nil).Once()
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, mock.Anything).
+			Return([]OrganizationUnitBasic{}, nil).Once()
 
 		count, err := suite.compositeStore.GetOrganizationUnitListCount(context.Background(), nil)
 		suite.NoError(err)
@@ -335,7 +327,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_ListOperations() {
 		suite.compositeStore = newCompositeOUStore(suite.fileStore, suite.dbStoreMock)
 
 		// Add 1 OU to file store
-		_ = suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		_ = suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID: "file-ou-1", Handle: "file-1", Name: "File OU 1",
 		})
 
@@ -345,12 +337,13 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_ListOperations() {
 		// Then fileCount from fileStore (real store) returns 1
 		// Total = 3, so it will try to fetch all 3 (dbCount=2, fileCount=1)
 		suite.dbStoreMock.On("GetOrganizationUnitList", mock.Anything, 2, 0, mock.Anything).
-			Return([]providers.OrganizationUnitBasic{
+			Return([]OrganizationUnitBasic{
 				{ID: "db-ou-1", Handle: "db-1", Name: "DB OU 1"},
 				{ID: "db-ou-2", Handle: "db-2", Name: "DB OU 2"},
 			}, nil).
 			Once()
-		// fileStore.GetOrganizationUnitList will be called with (1, 0) and return the file OU
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, []string{"file-ou-1"}).
+			Return([]OrganizationUnitBasic{}, nil).Once()
 
 		list, err := suite.compositeStore.GetOrganizationUnitList(context.Background(), 10, 0, nil)
 		suite.NoError(err)
@@ -361,9 +354,10 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_ListOperations() {
 		for _, ou := range list {
 			ids[ou.ID] = true
 			// Verify IsReadOnly flags are correct
-			if ou.ID == "db-ou-1" || ou.ID == "db-ou-2" {
+			switch ou.ID {
+			case "db-ou-1", "db-ou-2":
 				suite.False(ou.IsReadOnly, "DB OU %s should have IsReadOnly=false", ou.ID)
-			} else if ou.ID == "file-ou-1" {
+			case "file-ou-1":
 				suite.True(ou.IsReadOnly, "File OU %s should have IsReadOnly=true", ou.ID)
 			}
 		}
@@ -372,22 +366,47 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_ListOperations() {
 		suite.True(ids["file-ou-1"])
 	})
 
-	suite.Run("GetOrganizationUnitList caps results to max composite limit", func() {
-		fileStoreMock := newOrganizationUnitStoreInterfaceMock(suite.T())
-		suite.dbStoreMock = newOrganizationUnitStoreInterfaceMock(suite.T())
-		suite.compositeStore = newCompositeOUStore(fileStoreMock, suite.dbStoreMock)
+	suite.Run("GetOrganizationUnitList serves a page past the composite store's limit", func() {
+		suite.SetupTest()
+		suite.dbStoreMock.On("GetOrganizationUnitListCount", mock.Anything, mock.Anything).
+			Return(serverconst.MaxCompositeStoreRecords+500, nil).Once()
+		suite.dbStoreMock.On("GetOrganizationUnitList", mock.Anything, 30, 1020, mock.Anything).
+			Return(make([]OrganizationUnitBasic, 30), nil).Once()
 
-		suite.dbStoreMock.On("GetOrganizationUnitListCount", mock.Anything, mock.Anything).Return(600, nil).Once()
-		fileStoreMock.On("GetOrganizationUnitListCount", mock.Anything, mock.Anything).Return(700, nil).Once()
+		result, err := suite.compositeStore.GetOrganizationUnitList(context.Background(), 30, 1020, nil)
+		suite.NoError(err)
+		suite.Len(result, 30)
+	})
 
-		result, err := suite.compositeStore.GetOrganizationUnitList(context.Background(), 100, 900, nil)
-		// When limit is exceeded (1300 > 1000), should return error
-		suite.Error(err)
-		suite.ErrorIs(err, ErrResultLimitExceededInCompositeMode)
-		suite.Nil(result)
+	suite.Run("root list drops a file root unit the database also holds and keeps the file store order", func() {
+		suite.SetupTest()
+		ctx := context.Background()
+		for _, ou := range []OrganizationUnit{
+			{ID: "file-z", Handle: "z", Name: "Alpha"},
+			{ID: "shared", Handle: "shared", Name: "Shared"},
+			{ID: "file-a", Handle: "a", Name: "Zeta"},
+		} {
+			suite.Require().NoError(suite.fileStore.CreateOrganizationUnit(ctx, ou))
+		}
+		// A database row that shares an ID but sits under a parent is not a root duplicate.
+		other := testOtherParentOUID
+		suite.dbStoreMock.On("GetOrganizationUnitListCount", mock.Anything, mock.Anything).Return(1, nil).Twice()
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, mock.Anything).
+			Return([]OrganizationUnitBasic{{ID: "shared"}, {ID: "file-z", Parent: &other}}, nil).Twice()
+		suite.dbStoreMock.On("GetOrganizationUnitList", mock.Anything, 1, 0, mock.Anything).
+			Return([]OrganizationUnitBasic{{ID: "shared", Name: "Shared"}}, nil).Once()
 
-		suite.dbStoreMock.AssertNotCalled(suite.T(), "GetOrganizationUnitList", mock.Anything)
-		fileStoreMock.AssertNotCalled(suite.T(), "GetOrganizationUnitList", mock.Anything)
+		count, err := suite.compositeStore.GetOrganizationUnitListCount(ctx, nil)
+		suite.NoError(err)
+		suite.Equal(3, count) // database "shared", then the file units "file-a" and "file-z"
+
+		page, err := suite.compositeStore.GetOrganizationUnitList(ctx, 10, 0, nil)
+		suite.NoError(err)
+		suite.Require().Len(page, 3)
+		// The file units keep the file store's ID order, not name order: "file-a" is named Zeta, "file-z" Alpha.
+		suite.Equal([]string{"shared", "file-a", "file-z"}, []string{page[0].ID, page[1].ID, page[2].ID})
+		suite.False(page[0].IsReadOnly)
+		suite.True(page[1].IsReadOnly)
 	})
 }
 
@@ -395,7 +414,7 @@ func (suite *CompositeStoreTestSuite) TestCompositeStore_ListOperations() {
 func (suite *CompositeStoreTestSuite) TestCompositeStore_IsOrganizationUnitDeclarative() {
 	suite.Run("returns true for immutable OU (exists in file store)", func() {
 		// Add OU to file store
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     "immutable-ou-1",
 			Handle: "immutable-handle",
 			Name:   "Declarative OU",
@@ -427,6 +446,7 @@ func TestCompositeStoreTestSuite(t *testing.T) {
 const (
 	testCoverageParentOUID = "parent-ou"
 	testCoverageChild1ID   = "child-1"
+	testOtherParentOUID    = "other-parent"
 )
 
 // CompositeStoreCoverageTestSuite provides additional coverage tests for composite store.
@@ -450,7 +470,7 @@ func (suite *CompositeStoreCoverageTestSuite) SetupTest() {
 // TestCompositeStore_GetOrganizationUnitList tests paginated list retrieval.
 func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganizationUnitList() {
 	suite.Run("retrieves paginated list from DB store only", func() {
-		expectedList := []providers.OrganizationUnitBasic{
+		expectedList := []OrganizationUnitBasic{
 			{ID: "ou-1", Handle: "handle-1", Name: "OU 1"},
 			{ID: "ou-2", Handle: "handle-2", Name: "OU 2"},
 		}
@@ -485,14 +505,14 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 	handles := []string{"level1", "level2"}
 
 	suite.Run("retrieves from DB store by path", func() {
-		expectedOU := providers.OrganizationUnit{
+		expectedOU := OrganizationUnit{
 			ID:     "ou-path-1",
 			Handle: "level2",
 			Name:   "Level 2 OU",
 		}
 
 		suite.dbStoreMock.On("GetOrganizationUnitByHandle", mock.Anything, "level1", (*string)(nil)).
-			Return(providers.OrganizationUnit{ID: "db-root", Handle: "level1", Name: "Root"}, nil).
+			Return(OrganizationUnit{ID: "db-root", Handle: "level1", Name: "Root"}, nil).
 			Once()
 		parentID := "db-root"
 		suite.dbStoreMock.On("GetOrganizationUnitByHandle", mock.Anything, "level2", &parentID).
@@ -509,14 +529,14 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 
 		// Create parent and child in file store
 		parentID := "file-parent"
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     parentID,
 			Handle: "level1",
 			Name:   "Parent",
 		})
 		suite.NoError(err)
 
-		err = suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err = suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     "file-child",
 			Handle: "level2",
 			Name:   "Child",
@@ -525,10 +545,10 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		suite.NoError(err)
 
 		suite.dbStoreMock.On("GetOrganizationUnitByHandle", mock.Anything, "level1", (*string)(nil)).
-			Return(providers.OrganizationUnit{}, ErrOrganizationUnitNotFound).
+			Return(OrganizationUnit{}, ErrOrganizationUnitNotFound).
 			Once()
 		suite.dbStoreMock.On("GetOrganizationUnitByHandle", mock.Anything, "level2", &parentID).
-			Return(providers.OrganizationUnit{}, ErrOrganizationUnitNotFound).
+			Return(OrganizationUnit{}, ErrOrganizationUnitNotFound).
 			Once()
 
 		result, err := suite.compositeStore.GetOrganizationUnitByPath(context.Background(), handles)
@@ -542,7 +562,7 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 
 		// Root in file store
 		rootID := "file-root"
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     rootID,
 			Handle: "default",
 			Name:   "Default",
@@ -550,14 +570,14 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		suite.NoError(err)
 
 		// Child in DB store under file root
-		dbChild := providers.OrganizationUnit{
+		dbChild := OrganizationUnit{
 			ID:     "db-child",
 			Handle: "thin-ends-make",
 			Name:   "Thin Ends Make",
 			Parent: &rootID,
 		}
 		suite.dbStoreMock.On("GetOrganizationUnitByHandle", mock.Anything, "default", (*string)(nil)).
-			Return(providers.OrganizationUnit{}, ErrOrganizationUnitNotFound).
+			Return(OrganizationUnit{}, ErrOrganizationUnitNotFound).
 			Once()
 		suite.dbStoreMock.On("GetOrganizationUnitByHandle", mock.Anything, "thin-ends-make", &rootID).
 			Return(dbChild, nil).
@@ -576,7 +596,7 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		handlesTest := []string{"nonexistent1", "nonexistent2"}
 
 		suite.dbStoreMock.On("GetOrganizationUnitByHandle", mock.Anything, "nonexistent1", (*string)(nil)).
-			Return(providers.OrganizationUnit{}, ErrOrganizationUnitNotFound).
+			Return(OrganizationUnit{}, ErrOrganizationUnitNotFound).
 			Once()
 
 		result, err := suite.compositeStore.GetOrganizationUnitByPath(context.Background(), handlesTest)
@@ -588,7 +608,7 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 	suite.Run("propagates DB errors other than not found", func() {
 		dbErr := errors.New("database connection error")
 		suite.dbStoreMock.On("GetOrganizationUnitByHandle", mock.Anything, "level1", (*string)(nil)).
-			Return(providers.OrganizationUnit{}, dbErr).
+			Return(OrganizationUnit{}, dbErr).
 			Once()
 
 		result, err := suite.compositeStore.GetOrganizationUnitByPath(context.Background(), handles)
@@ -615,7 +635,7 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_CheckOrganizati
 	})
 
 	suite.Run("detects handle conflict in file store", func() {
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     "file-ou",
 			Handle: "conflict-handle",
 			Name:   "File OU",
@@ -664,23 +684,23 @@ func TestCompositeStoreCoverageTestSuite(t *testing.T) {
 
 // TestCompositeStore_GetOrganizationUnitChildrenList tests paginated children retrieval.
 func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganizationUnitChildrenList() {
-	parentID := "parent-ou"
+	parentID := testCoverageParentOUID
 
 	suite.Run("merges children from both stores with pagination", func() {
 		// Setup DB children
-		dbChildren := []providers.OrganizationUnitBasic{
+		dbChildren := []OrganizationUnitBasic{
 			{ID: "db-child-1", Handle: "db1", Name: "DB Child 1"},
 			{ID: "db-child-2", Handle: "db2", Name: "DB Child 2"},
 		}
 
 		// Setup file store parent and children
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     parentID,
 			Handle: "parent",
 			Name:   "Parent",
 		})
 		suite.NoError(err)
-		err = suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err = suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     "file-child-1",
 			Handle: "file1",
 			Name:   "File Child 1",
@@ -705,6 +725,9 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, parentID, mock.Anything).
 			Return(2, nil).
 			Once()
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, []string{"file-child-1"}).
+			Return([]OrganizationUnitBasic{}, nil).
+			Once()
 
 		result, err := suite.compositeStore.GetOrganizationUnitChildrenList(
 			context.Background(), parentID, 10, 100, nil,
@@ -716,14 +739,14 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 	suite.Run("handles pagination with offset", func() {
 		suite.SetupTest() // Fresh setup
 		testParentID := "pagination-parent"
-		dbChildren := []providers.OrganizationUnitBasic{
+		dbChildren := []OrganizationUnitBasic{
 			{ID: "db-child-1", Handle: "db1", Name: "DB Child 1"},
 			{ID: "db-child-2", Handle: "db2", Name: "DB Child 2"},
 			{ID: "db-child-3", Handle: "db3", Name: "DB Child 3"},
 		}
 
 		// Setup file store parent
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     testParentID,
 			Handle: "parent",
 			Name:   "Parent",
@@ -733,8 +756,8 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, testParentID, mock.Anything).
 			Return(3, nil).
 			Once()
-		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, testParentID, 3, 0, mock.Anything).
-			Return(dbChildren, nil).
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, testParentID, 1, 2, mock.Anything).
+			Return(dbChildren[2:], nil).
 			Once()
 
 		// Get second page (offset=2, limit=2)
@@ -749,7 +772,7 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 	suite.Run("propagates DB count error", func() {
 		suite.SetupTest() // Fresh setup
 		testParentID := "count-error-parent"
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     testParentID,
 			Handle: "parent",
 			Name:   "Parent",
@@ -773,7 +796,7 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		suite.SetupTest() // Fresh setup
 		testParentID := "error-parent"
 		// Create parent in file store
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     testParentID,
 			Handle: "parent",
 			Name:   "Parent",
@@ -785,7 +808,7 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 			Return(2, nil).
 			Once()
 		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, testParentID, 2, 0, mock.Anything).
-			Return([]providers.OrganizationUnitBasic{}, dbErr).
+			Return([]OrganizationUnitBasic{}, dbErr).
 			Once()
 
 		result, err := suite.compositeStore.GetOrganizationUnitChildrenList(
@@ -796,51 +819,333 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		suite.Nil(result)
 	})
 
-	suite.Run("deduplicates children by ID", func() {
-		suite.SetupTest() // Fresh setup
-		dedupeParentID := "dedupe-parent"
-
-		// Setup DB children
-		dbChildren := []providers.OrganizationUnitBasic{
-			{ID: "child-1", Handle: "db-handle", Name: "DB Child"},
-			{ID: "child-2", Handle: "db2", Name: "DB Child 2"},
-		}
-
-		// Setup file store with duplicate ID
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
-			ID:     dedupeParentID,
-			Handle: "parent",
-			Name:   "Parent",
-		})
-		suite.NoError(err)
-		err = suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
-			ID:     "child-1", // Same ID as DB child
-			Handle: "file-handle",
-			Name:   "File Child",
-			Parent: &dedupeParentID,
-		})
-		suite.NoError(err)
-
-		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, dedupeParentID, mock.Anything).
-			Return(2, nil).
+	suite.Run("serves a small page when the parent has more children than the composite store's limit", func() {
+		suite.SetupTest()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, "big-parent", mock.Anything).
+			Return(serverconst.MaxCompositeStoreRecords+1, nil).
 			Once()
-		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, dedupeParentID, 2, 0, mock.Anything).
-			Return(dbChildren, nil).
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, "big-parent", 1, 0, mock.Anything).
+			Return([]OrganizationUnitBasic{{ID: "child-1", Handle: "c1", Name: "Child 1"}}, nil).
 			Once()
 
 		result, err := suite.compositeStore.GetOrganizationUnitChildrenList(
-			context.Background(), dedupeParentID, 10, 0, nil,
+			context.Background(), "big-parent", 1, 0, nil,
 		)
 		suite.NoError(err)
-		// Should have 2 children (duplicate removed)
-		suite.Len(result, 2)
-		// DB child should take precedence
-		for _, child := range result {
-			if child.ID == testCoverageChild1ID {
-				suite.Equal("db-handle", child.Handle)
-			}
-		}
+		suite.Len(result, 1)
+		suite.Equal("child-1", result[0].ID)
 	})
+
+	suite.Run("serves a page past the composite store's limit", func() {
+		suite.SetupTest()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, "big-parent", mock.Anything).
+			Return(serverconst.MaxCompositeStoreRecords+500, nil).
+			Once()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, "big-parent", 30, 1020, mock.Anything).
+			Return(make([]OrganizationUnitBasic, 30), nil).
+			Once()
+
+		result, err := suite.compositeStore.GetOrganizationUnitChildrenList(
+			context.Background(), "big-parent", 30, 1020, nil,
+		)
+		suite.NoError(err)
+		suite.Len(result, 30)
+	})
+
+	suite.Run("lists database children before file children across a page", func() {
+		suite.SetupTest()
+		boundaryParentID := "boundary-parent"
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
+			ID: boundaryParentID, Handle: "parent", Name: "Parent",
+		})
+		suite.NoError(err)
+		err = suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
+			ID: "file-child", Handle: "file-handle", Name: "File Child", Parent: &boundaryParentID,
+		})
+		suite.NoError(err)
+
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, boundaryParentID, mock.Anything).
+			Return(2, nil).
+			Once()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, boundaryParentID, 1, 1, mock.Anything).
+			Return([]OrganizationUnitBasic{{ID: "db-child-2", Handle: "db2", Name: "DB Child 2"}}, nil).
+			Once()
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, []string{"file-child"}).
+			Return([]OrganizationUnitBasic{}, nil).
+			Once()
+
+		// offset=1, limit=2: the last database child, then the only file child
+		result, err := suite.compositeStore.GetOrganizationUnitChildrenList(
+			context.Background(), boundaryParentID, 2, 1, nil,
+		)
+		suite.NoError(err)
+		suite.Require().Len(result, 2)
+		suite.Equal("db-child-2", result[0].ID)
+		suite.False(result[0].IsReadOnly)
+		suite.Equal("file-child", result[1].ID)
+		suite.True(result[1].IsReadOnly)
+	})
+}
+
+// TestPageDatabaseThenFile tests that a page is read from the position it falls in across both stores.
+func (suite *CompositeStoreCoverageTestSuite) TestPageDatabaseThenFile() {
+	type call struct{ limit, offset int }
+
+	run := func(dbCount, fileCount, limit, offset int) ([]OrganizationUnitBasic, *call, bool, error) {
+		var dbCall *call
+		fileRead := false
+		result, err := pageDatabaseThenFile(limit, offset,
+			func() (int, error) { return dbCount, nil },
+			func(l, o int) ([]OrganizationUnitBasic, error) {
+				dbCall = &call{l, o}
+				items := make([]OrganizationUnitBasic, 0, l)
+				for i := o; i < min(o+l, dbCount); i++ {
+					items = append(items, OrganizationUnitBasic{ID: fmt.Sprintf("db-%d", i)})
+				}
+				return items, nil
+			},
+			func() ([]OrganizationUnitBasic, error) {
+				fileRead = true
+				items := make([]OrganizationUnitBasic, 0, fileCount)
+				for i := 0; i < fileCount; i++ {
+					items = append(items, OrganizationUnitBasic{ID: fmt.Sprintf("file-%d", i)})
+				}
+				return items, nil
+			})
+		return result, dbCall, fileRead, err
+	}
+
+	suite.Run("page within the database reads only the database", func() {
+		result, dbCall, fileRead, err := run(1000, 1000, 30, 100)
+		suite.NoError(err)
+		suite.Len(result, 30)
+		suite.Equal(&call{30, 100}, dbCall)
+		suite.False(fileRead)
+	})
+
+	suite.Run("page across the boundary reads the end of the database and the start of the file children", func() {
+		result, dbCall, fileRead, err := run(1000, 1000, 30, 990)
+		suite.NoError(err)
+		suite.Require().Len(result, 30)
+		suite.Equal(&call{10, 990}, dbCall)
+		suite.True(fileRead)
+		suite.Equal("db-990", result[0].ID)
+		suite.False(result[0].IsReadOnly)
+		suite.Equal("file-0", result[10].ID)
+		suite.True(result[10].IsReadOnly)
+	})
+
+	suite.Run("page past the database reads only the file children", func() {
+		result, dbCall, fileRead, err := run(900, 1000, 30, 990)
+		suite.NoError(err)
+		suite.Require().Len(result, 30)
+		suite.Nil(dbCall)
+		suite.True(fileRead)
+		suite.Equal("file-90", result[0].ID)
+	})
+
+	suite.Run("page running off the end returns what is left", func() {
+		result, _, _, err := run(10, 5, 30, 12)
+		suite.NoError(err)
+		suite.Len(result, 3)
+	})
+
+	suite.Run("offset beyond the total returns an empty page", func() {
+		result, _, _, err := run(10, 5, 30, 15)
+		suite.NoError(err)
+		suite.Empty(result)
+	})
+
+	suite.Run("a limit of zero returns an empty page without reading any items", func() {
+		result, dbCall, fileRead, err := run(10, 5, 0, 0)
+		suite.NoError(err)
+		suite.NotNil(result)
+		suite.Empty(result)
+		suite.Nil(dbCall)
+		suite.False(fileRead)
+	})
+
+	suite.Run("propagates count, list and file children errors", func() {
+		boom := errors.New("boom")
+		okCount := func() (int, error) { return 1, nil }
+		failCount := func() (int, error) { return 0, boom }
+		okList := func(int, int) ([]OrganizationUnitBasic, error) { return nil, nil }
+		failList := func(int, int) ([]OrganizationUnitBasic, error) { return nil, boom }
+		okFiles := func() ([]OrganizationUnitBasic, error) { return nil, nil }
+		failFiles := func() ([]OrganizationUnitBasic, error) { return nil, boom }
+
+		_, err := pageDatabaseThenFile(10, 0, failCount, okList, okFiles)
+		suite.ErrorIs(err, boom)
+		_, err = pageDatabaseThenFile(10, 0, okCount, failList, okFiles)
+		suite.ErrorIs(err, boom)
+		_, err = pageDatabaseThenFile(10, 1, okCount, okList, failFiles)
+		suite.ErrorIs(err, boom)
+	})
+}
+
+// TestCompositeStore_ChildrenDeduplicatesFileChildren tests that a file child the database also holds under the
+// same parent is dropped, the database copy winning, from both the page and the count.
+func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_ChildrenDeduplicatesFileChildren() {
+	ctx := context.Background()
+	parentID := "dedupe-parent"
+
+	suite.SetupTest()
+	suite.Require().NoError(suite.fileStore.CreateOrganizationUnit(ctx, OrganizationUnit{
+		ID: parentID, Handle: "parent", Name: "Parent",
+	}))
+	for _, id := range []string{"file-a", "shared", "file-b"} {
+		suite.Require().NoError(suite.fileStore.CreateOrganizationUnit(ctx, OrganizationUnit{
+			ID: id, Handle: id, Name: id, Parent: &parentID,
+		}))
+	}
+	otherParent := testOtherParentOUID
+	sharedInDB := []OrganizationUnitBasic{{ID: "shared", Handle: "shared", Name: "shared", Parent: &parentID}}
+
+	suite.Run("count and page list a duplicated child once", func() {
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, parentID, mock.Anything).
+			Return(1, nil).Twice()
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, mock.Anything).
+			Return(sharedInDB, nil).Twice()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, parentID, 1, 0, mock.Anything).
+			Return(sharedInDB, nil).Once()
+
+		count, err := suite.compositeStore.GetOrganizationUnitChildrenCount(ctx, parentID, nil)
+		suite.NoError(err)
+		suite.Equal(3, count) // 1 database child + file-a + file-b
+
+		page, err := suite.compositeStore.GetOrganizationUnitChildrenList(ctx, parentID, 10, 0, nil)
+		suite.NoError(err)
+		suite.Require().Len(page, 3)
+		ids := []string{page[0].ID, page[1].ID, page[2].ID}
+		suite.ElementsMatch([]string{"shared", "file-a", "file-b"}, ids)
+		suite.Equal("shared", page[0].ID)
+		suite.False(page[0].IsReadOnly)
+	})
+
+	suite.Run("a database row under another parent does not hide the file child", func() {
+		suite.dbStoreMock.ExpectedCalls = nil
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, parentID, mock.Anything).
+			Return(0, nil).Once()
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, mock.Anything).
+			Return([]OrganizationUnitBasic{{ID: "shared", Parent: &otherParent}}, nil).Once()
+
+		count, err := suite.compositeStore.GetOrganizationUnitChildrenCount(ctx, parentID, nil)
+		suite.NoError(err)
+		suite.Equal(3, count)
+	})
+
+	suite.Run("a page inside the database part does not look the file children up", func() {
+		suite.dbStoreMock.ExpectedCalls = nil
+		suite.dbStoreMock.Calls = nil
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, parentID, mock.Anything).
+			Return(5, nil).Once()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, parentID, 2, 0, mock.Anything).
+			Return([]OrganizationUnitBasic{{ID: "d1"}, {ID: "d2"}}, nil).Once()
+
+		page, err := suite.compositeStore.GetOrganizationUnitChildrenList(ctx, parentID, 2, 0, nil)
+		suite.NoError(err)
+		suite.Len(page, 2)
+		suite.dbStoreMock.AssertNotCalled(suite.T(), "GetOrganizationUnitsByIDs", mock.Anything, mock.Anything)
+	})
+
+	suite.Run("propagates a database lookup error", func() {
+		suite.dbStoreMock.ExpectedCalls = nil
+		boom := errors.New("lookup failed")
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, parentID, mock.Anything).
+			Return(0, nil).Once()
+		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, mock.Anything).
+			Return(nil, boom).Once()
+
+		_, err := suite.compositeStore.GetOrganizationUnitChildrenCount(ctx, parentID, nil)
+		suite.ErrorIs(err, boom)
+	})
+}
+
+// TestCompositeStore_ChildrenFileLevelOverLimit tests that a level with more file children than the composite
+// store's record limit is refused when the file children are needed, while a page inside the database part
+// does not need them.
+func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_ChildrenFileLevelOverLimit() {
+	ctx := context.Background()
+	suite.SetupTest()
+	bigParent := "big-file-parent"
+	suite.Require().NoError(suite.fileStore.CreateOrganizationUnit(ctx, OrganizationUnit{
+		ID: bigParent, Handle: "big", Name: "Big",
+	}))
+	for i := 0; i <= serverconst.MaxCompositeStoreRecords; i++ {
+		suite.Require().NoError(suite.fileStore.CreateOrganizationUnit(ctx, OrganizationUnit{
+			ID: fmt.Sprintf("big-file-%04d", i), Handle: fmt.Sprintf("big-%04d", i),
+			Name: fmt.Sprintf("Big %04d", i), Parent: &bigParent,
+		}))
+	}
+
+	suite.Run("the count is refused", func() {
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, bigParent, mock.Anything).
+			Return(0, nil).Once()
+
+		_, err := suite.compositeStore.GetOrganizationUnitChildrenCount(ctx, bigParent, nil)
+		suite.ErrorIs(err, ErrResultLimitExceededInCompositeMode)
+	})
+
+	suite.Run("a page that reaches the file children is refused", func() {
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, bigParent, mock.Anything).
+			Return(5, nil).Once()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, bigParent, 5, 0, mock.Anything).
+			Return(make([]OrganizationUnitBasic, 5), nil).Once()
+
+		_, err := suite.compositeStore.GetOrganizationUnitChildrenList(ctx, bigParent, 10, 0, nil)
+		suite.ErrorIs(err, ErrResultLimitExceededInCompositeMode)
+	})
+
+	suite.Run("a page inside the database part is served", func() {
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, bigParent, mock.Anything).
+			Return(50, nil).Once()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenList", mock.Anything, bigParent, 10, 0, mock.Anything).
+			Return(make([]OrganizationUnitBasic, 10), nil).Once()
+
+		page, err := suite.compositeStore.GetOrganizationUnitChildrenList(ctx, bigParent, 10, 0, nil)
+		suite.NoError(err)
+		suite.Len(page, 10)
+	})
+}
+
+// TestCompositeStore_ChildrenFileLookupInBatches tests that a level with more file children than one batch holds
+// is looked up in the database in batches and still counts each duplicate once.
+func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_ChildrenFileLookupInBatches() {
+	ctx := context.Background()
+	suite.SetupTest()
+	batchParent := "batch-parent"
+	suite.Require().NoError(suite.fileStore.CreateOrganizationUnit(ctx, OrganizationUnit{
+		ID: batchParent, Handle: "batch", Name: "Batch",
+	}))
+	fileChildren := idLookupBatchSize + 1
+	for i := 0; i < fileChildren; i++ {
+		suite.Require().NoError(suite.fileStore.CreateOrganizationUnit(ctx, OrganizationUnit{
+			ID: fmt.Sprintf("batch-file-%03d", i), Handle: fmt.Sprintf("batch-%03d", i),
+			Name: fmt.Sprintf("Batch %03d", i), Parent: &batchParent,
+		}))
+	}
+
+	// The database holds the first two ids of a batch, or the only id of a single-id batch, as children.
+	var batchSizes []int
+	duplicates := 0
+	suite.dbStoreMock.On("GetOrganizationUnitChildrenCount", mock.Anything, batchParent, mock.Anything).
+		Return(0, nil).Once()
+	suite.dbStoreMock.EXPECT().GetOrganizationUnitsByIDs(mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, ids []string) ([]OrganizationUnitBasic, error) {
+			batchSizes = append(batchSizes, len(ids))
+			held := ids[:min(2, len(ids))]
+			duplicates += len(held)
+			rows := make([]OrganizationUnitBasic, 0, len(held))
+			for _, id := range held {
+				rows = append(rows, OrganizationUnitBasic{ID: id, Parent: &batchParent})
+			}
+			return rows, nil
+		}).Twice()
+
+	count, err := suite.compositeStore.GetOrganizationUnitChildrenCount(ctx, batchParent, nil)
+	suite.NoError(err)
+	suite.Equal([]int{idLookupBatchSize, 1}, batchSizes)
+	suite.Equal(fileChildren-duplicates, count)
 }
 
 // TestMergeAndDeduplicateOUs tests the merge helper function for OUs.
@@ -849,11 +1154,11 @@ func (suite *CompositeStoreCoverageTestSuite) TestMergeAndDeduplicateOUs() {
 		const db1 = "db-1"
 		const db2 = "db-2"
 		const file1 = "file-1"
-		dbOUs := []providers.OrganizationUnitBasic{
+		dbOUs := []OrganizationUnitBasic{
 			{ID: db1, Handle: "db1", Name: "DB 1"},
 			{ID: db2, Handle: "db2", Name: "DB 2"},
 		}
-		fileOUs := []providers.OrganizationUnitBasic{
+		fileOUs := []OrganizationUnitBasic{
 			{ID: file1, Handle: "file1", Name: "File 1"},
 			{ID: "file-2", Handle: "file2", Name: "File 2"},
 		}
@@ -863,19 +1168,20 @@ func (suite *CompositeStoreCoverageTestSuite) TestMergeAndDeduplicateOUs() {
 
 		// Verify IsReadOnly flags
 		for _, ou := range result {
-			if ou.ID == db1 || ou.ID == db2 {
+			switch ou.ID {
+			case db1, db2:
 				suite.False(ou.IsReadOnly, "DB OU %s should have IsReadOnly=false", ou.ID)
-			} else if ou.ID == file1 || ou.ID == "file-2" {
+			case file1, "file-2":
 				suite.True(ou.IsReadOnly, "File OU %s should have IsReadOnly=true", ou.ID)
 			}
 		}
 	})
 
 	suite.Run("DB takes precedence for duplicate IDs and marks as mutable", func() {
-		dbOUs := []providers.OrganizationUnitBasic{
+		dbOUs := []OrganizationUnitBasic{
 			{ID: "duplicate", Handle: "db-handle", Name: "DB OU"},
 		}
-		fileOUs := []providers.OrganizationUnitBasic{
+		fileOUs := []OrganizationUnitBasic{
 			{ID: "duplicate", Handle: "file-handle", Name: "File OU"},
 		}
 
@@ -886,101 +1192,18 @@ func (suite *CompositeStoreCoverageTestSuite) TestMergeAndDeduplicateOUs() {
 	})
 
 	suite.Run("handles empty slices and sets correct IsReadOnly", func() {
-		result := mergeAndDeduplicateOUs([]providers.OrganizationUnitBasic{}, []providers.OrganizationUnitBasic{})
+		result := mergeAndDeduplicateOUs([]OrganizationUnitBasic{}, []OrganizationUnitBasic{})
 		suite.Empty(result)
 
-		dbOUs := []providers.OrganizationUnitBasic{{ID: "db-1", Handle: "db1", Name: "DB 1"}}
-		result = mergeAndDeduplicateOUs(dbOUs, []providers.OrganizationUnitBasic{})
+		dbOUs := []OrganizationUnitBasic{{ID: "db-1", Handle: "db1", Name: "DB 1"}}
+		result = mergeAndDeduplicateOUs(dbOUs, []OrganizationUnitBasic{})
 		suite.Len(result, 1)
 		suite.False(result[0].IsReadOnly, "DB OU should have IsReadOnly=false")
 
-		fileOUs := []providers.OrganizationUnitBasic{{ID: "file-1", Handle: "file1", Name: "File 1"}}
-		result = mergeAndDeduplicateOUs([]providers.OrganizationUnitBasic{}, fileOUs)
+		fileOUs := []OrganizationUnitBasic{{ID: "file-1", Handle: "file1", Name: "File 1"}}
+		result = mergeAndDeduplicateOUs([]OrganizationUnitBasic{}, fileOUs)
 		suite.Len(result, 1)
 		suite.True(result[0].IsReadOnly, "File OU should have IsReadOnly=true")
-	})
-}
-
-// TestMergeAndDeduplicateChildren tests the merge helper function.
-func (suite *CompositeStoreCoverageTestSuite) TestMergeAndDeduplicateChildren() {
-	suite.Run("merges without duplicates and sets IsReadOnly flags", func() {
-		dbChildren := []providers.OrganizationUnitBasic{
-			{ID: "db-1", Handle: "db1", Name: "DB 1"},
-			{ID: "db-2", Handle: "db2", Name: "DB 2"},
-		}
-		fileChildren := []providers.OrganizationUnitBasic{
-			{ID: "file-1", Handle: "file1", Name: "File 1"},
-		}
-
-		result := mergeAndDeduplicateChildren(dbChildren, fileChildren)
-		suite.Len(result, 3)
-
-		// Verify IsReadOnly flags
-		for _, child := range result {
-			if child.ID == "db-1" || child.ID == "db-2" {
-				suite.False(child.IsReadOnly, "DB child %s should have IsReadOnly=false", child.ID)
-			} else if child.ID == "file-1" {
-				suite.True(child.IsReadOnly, "File child %s should have IsReadOnly=true", child.ID)
-			}
-		}
-	})
-
-	suite.Run("removes duplicates with DB taking precedence and marked as mutable", func() {
-		dbChildren := []providers.OrganizationUnitBasic{
-			{ID: "child-1", Handle: "db-handle", Name: "DB Child"},
-		}
-		fileChildren := []providers.OrganizationUnitBasic{
-			{ID: "child-1", Handle: "file-handle", Name: "File Child"},
-		}
-
-		result := mergeAndDeduplicateChildren(dbChildren, fileChildren)
-		suite.Len(result, 1)
-		suite.Equal("db-handle", result[0].Handle)
-		suite.False(result[0].IsReadOnly, "DB child should be marked as mutable (IsReadOnly=false)")
-	})
-
-	suite.Run("handles empty slices and sets correct IsReadOnly", func() {
-		result := mergeAndDeduplicateChildren([]providers.OrganizationUnitBasic{}, []providers.OrganizationUnitBasic{})
-		suite.Empty(result)
-
-		dbChildren := []providers.OrganizationUnitBasic{{ID: "db-1", Handle: "db1", Name: "DB 1"}}
-		result = mergeAndDeduplicateChildren(dbChildren, []providers.OrganizationUnitBasic{})
-		suite.Len(result, 1)
-		suite.False(result[0].IsReadOnly, "DB child should have IsReadOnly=false")
-
-		fileChildren := []providers.OrganizationUnitBasic{{ID: "file-1", Handle: "file1", Name: "File 1"}}
-		result = mergeAndDeduplicateChildren([]providers.OrganizationUnitBasic{}, fileChildren)
-		suite.Len(result, 1)
-		suite.True(result[0].IsReadOnly, "File child should have IsReadOnly=true")
-	})
-
-	suite.Run("handles multiple duplicates with correct IsReadOnly flags", func() {
-		dbChildren := []providers.OrganizationUnitBasic{
-			{ID: "child-1", Handle: "db1", Name: "DB 1"},
-			{ID: "child-2", Handle: "db2", Name: "DB 2"},
-		}
-		fileChildren := []providers.OrganizationUnitBasic{
-			{ID: "child-1", Handle: "file1", Name: "File 1"},
-			{ID: "child-2", Handle: "file2", Name: "File 2"},
-			{ID: "child-3", Handle: "file3", Name: "File 3"},
-		}
-
-		result := mergeAndDeduplicateChildren(dbChildren, fileChildren)
-		suite.Len(result, 3) // child-1, child-2 from DB, child-3 from file
-		for _, child := range result {
-			if child.ID == "child-1" {
-				suite.Equal("db1", child.Handle)
-				suite.False(child.IsReadOnly, "DB child %s should have IsReadOnly=false", child.ID)
-			}
-			if child.ID == "child-2" {
-				suite.Equal("db2", child.Handle)
-				suite.False(child.IsReadOnly, "DB child %s should have IsReadOnly=false", child.ID)
-			}
-			if child.ID == "child-3" {
-				suite.Equal("file3", child.Handle)
-				suite.True(child.IsReadOnly, "File child %s should have IsReadOnly=true", child.ID)
-			}
-		}
 	})
 }
 
@@ -994,13 +1217,13 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 
 	suite.Run("merges OUs from both stores", func() {
 		// Setup DB OUs
-		dbOUs := []providers.OrganizationUnitBasic{
+		dbOUs := []OrganizationUnitBasic{
 			{ID: "db-1", Handle: "db1", Name: "DB 1"},
 			{ID: "db-2", Handle: "db2", Name: "DB 2"},
 		}
 
 		// Setup file store OU
-		err := suite.fileStore.CreateOrganizationUnit(context.Background(), providers.OrganizationUnit{
+		err := suite.fileStore.CreateOrganizationUnit(context.Background(), OrganizationUnit{
 			ID:     "file-1",
 			Handle: "file1",
 			Name:   "File 1",
@@ -1044,7 +1267,7 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		ids := []string{"ou-1"}
 
 		suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, ids).
-			Return([]providers.OrganizationUnitBasic{}, dbErr).
+			Return([]OrganizationUnitBasic{}, dbErr).
 			Once()
 
 		result, err := suite.compositeStore.GetOrganizationUnitsByIDs(context.Background(), ids)
@@ -1052,4 +1275,181 @@ func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_GetOrganization
 		suite.Equal(dbErr, err)
 		suite.Empty(result)
 	})
+}
+
+// The children of a parent in a project are counted and listed across both stores.
+func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_ChildrenInProject() {
+	ctx := context.Background()
+	parentID := testSystemOUID
+	suite.Require().NoError(suite.fileStore.CreateOrganizationUnit(ctx, OrganizationUnit{
+		ID: "file-child", Handle: "file", Name: "File", Parent: &parentID, ProjectID: "project-1",
+	}))
+	suite.dbStoreMock.On("GetOrganizationUnitChildrenCountInProject", mock.Anything, parentID, "project-1").
+		Return(1, nil)
+	suite.dbStoreMock.On("GetOrganizationUnitChildrenListInProject", mock.Anything, parentID, "project-1", 1, 0).
+		Return([]OrganizationUnitBasic{{ID: "db-child", Parent: &parentID, ProjectID: "project-1"}}, nil)
+	suite.dbStoreMock.On("GetOrganizationUnitsByIDs", mock.Anything, []string{"file-child"}).
+		Return([]OrganizationUnitBasic{}, nil)
+
+	count, err := suite.compositeStore.GetOrganizationUnitChildrenCountInProject(ctx, parentID, "project-1")
+	suite.Require().NoError(err)
+	suite.Equal(2, count)
+
+	children, err := suite.compositeStore.GetOrganizationUnitChildrenListInProject(ctx, parentID, "project-1", 10, 0)
+	suite.Require().NoError(err)
+	suite.Equal([]string{"db-child", "file-child"}, []string{children[0].ID, children[1].ID})
+	suite.False(children[0].IsReadOnly)
+	suite.True(children[1].IsReadOnly)
+}
+
+func (suite *CompositeStoreCoverageTestSuite) TestCompositeStore_ChildrenInProjectErrors() {
+	ctx := context.Background()
+	suite.Run("fails when the database store cannot list them", func() {
+		suite.SetupTest()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCountInProject", mock.Anything, "parent", "project-1").
+			Return(1, nil)
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenListInProject", mock.Anything, "parent", "project-1", 1, 0).
+			Return(nil, errors.New("boom"))
+
+		_, err := suite.compositeStore.GetOrganizationUnitChildrenListInProject(ctx, "parent", "project-1", 10, 0)
+		suite.Error(err)
+	})
+
+	suite.Run("serves a page past the composite store's limit", func() {
+		suite.SetupTest()
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenCountInProject", mock.Anything, "parent", "project-1").
+			Return(serverconst.MaxCompositeStoreRecords+1, nil)
+		suite.dbStoreMock.On("GetOrganizationUnitChildrenListInProject", mock.Anything, "parent", "project-1", 1, 1000).
+			Return([]OrganizationUnitBasic{{ID: "last-child"}}, nil)
+
+		result, err := suite.compositeStore.GetOrganizationUnitChildrenListInProject(
+			ctx, "parent", "project-1", 10, 1000,
+		)
+		suite.NoError(err)
+		suite.Require().Len(result, 1)
+		suite.Equal("last-child", result[0].ID)
+	})
+}
+
+// A project's organization units are counted and listed across both stores, and a unit whose parent the other
+// store holds in the same project is listed under its parent, not at the top.
+func (suite *CompositeStoreTestSuite) TestCompositeStore_ProjectListing() {
+	ctx := context.Background()
+	fileOUID := "file-ou"
+	systemOUID := testSystemOUID
+	reset := func() {
+		_ = entity.GetInstance().Clear()
+		suite.fileStore, _ = newFileBasedStore()
+		suite.dbStoreMock = newOrganizationUnitStoreInterfaceMock(suite.T())
+		suite.compositeStore = newCompositeOUStore(suite.fileStore, suite.dbStoreMock)
+		_ = suite.fileStore.CreateOrganizationUnit(ctx, OrganizationUnit{
+			ID: fileOUID, Handle: "file", Name: "File", ProjectID: "project-1",
+		})
+	}
+	expectDBTops := func(tops ...OrganizationUnitBasic) {
+		suite.dbStoreMock.On("GetOrganizationUnitListCountByProject", mock.Anything, "project-1",
+			(*tidcommon.FilterGroup)(nil)).Return(len(tops), nil).Once()
+		if len(tops) > 0 {
+			suite.dbStoreMock.On("GetOrganizationUnitListByProject", mock.Anything, "project-1", len(tops), 0,
+				(*tidcommon.FilterGroup)(nil)).Return(tops, nil).Once()
+		}
+	}
+
+	suite.Run("counts and lists from both stores", func() {
+		reset()
+		expectDBTops(OrganizationUnitBasic{ID: "db-ou", Name: "Db"})
+		count, err := suite.compositeStore.GetOrganizationUnitListCountByProject(ctx, "project-1", nil)
+		suite.NoError(err)
+		suite.Equal(2, count)
+
+		expectDBTops(OrganizationUnitBasic{ID: "db-ou", Name: "Db"})
+		list, err := suite.compositeStore.GetOrganizationUnitListByProject(ctx, "project-1", 1, 1, nil)
+		suite.NoError(err)
+		suite.Require().Len(list, 1)
+		suite.Equal(fileOUID, list[0].ID)
+	})
+
+	suite.Run("lists a database unit under its declared parent of the same project", func() {
+		reset()
+		expectDBTops(
+			OrganizationUnitBasic{ID: "db-child", Name: "Child", Parent: &fileOUID},
+			OrganizationUnitBasic{ID: "db-under-system", Name: "Under system", Parent: &systemOUID},
+		)
+		suite.dbStoreMock.On("GetOrganizationUnit", mock.Anything, fileOUID).
+			Return(OrganizationUnit{}, ErrOrganizationUnitNotFound).Once()
+		suite.dbStoreMock.On("GetOrganizationUnit", mock.Anything, systemOUID).
+			Return(OrganizationUnit{ID: systemOUID}, nil).Once()
+
+		list, err := suite.compositeStore.GetOrganizationUnitListByProject(ctx, "project-1", 10, 0, nil)
+
+		suite.NoError(err)
+		ids := make([]string, 0, len(list))
+		for _, ou := range list {
+			ids = append(ids, ou.ID)
+		}
+		suite.ElementsMatch([]string{"db-under-system", fileOUID}, ids)
+	})
+
+	suite.Run("fails when a parent cannot be read", func() {
+		reset()
+		expectDBTops(OrganizationUnitBasic{ID: "db-child", Name: "Child", Parent: &systemOUID})
+		suite.dbStoreMock.On("GetOrganizationUnit", mock.Anything, systemOUID).
+			Return(OrganizationUnit{}, errors.New("boom")).Once()
+
+		_, err := suite.compositeStore.GetOrganizationUnitListByProject(ctx, "project-1", 10, 0, nil)
+
+		suite.Error(err)
+	})
+
+	suite.Run("returns no page past the end", func() {
+		reset()
+		expectDBTops()
+
+		list, err := suite.compositeStore.GetOrganizationUnitListByProject(ctx, "project-1", 10, 5, nil)
+
+		suite.NoError(err)
+		suite.Empty(list)
+	})
+
+	suite.Run("reports a listing over the limit", func() {
+		reset()
+		suite.dbStoreMock.On("GetOrganizationUnitListCountByProject", mock.Anything, "project-1",
+			(*tidcommon.FilterGroup)(nil)).Return(serverconst.MaxCompositeStoreRecords, nil).Once()
+
+		_, err := suite.compositeStore.GetOrganizationUnitListCountByProject(ctx, "project-1", nil)
+
+		suite.ErrorIs(err, ErrResultLimitExceededInCompositeMode)
+	})
+
+	suite.Run("fails when the database store fails", func() {
+		reset()
+		suite.dbStoreMock.On("GetOrganizationUnitListCountByProject", mock.Anything, "project-1",
+			(*tidcommon.FilterGroup)(nil)).Return(0, errors.New("boom")).Once()
+
+		_, err := suite.compositeStore.GetOrganizationUnitListByProject(ctx, "project-1", 10, 0, nil)
+
+		suite.Error(err)
+	})
+
+	suite.Run("fails when the database list fails", func() {
+		reset()
+		suite.dbStoreMock.On("GetOrganizationUnitListCountByProject", mock.Anything, "project-1",
+			(*tidcommon.FilterGroup)(nil)).Return(1, nil).Once()
+		suite.dbStoreMock.On("GetOrganizationUnitListByProject", mock.Anything, "project-1", 1, 0,
+			(*tidcommon.FilterGroup)(nil)).Return(nil, errors.New("boom")).Once()
+
+		_, err := suite.compositeStore.GetOrganizationUnitListByProject(ctx, "project-1", 10, 0, nil)
+
+		suite.Error(err)
+	})
+}
+
+// A move to another project goes to the database store.
+func (suite *CompositeStoreTestSuite) TestCompositeStore_UpdateOrganizationUnitsProject() {
+	updatedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	suite.dbStoreMock.On("UpdateOrganizationUnitsProject", mock.Anything, []string{"ou-1"}, "project-1", updatedAt).
+		Return(nil).Once()
+
+	suite.NoError(suite.compositeStore.UpdateOrganizationUnitsProject(context.Background(), []string{"ou-1"},
+		"project-1", updatedAt))
 }

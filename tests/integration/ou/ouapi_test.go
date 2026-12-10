@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -27,13 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thunder-id/thunderid/tests/integration/testutils"
 	"github.com/stretchr/testify/suite"
+	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
-const (
-	testServerURL = "https://localhost:8095"
-)
+var testServerURL = testutils.TestServerURL
 
 var (
 	ouToCreate = CreateOURequest{
@@ -445,11 +428,12 @@ func (suite *OUAPITestSuite) TestCreateOrganizationUnitWithInvalidParent() {
 }
 
 func (suite *OUAPITestSuite) TestCreateOrganizationUnitWithDuplicateName() {
+	// A root OU reaches the server only through import, so the conflict is between siblings.
 	duplicateOU := CreateOURequest{
-		Name:        ouToCreate.Name,
+		Name:        childOUToCreate.Name,
 		Handle:      "duplicate-name-test",
 		Description: "Duplicate name test",
-		Parent:      nil,
+		Parent:      &createdOUID,
 	}
 
 	jsonData, err := json.Marshal(duplicateOU)
@@ -480,11 +464,12 @@ func (suite *OUAPITestSuite) TestCreateOrganizationUnitWithDuplicateName() {
 }
 
 func (suite *OUAPITestSuite) TestCreateOrganizationUnitWithDuplicateHandle() {
+	// A root OU reaches the server only through import, so the conflict is between siblings.
 	duplicateHandleOU := CreateOURequest{
 		Name:        "OU with Duplicate Handle",
-		Handle:      ouToCreate.Handle,
+		Handle:      childOUToCreate.Handle,
 		Description: "Duplicate handle test",
-		Parent:      nil,
+		Parent:      &createdOUID,
 	}
 
 	jsonData, err := json.Marshal(duplicateHandleOU)
@@ -540,6 +525,132 @@ func (suite *OUAPITestSuite) TestDeleteOrganizationUnitWithChildren() {
 
 	suite.Equal("OU-1006", errorResp["code"])
 	suite.Equal("Organization unit has children", errorResp["message"].(map[string]interface{})["defaultValue"])
+}
+
+// The system organization unit the deployment configuration names cannot be deleted, though this server
+// serves no projects.
+func (suite *OUAPITestSuite) TestDeleteSystemOrganizationUnitIsRefused() {
+	const systemOUID = "01900000-0000-7000-8000-000000000001"
+
+	req, err := http.NewRequest("DELETE", testServerURL+"/organization-units/"+systemOUID, nil)
+	suite.Require().NoError(err)
+	resp, err := testutils.GetHTTPClient().Do(req)
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+
+	suite.Equal(http.StatusBadRequest, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	suite.Require().NoError(err)
+	var errorResp map[string]interface{}
+	suite.Require().NoError(json.Unmarshal(body, &errorResp))
+	suite.Equal("OU-1021", errorResp["code"])
+
+	_, err = testutils.GetOrganizationUnit(systemOUID)
+	suite.NoError(err, "the system organization unit was deleted")
+}
+
+func (suite *OUAPITestSuite) TestDeleteOrganizationUnitWithUserType() {
+	ouID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "ou-with-user-type",
+		Name:   "OU With User Type",
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		_ = testutils.DeleteOrganizationUnit(ouID)
+	}()
+
+	userTypeID, err := testutils.CreateUserType(testutils.UserType{
+		Handle:      "ou-delete-blocking-user-type",
+		DisplayName: "OU Delete Blocking User Type",
+		OUID:        ouID,
+		Schema: map[string]interface{}{
+			"email": map[string]interface{}{"type": "string"},
+		},
+	})
+	suite.Require().NoError(err)
+	userTypeDeleted := false
+	defer func() {
+		if !userTypeDeleted {
+			_ = testutils.DeleteUserType(userTypeID)
+		}
+	}()
+
+	client := testutils.GetHTTPClient()
+
+	req, err := http.NewRequest("DELETE", testServerURL+"/organization-units/"+ouID, nil)
+	suite.Require().NoError(err)
+
+	resp, err := client.Do(req)
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+
+	suite.Equal(http.StatusBadRequest, resp.StatusCode)
+
+	body, err := io.ReadAll(resp.Body)
+	suite.Require().NoError(err)
+
+	var errorResp map[string]interface{}
+	err = json.Unmarshal(body, &errorResp)
+	suite.Require().NoError(err)
+	suite.Equal("OU-1006", errorResp["code"])
+
+	suite.Require().NoError(testutils.DeleteUserType(userTypeID))
+	userTypeDeleted = true
+
+	suite.Require().NoError(testutils.DeleteOrganizationUnit(ouID))
+}
+
+func (suite *OUAPITestSuite) TestDeleteOrganizationUnitWithAgentType() {
+	agentTypeSnapshot, err := testutils.SnapshotAgentType()
+	suite.Require().NoError(err)
+
+	ouID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "ou-with-agent-type",
+		Name:   "OU With Agent Type",
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		_ = testutils.DeleteOrganizationUnit(ouID)
+	}()
+
+	agentTypeRestored := false
+	defer func() {
+		if !agentTypeRestored {
+			_ = testutils.RestoreAgentType(agentTypeSnapshot)
+		}
+	}()
+
+	agentTypeID, err := testutils.CreateAgentType(testutils.UserType{
+		DisplayName: agentTypeSnapshot.DisplayName,
+		OUID:        ouID,
+		Schema:      agentTypeSnapshot.Schema,
+	})
+	suite.Require().NoError(err)
+	suite.Require().Equal(agentTypeSnapshot.ID, agentTypeID)
+
+	client := testutils.GetHTTPClient()
+
+	req, err := http.NewRequest("DELETE", testServerURL+"/organization-units/"+ouID, nil)
+	suite.Require().NoError(err)
+
+	resp, err := client.Do(req)
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+
+	suite.Equal(http.StatusBadRequest, resp.StatusCode)
+
+	body, err := io.ReadAll(resp.Body)
+	suite.Require().NoError(err)
+
+	var errorResp map[string]interface{}
+	err = json.Unmarshal(body, &errorResp)
+	suite.Require().NoError(err)
+	suite.Equal("OU-1006", errorResp["code"])
+
+	suite.Require().NoError(testutils.RestoreAgentType(agentTypeSnapshot))
+	agentTypeRestored = true
+
+	suite.Require().NoError(testutils.DeleteOrganizationUnit(ouID))
 }
 
 func (suite *OUAPITestSuite) TestUpdateOrganizationUnitWithInvalidParent() {
@@ -1024,6 +1135,10 @@ func (suite *OUAPITestSuite) fetchOU(id string) OrganizationUnit {
 }
 
 func createOU(ts *OUAPITestSuite, ouRequest CreateOURequest) (string, error) {
+	if ouRequest.Parent == nil {
+		return testutils.ImportRootOrganizationUnit(ouRequest)
+	}
+
 	jsonData, err := json.Marshal(ouRequest)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal OU request: %w", err)
@@ -1080,4 +1195,107 @@ func deleteOU(ouID string) error {
 // Helper function to create string pointer
 func stringPtr(s string) *string {
 	return &s
+}
+
+// sendOURequest issues a request against the organization unit API and returns the status code and
+// body. It keeps the update and path error-path tests below to their assertions.
+func (suite *OUAPITestSuite) sendOURequest(method, path string, payload interface{}) (int, string) {
+	suite.T().Helper()
+
+	var bodyReader io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		suite.Require().NoError(err)
+		bodyReader = bytes.NewReader(encoded)
+	}
+
+	req, err := http.NewRequest(method, testServerURL+path, bodyReader)
+	suite.Require().NoError(err)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := testutils.GetHTTPClient().Do(req)
+	suite.Require().NoError(err)
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil {
+			suite.T().Logf("Failed to close response body: %v", cerr)
+		}
+	}()
+
+	body, err := io.ReadAll(resp.Body)
+	suite.Require().NoError(err)
+	return resp.StatusCode, string(body)
+}
+
+// TestUpdateOrganizationUnitToConflictingHandle verifies an update that would give an organization
+// unit a handle already taken by a sibling is rejected as a conflict.
+func (suite *OUAPITestSuite) TestUpdateOrganizationUnitToConflictingHandle() {
+	if createdOUID == "" || createdChildOUID == "" {
+		suite.T().Fatal("OU IDs are not available for the conflict check")
+	}
+
+	sibling, err := createOU(suite, CreateOURequest{
+		Name:        "Handle Conflict Sibling",
+		Handle:      "handle-conflict-sibling",
+		Description: "sibling used to claim a handle",
+		Parent:      &createdOUID,
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		suite.sendOURequest(http.MethodDelete, "/organization-units/"+sibling, nil)
+	}()
+
+	// Rename the existing child onto the sibling's handle under the same parent.
+	status, body := suite.sendOURequest(http.MethodPut, "/organization-units/"+createdChildOUID,
+		map[string]interface{}{
+			"handle":      "handle-conflict-sibling",
+			"name":        childOUToCreate.Name,
+			"description": childOUToCreate.Description,
+			"parent":      createdOUID,
+		})
+
+	suite.Equal(http.StatusConflict, status, "body: %s", body)
+	suite.Contains(body, "OU-1008", "a duplicate handle must report the handle conflict code")
+}
+
+// TestUpdateOrganizationUnitByBlankPath verifies a handle path that carries no usable segment is
+// rejected as an invalid path rather than being treated as an unresolved one.
+func (suite *OUAPITestSuite) TestUpdateOrganizationUnitByBlankPath() {
+	status, body := suite.sendOURequest(http.MethodPut, "/organization-units/tree/%20",
+		map[string]interface{}{
+			"handle":      "blank-path",
+			"name":        "Blank Path",
+			"description": "update against a blank handle path",
+		})
+
+	suite.Equal(http.StatusBadRequest, status, "body: %s", body)
+	suite.Contains(body, "OU-1009", "a blank handle path must report the invalid handle path code")
+}
+
+// TestGetOrganizationUnitChildrenOffsetBeyondEnd verifies paging past the last child returns an
+// empty page while still reporting the true total.
+func (suite *OUAPITestSuite) TestGetOrganizationUnitChildrenOffsetBeyondEnd() {
+	if createdOUID == "" {
+		suite.T().Fatal("OU ID is not available for the children pagination check")
+	}
+
+	status, body := suite.sendOURequest(http.MethodGet,
+		"/organization-units/"+createdOUID+"/ous?limit=10&offset=1000", nil)
+
+	suite.Require().Equal(http.StatusOK, status, "body: %s", body)
+
+	var listResp OrganizationUnitListResponse
+	suite.Require().NoError(json.Unmarshal([]byte(body), &listResp))
+	suite.Empty(listResp.OrganizationUnits, "an offset past the last child must return no children")
+	suite.Equal(0, listResp.Count, "count must be zero for an empty page")
+}
+
+// TestGetOrganizationUnitByUnknownChildPath verifies a handle path whose leaf does not exist under
+// an existing root is reported as not found, exercising path resolution past the first segment.
+func (suite *OUAPITestSuite) TestGetOrganizationUnitByUnknownChildPath() {
+	status, body := suite.sendOURequest(http.MethodGet,
+		"/organization-units/tree/"+ouToCreate.Handle+"/no-such-child", nil)
+
+	suite.Equal(http.StatusNotFound, status, "body: %s", body)
 }

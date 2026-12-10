@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package client
 
@@ -49,7 +34,8 @@ type VonageClient struct {
 }
 
 // newVonageClient creates a new instance of VonageClient.
-func newVonageClient(ctx context.Context, sender common.NotificationSenderDTO) (NotificationClientInterface, error) {
+func newVonageClient(ctx context.Context, sender common.NotificationSenderDTO,
+	clients syshttp.OutboundClientFactoryInterface) (MessageClientInterface, error) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, vonageLoggerComponentName))
 
 	client := &VonageClient{}
@@ -73,7 +59,7 @@ func newVonageClient(ctx context.Context, sender common.NotificationSenderDTO) (
 			logger.Warn(ctx, "Unknown property for Vonage client", log.String("property", prop.GetName()))
 		}
 	}
-	client.httpClient = syshttp.NewHTTPClientWithTimeout(httpClientTimeout)
+	client.httpClient = clients.NewHTTPClient(httpClientTimeout)
 
 	return client, nil
 }
@@ -89,7 +75,7 @@ func (v *VonageClient) IsChannelSupported(channel common.ChannelType) bool {
 }
 
 // Send dispatches a notification via the requested channel.
-func (v *VonageClient) Send(ctx context.Context, channel common.ChannelType, data common.NotificationData) error {
+func (v *VonageClient) Send(ctx context.Context, channel common.ChannelType, data common.MessageData) error {
 	switch channel {
 	case common.ChannelTypeSMS:
 		return v.sendSMS(ctx, data)
@@ -99,7 +85,7 @@ func (v *VonageClient) Send(ctx context.Context, channel common.ChannelType, dat
 }
 
 // sendSMS sends an SMS via the Vonage API.
-func (v *VonageClient) sendSMS(ctx context.Context, data common.NotificationData) error {
+func (v *VonageClient) sendSMS(ctx context.Context, data common.MessageData) error {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, vonageLoggerComponentName))
 	logger.Debug(ctx, "Sending SMS via Vonage", log.MaskedString("to", data.Recipient))
 

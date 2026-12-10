@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowexec
 
@@ -35,6 +20,48 @@ var APIErrorFlowRequestJSONDecodeError = apierror.ErrorResponse{
 	Description: tidcommon.I18nMessage{
 		Key:          "error.flowexecservice.invalid_request_payload_description",
 		DefaultValue: "Failed to decode request payload",
+	},
+}
+
+// APIErrorInvalidSessionData defines the error response for a sessionData entry missing its flow
+// identifier or session handle.
+var APIErrorInvalidSessionData = apierror.ErrorResponse{
+	Code: "FES-1021",
+	Message: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.invalid_session_data",
+		DefaultValue: "Invalid session data",
+	},
+	Description: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.invalid_session_data_description",
+		DefaultValue: "Each session data entry needs a flow identifier and a session handle",
+	},
+}
+
+// APIErrorOUIDNotAllowed defines the error response for an organization unit named on a request that does
+// not start a sign-in flow.
+var APIErrorOUIDNotAllowed = apierror.ErrorResponse{
+	Code: "FES-1026",
+	Message: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.ou_id_not_allowed",
+		DefaultValue: "Invalid request",
+	},
+	Description: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.ou_id_not_allowed_description",
+		DefaultValue: "An organization unit can be named only on a request that starts a sign-in flow",
+	},
+}
+
+// APIErrorMaxAgeNotAllowed defines the error response for a maxAge that is negative or named on a request that
+// does not start a sign-in flow.
+var APIErrorMaxAgeNotAllowed = apierror.ErrorResponse{
+	Code: "FES-1033",
+	Message: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.max_age_not_allowed",
+		DefaultValue: "Invalid request",
+	},
+	Description: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.max_age_not_allowed_description",
+		DefaultValue: "A maximum authentication age must be zero or more and can be given only to start a sign-in flow",
 	},
 }
 
@@ -150,6 +177,20 @@ var ErrorRecoveryFlowDisabled = tidcommon.ServiceError{
 	},
 }
 
+// ErrorDeviceGrantFlowDisabled defines the error response when Device Grant is not configured.
+var ErrorDeviceGrantFlowDisabled = tidcommon.ServiceError{
+	Code: "FES-1024",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.device_grant_not_allowed",
+		DefaultValue: "Device Grant not allowed",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.device_grant_not_allowed_description",
+		DefaultValue: "Device Grant flow is not configured for the application",
+	},
+}
+
 // ErrorDirectFlowInitiationNotPermitted defines the error for applications that do not allow
 // direct flow initiation via the HTTP endpoint (e.g. authorization_code grant type apps).
 var ErrorDirectFlowInitiationNotPermitted = tidcommon.ServiceError{
@@ -252,5 +293,198 @@ var ErrorAttestationNotConfigured = tidcommon.ServiceError{
 	ErrorDescription: tidcommon.I18nMessage{
 		Key:          "error.flowexecservice.attestation_not_configured_description",
 		DefaultValue: "Mobile applications must configure platform attestation to initiate a flow",
+	},
+}
+
+// ErrorFlowAuthenticationRequired defines the error returned when a flow that requires an
+// authenticated caller is invoked without one.
+var ErrorFlowAuthenticationRequired = tidcommon.ServiceError{
+	Code: "FES-1017",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.administration_authentication_required",
+		DefaultValue: "Authentication required",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.administration_authentication_required_description",
+		DefaultValue: "This flow requires an authenticated caller",
+	},
+}
+
+// ErrorFlowIDExecutionNotPermitted is returned when direct execution by ID targets a non-administrative flow.
+var ErrorFlowIDExecutionNotPermitted = tidcommon.ServiceError{
+	Code: "FES-1018",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_id_execution_not_permitted",
+		DefaultValue: "Flow execution not permitted",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_id_execution_not_permitted_description",
+		DefaultValue: "The selected flow cannot be executed directly by its ID",
+	},
+}
+
+// ErrorAdministrationPermissionRequired defines the error returned when a flow that acts for its caller runs for
+// a caller holding no system permission: the caller who sent the step, or the caller who started the flow,
+// whom a step without a token runs as.
+var ErrorAdministrationPermissionRequired = tidcommon.ServiceError{
+	Code: "FES-1019",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.administration_permission_required",
+		DefaultValue: "Insufficient permissions",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.administration_permission_required_description",
+		DefaultValue: "This flow requires a caller holding a system permission",
+	},
+}
+
+// ErrorFlowApplicationNotUsable is returned when the application driving a flow is suspended. It
+// does not say why.
+var ErrorFlowApplicationNotUsable = tidcommon.ServiceError{
+	Code: "FES-1020",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.application_not_usable",
+		DefaultValue: "Flow execution not permitted",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.application_not_usable_description",
+		DefaultValue: "The flow cannot be executed for the requested application",
+	},
+}
+
+// ErrorFlowConnectionNotSet is returned when a flow needs an identity provider that was never set for the
+// organization unit of the application driving it.
+var ErrorFlowConnectionNotSet = tidcommon.ServiceError{
+	Code: "FES-1022",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.identity_provider_not_set",
+		DefaultValue: "Identity provider not found",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key: "error.flowexecservice.identity_provider_not_set_description",
+		DefaultValue: "No identity provider has been set up for your organization. " +
+			"Contact your administrator",
+	},
+}
+
+// ErrorInvalidOrganizationUnit is returned when a sign-in names an organization unit the application is
+// not accessible from. It does not say whether the organization unit exists.
+var ErrorInvalidOrganizationUnit = tidcommon.ServiceError{
+	Code: "FES-1028",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.invalid_organization_unit",
+		DefaultValue: "Invalid organization unit",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.invalid_organization_unit_description",
+		DefaultValue: "The application cannot be used to sign in to the requested organization unit",
+	},
+}
+
+// ErrorInvitationOUMissing is returned when an invitation flow is started with a token that names no
+// organization unit.
+var ErrorInvitationOUMissing = tidcommon.ServiceError{
+	Code: "FES-1027",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.invitation_ou_missing",
+		DefaultValue: "Organization unit required",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.invitation_ou_missing_description",
+		DefaultValue: "An invitation flow requires a token issued for an organization unit",
+	},
+}
+
+// ErrorFlowNotSharedWithOU is returned when an invitation flow is started from an organization unit that neither
+// owns the flow nor was shared it.
+var ErrorFlowNotSharedWithOU = tidcommon.ServiceError{
+	Code: "FES-1029",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_not_shared_with_ou",
+		DefaultValue: "Flow not shared",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_not_shared_with_ou_description",
+		DefaultValue: "The flow is not shared with the organization unit the token was issued for",
+	},
+}
+
+// ErrorFlowHandleRequired is returned when the start of a flow named by its handle names none.
+var ErrorFlowHandleRequired = tidcommon.ServiceError{
+	Code: "FES-1023",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_handle_required",
+		DefaultValue: "Invalid request",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_handle_required_description",
+		DefaultValue: "A flow handle is required to start this flow",
+	},
+}
+
+// ErrorFlowHandleNotFound is returned when a requested flow handle does not resolve.
+var ErrorFlowHandleNotFound = tidcommon.ServiceError{
+	Code: "FES-1025",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_handle_not_found",
+		DefaultValue: "Flow not found",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_handle_not_found_description",
+		DefaultValue: "No flow matches the specified handle and flow type",
+	},
+}
+
+// ErrorFlowStartedByAnotherCaller is returned when a caller continues a flow another caller started.
+var ErrorFlowStartedByAnotherCaller = tidcommon.ServiceError{
+	Code: "FES-1030",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_started_by_another_caller",
+		DefaultValue: "Flow not permitted",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_started_by_another_caller_description",
+		DefaultValue: "Only the caller who started this flow can continue it",
+	},
+}
+
+// ErrorCallTargetNotPermitted is returned when a flow running with the system's authority calls a flow that
+// acts for its caller.
+var ErrorCallTargetNotPermitted = tidcommon.ServiceError{
+	Code: "FES-1031",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.call_target_not_permitted",
+		DefaultValue: "Call target not permitted",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.call_target_not_permitted_description",
+		DefaultValue: "A flow that runs with the system's authority cannot call a flow that acts for its caller",
+	},
+}
+
+// ErrorFlowRestartRequired is returned when a flow that acts for its caller has no recorded authority, because it
+// was started before the server recorded one. No caller can continue it.
+var ErrorFlowRestartRequired = tidcommon.ServiceError{
+	Code: "FES-1032",
+	Type: tidcommon.ClientErrorType,
+	Error: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_restart_required",
+		DefaultValue: "Flow cannot be continued",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.flowexecservice.flow_restart_required_description",
+		DefaultValue: "This flow was started by an earlier server version. Start the flow again",
 	},
 }

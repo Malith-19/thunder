@@ -1,26 +1,12 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
@@ -32,11 +18,21 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/thunder-id/thunderid/internal/connection/authzenpdp"
 	oupkg "github.com/thunder-id/thunderid/internal/ou"
+	"github.com/thunder-id/thunderid/internal/revocation"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/config"
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/projectscope"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
+	"github.com/thunder-id/thunderid/internal/system/security"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	"github.com/thunder-id/thunderid/tests/mocks/oumock"
+	"github.com/thunder-id/thunderid/tests/mocks/resourcedependencymock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
+	"github.com/thunder-id/thunderid/tests/mocks/sysauthzmock"
 )
 
 const (
@@ -46,10 +42,26 @@ const (
 	testNewDescription  = "new description"
 	testWrongResourceID = "res-wrong"
 	declarativeRSID     = "declarative-rs"
+	testProjectID       = "proj-1"
+	testSystemOUID      = "01900000-0000-7000-8000-000000000001"
 )
 
 var testParentResourceID = "parent-123"
 var testEmptyResourceID = ""
+
+type authZENPDPConnectionLookupStub struct {
+	connection *authzenpdp.AuthZENPDPConnection
+	id         string
+	err        *tidcommon.ServiceError
+}
+
+func (s *authZENPDPConnectionLookupStub) GetAuthZENPDP(
+	_ context.Context,
+	id string,
+) (*authzenpdp.AuthZENPDPConnection, *tidcommon.ServiceError) {
+	s.id = id
+	return s.connection, s.err
+}
 
 // matchResourceServer is a matcher function that compares providers.ResourceServer ignoring the Delimiter field
 // since it's set by the service before calling the store.
@@ -87,13 +99,47 @@ func matchAction(expected providers.Action) interface{} {
 	})
 }
 
+// recordingCascadeDeleter is a dependency provider test double that records the cascade-delete
+// calls it receives, so tests can assert what a deletion cascaded to and in which order.
+type recordingCascadeDeleter struct {
+	calls []string
+	order *[]string
+	err   error
+}
+
+func (r *recordingCascadeDeleter) GetResourceDependencies(
+	_ context.Context, _, _ string) ([]resourcedependency.ResourceDependency, error) {
+	return []resourcedependency.ResourceDependency{}, nil
+}
+
+func (r *recordingCascadeDeleter) CascadeDeleteDependencies(
+	_ context.Context, resourceType, id string) (int, error) {
+	r.calls = append(r.calls, resourceType+":"+id)
+	if r.order != nil {
+		*r.order = append(*r.order, "cascade")
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	return 1, nil
+}
+
 // Test Suite
 type ResourceServiceTestSuite struct {
 	suite.Suite
 	mockStore         *resourceStoreInterfaceMock
 	mockOU            *oumock.OrganizationUnitServiceInterfaceMock
 	mockTransactioner *fakeTransactioner
+	mockSharing       *sharingmock.SharingServiceInterfaceMock
 	service           ResourceServiceInterface
+}
+
+// registerCascadeDeleter re-registers the dependency registry with the given cascade deleter
+// alongside the service's own provider, and returns it for assertions.
+func (suite *ResourceServiceTestSuite) registerCascadeDeleter(
+	deleter *recordingCascadeDeleter) *recordingCascadeDeleter {
+	suite.service.SetDependencyRegistry(resourcedependency.Initialize(suite.service, deleter))
+	return deleter
 }
 
 func TestResourceServiceTestSuite(t *testing.T) {
@@ -125,8 +171,10 @@ func (suite *ResourceServiceTestSuite) SetupTest() {
 	suite.mockStore = newResourceStoreInterfaceMock(suite.T())
 	suite.mockOU = new(oumock.OrganizationUnitServiceInterfaceMock)
 	suite.mockTransactioner = &fakeTransactioner{}
+	suite.mockSharing = sharingmock.NewSharingServiceInterfaceMock(suite.T())
 	suite.service, err = newResourceService(
-		suite.mockOU, suite.mockStore, suite.mockTransactioner,
+		suite.mockOU, suite.mockStore, suite.mockTransactioner, nil, nil, nil, discardingBus{},
+		allowAllAuthz(suite.T()), suite.mockSharing,
 	)
 	suite.NoError(err)
 	// The resource service is its own dependency provider: deletion consults the registry, which
@@ -168,7 +216,8 @@ func (suite *ResourceServiceTestSuite) TestNewResourceService_InvalidDelimiter()
 	mockOU := new(oumock.OrganizationUnitServiceInterfaceMock)
 
 	mockTransactioner := &fakeTransactioner{}
-	service, err := newResourceService(mockOU, mockStore, mockTransactioner)
+	service, err := newResourceService(mockOU, mockStore, mockTransactioner, nil, nil, nil, discardingBus{},
+		allowAllAuthz(suite.T()), sharingmock.NewSharingServiceInterfaceMock(suite.T()))
 
 	suite.Error(err)
 	suite.Nil(service)
@@ -176,6 +225,42 @@ func (suite *ResourceServiceTestSuite) TestNewResourceService_InvalidDelimiter()
 }
 
 // Resource Server Tests
+
+func TestValidateAuthorizationEngine(t *testing.T) {
+	lookup := &authZENPDPConnectionLookupStub{
+		connection: &authzenpdp.AuthZENPDPConnection{ID: "pdp-1"},
+	}
+	service := &resourceService{
+		logger:            *log.GetLogger(),
+		authZENPDPService: lookup,
+	}
+
+	engineConfig := providers.AuthorizationEngineConfig{
+		Type: providers.AuthorizationEngineTypeAuthZENPDP,
+		Properties: providers.AuthorizationEngineProperties{
+			PDPConnectionID: " pdp-1 ",
+		},
+	}
+	require.Nil(t, service.validateAuthorizationEngine(context.Background(), &engineConfig))
+	require.Equal(t, "pdp-1", lookup.id)
+	require.Equal(t, "pdp-1", engineConfig.Properties.PDPConnectionID)
+
+	emptyConfig := providers.AuthorizationEngineConfig{
+		Type: providers.AuthorizationEngineTypeAuthZENPDP,
+	}
+	require.Equal(t, ErrorInvalidRequestFormat.Code,
+		service.validateAuthorizationEngine(context.Background(), &emptyConfig).Code)
+
+	lookup.connection = nil
+	missingConfig := providers.AuthorizationEngineConfig{
+		Type: providers.AuthorizationEngineTypeAuthZENPDP,
+		Properties: providers.AuthorizationEngineProperties{
+			PDPConnectionID: "missing-pdp",
+		},
+	}
+	require.Equal(t, ErrorInvalidRequestFormat.Code,
+		service.validateAuthorizationEngine(context.Background(), &missingConfig).Code)
+}
 
 func (suite *ResourceServiceTestSuite) TestCreateResourceServer_Success() {
 	rs := providers.ResourceServer{
@@ -186,7 +271,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_Success() {
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything,
 		"test-rs").
 		Return(false, nil)
@@ -211,15 +296,16 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_Success() {
 func (suite *ResourceServiceTestSuite) TestCreateResourceServer_WithType() {
 	rs := providers.ResourceServer{
 		Name:       "test-rs",
-		Identifier: "test-identifier",
+		Identifier: "https://mcp.example.com/mcp",
 		Type:       providers.ResourceServerTypeMCP,
 		OUID:       "ou-123",
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "test-rs").Return(false, nil)
-	suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything, "test-identifier").Return(false, nil)
+	suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything,
+		"https://mcp.example.com/mcp").Return(false, nil)
 	suite.mockStore.On("CreateResourceServer", mock.Anything,
 		mock.AnythingOfType("string"), mock.MatchedBy(func(r providers.ResourceServer) bool {
 			return r.Type == providers.ResourceServerTypeMCP
@@ -241,7 +327,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_DefaultsToCustom
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "test-rs").Return(false, nil)
 	suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything, "test-identifier").Return(false, nil)
 	suite.mockStore.On("CreateResourceServer", mock.Anything,
@@ -272,6 +358,159 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_InvalidType() {
 	suite.Equal(ErrorInvalidRequestFormat.Code, err.Code)
 }
 
+func (suite *ResourceServiceTestSuite) TestCreateResourceServer_InvalidMCPIdentifier() {
+	testCases := []struct {
+		name       string
+		identifier string
+	}{
+		{"PlainName", "my-mcp-server"},
+		{"NotAURI", "not a uri"},
+		{"Path", "/mcp"},
+		{"HostWithoutScheme", "mcp.example.com"},
+		{"HostAndPortWithoutScheme", "mcp.example.com:8443/mcp"},
+		{"LocalhostWithoutScheme", "localhost:8000/mcp"},
+		{"OpaqueHTTPS", "https:mcp.example.com"},
+		{"EmptyHost", "https://:8443"},
+		{"URN", "urn:example:mcp"},
+		{"NonHTTPScheme", "ftp://mcp.example.com"},
+		{"Fragment", "https://mcp.example.com/mcp#tools"},
+		{"EmptyFragment", "https://mcp.example.com/mcp#"},
+		{"BackslashInHost", `https://mcp.example.com\mcp`},
+		{"BackslashInPath", `https://mcp.example.com/a\b`},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			rs := providers.ResourceServer{
+				Name:       "test-rs",
+				Identifier: tc.identifier,
+				Type:       providers.ResourceServerTypeMCP,
+				OUID:       "ou-123",
+			}
+
+			result, err := suite.service.CreateResourceServer(context.Background(), rs)
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(ErrorInvalidMCPIdentifier.Code, err.Code)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestCreateResourceServer_MCPIdentifierReferenceByPlane() {
+	testCases := []struct {
+		name       string
+		options    []Option
+		identifier string
+		accepted   bool
+	}{
+		{"ControlPlaneVariableReference", []Option{KeepingValueReferences()},
+			"var:RESOURCE_SERVER_ORDERS_IDENTIFIER", true},
+		{"ControlPlaneSecretReference", []Option{KeepingValueReferences()},
+			"sec:RESOURCE_SERVER_ORDERS_IDENTIFIER", false},
+		{"ControlPlaneMalformedReference", []Option{KeepingValueReferences()}, "var:orders", false},
+		{"DataPlaneVariableReference", nil, "var:RESOURCE_SERVER_ORDERS_IDENTIFIER", false},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			mockStore := newResourceStoreInterfaceMock(suite.T())
+			mockOU := new(oumock.OrganizationUnitServiceInterfaceMock)
+			service, err := newResourceService(mockOU, mockStore, &fakeTransactioner{}, nil, nil, nil,
+				discardingBus{}, allowAllAuthz(suite.T()), sharingmock.NewSharingServiceInterfaceMock(suite.T()),
+				tc.options...)
+			suite.Require().NoError(err)
+			if tc.accepted {
+				mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
+					Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
+				mockStore.On("CheckResourceServerNameExists", mock.Anything, "test-rs").Return(false, nil)
+				mockStore.On("CheckResourceServerIdentifierExists", mock.Anything, tc.identifier).Return(false, nil)
+				mockStore.On("CreateResourceServer", mock.Anything, mock.AnythingOfType("string"),
+					mock.Anything).Return(nil)
+			}
+
+			result, svcErr := service.CreateResourceServer(context.Background(), providers.ResourceServer{
+				Name:       "test-rs",
+				Identifier: tc.identifier,
+				Type:       providers.ResourceServerTypeMCP,
+				OUID:       "ou-123",
+			})
+
+			if tc.accepted {
+				suite.Nil(svcErr)
+				suite.Require().NotNil(result)
+				suite.Equal(tc.identifier, result.Identifier)
+				return
+			}
+			suite.Nil(result)
+			suite.Require().NotNil(svcErr)
+			suite.Equal(ErrorInvalidMCPIdentifier.Code, svcErr.Code)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ControlPlaneMCPIdentifierReference() {
+	reference := "var:RESOURCE_SERVER_ORDERS_IDENTIFIER"
+	mockStore := newResourceStoreInterfaceMock(suite.T())
+	mockOU := new(oumock.OrganizationUnitServiceInterfaceMock)
+	service, err := newResourceService(
+		mockOU, mockStore, &fakeTransactioner{}, nil, nil, nil, discardingBus{}, allowAllAuthz(suite.T()),
+		sharingmock.NewSharingServiceInterfaceMock(suite.T()), KeepingValueReferences(),
+	)
+	suite.Require().NoError(err)
+	mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
+		ID: "rs-123", Name: "my-rs", Identifier: "https://mcp.example.com/mcp",
+		Type: providers.ResourceServerTypeMCP, Delimiter: ":", OUID: "ou-123",
+	}, nil)
+	mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	mockStore.On("CheckResourceServerIdentifierExists", mock.Anything, reference).Return(false, nil)
+	mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
+	mockStore.On("UpdateResourceServer", mock.Anything, "rs-123", mock.Anything).Return(nil)
+
+	result, svcErr := service.UpdateResourceServer(context.Background(), "rs-123", providers.ResourceServer{
+		Name: "my-rs", Identifier: reference, OUID: "ou-123",
+	})
+
+	suite.Nil(svcErr)
+	suite.Require().NotNil(result)
+	suite.Equal(reference, result.Identifier)
+}
+
+func (suite *ResourceServiceTestSuite) TestCreateResourceServer_IdentifierRuleByType() {
+	testCases := []struct {
+		name         string
+		resourceType providers.ResourceServerType
+		identifier   string
+	}{
+		{"MCPWithHTTPLocalhost", providers.ResourceServerTypeMCP, "http://localhost:8000/mcp"},
+		{"MCPWithUppercaseScheme", providers.ResourceServerTypeMCP, "HTTPS://MCP.example.com/mcp"},
+		{"APIWithNonURI", providers.ResourceServerTypeAPI, "my-api"},
+		{"CustomWithNonURI", providers.ResourceServerTypeCustom, "my-custom-server"},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			rs := providers.ResourceServer{
+				Name:       "test-rs",
+				Identifier: tc.identifier,
+				Type:       tc.resourceType,
+				OUID:       "ou-123",
+			}
+			suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
+				Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
+			suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "test-rs").Return(false, nil)
+			suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything, tc.identifier).
+				Return(false, nil)
+			suite.mockStore.On("CreateResourceServer", mock.Anything, mock.AnythingOfType("string"),
+				mock.Anything).Return(nil)
+
+			result, err := suite.service.CreateResourceServer(context.Background(), rs)
+
+			suite.Nil(err)
+			suite.Require().NotNil(result)
+			suite.Equal(tc.identifier, result.Identifier)
+		})
+	}
+}
+
 func (suite *ResourceServiceTestSuite) TestCreateResourceServer_ValidationErrors() {
 	testCases := []struct {
 		name           string
@@ -284,8 +523,8 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_ValidationErrors
 			expectedError:  ErrorInvalidRequestFormat,
 		},
 		{
-			name:           "EmptyOU",
-			resourceServer: providers.ResourceServer{Name: "test-rs", OUID: ""},
+			name:           "EmptyIdentifier",
+			resourceServer: providers.ResourceServer{Name: "test-rs", OUID: "ou-123"},
 			expectedError:  ErrorInvalidRequestFormat,
 		},
 		{
@@ -319,7 +558,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_OUNotFound() {
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{}, &oupkg.ErrorOrganizationUnitNotFound)
+		Return(oupkg.OrganizationUnit{}, &oupkg.ErrorOrganizationUnitNotFound)
 
 	result, err := suite.service.CreateResourceServer(context.Background(), rs)
 
@@ -337,7 +576,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_OUServiceError()
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{}, &tidcommon.InternalServerError)
+		Return(oupkg.OrganizationUnit{}, &tidcommon.InternalServerError)
 
 	result, err := suite.service.CreateResourceServer(context.Background(), rs)
 
@@ -354,7 +593,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_NameConflict() {
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything,
 		"test-rs").
 		Return(true, nil)
@@ -374,7 +613,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_StoreError() {
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything,
 		"test-rs").
 		Return(false, nil)
@@ -400,7 +639,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_IdentifierConfli
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything,
 		"test-rs").
 		Return(false, nil)
@@ -423,7 +662,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_CheckNameError()
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything,
 		"test-rs").
 		Return(false, errors.New("database error"))
@@ -443,7 +682,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_CheckIdentifierE
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything,
 		"test-rs").
 		Return(false, nil)
@@ -476,6 +715,8 @@ func (suite *ResourceServiceTestSuite) TestGetResourceServer_Success() {
 	suite.NotNil(result)
 	suite.Equal("rs-123", result.ID)
 	suite.Equal("test-rs", result.Name)
+	suite.Require().NotNil(result.IsOwnedByOU, "a read in the owning unit says the unit owns it")
+	suite.True(*result.IsOwnedByOU)
 }
 
 func (suite *ResourceServiceTestSuite) TestGetResourceServer_MissingID() {
@@ -552,7 +793,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_Success() {
 	suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything,
 		"new-identifier").Return(false, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything,
 		"updated-rs").
 		Return(false, nil)
@@ -595,7 +836,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_PreservesType() 
 	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
 	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(existingRS, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "updated-rs").Return(false, nil)
 	suite.mockStore.On("UpdateResourceServer", mock.Anything,
 		"rs-123", mock.MatchedBy(func(r providers.ResourceServer) bool {
@@ -647,10 +888,16 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ValidationErrors
 			expectedError:  ErrorInvalidRequestFormat,
 		},
 		{
-			name:           "EmptyOU",
-			id:             "rs-123",
-			resourceServer: providers.ResourceServer{Name: "test-rs", OUID: ""},
-			expectedError:  ErrorInvalidRequestFormat,
+			name: "UnsupportedAuthorizationEngine",
+			id:   "rs-123",
+			resourceServer: providers.ResourceServer{
+				Name: "test-rs",
+				OUID: "ou-123",
+				AuthorizationEngine: providers.AuthorizationEngineConfig{
+					Type: "unsupported",
+				},
+			},
+			expectedError: ErrorInvalidRequestFormat,
 		},
 	}
 
@@ -683,13 +930,77 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_OUNotFound() {
 	suite.mockStore.On("GetResourceServer", mock.Anything,
 		"rs-123").Return(existingRS, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{}, &oupkg.ErrorOrganizationUnitNotFound)
+		Return(oupkg.OrganizationUnit{}, &oupkg.ErrorOrganizationUnitNotFound)
 
 	result, err := suite.service.UpdateResourceServer(context.Background(), "rs-123", rs)
 
 	suite.Nil(result)
 	suite.NotNil(err)
 	suite.Equal(ErrorOrganizationUnitNotFound.Code, err.Code)
+}
+
+// Moving a resource server out of an organization unit whose roles still hold its permissions is refused: the unit
+// would no longer own it, and those roles would confer none of them.
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_MoveWhileUsedInTheOldOU() {
+	cases := map[string]struct {
+		used     bool
+		err      error
+		wantCode string
+	}{
+		"refused while the old unit's roles use it": {used: true, wantCode: errorResourceServerUsedInOU.Code},
+		"a failed check is a server error": {
+			err: errors.New("db down"), wantCode: tidcommon.InternalServerError.Code,
+		},
+		// Past the check, the move stops at the store.
+		"let through once nothing uses it": {wantCode: tidcommon.InternalServerError.Code},
+	}
+	for name, tc := range cases {
+		suite.Run(name, func() {
+			suite.SetupTest()
+			suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+			suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
+				ID: "rs-123", Name: "test-rs", Identifier: "test-identifier", OUID: "ou-old"}, nil)
+			suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-new").
+				Return(oupkg.OrganizationUnit{ID: "ou-new"}, (*tidcommon.ServiceError)(nil))
+			suite.mockSharing.On("ListPolicies", mock.Anything, ResourceServerSharingType, "rs-123").
+				Return([]sharing.Policy{}, (*tidcommon.ServiceError)(nil)).Once()
+			registry := resourcedependencymock.NewRegistryMock(suite.T())
+			registry.EXPECT().HasDependenciesInOU(mock.Anything, resourcedependency.ResourceTypeResourceServer,
+				"rs-123", "ou-old").Return(tc.used, tc.err).Once()
+			suite.service.SetDependencyRegistry(registry)
+			suite.mockStore.On("UpdateResourceServer", mock.Anything, "rs-123", mock.Anything).
+				Return(errors.New("db down")).Maybe()
+
+			result, err := suite.service.UpdateResourceServer(context.Background(), "rs-123", providers.ResourceServer{
+				Name: "test-rs", Identifier: "test-identifier", OUID: "ou-new"})
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(tc.wantCode, err.Code)
+		})
+	}
+}
+
+// A shared resource server cannot move at all, so that refusal comes before asking whether roles use it.
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_SharedMoveRefusedBeforeTheUseCheck() {
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
+		ID: "rs-123", Name: "test-rs", Identifier: "test-identifier", OUID: "ou-old"}, nil)
+	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-new").
+		Return(oupkg.OrganizationUnit{ID: "ou-new"}, (*tidcommon.ServiceError)(nil))
+	suite.mockSharing.On("ListPolicies", mock.Anything, ResourceServerSharingType, "rs-123").
+		Return([]sharing.Policy{{ID: "policy-1"}}, (*tidcommon.ServiceError)(nil)).Once()
+	registry := resourcedependencymock.NewRegistryMock(suite.T())
+	suite.service.SetDependencyRegistry(registry)
+
+	result, err := suite.service.UpdateResourceServer(context.Background(), "rs-123", providers.ResourceServer{
+		Name: "test-rs", Identifier: "test-identifier", OUID: "ou-new"})
+
+	suite.Nil(result)
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorSharedResourceServerCannotMove.Code, err.Code)
+	registry.AssertNotCalled(suite.T(), "HasDependenciesInOU", mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything)
 }
 
 func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_OUServiceError() {
@@ -710,7 +1021,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_OUServiceError()
 	suite.mockStore.On("GetResourceServer", mock.Anything,
 		"rs-123").Return(existingRS, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{}, &tidcommon.InternalServerError)
+		Return(oupkg.OrganizationUnit{}, &tidcommon.InternalServerError)
 
 	result, err := suite.service.UpdateResourceServer(context.Background(), "rs-123", rs)
 
@@ -737,7 +1048,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_NameConflict() {
 	suite.mockStore.On("GetResourceServer", mock.Anything,
 		"rs-123").Return(existingRS, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything,
 		"test-rs").
 		Return(true, nil)
@@ -767,7 +1078,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_StoreError() {
 	suite.mockStore.On("GetResourceServer", mock.Anything,
 		"rs-123").Return(existingRS, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("UpdateResourceServer", mock.Anything,
 		"rs-123", mock.Anything).
 		Return(errors.New("database error"))
@@ -807,10 +1118,74 @@ func (suite *ResourceServiceTestSuite) TestDeleteResourceServer_Success() {
 		"rs-123").Return(false, nil)
 	suite.mockStore.On("DeleteResourceServer", mock.Anything,
 		"rs-123").Return(nil)
+	suite.mockSharing.On("DeletePoliciesForResource", mock.Anything, ResourceServerSharingType, "rs-123").
+		Return(nil).Once()
 
 	err := suite.service.DeleteResourceServer(context.Background(), "rs-123")
 
 	suite.Nil(err)
+}
+
+// Deleting a resource server must cascade so that references to it (such as role permissions) are
+// cleaned up instead of being left dangling.
+func (suite *ResourceServiceTestSuite) TestDeleteResourceServer_CascadesToDependents() {
+	order := []string{}
+	deleter := suite.registerCascadeDeleter(&recordingCascadeDeleter{order: &order})
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything,
+		"rs-123").Return(providers.ResourceServer{}, nil)
+	suite.mockStore.On("CheckResourceServerHasDependencies", mock.Anything,
+		"rs-123").Return(false, nil)
+	suite.mockStore.On("DeleteResourceServer", mock.Anything, "rs-123").Return(nil).
+		Run(func(_ mock.Arguments) { order = append(order, "delete") })
+	suite.mockSharing.On("DeletePoliciesForResource", mock.Anything, ResourceServerSharingType, "rs-123").
+		Return(nil)
+
+	err := suite.service.DeleteResourceServer(context.Background(), "rs-123")
+
+	suite.Nil(err)
+	suite.Equal([]string{"resourceServer:rs-123"}, deleter.calls)
+	// The cascade resolves references against this service, so it must run after the target is gone.
+	suite.Equal([]string{"delete", "cascade"}, order)
+}
+
+func (suite *ResourceServiceTestSuite) TestDeleteResourceServer_CascadeFailureAbortsDelete() {
+	suite.registerCascadeDeleter(&recordingCascadeDeleter{err: errors.New("cascade error")})
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything,
+		"rs-123").Return(providers.ResourceServer{}, nil)
+	suite.mockStore.On("CheckResourceServerHasDependencies", mock.Anything,
+		"rs-123").Return(false, nil)
+	suite.mockStore.On("DeleteResourceServer", mock.Anything, "rs-123").Return(nil)
+	suite.mockSharing.On("DeletePoliciesForResource", mock.Anything, ResourceServerSharingType, "rs-123").
+		Return(nil)
+
+	err := suite.service.DeleteResourceServer(context.Background(), "rs-123")
+
+	suite.NotNil(err)
+	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
+}
+
+// Deletion must not silently skip cleanup when the registry was never injected, so the delete is
+// rolled back rather than leaving dependents dangling.
+func (suite *ResourceServiceTestSuite) TestDeleteResourceServer_FailsWhenRegistryMissing() {
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything,
+		"rs-123").Return(providers.ResourceServer{}, nil)
+	suite.mockStore.On("CheckResourceServerHasDependencies", mock.Anything,
+		"rs-123").Return(false, nil)
+	// Drop the registry once the blocking check has passed, isolating the cascade's own guard.
+	suite.mockStore.On("DeleteResourceServer", mock.Anything, "rs-123").Return(nil).
+		Run(func(_ mock.Arguments) { suite.service.SetDependencyRegistry(nil) })
+	suite.mockSharing.On("DeletePoliciesForResource", mock.Anything, ResourceServerSharingType, "rs-123").
+		Return(nil)
+
+	svcErr := suite.service.DeleteResourceServer(context.Background(), "rs-123")
+
+	suite.NotNil(svcErr)
+	suite.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
 }
 
 func (suite *ResourceServiceTestSuite) TestDeleteResourceServer_IdempotentWhenNotExists() {
@@ -1761,6 +2136,46 @@ func (suite *ResourceServiceTestSuite) TestDeleteResource_Success() {
 	err := suite.service.DeleteResource(context.Background(), "rs-123", "res-123")
 
 	suite.Nil(err)
+}
+
+// Deleting a resource must cascade so that role permissions granting it are cleaned up.
+func (suite *ResourceServiceTestSuite) TestDeleteResource_CascadesToDependents() {
+	order := []string{}
+	deleter := suite.registerCascadeDeleter(&recordingCascadeDeleter{order: &order})
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything,
+		"rs-123").Return(providers.ResourceServer{}, nil)
+	suite.mockStore.On("GetResource", mock.Anything,
+		"res-123", "rs-123").Return(providers.Resource{}, nil)
+	suite.mockStore.On("CheckResourceHasDependencies", mock.Anything,
+		"res-123").Return(false, nil)
+	suite.mockStore.On("DeleteResource", mock.Anything, "res-123", "rs-123").Return(nil).
+		Run(func(_ mock.Arguments) { order = append(order, "delete") })
+
+	err := suite.service.DeleteResource(context.Background(), "rs-123", "res-123")
+
+	suite.Nil(err)
+	suite.Equal([]string{"resource:res-123"}, deleter.calls)
+	suite.Equal([]string{"delete", "cascade"}, order)
+}
+
+func (suite *ResourceServiceTestSuite) TestDeleteResource_CascadeFailureAbortsDelete() {
+	suite.registerCascadeDeleter(&recordingCascadeDeleter{err: errors.New("cascade error")})
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything,
+		"rs-123").Return(providers.ResourceServer{}, nil)
+	suite.mockStore.On("GetResource", mock.Anything,
+		"res-123", "rs-123").Return(providers.Resource{}, nil)
+	suite.mockStore.On("CheckResourceHasDependencies", mock.Anything,
+		"res-123").Return(false, nil)
+	suite.mockStore.On("DeleteResource", mock.Anything, "res-123", "rs-123").Return(nil)
+
+	err := suite.service.DeleteResource(context.Background(), "rs-123", "res-123")
+
+	suite.NotNil(err)
+	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
 }
 
 func (suite *ResourceServiceTestSuite) TestDeleteResource_HasDependencies() {
@@ -3074,6 +3489,158 @@ func (suite *ResourceServiceTestSuite) TestGetResourceServerList_ListError() {
 	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
 }
 
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByOUID_Success() {
+	resourceServers := []providers.ResourceServer{
+		{ID: "rs-1", OUID: "ou-1"},
+		{ID: "rs-2", OUID: "ou-1"},
+	}
+	suite.mockStore.On("GetResourceServerListCountByOUID", mock.Anything, "ou-1").Return(5, nil)
+	suite.mockSharing.On("ListVisibleResourceIDs", mock.Anything, ResourceServerSharingType, "ou-1").
+		Return([]string{"rs-shared"}, nil)
+	suite.mockStore.On("GetResourceServerListByOUID", mock.Anything, "ou-1", 2, 2).Return(resourceServers, nil)
+
+	result, err := suite.service.GetResourceServerListByOUID(context.Background(), "ou-1", 2, 2)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(6, result.TotalResults, "the owned ones and the shared one")
+	suite.Equal(2, result.Count)
+	suite.Equal(3, result.StartIndex)
+	suite.Equal(resourceServers, result.ResourceServers)
+	for _, server := range result.ResourceServers {
+		suite.Equal(new(true), server.IsOwnedByOU, server.ID)
+	}
+	suite.NotEmpty(result.Links)
+	for _, link := range result.Links {
+		suite.Contains(link.Href, "&filter=ouId+eq+%22ou-1%22")
+	}
+}
+
+// The resource servers shared with an organization unit follow the ones it owns, listed under the unit and read
+// only there.
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByOUID_ListsSharedAfterOwned() {
+	suite.mockStore.On("GetResourceServerListCountByOUID", mock.Anything, "ou-1").Return(1, nil)
+	suite.mockSharing.On("ListVisibleResourceIDs", mock.Anything, ResourceServerSharingType, "ou-1").
+		Return([]string{"rs-shared", "rs-gone"}, nil)
+	suite.mockStore.On("GetResourceServerListByOUID", mock.Anything, "ou-1", 1, 0).
+		Return([]providers.ResourceServer{{ID: "rs-own", OUID: "ou-1"}}, nil)
+	// One read for the shared page, which leaves out a resource server that no longer exists.
+	suite.mockStore.On("GetResourceServersByIDs", mock.Anything, []string{"rs-shared", "rs-gone"}).
+		Return([]providers.ResourceServer{{ID: "rs-shared", OUID: "ou-parent"}}, nil).Once()
+
+	result, err := suite.service.GetResourceServerListByOUID(context.Background(), "ou-1", 10, 0)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(3, result.TotalResults)
+	suite.Equal([]providers.ResourceServer{
+		{ID: "rs-own", OUID: "ou-1", IsOwnedByOU: new(true)},
+		{ID: "rs-shared", OUID: "ou-1", IsReadOnly: true, IsOwnedByOU: new(false)},
+	}, result.ResourceServers, "a resource server that no longer exists is left out")
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByOUID_SharingLookup() {
+	suite.Run("an organization unit that does not exist has nothing shared with it", func() {
+		suite.SetupTest()
+		suite.mockStore.On("GetResourceServerListCountByOUID", mock.Anything, "ou-1").Return(0, nil)
+		suite.mockSharing.On("ListVisibleResourceIDs", mock.Anything, ResourceServerSharingType, "ou-1").
+			Return(nil, &oupkg.ErrorOrganizationUnitNotFound)
+
+		result, err := suite.service.GetResourceServerListByOUID(context.Background(), "ou-1", 10, 0)
+
+		suite.Nil(err)
+		suite.Require().NotNil(result)
+		suite.Empty(result.ResourceServers)
+	})
+	suite.Run("the lookup fails", func() {
+		suite.SetupTest()
+		suite.mockStore.On("GetResourceServerListCountByOUID", mock.Anything, "ou-1").Return(0, nil)
+		suite.mockSharing.On("ListVisibleResourceIDs", mock.Anything, ResourceServerSharingType, "ou-1").
+			Return(nil, &tidcommon.InternalServerError)
+
+		_, err := suite.service.GetResourceServerListByOUID(context.Background(), "ou-1", 10, 0)
+
+		suite.Require().NotNil(err)
+		suite.Equal(tidcommon.InternalServerError.Code, err.Code)
+	})
+	suite.Run("a shared resource server cannot be read", func() {
+		suite.SetupTest()
+		suite.mockStore.On("GetResourceServerListCountByOUID", mock.Anything, "ou-1").Return(0, nil)
+		suite.mockSharing.On("ListVisibleResourceIDs", mock.Anything, ResourceServerSharingType, "ou-1").
+			Return([]string{"rs-shared"}, nil)
+		suite.mockStore.On("GetResourceServersByIDs", mock.Anything, []string{"rs-shared"}).
+			Return(nil, errors.New("database error"))
+
+		_, err := suite.service.GetResourceServerListByOUID(context.Background(), "ou-1", 10, 0)
+
+		suite.Require().NotNil(err)
+		suite.Equal(tidcommon.InternalServerError.Code, err.Code)
+	})
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByOUID_InvalidInput() {
+	testCases := []struct {
+		name         string
+		ouID         string
+		limit        int
+		offset       int
+		expectedCode string
+	}{
+		{name: "EmptyOUID", ouID: "", limit: 10, offset: 0, expectedCode: ErrorInvalidRequestFormat.Code},
+		{name: "InvalidLimit", ouID: "ou-1", limit: 0, offset: 0, expectedCode: ErrorInvalidLimit.Code},
+		{name: "InvalidOffset", ouID: "ou-1", limit: 10, offset: -1, expectedCode: ErrorInvalidOffset.Code},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			result, err := suite.service.GetResourceServerListByOUID(
+				context.Background(), tc.ouID, tc.limit, tc.offset)
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(tc.expectedCode, err.Code)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByOUID_StoreErrors() {
+	testCases := []struct {
+		name         string
+		countErr     error
+		listErr      error
+		expectedCode string
+	}{
+		{name: "CountError", countErr: errors.New("database error"),
+			expectedCode: tidcommon.InternalServerError.Code},
+		{name: "CountLimitExceeded", countErr: errResultLimitExceededInCompositeMode,
+			expectedCode: ErrResultLimitExceededInCompositeMode.Code},
+		{name: "ListError", listErr: errors.New("database error"),
+			expectedCode: tidcommon.InternalServerError.Code},
+		{name: "ListLimitExceeded", listErr: errResultLimitExceededInCompositeMode,
+			expectedCode: ErrResultLimitExceededInCompositeMode.Code},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			suite.mockStore.On("GetResourceServerListCountByOUID", mock.Anything, "ou-1").Return(2, tc.countErr)
+			if tc.countErr == nil {
+				suite.mockSharing.On("ListVisibleResourceIDs", mock.Anything, ResourceServerSharingType, "ou-1").
+					Return(nil, nil)
+				// The page asks only for the owned ones it holds.
+				suite.mockStore.On("GetResourceServerListByOUID", mock.Anything, "ou-1", 2, 0).
+					Return(nil, tc.listErr)
+			}
+
+			result, err := suite.service.GetResourceServerListByOUID(context.Background(), "ou-1", 10, 0)
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(tc.expectedCode, err.Code)
+		})
+	}
+}
+
 func (suite *ResourceServiceTestSuite) TestGetActionAtResourceServer_ResourceServerNotFound() {
 	suite.mockStore.On("GetResourceServer", mock.Anything,
 		"rs-123").Return(providers.ResourceServer{}, errResourceServerNotFound)
@@ -3399,6 +3966,44 @@ func (suite *ResourceServiceTestSuite) TestDeleteActionAtResourceServer_Success(
 	err := suite.service.DeleteAction(context.Background(), "rs-123", nil, "action-123")
 
 	suite.Nil(err)
+}
+
+// Deleting an action must cascade so that role permissions granting it are cleaned up.
+func (suite *ResourceServiceTestSuite) TestDeleteActionAtResourceServer_CascadesToDependents() {
+	order := []string{}
+	deleter := suite.registerCascadeDeleter(&recordingCascadeDeleter{order: &order})
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything,
+		"rs-123").Return(providers.ResourceServer{}, nil)
+	suite.mockStore.On("IsActionExist", mock.Anything,
+		"action-123", "rs-123", (*string)(nil)).Return(true, nil)
+	suite.mockStore.On("DeleteAction", mock.Anything,
+		"action-123", "rs-123", (*string)(nil)).Return(nil).
+		Run(func(_ mock.Arguments) { order = append(order, "delete") })
+
+	err := suite.service.DeleteAction(context.Background(), "rs-123", nil, "action-123")
+
+	suite.Nil(err)
+	suite.Equal([]string{"action:action-123"}, deleter.calls)
+	suite.Equal([]string{"delete", "cascade"}, order)
+}
+
+func (suite *ResourceServiceTestSuite) TestDeleteActionAtResourceServer_CascadeFailureAbortsDelete() {
+	suite.registerCascadeDeleter(&recordingCascadeDeleter{err: errors.New("cascade error")})
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything,
+		"rs-123").Return(providers.ResourceServer{}, nil)
+	suite.mockStore.On("IsActionExist", mock.Anything,
+		"action-123", "rs-123", (*string)(nil)).Return(true, nil)
+	suite.mockStore.On("DeleteAction", mock.Anything,
+		"action-123", "rs-123", (*string)(nil)).Return(nil)
+
+	err := suite.service.DeleteAction(context.Background(), "rs-123", nil, "action-123")
+
+	suite.NotNil(err)
+	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
 }
 
 func (suite *ResourceServiceTestSuite) TestDeleteActionAtResourceServer_MissingID() {
@@ -4042,154 +4647,6 @@ func (suite *ResourceServiceTestSuite) TestValidatePaginationParams() {
 	suite.Equal(ErrorInvalidOffset.Code, err.Code)
 }
 
-func (suite *ResourceServiceTestSuite) TestBuildPaginationLinks() {
-	testCases := []struct {
-		name          string
-		base          string
-		limit         int
-		offset        int
-		totalCount    int
-		expectedLinks []Link
-		description   string
-	}{
-		{
-			name:        "FirstPage_HasMorePages",
-			base:        "/test",
-			limit:       10,
-			offset:      0,
-			totalCount:  25,
-			description: "First page (offset=0) with more pages available",
-			expectedLinks: []Link{
-				{Href: "/test?offset=10&limit=10", Rel: "next"},
-				{Href: "/test?offset=20&limit=10", Rel: "last"},
-			},
-		},
-		{
-			name:        "MiddlePage_WithPrevOffset_Negative",
-			base:        "/test",
-			limit:       10,
-			offset:      5,
-			totalCount:  30,
-			description: "Middle page where prevOffset calculation goes negative (line 924-926)",
-			expectedLinks: []Link{
-				{Href: "/test?offset=0&limit=10", Rel: "first"},
-				{Href: "/test?offset=0&limit=10", Rel: "prev"}, // prevOffset = 5-10 = -5, becomes 0
-				{Href: "/test?offset=15&limit=10", Rel: "next"},
-				{Href: "/test?offset=20&limit=10", Rel: "last"},
-			},
-		},
-		{
-			name:        "MiddlePage_NormalPrevOffset",
-			base:        "/test",
-			limit:       10,
-			offset:      20,
-			totalCount:  50,
-			description: "Middle page with normal prevOffset calculation",
-			expectedLinks: []Link{
-				{Href: "/test?offset=0&limit=10", Rel: "first"},
-				{Href: "/test?offset=10&limit=10", Rel: "prev"}, // prevOffset = 20-10 = 10
-				{Href: "/test?offset=30&limit=10", Rel: "next"},
-				{Href: "/test?offset=40&limit=10", Rel: "last"},
-			},
-		},
-		{
-			name:        "LastPage_NoNext",
-			base:        "/test",
-			limit:       10,
-			offset:      20,
-			totalCount:  25,
-			description: "Last page (offset+limit >= totalCount), no next link",
-			expectedLinks: []Link{
-				{Href: "/test?offset=0&limit=10", Rel: "first"},
-				{Href: "/test?offset=10&limit=10", Rel: "prev"},
-				// No next link because offset(20) + limit(10) >= totalCount(25)
-				// No last link because offset(20) >= lastPageOffset(20)
-			},
-		},
-		{
-			name:          "SinglePage_NoLinks",
-			base:          "/test",
-			limit:         10,
-			offset:        0,
-			totalCount:    5,
-			description:   "Single page (totalCount <= limit), no pagination links",
-			expectedLinks: []Link{
-				// No links at all
-			},
-		},
-		{
-			name:          "ExactlyOnePage_OnLastPage",
-			base:          "/test",
-			limit:         10,
-			offset:        0,
-			totalCount:    10,
-			description:   "Exactly one page of results, on last page (offset+limit == totalCount)",
-			expectedLinks: []Link{
-				// No next because offset(0) + limit(10) >= totalCount(10)
-				// No last because offset(0) >= lastPageOffset(0)
-			},
-		},
-		{
-			name:        "LastPageOffset_EqualToOffset",
-			base:        "/test",
-			limit:       10,
-			offset:      30,
-			totalCount:  35,
-			description: "On last page where offset equals lastPageOffset (line 942)",
-			expectedLinks: []Link{
-				{Href: "/test?offset=0&limit=10", Rel: "first"},
-				{Href: "/test?offset=20&limit=10", Rel: "prev"},
-				// No next because offset(30) + limit(10) > totalCount(35)
-				// No last because offset(30) >= lastPageOffset(30)
-			},
-		},
-		{
-			name:        "SecondToLastPage_HasLastLink",
-			base:        "/test",
-			limit:       10,
-			offset:      20,
-			totalCount:  35,
-			description: "Second to last page, has last link",
-			expectedLinks: []Link{
-				{Href: "/test?offset=0&limit=10", Rel: "first"},
-				{Href: "/test?offset=10&limit=10", Rel: "prev"},
-				{Href: "/test?offset=30&limit=10", Rel: "next"},
-				{Href: "/test?offset=30&limit=10", Rel: "last"},
-			},
-		},
-		{
-			name:        "ExactlyAtBoundary_OffsetPlusLimitEqualsTotalCount",
-			base:        "/test",
-			limit:       10,
-			offset:      10,
-			totalCount:  20,
-			description: "Exactly at boundary where offset+limit == totalCount (line 933)",
-			expectedLinks: []Link{
-				{Href: "/test?offset=0&limit=10", Rel: "first"},
-				{Href: "/test?offset=0&limit=10", Rel: "prev"},
-				// No next because offset(10) + limit(10) == totalCount(20), not < totalCount
-				// No last because offset(10) >= lastPageOffset(10)
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		suite.Run(tc.name, func() {
-			links := buildPaginationLinks(tc.base, tc.limit, tc.offset, tc.totalCount)
-
-			suite.Equal(len(tc.expectedLinks), len(links),
-				"Expected %d links but got %d for: %s", len(tc.expectedLinks), len(links), tc.description)
-
-			for i, expectedLink := range tc.expectedLinks {
-				suite.Equal(expectedLink.Href, links[i].Href,
-					"Link %d: Expected href %s but got %s", i, expectedLink.Href, links[i].Href)
-				suite.Equal(expectedLink.Rel, links[i].Rel,
-					"Link %d: Expected rel %s but got %s", i, expectedLink.Rel, links[i].Rel)
-			}
-		})
-	}
-}
-
 func (suite *ResourceServiceTestSuite) TestListMethods_PaginationValidationErrors() {
 	paginationTestCases := []struct {
 		name          string
@@ -4662,7 +5119,8 @@ func (suite *ResourceServiceTestSuite) TestValidatePermissions() {
 			// Create a fresh service instance with the fresh mocks
 			mockTransactioner := &fakeTransactioner{}
 			svc, err := newResourceService(
-				mockOU, mockStore, mockTransactioner,
+				mockOU, mockStore, mockTransactioner, nil, nil, nil, discardingBus{}, allowAllAuthz(suite.T()),
+				sharingmock.NewSharingServiceInterfaceMock(suite.T()),
 			)
 			suite.Require().NoError(err)
 
@@ -4758,7 +5216,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_MutableResource(
 	suite.mockStore.On("GetResourceServer", mock.Anything, resourceServerID).
 		Return(existingRS, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-1").
-		Return(providers.OrganizationUnit{ID: "ou-1"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-1"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "Updated Name").
 		Return(false, nil)
 	suite.mockStore.On("UpdateResourceServer", mock.Anything, resourceServerID,
@@ -4807,6 +5265,8 @@ func (suite *ResourceServiceTestSuite) TestDeleteResourceServer_MutableResource(
 		Return(providers.ResourceServer{ID: resourceServerID}, nil)
 	suite.mockStore.On("CheckResourceServerHasDependencies", mock.Anything, resourceServerID).Return(false, nil)
 	suite.mockStore.On("DeleteResourceServer", mock.Anything, resourceServerID).Return(nil)
+	suite.mockSharing.On("DeletePoliciesForResource", mock.Anything, ResourceServerSharingType, resourceServerID).
+		Return(nil)
 
 	// Execute the test
 	svcErr := suite.service.DeleteResourceServer(context.Background(), resourceServerID)
@@ -4927,7 +5387,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_IdentifierChange
 	suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything,
 		"https://api.example.com/new/").Return(false, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("UpdateResourceServer", mock.Anything, "rs-123",
 		mock.MatchedBy(func(r providers.ResourceServer) bool {
 			return r.Identifier == "https://api.example.com/new/"
@@ -4939,6 +5399,177 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_IdentifierChange
 	suite.NotNil(result)
 	suite.Equal("https://api.example.com/new/", result.Identifier)
 	suite.mockStore.AssertExpectations(suite.T())
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_EquivalentIdentifierOfItselfAllowed() {
+	rs := providers.ResourceServer{
+		Name:       "my-rs",
+		Identifier: "https://API.example.com/",
+		OUID:       "ou-123",
+	}
+
+	existingRS := providers.ResourceServer{
+		ID:         "rs-123",
+		Name:       "my-rs",
+		Identifier: "https://api.example.com",
+		Delimiter:  ":",
+		OUID:       "ou-123",
+	}
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(existingRS, nil)
+	suite.mockStore.On("GetResourceServerByIdentifier", mock.Anything, "https://API.example.com/").
+		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
+	suite.mockStore.On("UpdateResourceServer", mock.Anything, "rs-123",
+		mock.MatchedBy(func(r providers.ResourceServer) bool {
+			return r.Identifier == "https://API.example.com/"
+		})).Return(nil)
+
+	result, svcErr := suite.service.UpdateResourceServer(context.Background(), "rs-123", rs)
+
+	suite.Nil(svcErr)
+	suite.Require().NotNil(result)
+	suite.Equal("https://API.example.com/", result.Identifier)
+	suite.mockStore.AssertNotCalled(suite.T(), "CheckResourceServerIdentifierExists", mock.Anything, mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_EquivalentIdentifierHeldExactlyByAnother() {
+	rs := providers.ResourceServer{
+		Name:       "my-rs",
+		Identifier: "https://API.example.com",
+		OUID:       "ou-123",
+	}
+
+	existingRS := providers.ResourceServer{
+		ID:         "rs-123",
+		Name:       "my-rs",
+		Identifier: "https://api.example.com",
+		Delimiter:  ":",
+		OUID:       "ou-123",
+	}
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(existingRS, nil)
+	suite.mockStore.On("GetResourceServerByIdentifier", mock.Anything, "https://API.example.com").
+		Return(providers.ResourceServer{ID: "rs-other", Identifier: "https://API.example.com"}, nil)
+
+	result, svcErr := suite.service.UpdateResourceServer(context.Background(), "rs-123", rs)
+
+	suite.Nil(result)
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorIdentifierConflict.Code, svcErr.Code)
+	suite.mockStore.AssertNotCalled(suite.T(), "UpdateResourceServer", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestNormalizeResourceIdentifier() {
+	for identifier, expected := range map[string]string{
+		"HTTPS://API.Example.com":            "https://api.example.com/",
+		"https://API.example.com:8443":       "https://api.example.com:8443/",
+		"https://API.example.com?q=A#F":      "https://api.example.com?q=A#F",
+		"https://User:Pass@API.example.com/": "https://User:Pass@API.example.com/",
+		"https://api.example.com/{a} b":      "https://api.example.com/{a} b",
+		"https://api.example.com/café":       "https://api.example.com/café",
+		"https://api.example.com/caf%C3%A9":  "https://api.example.com/caf%C3%A9",
+		"urn:Example:API":                    "urn:Example:API",
+		"Orders-API":                         "Orders-API",
+	} {
+		suite.Equal(expected, normalizeResourceIdentifier(identifier), identifier)
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_InvalidMCPIdentifier() {
+	rs := providers.ResourceServer{
+		Name:       "my-rs",
+		Identifier: "my-mcp-server",
+		OUID:       "ou-123",
+	}
+
+	existingRS := providers.ResourceServer{
+		ID:         "rs-123",
+		Name:       "my-rs",
+		Identifier: "https://mcp.example.com/mcp",
+		Type:       providers.ResourceServerTypeMCP,
+		Delimiter:  ":",
+		OUID:       "ou-123",
+	}
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(existingRS, nil)
+
+	result, svcErr := suite.service.UpdateResourceServer(context.Background(), "rs-123", rs)
+
+	suite.Nil(result)
+	suite.Require().NotNil(svcErr)
+	suite.Equal(ErrorInvalidMCPIdentifier.Code, svcErr.Code)
+	suite.mockStore.AssertNotCalled(suite.T(), "CheckResourceServerIdentifierExists", mock.Anything, mock.Anything)
+	suite.mockStore.AssertNotCalled(suite.T(), "UpdateResourceServer", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ValidMCPIdentifierChange() {
+	rs := providers.ResourceServer{
+		Name:       "my-rs",
+		Identifier: "https://mcp.example.com/v2/mcp",
+		OUID:       "ou-123",
+	}
+
+	existingRS := providers.ResourceServer{
+		ID:         "rs-123",
+		Name:       "my-rs",
+		Identifier: "https://mcp.example.com/mcp",
+		Type:       providers.ResourceServerTypeMCP,
+		Delimiter:  ":",
+		OUID:       "ou-123",
+	}
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(existingRS, nil)
+	suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything,
+		"https://mcp.example.com/v2/mcp").Return(false, nil)
+	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
+	suite.mockStore.On("UpdateResourceServer", mock.Anything, "rs-123",
+		mock.MatchedBy(func(r providers.ResourceServer) bool {
+			return r.Identifier == "https://mcp.example.com/v2/mcp"
+		})).Return(nil)
+
+	result, svcErr := suite.service.UpdateResourceServer(context.Background(), "rs-123", rs)
+
+	suite.Nil(svcErr)
+	suite.Require().NotNil(result)
+	suite.Equal("https://mcp.example.com/v2/mcp", result.Identifier)
+	suite.mockStore.AssertExpectations(suite.T())
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_MCPKeepsUnchangedIdentifier() {
+	rs := providers.ResourceServer{
+		Name:       "renamed-rs",
+		Identifier: "legacy-mcp-server",
+		OUID:       "ou-123",
+	}
+
+	existingRS := providers.ResourceServer{
+		ID:         "rs-123",
+		Name:       "my-rs",
+		Identifier: "legacy-mcp-server",
+		Type:       providers.ResourceServerTypeMCP,
+		Delimiter:  ":",
+		OUID:       "ou-123",
+	}
+
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(existingRS, nil)
+	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
+	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "renamed-rs").Return(false, nil)
+	suite.mockStore.On("UpdateResourceServer", mock.Anything, "rs-123", mock.Anything).Return(nil)
+
+	result, svcErr := suite.service.UpdateResourceServer(context.Background(), "rs-123", rs)
+
+	suite.Nil(svcErr)
+	suite.Require().NotNil(result)
+	suite.Equal("legacy-mcp-server", result.Identifier)
 }
 
 func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_IdentifierConflict() {
@@ -5001,7 +5632,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_IdentifierCheckS
 // it is resolved to ou_id via the OU service.
 func (suite *ResourceServiceTestSuite) TestResolveResourceServerOUHandle_OUHandleResolved() {
 	suite.mockOU.On("GetOrganizationUnitByPath", mock.Anything, "default").
-		Return(providers.OrganizationUnit{ID: "ou-resolved"}, (*tidcommon.ServiceError)(nil)).Once()
+		Return(oupkg.OrganizationUnit{ID: "ou-resolved"}, (*tidcommon.ServiceError)(nil)).Once()
 
 	rs := &providers.ResourceServer{OUHandle: "default"}
 	svcErr := suite.service.ResolveResourceServerOUHandle(context.Background(), rs)
@@ -5036,7 +5667,7 @@ func (suite *ResourceServiceTestSuite) TestResolveResourceServerOUHandle_BothPro
 // the OU service is surfaced as ErrorInvalidRequestFormat.
 func (suite *ResourceServiceTestSuite) TestResolveResourceServerOUHandle_OUHandleNotFound() {
 	suite.mockOU.On("GetOrganizationUnitByPath", mock.Anything, "missing").
-		Return(providers.OrganizationUnit{}, &oupkg.ErrorOrganizationUnitNotFound).Once()
+		Return(oupkg.OrganizationUnit{}, &oupkg.ErrorOrganizationUnitNotFound).Once()
 
 	rs := &providers.ResourceServer{OUHandle: "missing"}
 	svcErr := suite.service.ResolveResourceServerOUHandle(context.Background(), rs)
@@ -5081,7 +5712,7 @@ func (suite *ResourceServiceTestSuite) TestCreateResourceServer_IDConflict() {
 	}
 
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "test-rs").
 		Return(false, nil)
 	suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything, "test-identifier").
@@ -5131,7 +5762,7 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_CheckNameError()
 			ID: "rs-123", Name: testOriginalName, Identifier: "test-identifier", OUID: "ou-123",
 		}, nil)
 	suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
-		Return(providers.OrganizationUnit{ID: "ou-123"}, nil)
+		Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
 	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, testUpdatedName).
 		Return(false, errors.New("database error"))
 
@@ -5140,6 +5771,97 @@ func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_CheckNameError()
 	suite.Nil(result)
 	suite.NotNil(err)
 	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
+}
+
+// ValidateDeleteAction Tests
+
+// validateDeleteActionFixture stubs a mutable resource server with the given audience and one action.
+func (suite *ResourceServiceTestSuite) validateDeleteActionFixture(identifier string, resID *string) {
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").
+		Return(providers.ResourceServer{ID: "rs-123", Identifier: identifier}, nil)
+	if resID != nil {
+		suite.mockStore.On("GetResource", mock.Anything, *resID, "rs-123").Return(providers.Resource{}, nil)
+	}
+	suite.mockStore.On("GetAction", mock.Anything, "action-123", "rs-123", resID).
+		Return(providers.Action{ID: "action-123", Permission: "license:issue"}, nil)
+}
+
+func (suite *ResourceServiceTestSuite) TestValidateDeleteAction_PairsThePermissionWithTheAudience() {
+	resID := testResourceID
+	suite.validateDeleteActionFixture("https://api.dmv.ca.gov", &resID)
+
+	target, err := suite.service.ValidateDeleteAction(context.Background(), "rs-123", &resID, "action-123")
+
+	suite.Require().Nil(err)
+	suite.Equal([]revocation.AudienceScope{{Audience: "https://api.dmv.ca.gov", Scope: "license:issue"}},
+		target.Scopes)
+	suite.Empty(target.EntityIDs, "a retired scope is revoked deployment-wide, naming no principals")
+}
+
+func (suite *ResourceServiceTestSuite) TestValidateDeleteAction_AcceptsAnActionWithNoResource() {
+	suite.validateDeleteActionFixture("https://api.dmv.ca.gov", nil)
+
+	target, err := suite.service.ValidateDeleteAction(context.Background(), "rs-123", nil, "action-123")
+
+	suite.Require().Nil(err)
+	suite.Len(target.Scopes, 1)
+}
+
+func (suite *ResourceServiceTestSuite) TestValidateDeleteAction_ResourceServerWithoutIdentifier() {
+	suite.validateDeleteActionFixture("", nil)
+
+	target, err := suite.service.ValidateDeleteAction(context.Background(), "rs-123", nil, "action-123")
+
+	suite.Require().Nil(err)
+	suite.Empty(target.Scopes)
+}
+
+func (suite *ResourceServiceTestSuite) TestValidateDeleteAction_RefusesDeclarativeResourceServer() {
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(true)
+
+	_, err := suite.service.ValidateDeleteAction(context.Background(), "rs-123", nil, "action-123")
+
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorImmutableAction.Code, err.Code)
+}
+
+func (suite *ResourceServiceTestSuite) TestValidateDeleteAction_MissingID() {
+	_, err := suite.service.ValidateDeleteAction(context.Background(), "", nil, "action-123")
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorMissingID.Code, err.Code)
+
+	_, err = suite.service.ValidateDeleteAction(context.Background(), "rs-123", nil, "")
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorMissingID.Code, err.Code)
+
+	_, err = suite.service.ValidateDeleteAction(context.Background(), "rs-123", &testEmptyResourceID, "action-123")
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorMissingID.Code, err.Code)
+}
+
+func (suite *ResourceServiceTestSuite) TestValidateDeleteAction_CarriesTheLookupRefusal() {
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").
+		Return(providers.ResourceServer{}, errResourceServerNotFound)
+
+	_, err := suite.service.ValidateDeleteAction(context.Background(), "rs-123", nil, "action-123")
+
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorResourceServerNotFound.Code, err.Code)
+}
+
+func (suite *ResourceServiceTestSuite) TestValidateDeleteAction_ActionNotFound() {
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").
+		Return(providers.ResourceServer{ID: "rs-123"}, nil)
+	suite.mockStore.On("GetAction", mock.Anything, "action-123", "rs-123", (*string)(nil)).
+		Return(providers.Action{}, errActionNotFound)
+
+	_, err := suite.service.ValidateDeleteAction(context.Background(), "rs-123", nil, "action-123")
+
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorActionNotFound.Code, err.Code)
 }
 
 func TestResourceServerYAML_OUHandleParsed(t *testing.T) {
@@ -5159,5 +5881,724 @@ ouHandle: default
 	}
 	if rs.OUID != "" {
 		t.Errorf("OUID = %q, want empty (resolution happens later)", rs.OUID)
+	}
+}
+
+func (suite *ResourceServiceTestSuite) newProjectAwareService() (ResourceServiceInterface, *projectOUValidatorMock) {
+	validator := newProjectOUValidatorMock(suite.T())
+	service, err := newResourceService(suite.mockOU, suite.mockStore, suite.mockTransactioner, nil, nil, validator,
+		discardingBus{}, allowAllAuthz(suite.T()), suite.mockSharing)
+	suite.Require().NoError(err)
+	return service, validator
+}
+
+// expectStoredCreate sets up the store calls of a create that passes validation, keeping the stored resource server.
+func (suite *ResourceServiceTestSuite) expectStoredCreate(stored *providers.ResourceServer, ouID string) {
+	suite.mockOU.On("GetOrganizationUnit", mock.Anything, ouID).Return(oupkg.OrganizationUnit{ID: ouID}, nil)
+	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "test-rs").Return(false, nil)
+	suite.mockStore.On("CheckResourceServerIdentifierExists", mock.Anything, "test-identifier").Return(false, nil)
+	suite.mockStore.On("CreateResourceServer", mock.Anything, mock.AnythingOfType("string"),
+		mock.AnythingOfType("providers.ResourceServer")).
+		Run(func(args mock.Arguments) {
+			if rs, ok := args.Get(2).(providers.ResourceServer); ok {
+				*stored = rs
+			}
+		}).Return(nil)
+}
+
+func (suite *ResourceServiceTestSuite) TestCreateResourceServer_DefaultsToSystemOU() {
+	var stored providers.ResourceServer
+	suite.mockOU.On("GetSystemOUID", mock.Anything).Return(testSystemOUID, nil)
+	suite.expectStoredCreate(&stored, testSystemOUID)
+
+	result, err := suite.service.CreateResourceServer(context.Background(), providers.ResourceServer{
+		Name: "test-rs", Identifier: "test-identifier",
+	})
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(testSystemOUID, result.OUID)
+	suite.Equal(testSystemOUID, stored.OUID)
+	suite.Empty(stored.ProjectID)
+}
+
+func (suite *ResourceServiceTestSuite) TestCreateResourceServer_SystemOUUnavailable() {
+	suite.mockOU.On("GetSystemOUID", mock.Anything).Return("", &tidcommon.InternalServerError)
+
+	result, err := suite.service.CreateResourceServer(context.Background(), providers.ResourceServer{
+		Name: "test-rs", Identifier: "test-identifier",
+	})
+
+	suite.Nil(result)
+	suite.Require().NotNil(err)
+	suite.Equal(tidcommon.InternalServerError.Code, err.Code)
+	suite.mockStore.AssertNotCalled(suite.T(), "CreateResourceServer", mock.Anything, mock.Anything,
+		mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestCreateResourceServer_InProject() {
+	testCases := []struct {
+		name       string
+		ouID       string
+		resolvedOU string
+	}{
+		{name: "ProjectOnly", ouID: "", resolvedOU: testSystemOUID},
+		{name: "ProjectAndOU", ouID: testSystemOUID, resolvedOU: testSystemOUID},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			service, validator := suite.newProjectAwareService()
+			if tc.ouID == "" {
+				suite.mockOU.On("GetSystemOUID", mock.Anything).Return(testSystemOUID, nil)
+			}
+			validator.On("ValidateProjectOU", mock.Anything, testProjectID, tc.resolvedOU).Return(nil)
+			var stored providers.ResourceServer
+			suite.expectStoredCreate(&stored, tc.resolvedOU)
+
+			result, err := service.CreateResourceServer(context.Background(), providers.ResourceServer{
+				Name: "test-rs", Identifier: "test-identifier", OUID: tc.ouID, ProjectID: testProjectID,
+			})
+
+			suite.Nil(err)
+			suite.Require().NotNil(result)
+			suite.Equal(tc.resolvedOU, result.OUID)
+			suite.Equal(testProjectID, result.ProjectID)
+			suite.Equal(testProjectID, stored.ProjectID)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestCreateResourceServer_ProjectValidationErrors() {
+	testCases := []struct {
+		name         string
+		validateErr  *tidcommon.ServiceError
+		expectedCode string
+	}{
+		{name: "ProjectNotFound",
+			validateErr: &tidcommon.ServiceError{
+				Type: tidcommon.ClientErrorType, Code: projectscope.ProjectNotFoundErrorCode},
+			expectedCode: ErrorInvalidProject.Code},
+		{name: "OUNotInProject",
+			validateErr: &tidcommon.ServiceError{
+				Type: tidcommon.ClientErrorType, Code: projectscope.OUNotInProjectErrorCode},
+			expectedCode: ErrorOUNotInProject.Code},
+		{name: "OtherClientError",
+			validateErr:  &tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: "PRJ-1999"},
+			expectedCode: tidcommon.InternalServerError.Code},
+		{name: "ServerError",
+			validateErr:  &tidcommon.ServiceError{Type: tidcommon.ServerErrorType, Code: "SSE-5000"},
+			expectedCode: tidcommon.InternalServerError.Code},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			service, validator := suite.newProjectAwareService()
+			validator.On("ValidateProjectOU", mock.Anything, testProjectID, "ou-123").Return(tc.validateErr)
+
+			result, err := service.CreateResourceServer(context.Background(), providers.ResourceServer{
+				Name: "test-rs", Identifier: "test-identifier", OUID: "ou-123", ProjectID: testProjectID,
+			})
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(tc.expectedCode, err.Code)
+			suite.mockStore.AssertNotCalled(suite.T(), "CreateResourceServer", mock.Anything, mock.Anything,
+				mock.Anything)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestCreateResourceServer_ProjectWithoutValidator() {
+	var stored providers.ResourceServer
+	suite.mockOU.On("GetSystemOUID", mock.Anything).Return(testSystemOUID, nil)
+	suite.expectStoredCreate(&stored, testSystemOUID)
+
+	result, err := suite.service.CreateResourceServer(context.Background(), providers.ResourceServer{
+		Name: "test-rs", Identifier: "test-identifier", ProjectID: testProjectID,
+	})
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(testProjectID, result.ProjectID)
+	suite.Equal(testSystemOUID, stored.OUID)
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectChanges() {
+	testCases := []struct {
+		name              string
+		existingProjectID string
+		requestProjectID  string
+		expectedProjectID string
+		checksProject     bool
+	}{
+		{name: "MovesIntoProject", existingProjectID: "", requestProjectID: testProjectID,
+			expectedProjectID: testProjectID, checksProject: true},
+		{name: "MovesBetweenProjects", existingProjectID: testProjectID, requestProjectID: "proj-2",
+			expectedProjectID: "proj-2", checksProject: true},
+		{name: "KeepsProjectWhenOmitted", existingProjectID: testProjectID, requestProjectID: "",
+			expectedProjectID: testProjectID},
+		{name: "KeepsProjectWhenNamedAgain", existingProjectID: testProjectID, requestProjectID: testProjectID,
+			expectedProjectID: testProjectID},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			service, validator := suite.newProjectAwareService()
+			if tc.checksProject {
+				validator.On("ValidateProjectOU", mock.Anything, tc.expectedProjectID, testSystemOUID).Return(nil)
+				suite.mockSharing.On("ListPolicies", mock.Anything, ResourceServerSharingType, "rs-123").
+					Return([]sharing.Policy{}, nil).Once()
+			}
+			suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
+				ID: "rs-123", Name: "my-rs", Identifier: "test-identifier", OUID: testSystemOUID,
+				ProjectID: tc.existingProjectID, Delimiter: ":",
+			}, nil)
+			suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+			suite.mockOU.On("GetOrganizationUnit", mock.Anything, testSystemOUID).
+				Return(oupkg.OrganizationUnit{ID: testSystemOUID}, nil)
+			suite.mockStore.On("UpdateResourceServer", mock.Anything, "rs-123",
+				mock.MatchedBy(func(r providers.ResourceServer) bool {
+					return r.ProjectID == tc.expectedProjectID && r.OUID == testSystemOUID
+				})).Return(nil)
+
+			result, err := service.UpdateResourceServer(context.Background(), "rs-123", providers.ResourceServer{
+				Name: "my-rs", ProjectID: tc.requestProjectID,
+			})
+
+			suite.Nil(err)
+			suite.Require().NotNil(result)
+			suite.Equal(tc.expectedProjectID, result.ProjectID)
+			suite.Equal(testSystemOUID, result.OUID, "an update that names no organization unit keeps it")
+			if !tc.checksProject {
+				validator.AssertNotCalled(suite.T(), "ValidateProjectOU", mock.Anything, mock.Anything, mock.Anything)
+			}
+		})
+	}
+}
+
+// A resource server whose project was deleted keeps it, and an update that changes neither the project nor
+// the organization unit does not check it again.
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectGone() {
+	service, validator := suite.newProjectAwareService()
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
+		ID: "rs-123", Name: "my-rs", Identifier: "test-identifier", OUID: testSystemOUID,
+		ProjectID: "deleted-project", Delimiter: ":",
+	}, nil)
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+	suite.mockOU.On("GetOrganizationUnit", mock.Anything, testSystemOUID).
+		Return(oupkg.OrganizationUnit{ID: testSystemOUID}, nil)
+	suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "renamed-rs").Return(false, nil)
+	suite.mockStore.On("UpdateResourceServer", mock.Anything, "rs-123", mock.Anything).Return(nil)
+
+	result, err := service.UpdateResourceServer(context.Background(), "rs-123", providers.ResourceServer{
+		Name: "renamed-rs",
+	})
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal("renamed-rs", result.Name)
+	suite.Equal("deleted-project", result.ProjectID)
+	validator.AssertNotCalled(suite.T(), "ValidateProjectOU", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_ProjectRejectsOUOutsideIt() {
+	testCases := []struct {
+		name             string
+		requestProjectID string
+	}{
+		{name: "KeptProject", requestProjectID: ""},
+		{name: "NamedProject", requestProjectID: testProjectID},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			service, validator := suite.newProjectAwareService()
+			validator.On("ValidateProjectOU", mock.Anything, testProjectID, "ou-other").
+				Return(&tidcommon.ServiceError{
+					Type: tidcommon.ClientErrorType, Code: projectscope.OUNotInProjectErrorCode})
+			suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
+				ID: "rs-123", Name: "my-rs", Identifier: "test-identifier", OUID: testSystemOUID,
+				ProjectID: testProjectID,
+			}, nil)
+			suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+
+			result, err := service.UpdateResourceServer(context.Background(), "rs-123", providers.ResourceServer{
+				Name: "my-rs", OUID: "ou-other", ProjectID: tc.requestProjectID,
+			})
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(ErrorOUNotInProject.Code, err.Code)
+			suite.mockStore.AssertNotCalled(suite.T(), "UpdateResourceServer", mock.Anything, mock.Anything,
+				mock.Anything)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_InvalidRequestedProject() {
+	service, validator := suite.newProjectAwareService()
+	validator.On("ValidateProjectOU", mock.Anything, "missing", testSystemOUID).
+		Return(&tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: projectscope.ProjectNotFoundErrorCode})
+	suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(providers.ResourceServer{
+		ID: "rs-123", Name: "my-rs", Identifier: "test-identifier", OUID: testSystemOUID,
+	}, nil)
+	suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+
+	result, err := service.UpdateResourceServer(context.Background(), "rs-123", providers.ResourceServer{
+		Name: "my-rs", ProjectID: "missing",
+	})
+
+	suite.Nil(result)
+	suite.Require().NotNil(err)
+	suite.Equal(ErrorInvalidProject.Code, err.Code)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByProject_Success() {
+	resourceServers := []providers.ResourceServer{
+		{ID: "rs-1", OUID: testSystemOUID, ProjectID: testProjectID},
+		{ID: "rs-2", OUID: "ou-1", ProjectID: testProjectID},
+	}
+	suite.mockStore.On("GetResourceServerListCountByProject", mock.Anything, testProjectID, "").Return(5, nil)
+	suite.mockStore.On("GetResourceServerListByProject", mock.Anything, testProjectID, "", 2, 2).
+		Return(resourceServers, nil)
+
+	result, err := suite.service.GetResourceServerListByProject(context.Background(), testProjectID, "", 2, 2)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(5, result.TotalResults)
+	suite.Equal(2, result.Count)
+	suite.Equal(3, result.StartIndex)
+	suite.Equal(resourceServers, result.ResourceServers)
+	suite.NotEmpty(result.Links)
+	for _, link := range result.Links {
+		suite.Contains(link.Href, "&projectId=proj-1")
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByProject_NarrowedToOU() {
+	resourceServers := []providers.ResourceServer{{ID: "rs-2", OUID: "ou-1", ProjectID: testProjectID}}
+	suite.mockStore.On("GetResourceServerListCountByProject", mock.Anything, testProjectID, "ou-1").Return(3, nil)
+	suite.mockStore.On("GetResourceServerListByProject", mock.Anything, testProjectID, "ou-1", 1, 1).
+		Return(resourceServers, nil)
+
+	result, err := suite.service.GetResourceServerListByProject(context.Background(), testProjectID, "ou-1", 1, 1)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(resourceServers, result.ResourceServers)
+	suite.NotEmpty(result.Links)
+	for _, link := range result.Links {
+		suite.Contains(link.Href, "&projectId="+testProjectID)
+		suite.Contains(link.Href, "&filter=ouId+eq+%22ou-1%22")
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetOrganizationResourceServerList_ExcludesProjects() {
+	service, _ := suite.newProjectAwareService()
+	resourceServers := []providers.ResourceServer{{ID: "rs-1", OUID: testSystemOUID}}
+	suite.mockStore.On("GetResourceServerListCountOutsideProjects", mock.Anything).Return(3, nil)
+	suite.mockStore.On("GetResourceServerListOutsideProjects", mock.Anything, 1, 1).Return(resourceServers, nil)
+
+	result, err := service.GetOrganizationResourceServerList(context.Background(), 1, 1, false)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(3, result.TotalResults)
+	suite.Equal(resourceServers, result.ResourceServers)
+	suite.NotEmpty(result.Links)
+	for _, link := range result.Links {
+		suite.NotContains(link.Href, "includeAll")
+	}
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCount", mock.Anything)
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerList", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetOrganizationResourceServerList_IncludeAll() {
+	service, _ := suite.newProjectAwareService()
+	resourceServers := []providers.ResourceServer{
+		{ID: "rs-1", OUID: testSystemOUID},
+		{ID: "rs-2", OUID: testSystemOUID, ProjectID: testProjectID},
+	}
+	suite.mockStore.On("GetResourceServerListCount", mock.Anything).Return(5, nil)
+	suite.mockStore.On("GetResourceServerList", mock.Anything, 2, 2).Return(resourceServers, nil)
+
+	result, err := service.GetOrganizationResourceServerList(context.Background(), 2, 2, true)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(5, result.TotalResults)
+	suite.Equal(resourceServers, result.ResourceServers)
+	suite.NotEmpty(result.Links)
+	for _, link := range result.Links {
+		suite.Contains(link.Href, "&includeAll=true")
+	}
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCountOutsideProjects", mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetOrganizationResourceServerList_NoProjectValidatorListsAll() {
+	resourceServers := []providers.ResourceServer{{ID: "rs-2", ProjectID: testProjectID}}
+	suite.mockStore.On("GetResourceServerListCount", mock.Anything).Return(3, nil)
+	suite.mockStore.On("GetResourceServerList", mock.Anything, 1, 0).Return(resourceServers, nil)
+
+	result, err := suite.service.GetOrganizationResourceServerList(context.Background(), 1, 0, false)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(3, result.TotalResults)
+	suite.Equal(resourceServers, result.ResourceServers)
+	for _, link := range result.Links {
+		suite.NotContains(link.Href, "includeAll")
+	}
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCountOutsideProjects", mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerList_ProjectAwareListsAll() {
+	service, _ := suite.newProjectAwareService()
+	suite.mockStore.On("GetResourceServerListCount", mock.Anything).Return(1, nil)
+	suite.mockStore.On("GetResourceServerList", mock.Anything, 10, 0).
+		Return([]providers.ResourceServer{{ID: "rs-1", ProjectID: testProjectID}}, nil)
+
+	result, err := service.GetResourceServerList(context.Background(), 10, 0)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(1, result.TotalResults)
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCountOutsideProjects", mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetOrganizationResourceServerList_StoreErrors() {
+	testCases := []struct {
+		name     string
+		countErr error
+		listErr  error
+		wantCode string
+	}{
+		{name: "CountError", countErr: errors.New("db error"), wantCode: tidcommon.InternalServerError.Code},
+		{name: "CountLimitExceeded", countErr: errResultLimitExceededInCompositeMode,
+			wantCode: ErrResultLimitExceededInCompositeMode.Code},
+		{name: "ListError", listErr: errors.New("db error"), wantCode: tidcommon.InternalServerError.Code},
+		{name: "ListLimitExceeded", listErr: errResultLimitExceededInCompositeMode,
+			wantCode: ErrResultLimitExceededInCompositeMode.Code},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			service, _ := suite.newProjectAwareService()
+			suite.mockStore.On("GetResourceServerListCountOutsideProjects", mock.Anything).Return(1, tc.countErr)
+			if tc.countErr == nil {
+				suite.mockStore.On("GetResourceServerListOutsideProjects", mock.Anything, 10, 0).
+					Return(nil, tc.listErr)
+			}
+
+			result, err := service.GetOrganizationResourceServerList(context.Background(), 10, 0, false)
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(tc.wantCode, err.Code)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByProject_EmptyProject() {
+	result, err := suite.service.GetResourceServerListByProject(context.Background(), "", "", 10, 0)
+
+	suite.Nil(err)
+	suite.Require().NotNil(result)
+	suite.Equal(0, result.TotalResults)
+	suite.Empty(result.ResourceServers)
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListCountByProject", mock.Anything,
+		mock.Anything, mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByProject_InvalidPagination() {
+	testCases := []struct {
+		name         string
+		limit        int
+		offset       int
+		expectedCode string
+	}{
+		{name: "InvalidLimit", limit: 0, offset: 0, expectedCode: ErrorInvalidLimit.Code},
+		{name: "InvalidOffset", limit: 10, offset: -1, expectedCode: ErrorInvalidOffset.Code},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			result, err := suite.service.GetResourceServerListByProject(
+				context.Background(), testProjectID, "", tc.limit, tc.offset)
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(tc.expectedCode, err.Code)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceServerListByProject_StoreErrors() {
+	storeErr := errors.New("database error")
+	testCases := []struct {
+		name         string
+		setup        func(store *resourceStoreInterfaceMock)
+		expectedCode string
+	}{
+		{name: "CountError", expectedCode: tidcommon.InternalServerError.Code,
+			setup: func(store *resourceStoreInterfaceMock) {
+				store.On("GetResourceServerListCountByProject", mock.Anything, testProjectID, "").Return(0, storeErr)
+			}},
+		{name: "CountLimitExceeded", expectedCode: ErrResultLimitExceededInCompositeMode.Code,
+			setup: func(store *resourceStoreInterfaceMock) {
+				store.On("GetResourceServerListCountByProject", mock.Anything, testProjectID, "").
+					Return(0, errResultLimitExceededInCompositeMode)
+			}},
+		{name: "ListError", expectedCode: tidcommon.InternalServerError.Code,
+			setup: func(store *resourceStoreInterfaceMock) {
+				store.On("GetResourceServerListCountByProject", mock.Anything, testProjectID, "").Return(2, nil)
+				store.On("GetResourceServerListByProject", mock.Anything, testProjectID, "", 10, 0).
+					Return(nil, storeErr)
+			}},
+		{name: "ListLimitExceeded", expectedCode: ErrResultLimitExceededInCompositeMode.Code,
+			setup: func(store *resourceStoreInterfaceMock) {
+				store.On("GetResourceServerListCountByProject", mock.Anything, testProjectID, "").Return(2, nil)
+				store.On("GetResourceServerListByProject", mock.Anything, testProjectID, "", 10, 0).
+					Return(nil, errResultLimitExceededInCompositeMode)
+			}},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			tc.setup(suite.mockStore)
+
+			result, err := suite.service.GetResourceServerListByProject(context.Background(), testProjectID, "", 10, 0)
+
+			suite.Nil(result)
+			suite.Require().NotNil(err)
+			suite.Equal(tc.expectedCode, err.Code)
+		})
+	}
+}
+
+// Whether permissions nest can be changed after creation. It decides how grants on this resource
+// server are read at evaluation time rather than being fixed into them, so the change takes effect
+// without rewriting any role. The delimiter it reads them with stays fixed, since the permission
+// strings were built from it.
+func (suite *ResourceServiceTestSuite) TestUpdateResourceServer_PreservesHierarchicalPermissions() {
+	for _, hierarchical := range []bool{false, true} {
+		name := "exact"
+		if hierarchical {
+			name = "hierarchical"
+		}
+		suite.Run(name, func() {
+			rs := providers.ResourceServer{
+				Name:                    "updated-rs",
+				Identifier:              "original-identifier",
+				OUID:                    "ou-123",
+				HierarchicalPermissions: !hierarchical,
+				Delimiter:               "/", // Ignored: the delimiter stays as created.
+			}
+
+			existingRS := providers.ResourceServer{
+				ID:                      "rs-123",
+				Name:                    "old-name",
+				Identifier:              "original-identifier",
+				OUID:                    "ou-123",
+				Delimiter:               ":",
+				HierarchicalPermissions: hierarchical,
+			}
+
+			suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+			suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").Return(existingRS, nil).Once()
+			suite.mockOU.On("GetOrganizationUnit", mock.Anything, "ou-123").
+				Return(oupkg.OrganizationUnit{ID: "ou-123"}, nil)
+			suite.mockStore.On("CheckResourceServerNameExists", mock.Anything, "updated-rs").Return(false, nil)
+			suite.mockStore.On("UpdateResourceServer", mock.Anything,
+				"rs-123", mock.MatchedBy(func(r providers.ResourceServer) bool {
+					return r.HierarchicalPermissions == hierarchical && r.Delimiter == ":"
+				})).Return(nil).Once()
+
+			result, err := suite.service.UpdateResourceServer(context.Background(), "rs-123", rs)
+
+			suite.Nil(err)
+			suite.Require().NotNil(result)
+			suite.Equal(hierarchical, result.HierarchicalPermissions)
+			suite.mockStore.AssertExpectations(suite.T())
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetDeclaredPermissionsUsesServerMatchingMode() {
+	for _, hierarchical := range []bool{false, true} {
+		suite.Run(fmt.Sprint(hierarchical), func() {
+			suite.SetupTest()
+			delimiter := ""
+			if hierarchical {
+				delimiter = "/"
+			}
+			suite.mockStore.On("GetResourceServer", mock.Anything, "api").Return(providers.ResourceServer{
+				ID: "api", Delimiter: "/", HierarchicalPermissions: hierarchical,
+			}, nil).Once()
+			suite.mockStore.On("GetDeclaredPermissions", mock.Anything, "api", []string{"reports"}, delimiter).
+				Return([]string{"reports", "reports/view"}, nil).Once()
+			permissions, svcErr := suite.service.GetDeclaredPermissions(
+				context.Background(), "api", []string{"reports"})
+			suite.Nil(svcErr)
+			suite.Equal([]string{"reports", "reports/view"}, permissions)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetDeclaredPermissionsPropagatesFailures() {
+	for _, metadataFailure := range []bool{false, true} {
+		suite.Run(fmt.Sprint(metadataFailure), func() {
+			suite.SetupTest()
+			if metadataFailure {
+				suite.mockStore.On("GetResourceServer", mock.Anything, "api").
+					Return(providers.ResourceServer{}, errors.New("read failed")).Once()
+			} else {
+				suite.mockStore.On("GetResourceServer", mock.Anything, "api").
+					Return(providers.ResourceServer{ID: "api"}, nil).Once()
+				suite.mockStore.On("GetDeclaredPermissions", mock.Anything, "api", []string{"reports"}, "").
+					Return([]string(nil), errors.New("query failed")).Once()
+			}
+			permissions, svcErr := suite.service.GetDeclaredPermissions(
+				context.Background(), "api", []string{"reports"})
+			suite.Empty(permissions)
+			suite.Equal(&tidcommon.InternalServerError, svcErr)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetDeclaredPermissionsSkipsEmptyRoots() {
+	permissions, svcErr := suite.service.GetDeclaredPermissions(context.Background(), "api", nil)
+	suite.Nil(svcErr)
+	suite.Empty(permissions)
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServer", mock.Anything, mock.Anything)
+}
+
+// Deleting an action from a flow is refused unless the caller may update resource servers in the server's unit.
+func (suite *ResourceServiceTestSuite) TestValidateDeleteAction_RequiresTheUpdateActionInTheServersUnit() {
+	for name, authzErr := range map[string]*tidcommon.ServiceError{
+		"denied": nil, "check failure": &tidcommon.InternalServerError,
+	} {
+		suite.Run(name, func() {
+			suite.SetupTest()
+			authz := sysauthzmock.NewSystemAuthorizationServiceInterfaceMock(suite.T())
+			authz.On("IsActionAllowed", mock.Anything, security.ActionUpdateResourceServer,
+				&sysauthz.ActionContext{ResourceType: security.ResourceTypeResourceServer, OUID: "ou-rs"}).
+				Return(false, authzErr)
+			service, err := newResourceService(
+				suite.mockOU, suite.mockStore, suite.mockTransactioner, nil, nil, nil, discardingBus{}, authz,
+				suite.mockSharing)
+			suite.Require().NoError(err)
+			suite.mockStore.On("IsResourceServerDeclarative", "rs-123").Return(false)
+			suite.mockStore.On("GetResourceServer", mock.Anything, "rs-123").
+				Return(providers.ResourceServer{
+					ID: "rs-123", OUID: "ou-rs", Identifier: "https://api.example.com",
+				}, nil)
+
+			target, svcErr := service.ValidateDeleteAction(context.Background(), "rs-123", nil, "action-123")
+
+			suite.Nil(target)
+			suite.Require().NotNil(svcErr)
+			if authzErr == nil {
+				suite.Equal(tidcommon.ErrorUnauthorized.Code, svcErr.Code)
+			} else {
+				suite.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+			}
+			suite.mockStore.AssertNotCalled(suite.T(), "GetAction",
+				mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceDependencies_OUReportsOwnedResourceServers() {
+	suite.mockStore.On("GetResourceServerListByOUID", mock.Anything, "ou-1", serverconst.MaxCompositeStoreRecords, 0).
+		Return([]providers.ResourceServer{{ID: "rs-1", Name: "Orders"}, {ID: "rs-2", Name: "Billing"}}, nil)
+
+	deps, err := suite.service.GetResourceDependencies(
+		context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	suite.NoError(err)
+	suite.Equal([]resourcedependency.ResourceDependency{
+		{
+			ResourceType:     resourcedependency.ResourceTypeResourceServer,
+			ID:               "rs-1",
+			DisplayName:      "Orders",
+			BehaviorOnDelete: resourcedependency.BehaviorRestrict,
+		},
+		{
+			ResourceType:     resourcedependency.ResourceTypeResourceServer,
+			ID:               "rs-2",
+			DisplayName:      "Billing",
+			BehaviorOnDelete: resourcedependency.BehaviorRestrict,
+		},
+	}, deps)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceDependencies_OUWithoutResourceServers() {
+	suite.mockStore.On("GetResourceServerListByOUID", mock.Anything, "ou-1", serverconst.MaxCompositeStoreRecords, 0).
+		Return([]providers.ResourceServer{}, nil)
+
+	deps, err := suite.service.GetResourceDependencies(
+		context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	suite.NoError(err)
+	suite.NotNil(deps)
+	suite.Empty(deps)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceDependencies_OUStoreError() {
+	suite.mockStore.On("GetResourceServerListByOUID", mock.Anything, "ou-1", serverconst.MaxCompositeStoreRecords, 0).
+		Return(nil, errors.New("db error"))
+
+	deps, err := suite.service.GetResourceDependencies(
+		context.Background(), resourcedependency.ResourceTypeOU, "ou-1")
+
+	suite.EqualError(err, "db error")
+	suite.Nil(deps)
+}
+
+func (suite *ResourceServiceTestSuite) TestGetResourceDependencies_UnrelatedResourceType() {
+	deps, err := suite.service.GetResourceDependencies(
+		context.Background(), resourcedependency.ResourceTypeUser, "user-1")
+
+	suite.NoError(err)
+	suite.Empty(deps)
+	suite.mockStore.AssertNotCalled(suite.T(), "GetResourceServerListByOUID", mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything)
+}
+
+func (suite *ResourceServiceTestSuite) TestProjectHasResourceServers() {
+	for name, tc := range map[string]struct {
+		count    int
+		err      error
+		expected bool
+		svcErr   bool
+	}{
+		"resource servers":         {count: 2, expected: true},
+		"no resource servers":      {count: 0, expected: false},
+		"more than can be counted": {err: errResultLimitExceededInCompositeMode, expected: true},
+		"store failure":            {err: errors.New("db fail"), svcErr: true},
+	} {
+		suite.Run(name, func() {
+			suite.mockStore.On("GetResourceServerListCountByProject", mock.Anything, testProjectID, "").
+				Return(tc.count, tc.err).Once()
+
+			has, svcErr := suite.service.ProjectHasResourceServers(context.Background(), testProjectID)
+
+			if tc.svcErr {
+				suite.Require().NotNil(svcErr)
+				suite.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+				return
+			}
+			suite.Nil(svcErr)
+			suite.Equal(tc.expected, has)
+		})
 	}
 }

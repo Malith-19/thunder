@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // API hooks
 export {default as useGetResourceServers} from './api/useGetResourceServers';
@@ -24,6 +9,7 @@ export {default as useUpdateResourceServer} from './api/useUpdateResourceServer'
 export {default as useDeleteResourceServer} from './api/useDeleteResourceServer';
 export {default as useGetDefaultResourceServer} from './api/useGetDefaultResourceServer';
 export {default as useSetDefaultResourceServer} from './api/useSetDefaultResourceServer';
+export {default as useAuthZENPDPConnections} from './api/useAuthZENPDPConnections';
 export {default as useGetResources} from './api/useGetResources';
 export {default as useCreateResource} from './api/useCreateResource';
 export {default as useUpdateResource} from './api/useUpdateResource';
@@ -33,6 +19,7 @@ export {default as useGetResourceActions} from './api/useGetResourceActions';
 export {default as useCreateAction} from './api/useCreateAction';
 export {default as useUpdateAction} from './api/useUpdateAction';
 export {default as useDeleteAction} from './api/useDeleteAction';
+export {default as useSubtreePermissions} from './api/useSubtreePermissions';
 
 // Components
 export {default as PermissionCatalog} from './components/permission-catalog/PermissionCatalog';
@@ -49,8 +36,11 @@ export type {SetDefaultResourceServerDialogProps} from './components/SetDefaultR
 export {default as ResourceServerQueryKeys} from './constants/resource-server-query-keys';
 
 // Models
+export {AuthorizationEngines} from './models/resource-server';
 export type {
   ResourceServer,
+  AuthorizationEngine,
+  AuthZENPDPConnectionSummary,
   ResourceServerListResponse,
   Resource,
   ResourceListResponse,
@@ -83,7 +73,21 @@ export type {SelectionState} from './utils/permissionSelection';
 export {default as ResourceServersListPage} from './pages/ResourceServersListPage';
 export {default as ResourceServerEditPage} from './pages/ResourceServerEditPage';
 export {default as CreateResourceServerPage} from './pages/CreateResourceServerPage';
+export {default as AuthorizationDetailTypesListPage} from './pages/AuthorizationDetailTypesListPage';
+export type {AuthorizationDetailTypesListPageProps} from './pages/AuthorizationDetailTypesListPage';
+export {default as AuthorizationDetailTypeEditPage} from './pages/AuthorizationDetailTypeEditPage';
+export {default as CreateAuthorizationDetailTypePage} from './pages/CreateAuthorizationDetailTypePage';
+export type {CreateAuthorizationDetailTypePageProps} from './pages/CreateAuthorizationDetailTypePage';
 
 // Routes
 export type {ResourceServerRoutePaths} from './hooks/useResourceServerRoutes';
-export {defaultResourceServerRoutePaths, default as useResourceServerRoutes} from './hooks/useResourceServerRoutes';
+export {
+  defaultResourceServerRoutePaths,
+  useResourceServerConnectionRoutes,
+  default as useResourceServerRoutes,
+} from './hooks/useResourceServerRoutes';
+export type {AuthorizationDetailTypeRoutePaths} from './hooks/useAuthorizationDetailTypeRoutes';
+export {
+  defaultAuthorizationDetailTypeRoutePaths,
+  default as useAuthorizationDetailTypeRoutes,
+} from './hooks/useAuthorizationDetailTypeRoutes';

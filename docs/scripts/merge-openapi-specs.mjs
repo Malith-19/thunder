@@ -1,22 +1,7 @@
 #!/usr/bin/env node
 
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync} from 'fs';
 import {join, dirname} from 'path';
@@ -49,6 +34,9 @@ const OUTPUT_FILE = join(STATIC_DIR, versionPath, 'combined.yaml');
 
 const GROUP_CONFIG_PATH = join(__dirname, '..', 'api-groups.config.yaml');
 
+// Spec files of APIs the server does not register.
+const SKIP_FILES = new Set(['scim.yaml']);
+
 function loadGroupConfig(configPath) {
   const config = parse(readFileSync(configPath, 'utf8'));
   return {
@@ -66,7 +54,7 @@ function mergeOpenAPISpecs() {
 
   // Dynamically read all YAML files from the API directory
   const API_FILES = readdirSync(API_DIR)
-    .filter((file) => file.endsWith('.yaml') && file !== 'combined.yaml')
+    .filter((file) => file.endsWith('.yaml') && file !== 'combined.yaml' && !SKIP_FILES.has(file))
     .sort();
 
   if (API_FILES.length === 0) {
@@ -158,30 +146,12 @@ function mergeOpenAPISpecs() {
 
     // Merge components
     if (spec.components) {
-      if (spec.components.schemas) {
-        combined.components.schemas = {
-          ...combined.components.schemas,
-          ...spec.components.schemas,
+      Object.entries(spec.components).forEach(([section, entries]) => {
+        combined.components[section] = {
+          ...combined.components[section],
+          ...entries,
         };
-      }
-      if (spec.components.securitySchemes) {
-        combined.components.securitySchemes = {
-          ...combined.components.securitySchemes,
-          ...spec.components.securitySchemes,
-        };
-      }
-      if (spec.components.responses) {
-        combined.components.responses = {
-          ...combined.components.responses,
-          ...spec.components.responses,
-        };
-      }
-      if (spec.components.parameters) {
-        combined.components.parameters = {
-          ...combined.components.parameters,
-          ...spec.components.parameters,
-        };
-      }
+      });
     }
   });
 
@@ -257,7 +227,7 @@ function mergeOpenAPISpecs() {
   }
 
   // Write the combined spec
-  writeFileSync(OUTPUT_FILE, stringify(combined), 'utf8');
+  writeFileSync(OUTPUT_FILE, stringify(combined, {aliasDuplicateObjects: false}), 'utf8');
   logger.info(`✅ Combined API spec written to ${OUTPUT_FILE}`);
   logger.info(`📊 Stats: ${combined.tags.length} tags, ${Object.keys(combined.paths).length} paths`);
 }

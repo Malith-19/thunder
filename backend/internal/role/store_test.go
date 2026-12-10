@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package role
 
@@ -22,6 +7,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -29,6 +16,10 @@ import (
 
 	"github.com/thunder-id/thunderid/tests/mocks/database/modelmock"
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 const testDeploymentID = "test-deployment-id"
@@ -65,12 +56,12 @@ func TestRoleStoreTestSuite(t *testing.T) {
 
 // SetupTest sets up the test suite.
 func (suite *RoleStoreTestSuite) SetupTest() {
+	loadRuntimeForScope()
 	suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 	suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 	suite.mockTx = modelmock.NewTxInterfaceMock(suite.T())
 	suite.store = &roleStore{
-		dbProvider:   suite.mockDBProvider,
-		deploymentID: testDeploymentID,
+		dbProvider: suite.mockDBProvider,
 	}
 }
 
@@ -126,8 +117,7 @@ func (suite *RoleStoreTestSuite) TestGetRoleListCount() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -226,8 +216,7 @@ func (suite *RoleStoreTestSuite) TestGetRoleList() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -305,8 +294,7 @@ func (suite *RoleStoreTestSuite) TestGetRoleListCountByOUID() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -405,8 +393,7 @@ func (suite *RoleStoreTestSuite) TestGetRoleListByOUID() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -454,14 +441,15 @@ func (suite *RoleStoreTestSuite) TestCreateRole() {
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", "Test Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", nil,
+					"Test Role",
 					"Test Description", testDeploymentID).Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRolePermission, "role1", "rs1",
 					"perm1", testDeploymentID).Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRolePermission, "role1", "rs1",
 					"perm2", testDeploymentID).Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRoleAssignment, "role1",
-					assigneeTypeEntity, "user1", testDeploymentID).Return(int64(1), nil)
+					"ou1", assigneeTypeEntity, "user1", "", testDeploymentID).Return(int64(1), nil)
 			},
 			shouldErr: false,
 		},
@@ -480,7 +468,8 @@ func (suite *RoleStoreTestSuite) TestCreateRole() {
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", "Test Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", nil,
+					"Test Role",
 					"Test Description", testDeploymentID).Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRolePermission, "role1", "rs1",
 					"perm1", testDeploymentID).Return(int64(1), nil)
@@ -504,7 +493,8 @@ func (suite *RoleStoreTestSuite) TestCreateRole() {
 			setupMocks: func() {
 				execError := errors.New("insert failed")
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", "Test Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", nil,
+					"Test Role",
 					"Test Description", testDeploymentID).Return(int64(0), execError)
 			},
 			shouldErr: true,
@@ -528,7 +518,8 @@ func (suite *RoleStoreTestSuite) TestCreateRole() {
 			setupMocks: func() {
 				permError := errors.New("permission insert failed")
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", "Test Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", nil,
+					"Test Role",
 					"Test Description", testDeploymentID).Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRolePermission, "role1", "rs1",
 					"perm1", testDeploymentID).Return(int64(0), permError)
@@ -552,10 +543,11 @@ func (suite *RoleStoreTestSuite) TestCreateRole() {
 			setupMocks: func() {
 				assignError := errors.New("assignment insert failed")
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", "Test Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", nil,
+					"Test Role",
 					"Test Description", testDeploymentID).Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRoleAssignment, "role1",
-					assigneeTypeEntity, "user1", testDeploymentID).
+					"ou1", assigneeTypeEntity, "user1", "", testDeploymentID).
 					Return(int64(0), assignError)
 			},
 			shouldErr: true,
@@ -583,8 +575,7 @@ func (suite *RoleStoreTestSuite) TestCreateRole() {
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.mockTx = modelmock.NewTxInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -792,8 +783,7 @@ func (suite *RoleStoreTestSuite) TestGetRole() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -887,8 +877,7 @@ func (suite *RoleStoreTestSuite) TestIsRoleExist() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -910,11 +899,11 @@ func (suite *RoleStoreTestSuite) TestGetRoleAssignments_Success() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignments, "role1", 10, 0, testDeploymentID).
 		Return([]map[string]interface{}{
-			{"assignee_id": "user1", "assignee_type": "entity"},
-			{"assignee_id": "group1", "assignee_type": "group"},
+			{"assignee_id": "user1", "assignee_type": "entity", "assignment_ou_id": "ou1", "sharing_policy_id": ""},
+			{"assignee_id": "group1", "assignee_type": "group", "assignment_ou_id": "ou1", "sharing_policy_id": ""},
 		}, nil)
 
-	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", 10, 0)
+	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", "", 10, 0)
 
 	suite.NoError(err)
 	suite.Len(assignments, 2)
@@ -929,7 +918,7 @@ func (suite *RoleStoreTestSuite) TestGetRoleAssignmentsCount_Success() {
 			{"total": int64(5)},
 		}, nil)
 
-	count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1")
+	count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1", "")
 
 	suite.NoError(err)
 	suite.Equal(5, count)
@@ -989,8 +978,7 @@ func (suite *RoleStoreTestSuite) TestDeleteRole() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1028,7 +1016,7 @@ func (suite *RoleStoreTestSuite) TestUpdateRole() {
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", "Updated Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", nil, "Updated Role",
 					"Updated Description", "role1", testDeploymentID).
 					Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRolePermissions, "role1",
@@ -1051,7 +1039,7 @@ func (suite *RoleStoreTestSuite) TestUpdateRole() {
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", "Updated Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", nil, "Updated Role",
 					"Updated Description", "nonexistent", testDeploymentID).
 					Return(int64(0), nil)
 			},
@@ -1072,7 +1060,7 @@ func (suite *RoleStoreTestSuite) TestUpdateRole() {
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", "Updated Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", nil, "Updated Role",
 					"Updated Description", "role1", testDeploymentID).
 					Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRolePermissions, "role1",
@@ -1099,7 +1087,7 @@ func (suite *RoleStoreTestSuite) TestUpdateRole() {
 			setupMocks: func() {
 				deleteError := errors.New("delete permissions failed")
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", "Updated Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", nil, "Updated Role",
 					"Updated Description", "role1", testDeploymentID).
 					Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRolePermissions, "role1",
@@ -1123,7 +1111,7 @@ func (suite *RoleStoreTestSuite) TestUpdateRole() {
 			setupMocks: func() {
 				addError := errors.New("add permissions failed")
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", "Updated Role",
+				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", nil, "Updated Role",
 					"Updated Description", "role1", testDeploymentID).Return(int64(1), nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRolePermissions, "role1",
 					testDeploymentID).Return(int64(1), nil)
@@ -1152,8 +1140,7 @@ func (suite *RoleStoreTestSuite) TestUpdateRole() {
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.mockTx = modelmock.NewTxInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1185,12 +1172,12 @@ func (suite *RoleStoreTestSuite) TestAddAssignments() {
 			name:   "Success",
 			roleID: "role1",
 			assignments: []RoleAssignment{
-				{ID: testUserID1, Type: assigneeTypeEntity},
+				{ID: testUserID1, Type: assigneeTypeEntity, OUID: "ou1"},
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRoleAssignment, "role1",
-					assigneeTypeEntity, testUserID1, testDeploymentID).Return(int64(1), nil)
+					"ou1", assigneeTypeEntity, testUserID1, "", testDeploymentID).Return(int64(1), nil)
 			},
 			shouldErr: false,
 		},
@@ -1198,13 +1185,13 @@ func (suite *RoleStoreTestSuite) TestAddAssignments() {
 			name:   "ExecError",
 			roleID: "role1",
 			assignments: []RoleAssignment{
-				{ID: testUserID1, Type: assigneeTypeEntity},
+				{ID: testUserID1, Type: assigneeTypeEntity, OUID: "ou1"},
 			},
 			setupMocks: func() {
 				execError := errors.New("insert failed")
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRoleAssignment, "role1",
-					assigneeTypeEntity, testUserID1, testDeploymentID).Return(int64(0), execError)
+					"ou1", assigneeTypeEntity, testUserID1, "", testDeploymentID).Return(int64(0), execError)
 			},
 			shouldErr:    true,
 			errorMessage: "failed to add assignment to role",
@@ -1227,8 +1214,7 @@ func (suite *RoleStoreTestSuite) TestAddAssignments() {
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.mockTx = modelmock.NewTxInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1260,12 +1246,12 @@ func (suite *RoleStoreTestSuite) TestRemoveAssignments() {
 			name:   "Success",
 			roleID: "role1",
 			assignments: []RoleAssignment{
-				{ID: "user1", Type: assigneeTypeEntity},
+				{ID: "user1", Type: assigneeTypeEntity, OUID: "ou1"},
 			},
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRoleAssignmentsByIDs, "role1",
-					assigneeTypeEntity, "user1", testDeploymentID).Return(int64(1), nil)
+					"ou1", assigneeTypeEntity, "user1", testDeploymentID).Return(int64(1), nil)
 			},
 			shouldErr: false,
 		},
@@ -1273,13 +1259,13 @@ func (suite *RoleStoreTestSuite) TestRemoveAssignments() {
 			name:   "ExecError",
 			roleID: "role1",
 			assignments: []RoleAssignment{
-				{ID: "user1", Type: assigneeTypeEntity},
+				{ID: "user1", Type: assigneeTypeEntity, OUID: "ou1"},
 			},
 			setupMocks: func() {
 				execError := errors.New("delete failed")
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 				suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRoleAssignmentsByIDs, "role1",
-					assigneeTypeEntity, "user1", testDeploymentID).Return(int64(0), execError)
+					"ou1", assigneeTypeEntity, "user1", testDeploymentID).Return(int64(0), execError)
 			},
 			shouldErr:    true,
 			errorMessage: "failed to remove assignment from role",
@@ -1302,8 +1288,7 @@ func (suite *RoleStoreTestSuite) TestRemoveAssignments() {
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.mockTx = modelmock.NewTxInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1393,8 +1378,7 @@ func (suite *RoleStoreTestSuite) TestCheckRoleNameExists() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1485,8 +1469,7 @@ func (suite *RoleStoreTestSuite) TestCheckRoleNameExistsExcludingID() {
 			suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 			suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 			suite.store = &roleStore{
-				dbProvider:   suite.mockDBProvider,
-				deploymentID: testDeploymentID,
+				dbProvider: suite.mockDBProvider,
 			}
 
 			tc.setupMocks()
@@ -1518,12 +1501,51 @@ func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_Success() {
 				{"permission": "perm1"},
 			}, nil)
 
-	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(context.Background(), userID, groupIDs, "",
-		requestedPermissions)
+	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
+		context.Background(), userID, groupIDs, nil, "", "", requestedPermissions)
 
 	suite.NoError(err)
 	suite.Len(permissions, 1)
 	suite.Equal("perm1", permissions[0])
+}
+
+// An organization unit restricts both the entity's own assignments and its groups' to the ones made
+// there.
+func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_RestrictedToAnOU() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything,
+		mock.MatchedBy(func(q dbmodel.DBQuery) bool {
+			return strings.Contains(q.PostgresQuery, "ra.ASSIGNEE_ID = $2 AND ra.ASSIGNMENT_OU_ID = $3)") &&
+				strings.Contains(q.PostgresQuery, "ra.ASSIGNEE_ID IN ($4) AND ra.ASSIGNMENT_OU_ID = $5)") &&
+				strings.Count(q.SQLiteQuery, "ra.ASSIGNMENT_OU_ID = ?") == 2
+		}),
+		testDeploymentID, testUserID1, "ou-1", "group1", "ou-1", "perm1").
+		Return([]map[string]interface{}{{"permission": "perm1"}}, nil)
+
+	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
+		context.Background(), testUserID1, []string{"group1"}, nil, "ou-1", "", []string{"perm1"})
+
+	suite.NoError(err)
+	suite.Equal([]string{"perm1"}, permissions)
+}
+
+// An organization unit restricts the role names read for an entity and its groups to the assignments
+// made there.
+func (suite *RoleStoreTestSuite) TestGetUserRoles_RestrictedToAnOU() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything,
+		mock.MatchedBy(func(q dbmodel.DBQuery) bool {
+			return strings.Contains(q.PostgresQuery, "ra.ASSIGNEE_ID = $2 AND ra.ASSIGNMENT_OU_ID = $3)") &&
+				strings.Contains(q.PostgresQuery, "ra.ASSIGNEE_ID IN ($4) AND ra.ASSIGNMENT_OU_ID = $5)") &&
+				strings.Count(q.SQLiteQuery, "ra.ASSIGNMENT_OU_ID = ?") == 2
+		}),
+		testDeploymentID, testUserID1, "ou-1", "group1", "ou-1").
+		Return([]map[string]interface{}{{"name": "Admin"}}, nil)
+
+	roles, err := suite.store.GetUserRoles(context.Background(), testUserID1, []string{"group1"}, "ou-1")
+
+	suite.NoError(err)
+	suite.Equal([]string{"Admin"}, roles)
 }
 
 func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_NilGroupsHandled() {
@@ -1535,7 +1557,7 @@ func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_NilGroupsHandled()
 		Return([]map[string]interface{}{{"permission": "perm1"}}, nil)
 
 	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
-		context.Background(), userID, nil, "", requestedPermissions)
+		context.Background(), userID, nil, nil, "", "", requestedPermissions)
 
 	suite.NoError(err)
 	suite.Len(permissions, 1)
@@ -1551,8 +1573,8 @@ func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_QueryError() {
 	suite.mockDBClient.On("QueryContext", mock.Anything, mock.Anything, testDeploymentID, mock.Anything,
 		mock.Anything, mock.Anything, mock.Anything).Return(nil, queryError)
 
-	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(context.Background(), userID, groupIDs, "",
-		requestedPermissions)
+	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
+		context.Background(), userID, groupIDs, nil, "", "", requestedPermissions)
 
 	suite.Error(err)
 	suite.Nil(permissions)
@@ -1567,8 +1589,8 @@ func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_DBClientError() {
 	dbError := errors.New("db client error")
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, dbError)
 
-	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(context.Background(), userID, groupIDs, "",
-		requestedPermissions)
+	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
+		context.Background(), userID, groupIDs, nil, "", "", requestedPermissions)
 
 	suite.Error(err)
 	suite.Nil(permissions)
@@ -1857,7 +1879,7 @@ func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_EmptyGroupIDs() {
 		Return([]map[string]interface{}{{"permission": "perm1"}}, nil)
 
 	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
-		context.Background(), userID, []string{}, "", requestedPermissions)
+		context.Background(), userID, []string{}, nil, "", "", requestedPermissions)
 
 	suite.NoError(err)
 	suite.Len(permissions, 1)
@@ -1872,7 +1894,7 @@ func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_EmptyUserID() {
 		Return([]map[string]interface{}{{"permission": "perm1"}}, nil)
 
 	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
-		context.Background(), "", groupIDs, "", requestedPermissions)
+		context.Background(), "", groupIDs, nil, "", "", requestedPermissions)
 
 	suite.NoError(err)
 	suite.Len(permissions, 1)
@@ -1891,8 +1913,8 @@ func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_MultipleGroups() {
 			{"permission": "perm2"},
 		}, nil)
 
-	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(context.Background(), userID, groupIDs, "",
-		requestedPermissions)
+	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
+		context.Background(), userID, groupIDs, nil, "", "", requestedPermissions)
 
 	suite.NoError(err)
 	suite.Len(permissions, 2)
@@ -1907,7 +1929,7 @@ func (suite *RoleStoreTestSuite) TestGetAuthorizedPermissions_InvalidPermissionT
 		}, nil)
 
 	permissions, err := suite.store.GetAuthorizedPermissionsByResourceServer(
-		context.Background(), "user1", []string{"group1"}, "", []string{"perm1"})
+		context.Background(), "user1", []string{"group1"}, nil, "", "", []string{"perm1"})
 
 	suite.NoError(err)
 	suite.Len(permissions, 0) // Non-string permissions are skipped
@@ -1919,10 +1941,10 @@ func (suite *RoleStoreTestSuite) TestGetRoleAssignments_InvalidAssigneeID() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignments, "role1", 10, 0, testDeploymentID).
 		Return([]map[string]interface{}{
-			{"assignee_id": 123, "assignee_type": "user"}, // Invalid type
+			{"assignee_id": 123, "assignee_type": "user", "assignment_ou_id": "ou1"}, // Invalid type
 		}, nil)
 
-	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", 10, 0)
+	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", "", 10, 0)
 
 	suite.Error(err)
 	suite.Nil(assignments)
@@ -1932,10 +1954,10 @@ func (suite *RoleStoreTestSuite) TestGetRoleAssignments_InvalidAssigneeType() {
 	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
 	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignments, "role1", 10, 0, testDeploymentID).
 		Return([]map[string]interface{}{
-			{"assignee_id": "user1", "assignee_type": 456}, // Invalid type
+			{"assignee_id": "user1", "assignee_type": 456, "assignment_ou_id": "ou1"}, // Invalid type
 		}, nil)
 
-	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", 10, 0)
+	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", "", 10, 0)
 
 	suite.Error(err)
 	suite.Nil(assignments)
@@ -1947,7 +1969,7 @@ func (suite *RoleStoreTestSuite) TestGetRoleAssignments_QueryError() {
 	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignments, "role1", 10, 0, testDeploymentID).
 		Return(nil, queryError)
 
-	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", 10, 0)
+	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", "", 10, 0)
 
 	suite.Error(err)
 	suite.Nil(assignments)
@@ -1959,7 +1981,7 @@ func (suite *RoleStoreTestSuite) TestGetRoleAssignmentsCount_QueryError() {
 	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignmentsCount, "role1", testDeploymentID).
 		Return(nil, queryError)
 
-	count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1")
+	count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1", "")
 
 	suite.Error(err)
 	suite.Equal(0, count)
@@ -1968,7 +1990,7 @@ func (suite *RoleStoreTestSuite) TestGetRoleAssignments_DBClientError() {
 	dbError := errors.New("db client error")
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, dbError)
 
-	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", 10, 0)
+	assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", "", 10, 0)
 
 	suite.Error(err)
 	suite.Nil(assignments)
@@ -1978,10 +2000,35 @@ func (suite *RoleStoreTestSuite) TestGetRoleAssignmentsCount_DBClientError() {
 	dbError := errors.New("db client error")
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, dbError)
 
-	count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1")
+	count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1", "")
 
 	suite.Error(err)
 	suite.Equal(0, count)
+}
+
+// --- GetDirectEntityRoleIDs ---
+
+func (suite *RoleStoreTestSuite) TestGetDirectEntityRoleIDs() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetDirectEntityRoleIDs, testUserID1, "ou-1",
+		testDeploymentID).Return([]map[string]interface{}{{"role_id": "role-a"}}, nil).Once()
+
+	roleIDs, err := suite.store.GetDirectEntityRoleIDs(context.Background(), testUserID1, "ou-1")
+
+	suite.NoError(err)
+	suite.Equal([]string{"role-a"}, roleIDs)
+	suite.Contains(queryGetDirectEntityRoleIDs.Query, "SHARING_POLICY_ID = ''")
+}
+
+func (suite *RoleStoreTestSuite) TestGetDirectEntityRoleIDs_QueryError() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetDirectEntityRoleIDs, testUserID1, "ou-1",
+		testDeploymentID).Return(nil, errors.New("db error")).Once()
+
+	roleIDs, err := suite.store.GetDirectEntityRoleIDs(context.Background(), testUserID1, "ou-1")
+
+	suite.Error(err)
+	suite.Nil(roleIDs)
 }
 
 // --- GetEntityRoleIDs ---
@@ -1997,7 +2044,7 @@ func (suite *RoleStoreTestSuite) TestGetEntityRoleIDs_Success() {
 			{"role_id": "role-b"},
 		}, nil)
 
-	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, []string{"group1"})
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, []string{"group1"}, "")
 
 	suite.NoError(err)
 	suite.Equal([]string{"role-a", "role-b"}, roleIDs)
@@ -2012,7 +2059,7 @@ func (suite *RoleStoreTestSuite) TestGetEntityRoleIDs_EntityOnly() {
 		nil,
 	)
 
-	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, nil)
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, nil, "")
 
 	suite.NoError(err)
 	suite.Equal([]string{"role-a"}, roleIDs)
@@ -2027,7 +2074,7 @@ func (suite *RoleStoreTestSuite) TestGetEntityRoleIDs_GroupsOnly() {
 		nil,
 	)
 
-	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), "", []string{"group1", "group2"})
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), "", []string{"group1", "group2"}, "")
 
 	suite.NoError(err)
 	suite.Equal([]string{"role-c"}, roleIDs)
@@ -2035,7 +2082,7 @@ func (suite *RoleStoreTestSuite) TestGetEntityRoleIDs_GroupsOnly() {
 
 func (suite *RoleStoreTestSuite) TestGetEntityRoleIDs_EmptyEntityAndGroups_ReturnsEmpty() {
 	// Neither entity nor groups → short-circuits without hitting the DB.
-	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), "", nil)
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), "", nil, "")
 
 	suite.NoError(err)
 	suite.Empty(roleIDs)
@@ -2049,18 +2096,114 @@ func (suite *RoleStoreTestSuite) TestGetEntityRoleIDs_QueryError() {
 		"QueryContext", mock.Anything, mock.Anything, testDeploymentID, testUserID1,
 	).Return(nil, queryError)
 
-	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, nil)
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, nil, "")
 
 	suite.Error(err)
 	suite.Nil(roleIDs)
 	suite.Contains(err.Error(), "failed to get entity role IDs")
 }
 
+func (suite *RoleStoreTestSuite) TestGetEntityRoleAssignmentOUIDs_Success() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On(
+		"QueryContext", mock.Anything,
+		mock.MatchedBy(func(q dbmodel.DBQuery) bool { return q.ID == "RLQ-ROLE_MGT-51" }),
+		testDeploymentID, testUserID1, "group1",
+	).Return([]map[string]interface{}{
+		{"role_id": "role-a", "assignment_ou_id": "ou-1"},
+		{"role_id": "role-a", "assignment_ou_id": "ou-2"},
+		{"role_id": "role-b", "assignment_ou_id": "ou-1"},
+	}, nil)
+
+	ouIDs, err := suite.store.GetEntityRoleAssignmentOUIDs(context.Background(), testUserID1, []string{"group1"})
+
+	suite.NoError(err)
+	suite.Equal(map[string][]string{"role-a": {"ou-1", "ou-2"}, "role-b": {"ou-1"}}, ouIDs)
+}
+
+func (suite *RoleStoreTestSuite) TestGetEntityRoleAssignmentOUIDs_EmptyEntityAndGroups_ReturnsEmpty() {
+	ouIDs, err := suite.store.GetEntityRoleAssignmentOUIDs(context.Background(), "", nil)
+
+	suite.NoError(err)
+	suite.Empty(ouIDs)
+	suite.mockDBProvider.AssertNotCalled(suite.T(), "GetConfigDBClient")
+}
+
+func (suite *RoleStoreTestSuite) TestGetEntityRoleAssignmentOUIDs_QueryError() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, mock.Anything, testDeploymentID, testUserID1).
+		Return(nil, errors.New("query failed"))
+
+	ouIDs, err := suite.store.GetEntityRoleAssignmentOUIDs(context.Background(), testUserID1, nil)
+
+	suite.Error(err)
+	suite.Nil(ouIDs)
+}
+
+func (suite *RoleStoreTestSuite) TestGetEntityRoleAssignmentOUIDs_MalformedRow() {
+	for _, row := range []map[string]interface{}{
+		{"role_id": 42, "assignment_ou_id": "ou-1"},
+		{"role_id": "role-a", "assignment_ou_id": 42},
+	} {
+		suite.Run(fmt.Sprint(row), func() {
+			suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+			suite.mockDBClient.On("QueryContext", mock.Anything, mock.Anything, testDeploymentID, testUserID1).
+				Return([]map[string]interface{}{row}, nil).Once()
+
+			ouIDs, err := suite.store.GetEntityRoleAssignmentOUIDs(context.Background(), testUserID1, nil)
+
+			suite.Error(err)
+			suite.Nil(ouIDs)
+		})
+	}
+}
+
+// Every permission is reported under the organization unit the role holding it is assigned in.
+func (suite *RoleStoreTestSuite) TestGetAllPermissionsForAssignees_GroupsByAssignmentOU() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On(
+		"QueryContext", mock.Anything,
+		mock.MatchedBy(func(q dbmodel.DBQuery) bool { return q.ID == "RLQ-ROLE_MGT-26" }),
+		testDeploymentID, testUserID1,
+	).Return([]map[string]interface{}{
+		{"assignment_ou_id": "ou-1", "resource_server_id": "rs-1", "permission": "read"},
+		{"assignment_ou_id": "ou-1", "resource_server_id": "rs-1", "permission": "write"},
+		{"assignment_ou_id": "ou-2", "resource_server_id": "rs-1", "permission": "read"},
+	}, nil)
+
+	byOU, err := suite.store.GetAllPermissionsForAssignees(context.Background(), testUserID1, nil)
+
+	suite.NoError(err)
+	suite.Equal(map[string][]ResourcePermissions{
+		"ou-1": {{ResourceServerID: "rs-1", Permissions: []string{"read", "write"}}},
+		"ou-2": {{ResourceServerID: "rs-1", Permissions: []string{"read"}}},
+	}, byOU)
+}
+
+func (suite *RoleStoreTestSuite) TestGetAllPermissionsForAssignees_MalformedRow() {
+	for _, row := range []map[string]interface{}{
+		{"assignment_ou_id": 42, "resource_server_id": "rs-1", "permission": "read"},
+		{"assignment_ou_id": "ou-1", "resource_server_id": 42, "permission": "read"},
+		{"assignment_ou_id": "ou-1", "resource_server_id": "rs-1", "permission": 42},
+	} {
+		suite.Run(fmt.Sprint(row), func() {
+			suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+			suite.mockDBClient.On("QueryContext", mock.Anything, mock.Anything, testDeploymentID, testUserID1).
+				Return([]map[string]interface{}{row}, nil).Once()
+
+			byOU, err := suite.store.GetAllPermissionsForAssignees(context.Background(), testUserID1, nil)
+
+			suite.Error(err)
+			suite.Nil(byOU)
+		})
+	}
+}
+
 func (suite *RoleStoreTestSuite) TestGetEntityRoleIDs_DBClientError() {
 	dbError := errors.New("db client error")
 	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, dbError)
 
-	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, nil)
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, nil, "")
 
 	suite.Error(err)
 	suite.Nil(roleIDs)
@@ -2081,7 +2224,7 @@ func (suite *RoleStoreTestSuite) TestGetEntityRoleIDs_IgnoresMalformedRows() {
 		}, nil,
 	)
 
-	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, nil)
+	roleIDs, err := suite.store.GetEntityRoleIDs(context.Background(), testUserID1, nil, "")
 
 	suite.NoError(err)
 	suite.Equal([]string{"role-a", "role-c"}, roleIDs)
@@ -2111,4 +2254,992 @@ func (suite *RoleStoreTestSuite) TestDeleteAssignmentsByAssignee() {
 		suite.Error(err)
 		suite.Equal(int64(0), deleted)
 	})
+}
+
+func (suite *RoleStoreTestSuite) TestHasAssigneeAssignments() {
+	suite.Run("reports an assignment", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryCountAssigneeAssignments,
+			string(AssigneeTypeGroup), "group-1", testDeploymentID).
+			Return([]map[string]interface{}{{"count": int64(1)}}, nil).Once()
+
+		found, err := suite.store.HasAssigneeAssignments(
+			context.Background(), string(AssigneeTypeGroup), "group-1")
+
+		suite.NoError(err)
+		suite.True(found)
+	})
+
+	suite.Run("reports none when the assignee has no assignment", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryCountAssigneeAssignments,
+			string(AssigneeTypeGroup), "group-1", testDeploymentID).
+			Return([]map[string]interface{}{{"count": int64(0)}}, nil).Once()
+
+		found, err := suite.store.HasAssigneeAssignments(
+			context.Background(), string(AssigneeTypeGroup), "group-1")
+
+		suite.NoError(err)
+		suite.False(found)
+	})
+
+	suite.Run("db error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryCountAssigneeAssignments,
+			string(AssigneeTypeGroup), "group-1", testDeploymentID).
+			Return(nil, errors.New("db error")).Once()
+
+		found, err := suite.store.HasAssigneeAssignments(
+			context.Background(), string(AssigneeTypeGroup), "group-1")
+
+		suite.Error(err)
+		suite.False(found)
+	})
+}
+
+// Naming an organization unit narrows each assignment read to the assignments made there.
+func (suite *RoleStoreTestSuite) TestAssignmentReadsInOU() {
+	row := []map[string]interface{}{
+		{"assignee_id": "user1", "assignee_type": "entity", "assignment_ou_id": "ou-child", "sharing_policy_id": ""},
+	}
+	total := []map[string]interface{}{{"total": int64(4)}}
+
+	suite.Run("list", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignmentsInOU,
+			"role1", "ou-child", 10, 0, testDeploymentID).Return(row, nil).Once()
+
+		assignments, err := suite.store.GetRoleAssignments(context.Background(), "role1", "ou-child", 10, 0)
+
+		suite.Require().NoError(err)
+		suite.Equal([]RoleAssignment{{ID: "user1", Type: assigneeTypeEntity, OUID: "ou-child"}}, assignments)
+	})
+	suite.Run("list by type", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignmentsByTypeInOU,
+			"role1", "entity", "ou-child", 10, 0, testDeploymentID).Return(row, nil).Once()
+
+		assignments, err := suite.store.GetRoleAssignmentsByType(
+			context.Background(), "role1", "ou-child", 10, 0, "entity")
+
+		suite.Require().NoError(err)
+		suite.Len(assignments, 1)
+	})
+	suite.Run("count", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignmentsCountInOU,
+			"role1", "ou-child", testDeploymentID).Return(total, nil).Once()
+
+		count, err := suite.store.GetRoleAssignmentsCount(context.Background(), "role1", "ou-child")
+
+		suite.Require().NoError(err)
+		suite.Equal(4, count)
+	})
+	suite.Run("count by type", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleAssignmentsCountByTypeInOU,
+			"role1", "group", "ou-child", testDeploymentID).Return(total, nil).Once()
+
+		count, err := suite.store.GetRoleAssignmentsCountByType(context.Background(), "role1", "ou-child", "group")
+
+		suite.Require().NoError(err)
+		suite.Equal(4, count)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestDeleteAssignmentsByRoleID() {
+	rows := []map[string]interface{}{
+		{"assignee_id": "user1", "assignee_type": "entity", "assignment_ou_id": "ou1", "sharing_policy_id": ""},
+		{"assignee_id": "group1", "assignee_type": "group", "assignment_ou_id": "ou1", "sharing_policy_id": ""},
+	}
+	suite.Run("returns the assignments the delete removed", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryDeleteAllRoleAssignments,
+			"role1", testDeploymentID).Return(rows, nil).Once()
+
+		removed, err := suite.store.DeleteAssignmentsByRoleID(context.Background(), "role1")
+
+		suite.Require().NoError(err)
+		suite.Equal([]RoleAssignment{
+			{ID: "user1", Type: assigneeTypeEntity, OUID: "ou1"},
+			{ID: "group1", Type: AssigneeTypeGroup, OUID: "ou1"},
+		}, removed)
+	})
+	suite.Run("delete error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryDeleteAllRoleAssignments,
+			"role1", testDeploymentID).Return(nil, errors.New("db error")).Once()
+
+		_, err := suite.store.DeleteAssignmentsByRoleID(context.Background(), "role1")
+
+		suite.ErrorContains(err, "failed to delete assignments")
+	})
+	suite.Run("malformed row is reported", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryDeleteAllRoleAssignments,
+			"role1", testDeploymentID).Return([]map[string]interface{}{{"assignee_id": 1}}, nil).Once()
+
+		_, err := suite.store.DeleteAssignmentsByRoleID(context.Background(), "role1")
+
+		suite.Error(err)
+	})
+	suite.Run("db client error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("no client")).Once()
+
+		_, err := suite.store.DeleteAssignmentsByRoleID(context.Background(), "role1")
+
+		suite.Error(err)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestDeleteAssignmentsInOU() {
+	suite.Run("success returns what was removed", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryDeleteRoleAssignmentsInOU,
+			"role1", "ou-child", testDeploymentID).Return([]map[string]interface{}{
+			{"assignee_id": "user-1", "assignee_type": "user", "assignment_ou_id": "ou-child", "sharing_policy_id": ""},
+		}, nil).Once()
+
+		removed, err := suite.store.DeleteAssignmentsInOU(context.Background(), "role1", "ou-child")
+
+		suite.Require().NoError(err)
+		suite.Require().Len(removed, 1)
+		suite.Equal("user-1", removed[0].ID)
+	})
+	suite.Run("db error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryDeleteRoleAssignmentsInOU,
+			"role1", "ou-child", testDeploymentID).Return(nil, errors.New("db error")).Once()
+
+		_, err := suite.store.DeleteAssignmentsInOU(context.Background(), "role1", "ou-child")
+		suite.Error(err)
+	})
+	suite.Run("db client error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("no client")).Once()
+
+		_, err := suite.store.DeleteAssignmentsInOU(context.Background(), "role1", "ou-child")
+		suite.Error(err)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestGetRolesByIDs() {
+	suite.Run("no ids reads nothing", func() {
+		roles, err := suite.store.GetRolesByIDs(context.Background(), nil)
+
+		suite.NoError(err)
+		suite.Empty(roles)
+	})
+	suite.Run("success", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything,
+			mock.MatchedBy(func(q dbmodel.DBQuery) bool { return q.ID == "RLQ-ROLE_MGT-35" }),
+			"role1", "role2", testDeploymentID).
+			Return([]map[string]interface{}{
+				{"id": "role1", "ou_id": "ou1", "name": "Admin", "description": ""},
+			}, nil).Once()
+
+		roles, err := suite.store.GetRolesByIDs(context.Background(), []string{"role1", "role2"})
+
+		suite.Require().NoError(err)
+		suite.Require().Len(roles, 1)
+		suite.Equal("role1", roles[0].ID)
+		suite.Equal("ou1", roles[0].OUID)
+	})
+	suite.Run("query error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, mock.Anything, "role3", testDeploymentID).
+			Return(nil, errors.New("db error")).Once()
+
+		_, err := suite.store.GetRolesByIDs(context.Background(), []string{"role3"})
+
+		suite.Error(err)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestBuildGetRolesByIDsQuery() {
+	query, args, err := buildGetRolesByIDsQuery([]string{"a", "b"}, testDeploymentID)
+
+	suite.Require().NoError(err)
+	suite.Equal("RLQ-ROLE_MGT-35", query.ID)
+	suite.Contains(query.PostgresQuery, "WHERE ID IN ($1,$2) AND DEPLOYMENT_ID = $3")
+	suite.Contains(query.SQLiteQuery, "WHERE ID IN (?,?) AND DEPLOYMENT_ID = ?")
+	suite.Equal([]interface{}{"a", "b", testDeploymentID}, args)
+
+	_, _, err = buildGetRolesByIDsQuery(nil, testDeploymentID)
+	suite.Error(err)
+}
+
+func (suite *RoleStoreTestSuite) TestGetReferencedPermissions() {
+	suite.Run("groups permissions by resource server", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetReferencedPermissions,
+			testDeploymentID).Return([]map[string]interface{}{
+			{"resource_server_id": "rs1", "permission": "read"},
+			{"resource_server_id": "rs1", "permission": "write"},
+			{"resource_server_id": "rs2", "permission": "list"},
+		}, nil).Once()
+
+		referenced, err := suite.store.GetReferencedPermissions(context.Background())
+
+		suite.NoError(err)
+		suite.Equal([]ResourcePermissions{
+			{ResourceServerID: "rs1", Permissions: []string{"read", "write"}},
+			{ResourceServerID: "rs2", Permissions: []string{"list"}},
+		}, referenced)
+	})
+
+	suite.Run("no rows returns empty", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetReferencedPermissions,
+			testDeploymentID).Return([]map[string]interface{}{}, nil).Once()
+
+		referenced, err := suite.store.GetReferencedPermissions(context.Background())
+
+		suite.NoError(err)
+		suite.Empty(referenced)
+	})
+
+	suite.Run("db client error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("client error")).Once()
+
+		referenced, err := suite.store.GetReferencedPermissions(context.Background())
+
+		suite.Error(err)
+		suite.Nil(referenced)
+	})
+
+	suite.Run("query error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetReferencedPermissions,
+			testDeploymentID).Return(nil, errors.New("db error")).Once()
+
+		referenced, err := suite.store.GetReferencedPermissions(context.Background())
+
+		suite.Error(err)
+		suite.Nil(referenced)
+	})
+
+	suite.Run("malformed resource server id errors", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetReferencedPermissions,
+			testDeploymentID).Return([]map[string]interface{}{
+			{"resource_server_id": 42, "permission": "read"},
+		}, nil).Once()
+
+		referenced, err := suite.store.GetReferencedPermissions(context.Background())
+
+		suite.Error(err)
+		suite.Nil(referenced)
+	})
+
+	suite.Run("malformed permission errors", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetReferencedPermissions,
+			testDeploymentID).Return([]map[string]interface{}{
+			{"resource_server_id": "rs1", "permission": 42},
+		}, nil).Once()
+
+		referenced, err := suite.store.GetReferencedPermissions(context.Background())
+
+		suite.Error(err)
+		suite.Nil(referenced)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestDeleteRolePermission() {
+	suite.Run("success returns rows affected", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRolePermissionByValue,
+			"rs1", "read", testDeploymentID).Return(int64(3), nil).Once()
+
+		deleted, err := suite.store.DeleteRolePermission(context.Background(), "rs1", "read")
+
+		suite.NoError(err)
+		suite.Equal(int64(3), deleted)
+	})
+
+	suite.Run("db client error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("client error")).Once()
+
+		deleted, err := suite.store.DeleteRolePermission(context.Background(), "rs1", "read")
+
+		suite.Error(err)
+		suite.Equal(int64(0), deleted)
+	})
+
+	suite.Run("db error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRolePermissionByValue,
+			"rs1", "read", testDeploymentID).Return(int64(0), errors.New("db error")).Once()
+
+		deleted, err := suite.store.DeleteRolePermission(context.Background(), "rs1", "read")
+
+		suite.Error(err)
+		suite.Equal(int64(0), deleted)
+	})
+}
+
+// loadRuntimeForScope loads a server runtime naming the deployment these tests assert on. The store
+// resolves its deployment from the runtime rather than holding one, and other suites in this package
+// reset the runtime, so it is loaded per test rather than once for the package.
+func loadRuntimeForScope() {
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: testDeploymentID},
+	})
+}
+
+const mandatedPolicyID = "policy1"
+
+var mandatedUser = RoleAssignment{ID: "user1", Type: assigneeTypeEntity}
+
+func (suite *RoleStoreTestSuite) expectConfigDBClient() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+}
+
+func (suite *RoleStoreTestSuite) TestAddMandatedAssignments() {
+	assignee := RoleAssignment{ID: testUserID1, Type: assigneeTypeEntity}
+
+	suite.Run("Success", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRoleAssignment, "role1", "ou-child",
+			assigneeTypeEntity, testUserID1, mandatedPolicyID, testDeploymentID).Return(int64(1), nil).Once()
+
+		suite.NoError(suite.store.AddMandatedAssignments(
+			context.Background(), mandatedPolicyID, "role1", "ou-child", assignee))
+	})
+
+	suite.Run("EmptyPolicyIDIsRefusedBeforeAnyQuery", func() {
+		suite.SetupTest()
+
+		err := suite.store.AddMandatedAssignments(context.Background(), "", "role1", "ou-child", assignee)
+
+		suite.ErrorIs(err, errEmptyPolicyID)
+		suite.mockDBProvider.AssertNotCalled(suite.T(), "GetConfigDBClient")
+		suite.mockDBClient.AssertNotCalled(suite.T(), "ExecuteContext")
+	})
+
+	suite.Run("ExecError", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRoleAssignment, "role1", "ou-child",
+			assigneeTypeEntity, testUserID1, mandatedPolicyID, testDeploymentID).
+			Return(int64(0), errors.New("insert failed")).Once()
+
+		err := suite.store.AddMandatedAssignments(
+			context.Background(), mandatedPolicyID, "role1", "ou-child", assignee)
+
+		suite.Error(err)
+		suite.Contains(err.Error(), "failed to add mandated assignment to role")
+	})
+
+	suite.Run("DBClientError", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("db client error"))
+
+		suite.Error(suite.store.AddMandatedAssignments(
+			context.Background(), mandatedPolicyID, "role1", "ou-child", assignee))
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestListMandatedAssignments() {
+	suite.Run("Success", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedAssignmentsByPolicy,
+			mandatedPolicyID, testDeploymentID).Return([]map[string]interface{}{
+			{"role_id": "role1", "assignee_id": testUserID1, "assignee_type": "entity",
+				"assignment_ou_id": "ou-child", "sharing_policy_id": mandatedPolicyID},
+			{"role_id": "role2", "assignee_id": "group1", "assignee_type": "group",
+				"assignment_ou_id": "ou-other", "sharing_policy_id": mandatedPolicyID},
+		}, nil).Once()
+
+		got, err := suite.store.ListMandatedAssignments(context.Background(), mandatedPolicyID)
+
+		suite.Require().NoError(err)
+		suite.Equal([]MandatedAssignment{
+			{RoleID: "role1", Assignment: RoleAssignment{
+				ID: testUserID1, Type: assigneeTypeEntity, OUID: "ou-child", PolicyID: mandatedPolicyID}},
+			{RoleID: "role2", Assignment: RoleAssignment{
+				ID: "group1", Type: AssigneeType("group"), OUID: "ou-other", PolicyID: mandatedPolicyID}},
+		}, got)
+	})
+
+	suite.Run("EmptyPolicyIDIsRefusedBeforeAnyQuery", func() {
+		suite.SetupTest()
+
+		got, err := suite.store.ListMandatedAssignments(context.Background(), "")
+
+		suite.ErrorIs(err, errEmptyPolicyID)
+		suite.Nil(got)
+		suite.mockDBProvider.AssertNotCalled(suite.T(), "GetConfigDBClient")
+	})
+
+	suite.Run("QueryError", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedAssignmentsByPolicy,
+			mandatedPolicyID, testDeploymentID).Return(nil, errors.New("query failed")).Once()
+
+		_, err := suite.store.ListMandatedAssignments(context.Background(), mandatedPolicyID)
+
+		suite.Error(err)
+		suite.Contains(err.Error(), "failed to get mandated assignments")
+	})
+
+	suite.Run("RowWithoutRoleIDFailsToParse", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedAssignmentsByPolicy,
+			mandatedPolicyID, testDeploymentID).Return([]map[string]interface{}{
+			{"assignee_id": testUserID1, "assignee_type": "entity", "assignment_ou_id": "ou-child",
+				"sharing_policy_id": mandatedPolicyID},
+		}, nil).Once()
+
+		_, err := suite.store.ListMandatedAssignments(context.Background(), mandatedPolicyID)
+
+		suite.Error(err)
+		suite.Contains(err.Error(), "role_id")
+	})
+
+	suite.Run("RowWithoutPolicyIDFailsToParse", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedAssignmentsByPolicy,
+			mandatedPolicyID, testDeploymentID).Return([]map[string]interface{}{
+			{"role_id": "role1", "assignee_id": testUserID1, "assignee_type": "entity",
+				"assignment_ou_id": "ou-child"},
+		}, nil).Once()
+
+		_, err := suite.store.ListMandatedAssignments(context.Background(), mandatedPolicyID)
+
+		suite.Error(err)
+		suite.Contains(err.Error(), "sharing_policy_id")
+	})
+
+	suite.Run("DBClientError", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("db client error"))
+
+		_, err := suite.store.ListMandatedAssignments(context.Background(), mandatedPolicyID)
+
+		suite.Error(err)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestListMandatedAssignmentsForRole() {
+	rows := []map[string]interface{}{
+		{"assignee_id": testUserID1, "assignee_type": "entity", "assignment_ou_id": "ou-child",
+			"sharing_policy_id": mandatedPolicyID},
+	}
+	expected := []RoleAssignment{
+		{ID: testUserID1, Type: assigneeTypeEntity, OUID: "ou-child", PolicyID: mandatedPolicyID},
+	}
+
+	suite.Run("EveryUnit", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedAssignmentsByRole,
+			"role1", testDeploymentID).Return(rows, nil).Once()
+
+		got, err := suite.store.ListMandatedAssignmentsForRole(context.Background(), "role1", "")
+
+		suite.Require().NoError(err)
+		suite.Equal(expected, got)
+	})
+
+	suite.Run("OneUnit", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedAssignmentsByRoleInOU,
+			"role1", "ou-child", testDeploymentID).Return(rows, nil).Once()
+
+		got, err := suite.store.ListMandatedAssignmentsForRole(context.Background(), "role1", "ou-child")
+
+		suite.Require().NoError(err)
+		suite.Equal(expected, got)
+	})
+
+	suite.Run("QueryError", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedAssignmentsByRole,
+			"role1", testDeploymentID).Return(nil, errors.New("query failed")).Once()
+
+		_, err := suite.store.ListMandatedAssignmentsForRole(context.Background(), "role1", "")
+
+		suite.Error(err)
+		suite.Contains(err.Error(), "failed to get mandated assignments of role")
+	})
+
+	suite.Run("UnparsableRow", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedAssignmentsByRoleInOU,
+			"role1", "ou-child", testDeploymentID).Return([]map[string]interface{}{{"assignee_id": 1}}, nil).Once()
+
+		_, err := suite.store.ListMandatedAssignmentsForRole(context.Background(), "role1", "ou-child")
+
+		suite.Error(err)
+	})
+
+	suite.Run("DBClientError", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("db client error"))
+
+		_, err := suite.store.ListMandatedAssignmentsForRole(context.Background(), "role1", "")
+
+		suite.Error(err)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestListMandatedRoleUnits() {
+	suite.Run("Success", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedRoleUnits, testDeploymentID).
+			Return([]map[string]interface{}{
+				{"sharing_policy_id": "policy1", "role_id": "role1", "assignment_ou_id": "ou-child"},
+				{"sharing_policy_id": "policy2", "role_id": "role1", "assignment_ou_id": "ou-other"},
+			}, nil).Once()
+
+		got, err := suite.store.ListMandatedRoleUnits(context.Background())
+
+		suite.Require().NoError(err)
+		suite.Equal([]MandatedRoleUnit{
+			{PolicyID: "policy1", RoleID: "role1", OUID: "ou-child"},
+			{PolicyID: "policy2", RoleID: "role1", OUID: "ou-other"},
+		}, got)
+	})
+
+	suite.Run("QueryError", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedRoleUnits, testDeploymentID).
+			Return(nil, errors.New("query failed")).Once()
+
+		_, err := suite.store.ListMandatedRoleUnits(context.Background())
+
+		suite.Error(err)
+		suite.Contains(err.Error(), "failed to get mandated roles")
+	})
+
+	suite.Run("UnparsableRow", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetMandatedRoleUnits, testDeploymentID).
+			Return([]map[string]interface{}{{"sharing_policy_id": "policy1"}}, nil).Once()
+
+		_, err := suite.store.ListMandatedRoleUnits(context.Background())
+
+		suite.Error(err)
+	})
+
+	suite.Run("DBClientError", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("db client error"))
+
+		_, err := suite.store.ListMandatedRoleUnits(context.Background())
+
+		suite.Error(err)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestDeleteMandatedAssignments() {
+	testCases := []struct {
+		name   string
+		filter MandatedFilter
+		query  dbmodel.DBQuery
+		args   []interface{}
+	}{
+		{
+			name:   "ByPolicy",
+			filter: MandatedFilter{},
+			query:  queryDeleteMandatedAssignmentsByPolicy,
+			args:   []interface{}{mandatedPolicyID, testDeploymentID},
+		},
+		{
+			name:   "ByPolicyAndOU",
+			filter: MandatedFilter{OUID: "ou-child"},
+			query:  queryDeleteMandatedAssignmentsByPolicyInOU,
+			args:   []interface{}{mandatedPolicyID, "ou-child", testDeploymentID},
+		},
+		{
+			name:   "ByPolicyRoleAndOU",
+			filter: MandatedFilter{OUID: "ou-child", RoleID: "role1"},
+			query:  queryDeleteMandatedAssignmentsByPolicyRoleInOU,
+			args:   []interface{}{mandatedPolicyID, "ou-child", "role1", testDeploymentID},
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.SetupTest()
+			suite.expectConfigDBClient()
+			suite.mockDBClient.On("ExecuteContext",
+				append([]interface{}{mock.Anything, tc.query}, tc.args...)...).Return(int64(1), nil).Once()
+
+			suite.NoError(suite.store.DeleteMandatedAssignments(context.Background(), mandatedPolicyID, tc.filter))
+		})
+
+		suite.Run(tc.name+"ExecError", func() {
+			suite.SetupTest()
+			suite.expectConfigDBClient()
+			suite.mockDBClient.On("ExecuteContext",
+				append([]interface{}{mock.Anything, tc.query}, tc.args...)...).
+				Return(int64(0), errors.New("delete failed")).Once()
+
+			err := suite.store.DeleteMandatedAssignments(context.Background(), mandatedPolicyID, tc.filter)
+
+			suite.Error(err)
+			suite.Contains(err.Error(), "failed to delete mandated assignments")
+		})
+
+		suite.Run(tc.name+"EmptyPolicyIDIsRefusedBeforeAnyQuery", func() {
+			suite.SetupTest()
+
+			err := suite.store.DeleteMandatedAssignments(context.Background(), "", tc.filter)
+
+			suite.ErrorIs(err, errEmptyPolicyID)
+			suite.mockDBProvider.AssertNotCalled(suite.T(), "GetConfigDBClient")
+		})
+	}
+
+	suite.Run("RoleWithoutOUIsRefusedBeforeAnyDelete", func() {
+		suite.SetupTest()
+		suite.expectConfigDBClient()
+
+		err := suite.store.DeleteMandatedAssignments(
+			context.Background(), mandatedPolicyID, MandatedFilter{RoleID: "role1"})
+
+		suite.ErrorIs(err, errMandatedRoleWithoutOU)
+		suite.mockDBClient.AssertNotCalled(suite.T(), "ExecuteContext")
+	})
+
+	suite.Run("DBClientError", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("db client error"))
+
+		suite.Error(suite.store.DeleteMandatedAssignments(context.Background(), mandatedPolicyID, MandatedFilter{}))
+	})
+}
+
+// A direct removal must never reach a mandated row, and a mandated list must never return a direct one.
+func (suite *RoleStoreTestSuite) TestDirectAndMandatedQueriesDiffer() {
+	suite.Contains(queryDeleteRoleAssignmentsByIDs.Query, "SHARING_POLICY_ID = ''")
+	suite.Contains(queryGetMandatedAssignmentsByRole.Query, "SHARING_POLICY_ID <> ''")
+	suite.Contains(queryGetMandatedAssignmentsByRoleInOU.Query, "SHARING_POLICY_ID <> ''")
+	suite.Contains(queryGetMandatedRoleUnits.Query, "SHARING_POLICY_ID <> ''")
+}
+
+func (suite *RoleStoreTestSuite) TestIsResourceServerUsedInOU() {
+	suite.Run("a role of the unit holds a permission of the server", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryCountOUPermissionsOfResourceServer, "rs1", "ou1",
+			testDeploymentID).Return([]map[string]interface{}{{"count": int64(2)}}, nil).Once()
+
+		used, err := suite.store.IsResourceServerUsedInOU(context.Background(), "rs1", "ou1")
+
+		suite.NoError(err)
+		suite.True(used)
+	})
+
+	suite.Run("no role of the unit holds one", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryCountOUPermissionsOfResourceServer, "rs1", "ou2",
+			testDeploymentID).Return([]map[string]interface{}{{"count": int64(0)}}, nil).Once()
+
+		used, err := suite.store.IsResourceServerUsedInOU(context.Background(), "rs1", "ou2")
+
+		suite.NoError(err)
+		suite.False(used)
+	})
+
+	suite.Run("query error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryCountOUPermissionsOfResourceServer, "rs1", "ou3",
+			testDeploymentID).Return(nil, errors.New("db down")).Once()
+
+		_, err := suite.store.IsResourceServerUsedInOU(context.Background(), "rs1", "ou3")
+
+		suite.ErrorContains(err, "db down")
+	})
+
+	suite.Run("no database client", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("no client")).Once()
+
+		_, err := suite.store.IsResourceServerUsedInOU(context.Background(), "rs1", "ou4")
+
+		suite.ErrorContains(err, "no client")
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestGetRolesByPermission() {
+	suite.Run("returns the roles granting the permission", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRolesByPermission, "rs1", "orders:read",
+			testDeploymentID).Return([]map[string]interface{}{
+			{"id": "role1", "name": "Order Viewer", "description": "Reads orders", "ou_id": "ou1"},
+		}, nil).Once()
+
+		roles, err := suite.store.GetRolesByPermission(context.Background(), "rs1", "orders:read")
+
+		suite.NoError(err)
+		suite.Equal([]Role{{ID: "role1", Name: "Order Viewer", Description: "Reads orders", OUID: "ou1"}}, roles)
+	})
+
+	suite.Run("query error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRolesByPermission, "rs1", "orders:read",
+			testDeploymentID).Return(nil, errors.New("db down")).Once()
+
+		_, err := suite.store.GetRolesByPermission(context.Background(), "rs1", "orders:read")
+
+		suite.ErrorContains(err, "db down")
+	})
+}
+func (suite *RoleStoreTestSuite) TestGetRoleListByProject() {
+	ctx := context.Background()
+
+	suite.Run("Project", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListByProject, "proj1", 10, 5,
+			testDeploymentID).Return([]map[string]interface{}{
+			{"id": "role1", "name": "Admin", "description": "", "ou_id": "ou1", "project_id": "proj1"},
+		}, nil)
+
+		roles, err := suite.store.GetRoleListByProject(ctx, "proj1", "", 10, 5)
+
+		suite.NoError(err)
+		suite.Require().Len(roles, 1)
+		suite.Equal("proj1", roles[0].ProjectID)
+	})
+
+	suite.Run("ProjectAndOU", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListByProjectAndOUID, "proj1", "ou1", 10, 5,
+			testDeploymentID).Return([]map[string]interface{}{
+			{"id": "role1", "name": "Admin", "description": "", "ou_id": "ou1", "project_id": "proj1"},
+		}, nil)
+
+		roles, err := suite.store.GetRoleListByProject(ctx, "proj1", "ou1", 10, 5)
+
+		suite.NoError(err)
+		suite.Require().Len(roles, 1)
+		suite.Equal("ou1", roles[0].OUID)
+	})
+
+	suite.Run("QueryError", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListByProject, "proj1", 10, 5,
+			testDeploymentID).Return(nil, errors.New("query error"))
+
+		roles, err := suite.store.GetRoleListByProject(ctx, "proj1", "", 10, 5)
+
+		suite.Error(err)
+		suite.Nil(roles)
+	})
+
+	suite.Run("InvalidRow", func() {
+		suite.SetupTest()
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+		suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListByProject, "proj1", 10, 5,
+			testDeploymentID).Return([]map[string]interface{}{{"id": 123}}, nil)
+
+		_, err := suite.store.GetRoleListByProject(ctx, "proj1", "", 10, 5)
+
+		suite.Error(err)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestGetRoleListCountByProject() {
+	ctx := context.Background()
+
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListCountByProject, "proj1", testDeploymentID).
+		Return([]map[string]interface{}{{"total": int64(3)}}, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListCountByProjectAndOUID, "proj1", "ou1",
+		testDeploymentID).Return([]map[string]interface{}{{"total": int64(1)}}, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListCountByProject, "broken", testDeploymentID).
+		Return(nil, errors.New("query error"))
+
+	count, err := suite.store.GetRoleListCountByProject(ctx, "proj1", "")
+	suite.NoError(err)
+	suite.Equal(3, count)
+
+	count, err = suite.store.GetRoleListCountByProject(ctx, "proj1", "ou1")
+	suite.NoError(err)
+	suite.Equal(1, count)
+
+	_, err = suite.store.GetRoleListCountByProject(ctx, "broken", "")
+	suite.Error(err)
+}
+
+func (suite *RoleStoreTestSuite) TestGetRoleListCountOutsideProjects() {
+	ctx := context.Background()
+	suite.Contains(queryGetRoleListCountOutsideProjects.Query, "PROJECT_ID IS NULL")
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListCountOutsideProjects, testDeploymentID).
+		Return([]map[string]interface{}{{"total": int64(4)}}, nil).Once()
+
+	count, err := suite.store.GetRoleListCountOutsideProjects(ctx)
+	suite.NoError(err)
+	suite.Equal(4, count)
+
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListCountOutsideProjects, testDeploymentID).
+		Return(nil, errors.New("query error")).Once()
+	_, err = suite.store.GetRoleListCountOutsideProjects(ctx)
+	suite.ErrorContains(err, "failed to execute count query")
+}
+
+func (suite *RoleStoreTestSuite) TestGetRoleListOutsideProjects() {
+	ctx := context.Background()
+	suite.Contains(queryGetRoleListOutsideProjects.Query, "PROJECT_ID IS NULL")
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListOutsideProjects, 10, 0, testDeploymentID).
+		Return([]map[string]interface{}{
+			{"id": "role1", "name": "Admin", "description": "Admin role", "ou_id": "ou1"},
+		}, nil).Once()
+
+	roles, err := suite.store.GetRoleListOutsideProjects(ctx, 10, 0)
+	suite.NoError(err)
+	suite.Equal([]Role{{ID: "role1", Name: "Admin", Description: "Admin role", OUID: "ou1"}}, roles)
+
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListOutsideProjects, 10, 0, testDeploymentID).
+		Return([]map[string]interface{}{{"id": 123, "name": "Admin", "ou_id": "ou1"}}, nil).Once()
+	_, err = suite.store.GetRoleListOutsideProjects(ctx, 10, 0)
+	suite.ErrorContains(err, "failed to build role from result row")
+
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryGetRoleListOutsideProjects, 10, 0, testDeploymentID).
+		Return(nil, errors.New("query error")).Once()
+	_, err = suite.store.GetRoleListOutsideProjects(ctx, 10, 0)
+	suite.ErrorContains(err, "failed to execute role list query")
+}
+
+func (suite *RoleStoreTestSuite) TestListOutsideProjects_DBClientError() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("db client error"))
+
+	_, err := suite.store.GetRoleListCountOutsideProjects(context.Background())
+	suite.Error(err)
+	_, err = suite.store.GetRoleListOutsideProjects(context.Background(), 10, 0)
+	suite.Error(err)
+}
+
+func (suite *RoleStoreTestSuite) TestCreateAndUpdateRoleStoreTheProject() {
+	ctx := context.Background()
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("ExecuteContext", mock.Anything, queryCreateRole, "role1", "ou1", "proj1", "Shop Admin",
+		"", testDeploymentID).Return(int64(1), nil)
+	suite.mockDBClient.On("ExecuteContext", mock.Anything, queryUpdateRole, "ou1", "proj2", "Shop Admin", "",
+		"role1", testDeploymentID).Return(int64(1), nil)
+	suite.mockDBClient.On("ExecuteContext", mock.Anything, queryDeleteRolePermissions, "role1", testDeploymentID).
+		Return(int64(0), nil).Maybe()
+
+	suite.NoError(suite.store.CreateRole(ctx, "role1", RoleCreationDetail{
+		Name: "Shop Admin", OUID: "ou1", ProjectID: "proj1",
+	}))
+	suite.NoError(suite.store.UpdateRole(ctx, "role1", RoleUpdateDetail{
+		Name: "Shop Admin", OUID: "ou1", ProjectID: "proj2",
+	}))
+}
+
+func (suite *RoleStoreTestSuite) TestBuildGetDirectAssignmentsQuery() {
+	query, args, err := buildGetDirectAssignmentsQuery("role1", "ou1", []string{"a", "b"}, testDeploymentID)
+
+	suite.Require().NoError(err)
+	suite.Equal("RLQ-ROLE_MGT-48", query.ID)
+	suite.Contains(query.PostgresQuery, "WHERE ROLE_ID = $1 AND ASSIGNMENT_OU_ID = $2 AND SHARING_POLICY_ID = '' "+
+		"AND ASSIGNEE_ID IN ($3,$4) AND DEPLOYMENT_ID = $5")
+	suite.Contains(query.SQLiteQuery, "WHERE ROLE_ID = ? AND ASSIGNMENT_OU_ID = ? AND SHARING_POLICY_ID = '' "+
+		"AND ASSIGNEE_ID IN (?,?) AND DEPLOYMENT_ID = ?")
+	suite.Equal([]interface{}{"role1", "ou1", "a", "b", testDeploymentID}, args)
+
+	_, _, err = buildGetDirectAssignmentsQuery("role1", "ou1", nil, testDeploymentID)
+	suite.Error(err)
+}
+
+func (suite *RoleStoreTestSuite) TestGetDirectAssignments() {
+	suite.Run("returns the named assignees' direct assignments", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, mock.MatchedBy(func(q dbmodel.DBQuery) bool {
+			return q.ID == "RLQ-ROLE_MGT-48"
+		}), "role1", "ou1", "user1", "user2", testDeploymentID).
+			Return([]map[string]interface{}{{"assignee_id": "user1", "assignee_type": "entity",
+				"assignment_ou_id": "ou1", "sharing_policy_id": ""}}, nil).Once()
+
+		assignments, err := suite.store.GetDirectAssignments(context.Background(), "role1", "ou1",
+			[]string{"user1", "user2"})
+
+		suite.NoError(err)
+		suite.Equal([]RoleAssignment{{ID: "user1", Type: assigneeTypeEntity, OUID: "ou1"}}, assignments)
+	})
+	suite.Run("no assignees reads nothing", func() {
+		assignments, err := suite.store.GetDirectAssignments(context.Background(), "role1", "ou1", nil)
+
+		suite.NoError(err)
+		suite.Empty(assignments)
+	})
+	suite.Run("query error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+		suite.mockDBClient.On("QueryContext", mock.Anything, mock.Anything, "role1", "ou1", "user3",
+			testDeploymentID).Return(nil, errors.New("db error")).Once()
+
+		_, err := suite.store.GetDirectAssignments(context.Background(), "role1", "ou1", []string{"user3"})
+
+		suite.Error(err)
+	})
+	suite.Run("client error is propagated", func() {
+		suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("client error")).Once()
+
+		_, err := suite.store.GetDirectAssignments(context.Background(), "role1", "ou1", []string{"user5"})
+
+		suite.Error(err)
+	})
+}
+
+func (suite *RoleStoreTestSuite) TestGetHeldPermissionsByResourceServer_UsesOneScopedQuery() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil).Once()
+	suite.mockDBClient.On("QueryContext", mock.Anything,
+		mock.MatchedBy(func(query dbmodel.DBQuery) bool {
+			suite.Contains(query.Query, "SELECT DISTINCT rp.PERMISSION")
+			suite.Contains(query.Query, "ra.DEPLOYMENT_ID = $1")
+			suite.Contains(query.Query, "rp.DEPLOYMENT_ID = $1")
+			suite.Contains(query.Query, "ra.ASSIGNEE_ID = $2 AND ra.ASSIGNMENT_OU_ID = $3")
+			suite.Contains(query.Query, "ra.ASSIGNEE_ID IN ($4) AND ra.ASSIGNMENT_OU_ID = $5")
+			suite.Contains(query.Query, "rp.ROLE_ID IN ($6)")
+			suite.Contains(query.Query, "rp.RESOURCE_SERVER_ID = $7")
+			suite.NotContains(query.Query, "rp.PERMISSION IN")
+			suite.NotContains(query.SQLiteQuery, "rp.PERMISSION IN")
+			return true
+		}), testDeploymentID, "user-1", "ou-1", "group-1", "ou-1", "mapped-role", "booking-api").
+		Return([]map[string]interface{}{
+			{"permission": "reservations:create"}, {"permission": "reservations:view"},
+		}, nil).Once()
+	permissions, err := suite.store.GetHeldPermissionsByResourceServer(
+		context.Background(), "user-1", []string{"group-1"}, []string{"mapped-role"}, "ou-1", "booking-api")
+	suite.NoError(err)
+	suite.Equal([]string{"reservations:create", "reservations:view"}, permissions)
+	suite.mockDBClient.AssertNumberOfCalls(suite.T(), "QueryContext", 1)
+}
+
+func (suite *RoleStoreTestSuite) TestGetHeldPermissionsByResourceServer_EmptySubjectSkipsQuery() {
+	permissions, err := suite.store.GetHeldPermissionsByResourceServer(
+		context.Background(), "", nil, nil, "", "booking-api")
+	suite.NoError(err)
+	suite.Empty(permissions)
+	suite.mockDBClient.AssertNotCalled(suite.T(), "QueryContext")
+}
+
+func (suite *RoleStoreTestSuite) TestGetHeldPermissionsByResourceServer_QueryError() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, mock.Anything, testDeploymentID, "user-1", "booking-api").
+		Return(nil, errors.New("read failed")).Once()
+	permissions, err := suite.store.GetHeldPermissionsByResourceServer(
+		context.Background(), "user-1", nil, nil, "", "booking-api")
+	suite.ErrorContains(err, "read failed")
+	suite.Nil(permissions)
 }

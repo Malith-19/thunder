@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resourcedependency
 
@@ -42,6 +27,20 @@ type providerCascadeMock struct {
 type providerValidatorMock struct {
 	*ProviderMock
 	*UpdateValidatorMock
+}
+
+// providerDependentsMock combines ProviderMock and SuspensionDependentsListerMock so a single value satisfies both
+// interfaces for the suspension dependents type assertion.
+type providerDependentsMock struct {
+	*ProviderMock
+	*SuspensionDependentsListerMock
+}
+
+// providerUsageMock combines ProviderMock and OUDependencyReporterMock so a single value satisfies both interfaces for
+// the usage type assertion.
+type providerUsageMock struct {
+	*ProviderMock
+	*OUDependencyReporterMock
 }
 
 type RegistryTestSuite struct {
@@ -216,4 +215,118 @@ func (suite *RegistryTestSuite) TestValidateReferenceUpdateStopsOnFirstError() {
 	// The second provider's validator must not be invoked once the first returned an error.
 	second.UpdateValidatorMock.AssertNotCalled(suite.T(), "ValidateReferenceUpdate",
 		mock.Anything, mock.Anything, mock.Anything)
+}
+
+// ----- HasDependenciesInOU -----
+
+func (suite *RegistryTestSuite) newUsageProvider(used bool, err error) providerUsageMock {
+	p := NewProviderMock(suite.T())
+	p.EXPECT().GetResourceDependencies(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	u := NewOUDependencyReporterMock(suite.T())
+	u.EXPECT().HasDependenciesInOU(mock.Anything, "resource_server", "rs-1", "ou-1").Return(used, err).Maybe()
+	return providerUsageMock{ProviderMock: p, OUDependencyReporterMock: u}
+}
+
+func (suite *RegistryTestSuite) TestHasDependenciesInOU() {
+	suite.Run("no reporter answers unused", func() {
+		reg := newRegistry()
+		reg.RegisterProvider(suite.newProvider(nil, nil))
+
+		used, err := reg.HasDependenciesInOU(context.Background(), "resource_server", "rs-1", "ou-1")
+
+		suite.Require().NoError(err)
+		suite.False(used)
+	})
+	suite.Run("a reporter that uses it answers used and stops", func() {
+		reg := newRegistry()
+		first := suite.newUsageProvider(true, nil)
+		second := suite.newUsageProvider(false, nil)
+		reg.RegisterProvider(first)
+		reg.RegisterProvider(second)
+
+		used, err := reg.HasDependenciesInOU(context.Background(), "resource_server", "rs-1", "ou-1")
+
+		suite.Require().NoError(err)
+		suite.True(used)
+		second.OUDependencyReporterMock.AssertNotCalled(suite.T(), "HasDependenciesInOU",
+			mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	})
+	suite.Run("every reporter unused", func() {
+		reg := newRegistry()
+		reg.RegisterProvider(suite.newUsageProvider(false, nil))
+		reg.RegisterProvider(suite.newUsageProvider(false, nil))
+
+		used, err := reg.HasDependenciesInOU(context.Background(), "resource_server", "rs-1", "ou-1")
+
+		suite.Require().NoError(err)
+		suite.False(used)
+	})
+	suite.Run("a reporter failure", func() {
+		reg := newRegistry()
+		reg.RegisterProvider(suite.newUsageProvider(false, errors.New("db down")))
+
+		_, err := reg.HasDependenciesInOU(context.Background(), "resource_server", "rs-1", "ou-1")
+
+		suite.Error(err)
+	})
+}
+
+func (suite *RegistryTestSuite) TestSummarizeBlockingUsagesHumanizesTypes() {
+	usages := []ResourceDependency{
+		{ResourceType: ResourceTypeFlow},
+		{ResourceType: ResourceTypeFlow},
+		// A camelCase / non-shared type must not leak its raw identifier into the summary.
+		{ResourceType: "systemEndpoint"},
+		{ResourceType: ResourceTypeNotificationSender},
+	}
+
+	summary := SummarizeBlockingUsages(usages)
+
+	// Sorted by raw type; rendered with humanized, lowercase nouns.
+	suite.Equal("2 flow(s), 1 notification sender(s), 1 system endpoint(s)", summary)
+}
+
+// Only restrict blocks a deletion: a fallback reference survives it and a cascade dependent is removed with it.
+func (suite *RegistryTestSuite) TestBlockingUsagesKeepsOnlyRestrict() {
+	blocking := BlockingUsages(&DependenciesResponse{Usages: []ResourceDependency{
+		{ID: "restrict", BehaviorOnDelete: BehaviorRestrict},
+		{ID: "fallback", BehaviorOnDelete: BehaviorFallback},
+		{ID: "cascade", BehaviorOnDelete: BehaviorCascade},
+	}})
+
+	suite.Equal([]ResourceDependency{{ID: "restrict", BehaviorOnDelete: BehaviorRestrict}}, blocking)
+}
+
+// SuspensionDependents collects the dependents named by every provider that lists them, skipping the others.
+func (suite *RegistryTestSuite) TestSuspensionDependentsCollectsFromListers() {
+	first := NewSuspensionDependentsListerMock(suite.T())
+	first.EXPECT().SuspensionDependents(mock.Anything, ResourceTypeUser, "u1").Return([]string{"a1"}, nil).Once()
+	second := NewSuspensionDependentsListerMock(suite.T())
+	second.EXPECT().SuspensionDependents(mock.Anything, ResourceTypeUser, "u1").Return([]string{"a2", "a3"}, nil).Once()
+	registry := Initialize(
+		providerDependentsMock{ProviderMock: NewProviderMock(suite.T()), SuspensionDependentsListerMock: first},
+		NewProviderMock(suite.T()),
+		providerDependentsMock{ProviderMock: NewProviderMock(suite.T()), SuspensionDependentsListerMock: second},
+	)
+
+	dependents, err := registry.SuspensionDependents(context.Background(), ResourceTypeUser, "u1")
+
+	suite.Require().NoError(err)
+	suite.Equal([]string{"a1", "a2", "a3"}, dependents)
+}
+
+// A provider failure stops the lookup and is returned.
+func (suite *RegistryTestSuite) TestSuspensionDependentsStopsAtTheFirstFailure() {
+	failing := NewSuspensionDependentsListerMock(suite.T())
+	failing.EXPECT().SuspensionDependents(mock.Anything, ResourceTypeUser, "u1").Return(nil, errors.New("down")).Once()
+	never := NewSuspensionDependentsListerMock(suite.T())
+	registry := Initialize(
+		providerDependentsMock{ProviderMock: NewProviderMock(suite.T()), SuspensionDependentsListerMock: failing},
+		providerDependentsMock{ProviderMock: NewProviderMock(suite.T()), SuspensionDependentsListerMock: never},
+	)
+
+	dependents, err := registry.SuspensionDependents(context.Background(), ResourceTypeUser, "u1")
+
+	suite.Require().Error(err)
+	suite.Nil(dependents)
 }

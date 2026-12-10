@@ -30,9 +30,14 @@ paths:
       tags:
         - Groups
       summary: List groups
+      description: |
+        Retrieve a list of groups. An `ouId` filter lists the groups the organization unit owns.
       parameters:
         - $ref: '#/components/parameters/limitQueryParam'
         - $ref: '#/components/parameters/offsetQueryParam'
+        - $ref: '#/components/parameters/groupFilterQueryParam'
+        - $ref: '#/components/parameters/groupProjectIdQueryParam'
+        - $ref: '#/components/parameters/groupIncludeAllQueryParam'
         - $ref: '#/components/parameters/includeGroupQueryParam'
       responses:
         "200":
@@ -94,6 +99,26 @@ paths:
                     description:
                       key: "error.groupservice.invalid_offset_parameter_description"
                       defaultValue: "The offset parameter must be a non-negative integer"
+                invalid-filter:
+                  summary: Invalid filter parameter
+                  value:
+                    code: "GRP-1018"
+                    message:
+                      key: "error.groupservice.invalid_filter_parameter"
+                      defaultValue: "Invalid filter parameter"
+                    description:
+                      key: "error.groupservice.invalid_filter_parameter_description"
+                      defaultValue: "The filter must be a single ouId eq expression with a quoted organization unit ID"
+                invalid-include-all:
+                  summary: An includeAll value that is not a boolean
+                  value:
+                    code: "GRP-1026"
+                    message:
+                      key: "error.groupservice.invalid_include_all_parameter"
+                      defaultValue: "Invalid includeAll parameter"
+                    description:
+                      key: "error.groupservice.invalid_include_all_parameter_description"
+                      defaultValue: "The includeAll parameter must be true or false"
         "500":
           description: Internal server error
           content:
@@ -162,6 +187,16 @@ paths:
                     description:
                       key: "error.groupservice.invalid_member_type_description"
                       defaultValue: "The member type must be 'user', 'group', or 'app'"
+                personal-agent-not-assignable:
+                  summary: Personal agent cannot be added to groups
+                  value:
+                    code: "GRP-1025"
+                    message:
+                      key: "error.groupservice.personal_agent_not_assignable"
+                      defaultValue: "Personal agent cannot be added to groups"
+                    description:
+                      key: "error.groupservice.personal_agent_not_assignable_description"
+                      defaultValue: "A personal agent acts only on behalf of its owner, so it cannot be a member of a group"
                 invalid-member-id:
                   summary: Invalid user or app member ID
                   value:
@@ -182,6 +217,16 @@ paths:
                     description:
                       key: "error.groupservice.invalid_group_member_id_description"
                       defaultValue: "One or more group member IDs in the request do not exist"
+                member-ou-mismatch:
+                  summary: Member not available in the group's organization unit
+                  value:
+                    code: "GRP-1019"
+                    message:
+                      key: "error.groupservice.member_ou_mismatch"
+                      defaultValue: "Member not available in the group's organization unit"
+                    description:
+                      key: "error.groupservice.member_ou_mismatch_description"
+                      defaultValue: "One or more members are neither owned by the group's organization unit nor shared with it"
                 ou-not-found:
                   summary: Organization unit not found
                   value:
@@ -192,6 +237,26 @@ paths:
                     description:
                       key: "error.groupservice.invalid_ou_id_description"
                       defaultValue: "Organization unit does not exists"
+                invalid-project:
+                  summary: The project does not exist
+                  value:
+                    code: "GRP-1021"
+                    message:
+                      key: "error.groupservice.invalid_project"
+                      defaultValue: "Invalid project"
+                    description:
+                      key: "error.groupservice.invalid_project_description"
+                      defaultValue: "No project exists with the given project ID"
+                ou-not-in-project:
+                  summary: The organization unit is outside the project
+                  value:
+                    code: "GRP-1022"
+                    message:
+                      key: "error.groupservice.ou_not_in_project"
+                      defaultValue: "Organization unit not in project"
+                    description:
+                      key: "error.groupservice.ou_not_in_project_description"
+                      defaultValue: "A group in a project must be in the system organization unit or in an organization unit of the project"
         "409":
           description: Conflict
           content:
@@ -279,6 +344,10 @@ paths:
       tags:
         - Groups
       summary: Update a group by id
+      description: |
+        Updates a group's name, description, and organization unit. A group can be moved to another
+        organization unit only when it has no members, no other group contains it, and it is assigned
+        no roles.
       parameters:
         - in: path
           name: id
@@ -345,6 +414,36 @@ paths:
                     description:
                       key: "error.groupservice.invalid_ou_id_description"
                       defaultValue: "Organization unit does not exists"
+                invalid-project:
+                  summary: The project does not exist
+                  value:
+                    code: "GRP-1021"
+                    message:
+                      key: "error.groupservice.invalid_project"
+                      defaultValue: "Invalid project"
+                    description:
+                      key: "error.groupservice.invalid_project_description"
+                      defaultValue: "No project exists with the given project ID"
+                ou-not-in-project:
+                  summary: The organization unit is outside the project
+                  value:
+                    code: "GRP-1022"
+                    message:
+                      key: "error.groupservice.ou_not_in_project"
+                      defaultValue: "Organization unit not in project"
+                    description:
+                      key: "error.groupservice.ou_not_in_project_description"
+                      defaultValue: "A group in a project must be in the system organization unit or in an organization unit of the project"
+                group-ou-change-not-allowed:
+                  summary: Group has members, belongs to other groups, or is assigned roles
+                  value:
+                    code: "GRP-1020"
+                    message:
+                      key: "error.groupservice.group_ou_change_not_allowed"
+                      defaultValue: "Cannot change the group's organization unit"
+                    description:
+                      key: "error.groupservice.group_ou_change_not_allowed_description"
+                      defaultValue: "The group has members, belongs to other groups, or is assigned roles. Remove its members, its memberships in other groups and its role assignments before moving it"
         "404":
           description: Group not found
           content:
@@ -387,8 +486,14 @@ paths:
       summary: Delete a group by id
       description: |
         Deletes a group using its ID. Its role assignments and its memberships in other groups are
-        automatically removed by cascade. The delete is fail-closed and retriable: if dependency
-        cleanup fails, the group is left intact and the operation can be retried.
+        automatically removed by cascade. Before anything is removed, the server revokes the tokens
+        that hold scopes the group's roles granted its members, and refuses a group whose members
+        are nested too deep to reach with `GRP-1017`, and one whose members times scopes exceed
+        `oauth.revocation.criteria.max_entries_per_change` with `RVS-1001`. Once the role assignments
+        and memberships are removed, the server revokes what was issued while that ran, then deletes
+        the group. If any step fails, the group is left in place and the delete can be retried; tokens
+        already revoked stay revoked. When the step that failed is the one after the role assignments
+        were removed, a token issued while they were being removed stays valid until it expires.
       parameters:
         - in: path
           name: id
@@ -416,16 +521,26 @@ paths:
                     description:
                       key: "error.groupservice.missing_group_id_description"
                       defaultValue: "Group ID is required"
-                cannot-delete-group:
-                  summary: Cannot delete group
+                group-nesting-too-deep:
+                  summary: Members nested too deep to revoke
                   value:
-                    code: "GRP-1006"
+                    code: "GRP-1017"
                     message:
-                      key: "error.groupservice.cannot_delete_group"
-                      defaultValue: "Cannot delete group"
+                      key: "error.groupservice.group_nesting_too_deep"
+                      defaultValue: "Group nesting is too deep"
                     description:
-                      key: "error.groupservice.cannot_delete_group_description"
-                      defaultValue: "Cannot delete group with child groups"
+                      key: "error.groupservice.group_nesting_too_deep_description"
+                      defaultValue: "The group's members are nested more than 32 levels deep, which cannot be expanded"
+                revocation-entry-limit:
+                  summary: Too many members and scopes to revoke in one change
+                  value:
+                    code: "RVS-1001"
+                    message:
+                      key: "error.revocationservice.entry_limit_exceeded"
+                      defaultValue: "Too many revocation entries"
+                    description:
+                      key: "error.revocationservice.entry_limit_exceeded_description"
+                      defaultValue: "The change would record 11000 revocation entries, more than the 10000 allowed for one change"
         "404":
           description: Group not found
           content:
@@ -536,6 +651,9 @@ paths:
       tags:
         - Groups
       summary: Add members to a group
+      description: |
+        Adds members to a group. Every member must be owned by the group's organization unit or shared
+        with it. Only users and applications can be shared.
       parameters:
         - in: path
           name: id
@@ -604,6 +722,16 @@ paths:
                     description:
                       key: "error.groupservice.invalid_member_type_description"
                       defaultValue: "The member type must be 'user', 'group', or 'app'"
+                personal-agent-not-assignable:
+                  summary: Personal agent cannot be added to groups
+                  value:
+                    code: "GRP-1025"
+                    message:
+                      key: "error.groupservice.personal_agent_not_assignable"
+                      defaultValue: "Personal agent cannot be added to groups"
+                    description:
+                      key: "error.groupservice.personal_agent_not_assignable_description"
+                      defaultValue: "A personal agent acts only on behalf of its owner, so it cannot be a member of a group"
                 invalid-member-id:
                   summary: Invalid user or app member ID
                   value:
@@ -624,6 +752,30 @@ paths:
                     description:
                       key: "error.groupservice.invalid_group_member_id_description"
                       defaultValue: "One or more group member IDs in the request do not exist"
+                member-ou-mismatch:
+                  summary: Member not available in the group's organization unit
+                  value:
+                    code: "GRP-1019"
+                    message:
+                      key: "error.groupservice.member_ou_mismatch"
+                      defaultValue: "Member not available in the group's organization unit"
+                    description:
+                      key: "error.groupservice.member_ou_mismatch_description"
+                      defaultValue: "One or more members are neither owned by the group's organization unit nor shared with it"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "SAZ-4030"
+                message:
+                  key: "error.sysauthz.grant_not_permitted"
+                  defaultValue: "Insufficient privileges to grant these permissions"
+                description:
+                  key: "error.sysauthz.grant_not_permitted_description"
+                  defaultValue: "The operation would grant permissions that the caller does not hold"
         "404":
           description: Group not found
           content:
@@ -737,6 +889,20 @@ paths:
                     description:
                       key: "error.groupservice.invalid_group_member_id_description"
                       defaultValue: "One or more group member IDs in the request do not exist"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "SAZ-4030"
+                message:
+                  key: "error.sysauthz.grant_not_permitted"
+                  defaultValue: "Insufficient privileges to grant these permissions"
+                description:
+                  key: "error.sysauthz.grant_not_permitted_description"
+                  defaultValue: "The operation would grant permissions that the caller does not hold"
         "404":
           description: Group not found
           content:
@@ -937,6 +1103,16 @@ paths:
                     description:
                       key: "error.groupservice.invalid_member_type_description"
                       defaultValue: "The member type must be 'user', 'group', or 'app'"
+                personal-agent-not-assignable:
+                  summary: Personal agent cannot be added to groups
+                  value:
+                    code: "GRP-1025"
+                    message:
+                      key: "error.groupservice.personal_agent_not_assignable"
+                      defaultValue: "Personal agent cannot be added to groups"
+                    description:
+                      key: "error.groupservice.personal_agent_not_assignable_description"
+                      defaultValue: "A personal agent acts only on behalf of its owner, so it cannot be a member of a group"
                 invalid-member-id:
                   summary: Invalid member ID
                   value:
@@ -957,6 +1133,16 @@ paths:
                     description:
                       key: "error.groupservice.invalid_group_member_id_description"
                       defaultValue: "One or more group member IDs in the request do not exist"
+                member-ou-mismatch:
+                  summary: Member not available in the group's organization unit
+                  value:
+                    code: "GRP-1019"
+                    message:
+                      key: "error.groupservice.member_ou_mismatch"
+                      defaultValue: "Member not available in the group's organization unit"
+                    description:
+                      key: "error.groupservice.member_ou_mismatch_description"
+                      defaultValue: "One or more members are neither owned by the group's organization unit nor shared with it"
         "404":
           description: Organization unit not found
           content:
@@ -1030,6 +1216,43 @@ components:
         type: integer
         minimum: 0
         default: 0
+    groupIncludeAllQueryParam:
+      in: query
+      name: includeAll
+      required: false
+      description: |
+        Without `projectId`, a Control Plane lists only the groups that belong to no project when the caller
+        can list the groups of every organization unit. An `ouId` filter, or a caller limited to some
+        organization units, lists the groups of those units, project groups included. Set to `true` to list
+        the groups of every project as well. A Data Plane always lists every one, so it ignores this
+        parameter.
+      schema:
+        type: boolean
+        default: false
+    groupProjectIdQueryParam:
+      in: query
+      name: projectId
+      required: false
+      description: |
+        Lists the groups of the project. A project that does not exist has no groups.
+      schema:
+        type: string
+      example: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+    groupFilterQueryParam:
+      in: query
+      name: filter
+      required: false
+      description: |
+        Filter groups by organization unit. The only supported expression is `ouId eq "<id>"`,
+        which lists the groups the organization unit owns. With `projectId`, lists only the
+        project's groups that organization unit owns. A caller that cannot list the organization
+        unit's groups gets an empty list.
+      schema:
+        type: string
+      examples:
+        organization-unit:
+          summary: Groups owned by an organization unit
+          value: 'ouId eq "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"'
     includeQueryParam:
       in: query
       name: include
@@ -1077,6 +1300,13 @@ components:
       type: object
       required: [id, name, ouId]
       properties:
+        isReadOnly:
+          type: boolean
+          readOnly: true
+          description: |
+            Whether the group is read only: declared in a resource file, or deployed by a control
+            plane, which only a later deploy from the control plane changes.
+          example: false
         id:
           type: string
           format: uuid
@@ -1092,6 +1322,9 @@ components:
           type: string
           readOnly: true
           description: "Human-readable handle of the organization unit (only included when include=display query parameter is used)."
+        projectId:
+          type: string
+          description: "ID of the project this group belongs to. Absent when the group belongs to the organization."
         members:
           type: array
           items:
@@ -1099,7 +1332,7 @@ components:
 
     CreateGroupRequest:
       type: object
-      required: [name, ouId]
+      required: [name]
       properties:
         name:
           type: string
@@ -1108,8 +1341,13 @@ components:
         ouId:
           type: string
           format: uuid
+          description: "Required unless projectId is given, which places the group in the system organization unit when ouId is left out."
+        projectId:
+          type: string
+          description: "ID of the project the group belongs to. Leave it out for a group of the organization. A group in a project must be in the system organization unit or in an organization unit of the project."
         members:
           type: array
+          description: "Members of the group. Every member must be owned by the organization unit given in `ouId` or shared with it."
           items:
             $ref: '#/components/schemas/Member'
 
@@ -1124,6 +1362,9 @@ components:
         ouId:
           type: string
           format: uuid
+        projectId:
+          type: string
+          description: "ID of the project the group belongs to. An update that leaves it out keeps the group's project."
 
     GroupListResponse:
       type: object
@@ -1187,7 +1428,7 @@ components:
           example: "Group for sports activities and events"
         members:
           type: array
-          description: "Optional list of initial members (users and groups)"
+          description: "Optional list of initial members. Every member must be owned by the organization unit at the given path or shared with it."
           items:
             $ref: '#/components/schemas/Member'
 
@@ -1218,7 +1459,7 @@ components:
       properties:
         code:
           type: string
-          description: "Error code. Codes follow the GRP-XXXX convention."
+          description: "Error code. The prefix identifies the service that produced the error, for example GRP for group management or SAZ for system authorization."
           example: "GRP-1001"
         message:
           $ref: '#/components/schemas/I18nMessage'
@@ -1238,3 +1479,8 @@ components:
         defaultValue:
           type: string
           description: Default message in English (fallback).
+        params:
+          type: object
+          description: Values substituted for the `{{param(name)}}` placeholders in the message.
+          additionalProperties:
+            type: string

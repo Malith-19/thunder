@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package providers provides constants for the providers module.
 package providers
@@ -56,10 +41,24 @@ const (
 	FlowTypeRegistration FlowType = "REGISTRATION"
 	// FlowTypeUserOnboarding represents an admin-initiated user onboarding flow.
 	FlowTypeUserOnboarding FlowType = "USER_ONBOARDING"
+	// FlowTypeSelf represents a flow a signed-in user runs on their own account.
+	FlowTypeSelf FlowType = "SELF"
+	// FlowTypeAdminInitiated represents a flow an administrator starts for a user, which the user
+	// finishes.
+	FlowTypeAdminInitiated FlowType = "ADMIN_INITIATED"
 	// FlowTypeRecovery represents a flow execution for account recovery (e.g., password reset).
 	FlowTypeRecovery FlowType = "RECOVERY"
 	// FlowTypeSignOut represents a flow execution for terminating an SSO session.
 	FlowTypeSignOut FlowType = "SIGNOUT"
+	// FlowTypeAdministration represents an administrator-designed operational flow.
+	FlowTypeAdministration FlowType = "ADMINISTRATION"
+	// FlowTypeInvitation represents a flow that brings a user into the caller's organization unit by invite.
+	FlowTypeInvitation FlowType = "INVITATION"
+	// FlowTypeSystem represents a flow a service runs in process, such as revoking what a change
+	// invalidates. It is left out of ValidFlowTypes, so no API creates or starts one.
+	FlowTypeSystem FlowType = "SYSTEM"
+	// FlowTypeDeviceGrant represents a Device Authorization Grant flow.
+	FlowTypeDeviceGrant FlowType = "DEVICE_GRANT"
 )
 
 // ValidFlowTypes is the set of supported flow types.
@@ -67,8 +66,13 @@ var ValidFlowTypes = []FlowType{
 	FlowTypeAuthentication,
 	FlowTypeRegistration,
 	FlowTypeUserOnboarding,
+	FlowTypeSelf,
+	FlowTypeAdminInitiated,
 	FlowTypeRecovery,
 	FlowTypeSignOut,
+	FlowTypeAdministration,
+	FlowTypeInvitation,
+	FlowTypeDeviceGrant,
 }
 
 // NodeVariant identifies a PROMPT node sub-type that activates a variant-specific code path.
@@ -143,6 +147,8 @@ const (
 	GrantTypeTokenExchange GrantType = "urn:ietf:params:oauth:grant-type:token-exchange" //nolint:gosec
 	// GrantTypeCIBA represents the OpenID Connect CIBA (Client-Initiated Backchannel Authentication) grant type.
 	GrantTypeCIBA GrantType = "urn:openid:params:grant-type:ciba"
+	// GrantTypeDeviceCode represents the OAuth 2.0 Device Authorization Grant grant type.
+	GrantTypeDeviceCode GrantType = "urn:ietf:params:oauth:grant-type:device_code"
 	// GrantTypeJWTBearer represents the JWT bearer grant type used to present an ID-JAG assertion
 	// (draft-ietf-oauth-identity-assertion-authz-grant) issued by a trusted external IdP.
 	GrantTypeJWTBearer GrantType = "urn:ietf:params:oauth:grant-type:jwt-bearer" //nolint:gosec
@@ -184,6 +190,7 @@ var SupportedGrantTypes = []GrantType{
 	GrantTypeRefreshToken,
 	GrantTypeTokenExchange,
 	GrantTypeCIBA,
+	GrantTypeDeviceCode,
 	GrantTypeJWTBearer,
 }
 
@@ -201,6 +208,7 @@ func (gt GrantType) IsValid() bool {
 var refreshTokenIssuingGrantTypes = []GrantType{
 	GrantTypeAuthorizationCode,
 	GrantTypeCIBA,
+	GrantTypeDeviceCode,
 }
 
 // IssuesRefreshToken reports whether this grant type can issue a refresh token.
@@ -265,6 +273,22 @@ func (ec EntityCategory) String() string {
 	return string(ec)
 }
 
+// AnyAgentType is the allowed agent types entry that admits an agent of any agent type. It is valid
+// only as the sole entry of the list.
+const AnyAgentType = "*"
+
+// AgentKind is the kind of an agent, fixed once the agent is created. The empty kind is an ordinary agent.
+type AgentKind string
+
+// AgentKindPersonalAssistant is the kind of a personal assistant agent: an agent owned by a user and acting
+// only on that user's behalf.
+const AgentKindPersonalAssistant AgentKind = "personal-assistant"
+
+// IsValid reports whether the kind is a known one. The empty kind, an ordinary agent, is valid.
+func (k AgentKind) IsValid() bool {
+	return k == "" || k == AgentKindPersonalAssistant
+}
+
 // IDTokenResponseType is the response format of the ID token.
 type IDTokenResponseType string
 
@@ -291,6 +315,11 @@ const (
 	UserInfoResponseTypeNESTEDJWT UserInfoResponseType = "NESTED_JWT"
 )
 
+// RawJWTAttributeKey is the AttributesResponse.Attributes key an authn provider uses to return
+// an opaque JWT/JWE from its backing identity system in place of individual claims. When present,
+// it is the only key in the map and its value is passed through as-is rather than treated as a claim.
+const RawJWTAttributeKey = "_jwt"
+
 // CertificateType represents the type of certificates in the system.
 type CertificateType string
 
@@ -307,12 +336,175 @@ type EntityState string
 const (
 	// EntityStateActive represents an active entity.
 	EntityStateActive EntityState = "ACTIVE"
+
+	// EntityStateSuspended represents an entity placed on an administrative security hold.
+	EntityStateSuspended EntityState = "SUSPENDED"
 )
 
 // String returns the string representation of the entity state.
 func (es EntityState) String() string {
 	return string(es)
 }
+
+// AccessStatus is the status a management read reports for an entity. LOCKED is derived at read
+// time from the stored unlock time, and EXPIRED from the entity's lifespan end; neither is stored.
+type AccessStatus string
+
+const (
+	// AccessStatusActive means nothing is withheld.
+	AccessStatusActive AccessStatus = "ACTIVE"
+
+	// AccessStatusLocked means an automatic lock is live.
+	AccessStatusLocked AccessStatus = "LOCKED"
+
+	// AccessStatusSuspended means an administrator has suspended the entity. The record stays
+	// writable.
+	AccessStatusSuspended AccessStatus = "SUSPENDED"
+
+	// AccessStatusExpired means the entity's lifespan has ended. Moving its end into the future
+	// restores access.
+	AccessStatusExpired AccessStatus = "EXPIRED"
+)
+
+// String returns the string representation of the access status.
+func (as AccessStatus) String() string {
+	return string(as)
+}
+
+// AccessHoldReason says what put an entity into the status it reports. Reported only on a
+// management read, never on a refusal.
+type AccessHoldReason string
+
+const (
+	// AccessHoldReasonFailedAttempts is an automatic lock formed by failed attempts. It lifts at
+	// the reported expiry.
+	AccessHoldReasonFailedAttempts AccessHoldReason = "FAILED_ATTEMPTS"
+
+	// AccessHoldReasonSuspensionReleaseLock is the account-wide lock left when a suspension is
+	// cleared. It reports as LOCKED with no expiry and does not lift on its own.
+	AccessHoldReasonSuspensionReleaseLock AccessHoldReason = "SUSPENSION_RELEASE_LOCK"
+
+	// AccessHoldReasonAdministrativeSuspension is a suspension an administrator placed.
+	AccessHoldReasonAdministrativeSuspension AccessHoldReason = "ADMINISTRATIVE_SUSPENSION"
+
+	// AccessHoldReasonLifespanEnded is a lifespan that has reached its end.
+	AccessHoldReasonLifespanEnded AccessHoldReason = "LIFESPAN_ENDED"
+
+	// AccessHoldReasonOwnerSuspension is a suspension the owner of the identity placed, such as the owner of a
+	// personal agent.
+	AccessHoldReasonOwnerSuspension AccessHoldReason = "OWNER_SUSPENSION"
+
+	// AccessHoldReasonCascadedSuspension is a suspension carried from the identity it depends on, such as a personal
+	// agent suspended together with its owner.
+	AccessHoldReasonCascadedSuspension AccessHoldReason = "CASCADED_SUSPENSION"
+)
+
+// SuspensionAppliedBy says who placed a suspension.
+type SuspensionAppliedBy string
+
+const (
+	// SuspensionAppliedByOrganization is a suspension an administrator of the organization placed.
+	SuspensionAppliedByOrganization SuspensionAppliedBy = "organization"
+
+	// SuspensionAppliedByOwner is a suspension the owner of the identity placed.
+	SuspensionAppliedByOwner SuspensionAppliedBy = "owner"
+
+	// SuspensionAppliedByCascade is a suspension carried from the identity it depends on, such as its owner's.
+	SuspensionAppliedByCascade SuspensionAppliedBy = "cascade"
+)
+
+// String returns the string representation of the hold reason.
+func (r AccessHoldReason) String() string {
+	return string(r)
+}
+
+// AccessPlane is the point at which access is checked. The caller names the plane and the
+// governance service decides which holds apply there.
+type AccessPlane string
+
+const (
+	// AccessPlaneAuthentication is right after an authentication method verifies its input. It is
+	// the only plane scoped to an authentication method. An authentication hold applies here and at
+	// dispatch only.
+	AccessPlaneAuthentication AccessPlane = "authentication"
+
+	// AccessPlaneDispatch is before a challenge (a one-time password, a magic link, a passkey
+	// request) is sent. Sending a challenge never counts as a failure.
+	AccessPlaneDispatch AccessPlane = "dispatch"
+
+	// AccessPlaneRecovery is self-service recovery. A suspension applies here. An automatic lock
+	// gives way, since recovery is how a locked account is released, except for a method whose
+	// secret can be guessed, such as a password.
+	AccessPlaneRecovery AccessPlane = "recovery"
+
+	// AccessPlaneVerification is a contact attribute being verified. A suspension applies here. An
+	// automatic lock neither holds nor counts.
+	AccessPlaneVerification AccessPlane = "verification"
+
+	// AccessPlaneSession is a subject being resolved at the grant, from a session or a flow.
+	AccessPlaneSession AccessPlane = "session"
+
+	// AccessPlaneIssuance is the refresh grant issuing tokens from an existing grant.
+	AccessPlaneIssuance AccessPlane = "issuance"
+
+	// AccessPlaneApplication is an application being resolved at runtime.
+	AccessPlaneApplication AccessPlane = "application"
+)
+
+// AuthenticationMethod names the authentication method an access check applies to. An empty method checks
+// the identity without naming a method.
+type AuthenticationMethod string
+
+const (
+	// AuthenticationMethodCredential covers password, PIN, secret answer and other values verified in one
+	// credential check.
+	AuthenticationMethodCredential AuthenticationMethod = "credential"
+
+	// AuthenticationMethodOTP is the one-time-password method.
+	AuthenticationMethodOTP AuthenticationMethod = "otp"
+
+	// AuthenticationMethodPasskey is the passkey method.
+	AuthenticationMethodPasskey AuthenticationMethod = "passkey"
+
+	// AuthenticationMethodFederated is the external identity provider.
+	AuthenticationMethodFederated AuthenticationMethod = "federated"
+
+	// AuthenticationMethodMagicLink is the magic-link method.
+	AuthenticationMethodMagicLink AuthenticationMethod = "magiclink"
+
+	// AuthenticationMethodOpenID4VP is the verifiable-presentation method.
+	AuthenticationMethodOpenID4VP AuthenticationMethod = "openid4vp"
+
+	// AuthenticationMethodSystemCredential covers clientSecret and flowSecret.
+	AuthenticationMethodSystemCredential AuthenticationMethod = "system_credential" // #nosec G101 -- not a secret
+)
+
+// AccessRefusalReason is the hold a refusal states. It never names the locked method or the
+// time left.
+type AccessRefusalReason string
+
+const (
+	// AccessRefusalReasonLocked says the account is locked, by failed attempts or by a lifted
+	// suspension.
+	AccessRefusalReasonLocked AccessRefusalReason = "locked"
+
+	// AccessRefusalReasonSuspended says an administrator has suspended the account.
+	AccessRefusalReasonSuspended AccessRefusalReason = "suspended"
+
+	// AccessRefusalReasonExpired says the account's lifespan has ended. It never states when.
+	AccessRefusalReasonExpired AccessRefusalReason = "expired"
+)
+
+// VerificationChannel is the channel a verification challenge for a contact attribute is sent on.
+type VerificationChannel string
+
+const (
+	// VerificationChannelEmail sends the challenge to an email address.
+	VerificationChannelEmail VerificationChannel = "email"
+
+	// VerificationChannelSMS sends the challenge to a mobile number.
+	VerificationChannelSMS VerificationChannel = "sms"
+)
 
 // ConsentStatus defines the possible statuses for a consent record.
 type ConsentStatus string
@@ -338,6 +530,17 @@ const (
 	ConsentTypeAuthentication ConsentType = "AUTHENTICATION"
 )
 
+// ConsentDecisionReason defines the possible reasons a consent decision was submitted.
+type ConsentDecisionReason string
+
+const (
+	// ConsentDecisionReasonTimeout marks decisions submitted because the consent prompt expired
+	// rather than because the user chose anything.
+	ConsentDecisionReasonTimeout ConsentDecisionReason = "timeout"
+	// ConsentDecisionReasonUserDenied marks decisions submitted because the user denied the prompt.
+	ConsentDecisionReasonUserDenied ConsentDecisionReason = "user_denied"
+)
+
 // Namespace represents the consent namespace to scope consent elements and purposes.
 type Namespace string
 
@@ -348,6 +551,9 @@ const (
 	// NamespacePermission represents the permission consent namespace.
 	// Used for managing consent over resource action permissions (e.g. booking:reservations:read).
 	NamespacePermission Namespace = "permission"
+	// NamespaceAuthorizationDetail represents the RFC 9396 authorization detail consent namespace.
+	// Used for managing consent over individual authorization details (e.g. one payment).
+	NamespaceAuthorizationDetail Namespace = "authorization_detail"
 )
 
 // ConsentAuthorizationStatus defines the possible statuses for a consent authorization record.
@@ -395,10 +601,30 @@ const (
 	InputTypeSelect = "SELECT"
 	// InputTypeOUSelect represents an organization unit selection input type.
 	InputTypeOUSelect = "OU_SELECT"
+	// InputTypeUserSelect represents a user selection input type. As with OU_SELECT the client
+	// sources the candidates, and the value submitted is a user identifier.
+	InputTypeUserSelect = "USER_SELECT"
+	// InputTypeAuthFlowSelect represents an authentication flow selection input type. As with
+	// USER_SELECT the client sources the candidates, offers only authentication flows, and the value
+	// submitted is a flow identifier.
+	InputTypeAuthFlowSelect = "AUTH_FLOW_SELECT"
+	// InputTypeUserTypeSelect represents a user type selection input type. As with USER_SELECT the
+	// client sources the candidates, and the value submitted is a user type handle.
+	InputTypeUserTypeSelect = "USER_TYPE_SELECT"
+	// InputTypeRoleSelect represents a role selection input type. The server supplies the candidates as role
+	// identifiers, and the value submitted is one or more of them, separated by spaces.
+	InputTypeRoleSelect = "ROLE_SELECT"
 	// InputTypeNumber represents a numeric input type.
 	InputTypeNumber = "NUMBER_INPUT"
 	// InputTypeDate represents a date input type.
 	InputTypeDate = "DATE_INPUT"
+	// InputTypeDateTime represents a date and time input type.
+	InputTypeDateTime = "DATE_TIME_INPUT"
+	// InputTypeBoolean represents a boolean (checkbox) input type.
+	InputTypeBoolean = "BOOLEAN_INPUT"
+	// InputTypeConnectionSelect is the type of a flow variable whose value is the identifier of a connection. It is
+	// not an input a prompt can ask for.
+	InputTypeConnectionSelect = "CONNECTION_SELECT"
 
 	// TODO: Add support for other sensitive input types:
 	// - Passkey credential fields (credentialId, clientDataJSON, authenticatorData, signature, userHandle)
@@ -409,17 +635,23 @@ const (
 
 // ValidInputTypes is the set of valid input type strings.
 var ValidInputTypes = map[string]bool{
-	InputTypeText:     true,
-	InputTypeEmail:    true,
-	InputTypePassword: true,
-	InputTypeOTP:      true,
-	InputTypePhone:    true,
-	InputTypeConsent:  true,
-	InputTypeHidden:   true,
-	InputTypeSelect:   true,
-	InputTypeOUSelect: true,
-	InputTypeNumber:   true,
-	InputTypeDate:     true,
+	InputTypeText:           true,
+	InputTypeEmail:          true,
+	InputTypePassword:       true,
+	InputTypeOTP:            true,
+	InputTypePhone:          true,
+	InputTypeConsent:        true,
+	InputTypeHidden:         true,
+	InputTypeSelect:         true,
+	InputTypeOUSelect:       true,
+	InputTypeUserSelect:     true,
+	InputTypeAuthFlowSelect: true,
+	InputTypeUserTypeSelect: true,
+	InputTypeRoleSelect:     true,
+	InputTypeNumber:         true,
+	InputTypeDate:           true,
+	InputTypeDateTime:       true,
+	InputTypeBoolean:        true,
 }
 
 // ExecutorType defines the type of an executor in the flow execution.
@@ -522,6 +754,7 @@ const (
 	NamespaceLogoutReq      RuntimeStoreNamespace = "logout:req"
 	NamespacePAR            RuntimeStoreNamespace = "par:req"
 	NamespaceCIBA           RuntimeStoreNamespace = "ciba:req"
+	NamespaceDeviceAuth     RuntimeStoreNamespace = "device:req"
 	NamespaceJTI            RuntimeStoreNamespace = "jti:token"
 	NamespaceVCINonce       RuntimeStoreNamespace = "vci:nonce"
 	NamespaceVCIOffer       RuntimeStoreNamespace = "vci:offer"
@@ -533,4 +766,36 @@ const (
 var (
 	// ErrRuntimeStoreKeyNotFound to identify key not found error in the runtime store providers
 	ErrRuntimeStoreKeyNotFound = errors.New("RuntimeStore key not found")
+)
+
+// Runtime crypto provider errors
+var (
+	// ErrKeyNotFound indicates that no key managed by the provider matches the
+	// requested identifier.
+	ErrKeyNotFound = errors.New("RuntimeCryptoProvider: no key found matching the requested identifier")
+
+	// ErrUnsupportedAlgorithm indicates the requested signature algorithm is not
+	// supported by the provider or is incompatible with the resolved key.
+	ErrUnsupportedAlgorithm = errors.New("RuntimeCryptoProvider: unsupported signature algorithm")
+)
+
+// Runtime crypto provider Encrypt/Decrypt param map keys. These identify the algorithm-specific
+// inputs a caller may pass via the params map (e.g. ECDH-ES key establishment).
+const (
+	// ParamContentEncryptionAlgorithm is the content encryption algorithm identifier (e.g. "A128GCM"),
+	// used to size the CEK for RSA-OAEP, RSA-OAEP-256, and ECDH-ES variants. Value type: string.
+	ParamContentEncryptionAlgorithm = "contentEncryptionAlgorithm"
+
+	// ParamKeyEncryptionAlgorithm
+	ParamKeyEncryptionAlgorithm = "contentKeyAlgorithm"
+
+	// ParamEPK is the ECDH-ES ephemeral public key. Required for ECDH-ES decrypt; populated by the
+	// provider on ECDH-ES encrypt. Value type: crypto.PublicKey.
+	ParamEPK = "epk"
+
+	// ParamAPU is the raw (already base64url-decoded) ECDH-ES apu header value. Value type: []byte.
+	ParamAPU = "apu"
+
+	// ParamAPV is the raw (already base64url-decoded) ECDH-ES apv header value. Value type: []byte.
+	ParamAPV = "apv"
 )

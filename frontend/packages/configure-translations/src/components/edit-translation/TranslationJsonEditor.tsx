@@ -1,25 +1,18 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import Editor from '@monaco-editor/react';
+import {useCapabilitiesContext} from '@thunderid/contexts';
 import {Alert, Box} from '@wso2/oxygen-ui';
 import {useRef, useState, type JSX} from 'react';
 import {useTranslation} from 'react-i18next';
+
+/** Shallow key/value equality check for two flat string records. */
+function recordsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const aKeys = Object.keys(a);
+  if (aKeys.length !== Object.keys(b).length) return false;
+  return aKeys.every((key) => a[key] === b[key]);
+}
 
 /**
  * Props for the {@link TranslationJsonEditor} component.
@@ -31,8 +24,8 @@ export interface TranslationJsonEditorProps {
   values: Record<string, string>;
   /** Keys from the server — used to block adding new keys in non-custom namespaces. */
   serverKeys: string[];
-  /** Whether the active namespace is "custom", which allows adding new keys. */
-  isCustomNamespace: boolean;
+  /** Whether the active namespace permits admins to add brand-new keys (e.g. the custom and notification namespaces). */
+  allowNewKeys: boolean;
   /** Current color mode used to apply the Monaco editor theme. */
   colorMode: 'light' | 'dark';
   /**
@@ -79,11 +72,12 @@ export interface TranslationJsonEditorProps {
 export default function TranslationJsonEditor({
   values,
   serverKeys,
-  isCustomNamespace,
+  allowNewKeys,
   colorMode,
   onChange,
 }: TranslationJsonEditorProps): JSX.Element {
   const {t} = useTranslation('translations');
+  const {can} = useCapabilitiesContext();
 
   const [jsonText, setJsonText] = useState(() => JSON.stringify(values, null, 2));
   const [jsonError, setJsonError] = useState(false);
@@ -91,12 +85,24 @@ export default function TranslationJsonEditor({
   // Debounce ref so we don't call onChange on every keystroke
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // The record last emitted via onChange, so a `values` prop update that just echoes it back
+  // (once the parent's merge round-trips down again) is recognized as our own edit rather than
+  // an external change, and doesn't overwrite the editor's text underneath the user's cursor.
+  // Without this, adding a new key re-serializes it at the end of the object (JSON.stringify
+  // follows insertion order, and the new key is appended via `{...localChanges}` in the parent's
+  // merge), which visibly moves the text the user is still typing into.
+  const [lastEmitted, setLastEmitted] = useState<Record<string, string> | null>(null);
+
   // Keep editor in sync when values change from the outside (e.g. namespace switch)
   const [prevValues, setPrevValues] = useState(values);
   if (prevValues !== values) {
     setPrevValues(values);
-    setJsonText(JSON.stringify(values, null, 2));
-    setJsonError(false);
+    if (!lastEmitted || !recordsEqual(values, lastEmitted)) {
+      setJsonText(JSON.stringify(values, null, 2));
+      setJsonError(false);
+      // Forget the last edit so a later matching update is not mistaken for its echo.
+      setLastEmitted(null);
+    }
   }
 
   const handleEditorChange = (raw: string | undefined) => {
@@ -114,11 +120,12 @@ export default function TranslationJsonEditor({
             Object.entries(record).filter(([, v]) => typeof v === 'string') as [string, string][],
           );
           // In non-custom namespaces, strip any keys that don't already exist on the server
-          if (!isCustomNamespace) {
+          if (!allowNewKeys) {
             const allowed = new Set(serverKeys);
             stringRecord = Object.fromEntries(Object.entries(stringRecord).filter(([k]) => allowed.has(k)));
           }
           setJsonError(false);
+          setLastEmitted(stringRecord);
           onChange(stringRecord);
         } else {
           setJsonError(true);
@@ -131,7 +138,7 @@ export default function TranslationJsonEditor({
 
   return (
     <Box sx={{display: 'flex', flexDirection: 'column', height: '100%'}}>
-      {!isCustomNamespace && (
+      {!allowNewKeys && (
         <Alert severity="info" sx={{flexShrink: 0, borderRadius: 0, border: 'none'}}>
           {t('editor.readOnlyKeys')}
         </Alert>
@@ -158,6 +165,7 @@ export default function TranslationJsonEditor({
           value={jsonText}
           onChange={handleEditorChange}
           options={{
+            readOnly: !can('i18n', 'update'),
             minimap: {enabled: false},
             scrollBeyondLastLine: false,
             automaticLayout: true,

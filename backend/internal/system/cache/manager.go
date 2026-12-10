@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package cache
 
@@ -26,6 +11,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	dbutils "github.com/thunder-id/thunderid/internal/system/database/utils"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
@@ -81,6 +67,12 @@ func Initialize(cacheConfig engineconfig.CacheConfig, deploymentID string) Cache
 	cm.enabled = true
 
 	if getCacheType(cacheConfig) == cacheTypeRedis {
+		tlsConfig, err := dbutils.BuildRedisTLSConfig(cacheConfig.Redis.TLS)
+		if err != nil {
+			logger.Error(ctx, "Invalid Redis TLS configuration. Cache initialization aborted.", log.Error(err))
+			cm.enabled = false
+			return cm
+		}
 		cm.redisClient = redis.NewClient(&redis.Options{
 			Addr:            cacheConfig.Redis.Address,
 			Username:        cacheConfig.Redis.Username,
@@ -92,6 +84,7 @@ func Initialize(cacheConfig engineconfig.CacheConfig, deploymentID string) Cache
 			DialTimeout:     time.Duration(cacheConfig.Redis.DialTimeoutMS) * time.Millisecond,
 			ReadTimeout:     time.Duration(cacheConfig.Redis.ReadTimeoutMS) * time.Millisecond,
 			WriteTimeout:    time.Duration(cacheConfig.Redis.WriteTimeoutMS) * time.Millisecond,
+			TLSConfig:       tlsConfig,
 		})
 		if err := cm.redisClient.Ping(context.Background()).Err(); err != nil {
 			logger.Error(ctx, "Failed to connect to Redis. Cache initialization aborted.", log.Error(err))
@@ -246,8 +239,9 @@ func buildRedisKeyPrefix(basePrefix, deploymentID string) string {
 	return basePrefix + ":" + deploymentID
 }
 
-// newCache creates a new cache instance.
-func newCache[T any](cm CacheManagerInterface, cacheName string) CacheInterface[T] {
+// newCache creates a new cache instance. A positive defaultTTL is how long an entry is kept when
+// cache.properties sets no TTL for the cache.
+func newCache[T any](cm CacheManagerInterface, cacheName string, defaultTTL time.Duration) CacheInterface[T] {
 	// Cache infrastructure logging has no request scope, so context.Background() is used.
 	ctx := context.Background()
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "CacheManager"),
@@ -264,6 +258,9 @@ func newCache[T any](cm CacheManagerInterface, cacheName string) CacheInterface[
 	}
 
 	cacheProperty := getCacheProperty(cacheConfig, cacheName)
+	if cacheProperty.TTL <= 0 && defaultTTL > 0 {
+		cacheProperty.TTL = int(defaultTTL / time.Second)
+	}
 
 	if cacheProperty.Disabled {
 		logger.Debug(ctx, "Individual cache is disabled, returning empty")
@@ -376,6 +373,18 @@ func GetInMemoryCache[T any](cm CacheManagerInterface, cacheName string) CacheIn
 
 // GetCache returns a singleton cache instance for the given type and cache name.
 func GetCache[T any](cm CacheManagerInterface, cacheName string) CacheInterface[T] {
+	return getCache[T](cm, cacheName, 0)
+}
+
+// GetCacheWithTTL returns a singleton cache instance for the given type and cache name, whose entries are
+// kept for ttl unless cache.properties sets a TTL for the cache.
+func GetCacheWithTTL[T any](cm CacheManagerInterface, cacheName string, ttl time.Duration) CacheInterface[T] {
+	return getCache[T](cm, cacheName, ttl)
+}
+
+// getCache returns the singleton cache instance for the given type and cache name, creating it with
+// defaultTTL as its TTL when cache.properties sets none.
+func getCache[T any](cm CacheManagerInterface, cacheName string, defaultTTL time.Duration) CacheInterface[T] {
 	// Cache infrastructure logging has no request scope, so context.Background() is used.
 	ctx := context.Background()
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "CacheManager"))
@@ -415,7 +424,7 @@ func GetCache[T any](cm CacheManagerInterface, cacheName string) CacheInterface[
 
 	// Create a new cache
 	logger.Debug(ctx, "Creating new cache", log.String("cacheName", cacheName), log.String("type", typeName))
-	newCacheInst := newCache[T](cm, cacheName)
+	newCacheInst := newCache[T](cm, cacheName, defaultTTL)
 	cm.addCache(cacheKey, newCacheInst)
 
 	return newCacheInst

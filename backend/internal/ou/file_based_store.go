@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -22,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -45,12 +31,12 @@ func newFileBasedStore() (organizationUnitStoreInterface, providers.Transactione
 
 // Create implements declarativeresource.Storer interface for resource loader
 func (f *fileBasedStore) Create(id string, data interface{}) error {
-	ou := data.(*providers.OrganizationUnit)
+	ou := data.(*OrganizationUnit)
 	return f.CreateOrganizationUnit(context.Background(), *ou)
 }
 
 // CreateOrganizationUnit implements organizationUnitStoreInterface.
-func (f *fileBasedStore) CreateOrganizationUnit(ctx context.Context, ou providers.OrganizationUnit) error {
+func (f *fileBasedStore) CreateOrganizationUnit(ctx context.Context, ou OrganizationUnit) error {
 	return f.GenericFileBasedStore.Create(ou.ID, &ou)
 }
 
@@ -60,15 +46,15 @@ func (f *fileBasedStore) DeleteOrganizationUnit(ctx context.Context, id string) 
 }
 
 // GetOrganizationUnit implements organizationUnitStoreInterface.
-func (f *fileBasedStore) GetOrganizationUnit(ctx context.Context, id string) (providers.OrganizationUnit, error) {
+func (f *fileBasedStore) GetOrganizationUnit(ctx context.Context, id string) (OrganizationUnit, error) {
 	data, err := f.GenericFileBasedStore.Get(id)
 	if err != nil {
-		return providers.OrganizationUnit{}, ErrOrganizationUnitNotFound
+		return OrganizationUnit{}, ErrOrganizationUnitNotFound
 	}
-	ou, ok := data.(*providers.OrganizationUnit)
+	ou, ok := data.(*OrganizationUnit)
 	if !ok {
 		declarativeresource.LogTypeAssertionError("organization unit", id)
-		return providers.OrganizationUnit{}, errors.New("organization unit data corrupted")
+		return OrganizationUnit{}, errors.New("organization unit data corrupted")
 	}
 	return *ou, nil
 }
@@ -76,14 +62,14 @@ func (f *fileBasedStore) GetOrganizationUnit(ctx context.Context, id string) (pr
 // GetOrganizationUnitByHandle implements organizationUnitStoreInterface.
 func (f *fileBasedStore) GetOrganizationUnitByHandle(
 	ctx context.Context, handle string, parent *string,
-) (providers.OrganizationUnit, error) {
+) (OrganizationUnit, error) {
 	list, err := f.GenericFileBasedStore.List()
 	if err != nil {
-		return providers.OrganizationUnit{}, err
+		return OrganizationUnit{}, err
 	}
 
 	for _, item := range list {
-		ou, ok := item.Data.(*providers.OrganizationUnit)
+		ou, ok := item.Data.(*OrganizationUnit)
 		if !ok {
 			continue
 		}
@@ -95,21 +81,21 @@ func (f *fileBasedStore) GetOrganizationUnitByHandle(
 		}
 	}
 
-	return providers.OrganizationUnit{}, ErrOrganizationUnitNotFound
+	return OrganizationUnit{}, ErrOrganizationUnitNotFound
 }
 
 // GetOrganizationUnitByPath implements organizationUnitStoreInterface.
 func (f *fileBasedStore) GetOrganizationUnitByPath(
 	ctx context.Context,
 	handles []string,
-) (providers.OrganizationUnit, error) {
-	var currentOU *providers.OrganizationUnit
+) (OrganizationUnit, error) {
+	var currentOU *OrganizationUnit
 	var currentParent *string
 
 	for _, handle := range handles {
 		ou, err := f.GetOrganizationUnitByHandle(ctx, handle, currentParent)
 		if err != nil {
-			return providers.OrganizationUnit{}, ErrOrganizationUnitNotFound
+			return OrganizationUnit{}, ErrOrganizationUnitNotFound
 		}
 
 		currentOU = &ou
@@ -117,7 +103,7 @@ func (f *fileBasedStore) GetOrganizationUnitByPath(
 	}
 
 	if currentOU == nil {
-		return providers.OrganizationUnit{}, ErrOrganizationUnitNotFound
+		return OrganizationUnit{}, ErrOrganizationUnitNotFound
 	}
 
 	return *currentOU, nil
@@ -126,22 +112,24 @@ func (f *fileBasedStore) GetOrganizationUnitByPath(
 // GetOrganizationUnitList implements organizationUnitStoreInterface.
 func (f *fileBasedStore) GetOrganizationUnitList(
 	ctx context.Context, limit, offset int, fe *tidcommon.FilterGroup,
-) ([]providers.OrganizationUnitBasic, error) {
+) ([]OrganizationUnitBasic, error) {
 	list, err := f.GenericFileBasedStore.List()
 	if err != nil {
 		return nil, err
 	}
 
-	var ouList []providers.OrganizationUnitBasic
+	var ouList []OrganizationUnitBasic
 	for _, item := range list {
-		if ou, ok := item.Data.(*providers.OrganizationUnit); ok {
+		if ou, ok := item.Data.(*OrganizationUnit); ok {
 			if ou.Parent == nil && matchesOUFilter(ou, fe) {
-				ouList = append(ouList, providers.OrganizationUnitBasic{
+				ouList = append(ouList, OrganizationUnitBasic{
 					ID:          ou.ID,
 					Handle:      ou.Handle,
 					Name:        ou.Name,
 					Description: ou.Description,
+					ProjectID:   ou.ProjectID,
 					LogoURL:     ou.LogoURL,
+					IsReadOnly:  true,
 				})
 			}
 		}
@@ -149,7 +137,7 @@ func (f *fileBasedStore) GetOrganizationUnitList(
 
 	start := offset
 	if start > len(ouList) {
-		return []providers.OrganizationUnitBasic{}, nil
+		return []OrganizationUnitBasic{}, nil
 	}
 	end := start + limit
 	if end > len(ouList) {
@@ -168,7 +156,7 @@ func (f *fileBasedStore) GetOrganizationUnitListCount(ctx context.Context, fe *t
 
 	count := 0
 	for _, item := range list {
-		if ou, ok := item.Data.(*providers.OrganizationUnit); ok {
+		if ou, ok := item.Data.(*OrganizationUnit); ok {
 			if ou.Parent == nil && matchesOUFilter(ou, fe) {
 				count++
 			}
@@ -178,13 +166,90 @@ func (f *fileBasedStore) GetOrganizationUnitListCount(ctx context.Context, fe *t
 	return count, nil
 }
 
+// GetOrganizationUnitListByProject implements organizationUnitStoreInterface.
+func (f *fileBasedStore) GetOrganizationUnitListByProject(
+	ctx context.Context, projectID string, limit, offset int, fe *tidcommon.FilterGroup,
+) ([]OrganizationUnitBasic, error) {
+	ous, err := f.projectTopOUs(projectID, fe)
+	if err != nil {
+		return nil, err
+	}
+
+	ouList := make([]OrganizationUnitBasic, 0, len(ous))
+	for _, ou := range ous {
+		ouList = append(ouList, OrganizationUnitBasic{
+			ID:          ou.ID,
+			Handle:      ou.Handle,
+			Name:        ou.Name,
+			Description: ou.Description,
+			ProjectID:   ou.ProjectID,
+			Parent:      ou.Parent,
+			LogoURL:     ou.LogoURL,
+			IsReadOnly:  true,
+		})
+	}
+
+	start := offset
+	if start > len(ouList) {
+		return []OrganizationUnitBasic{}, nil
+	}
+	end := start + limit
+	if end > len(ouList) {
+		end = len(ouList)
+	}
+
+	return ouList[start:end], nil
+}
+
+// GetOrganizationUnitListCountByProject implements organizationUnitStoreInterface.
+func (f *fileBasedStore) GetOrganizationUnitListCountByProject(
+	ctx context.Context, projectID string, fe *tidcommon.FilterGroup,
+) (int, error) {
+	ous, err := f.projectTopOUs(projectID, fe)
+	if err != nil {
+		return 0, err
+	}
+	return len(ous), nil
+}
+
+// projectTopOUs returns the organization units of a project whose parent is not in the project, matching the
+// filter.
+func (f *fileBasedStore) projectTopOUs(projectID string, fe *tidcommon.FilterGroup) ([]*OrganizationUnit, error) {
+	list, err := f.GenericFileBasedStore.List()
+	if err != nil {
+		return nil, err
+	}
+
+	projectOf := make(map[string]string, len(list))
+	for _, item := range list {
+		if ou, ok := item.Data.(*OrganizationUnit); ok {
+			projectOf[ou.ID] = ou.ProjectID
+		}
+	}
+
+	var ous []*OrganizationUnit
+	for _, item := range list {
+		ou, ok := item.Data.(*OrganizationUnit)
+		if !ok || ou.ProjectID != projectID {
+			continue
+		}
+		if ou.Parent != nil && projectOf[*ou.Parent] == projectID {
+			continue
+		}
+		if matchesOUFilter(ou, fe) {
+			ous = append(ous, ou)
+		}
+	}
+	return ous, nil
+}
+
 // GetOrganizationUnitsByIDs implements organizationUnitStoreInterface.
 func (f *fileBasedStore) GetOrganizationUnitsByIDs(
 	ctx context.Context,
 	ids []string,
-) ([]providers.OrganizationUnitBasic, error) {
+) ([]OrganizationUnitBasic, error) {
 	if len(ids) == 0 {
-		return []providers.OrganizationUnitBasic{}, nil
+		return []OrganizationUnitBasic{}, nil
 	}
 
 	idSet := make(map[string]struct{}, len(ids))
@@ -197,16 +262,19 @@ func (f *fileBasedStore) GetOrganizationUnitsByIDs(
 		return nil, err
 	}
 
-	var result []providers.OrganizationUnitBasic
+	var result []OrganizationUnitBasic
 	for _, item := range list {
-		if ou, ok := item.Data.(*providers.OrganizationUnit); ok {
+		if ou, ok := item.Data.(*OrganizationUnit); ok {
 			if _, found := idSet[ou.ID]; found {
-				result = append(result, providers.OrganizationUnitBasic{
+				result = append(result, OrganizationUnitBasic{
 					ID:          ou.ID,
 					Handle:      ou.Handle,
 					Name:        ou.Name,
 					Description: ou.Description,
+					ProjectID:   ou.ProjectID,
+					Parent:      ou.Parent,
 					LogoURL:     ou.LogoURL,
+					IsReadOnly:  true,
 				})
 			}
 		}
@@ -244,7 +312,7 @@ func (f *fileBasedStore) CheckOrganizationUnitNameConflict(
 	}
 
 	for _, item := range list {
-		if ou, ok := item.Data.(*providers.OrganizationUnit); ok {
+		if ou, ok := item.Data.(*OrganizationUnit); ok {
 			parentMatch := (parent == nil && ou.Parent == nil) ||
 				(parent != nil && ou.Parent != nil && *parent == *ou.Parent)
 
@@ -267,7 +335,7 @@ func (f *fileBasedStore) CheckOrganizationUnitHandleConflict(
 	}
 
 	for _, item := range list {
-		if ou, ok := item.Data.(*providers.OrganizationUnit); ok {
+		if ou, ok := item.Data.(*OrganizationUnit); ok {
 			parentMatch := (parent == nil && ou.Parent == nil) ||
 				(parent != nil && ou.Parent != nil && *parent == *ou.Parent)
 
@@ -281,8 +349,15 @@ func (f *fileBasedStore) CheckOrganizationUnitHandleConflict(
 }
 
 // UpdateOrganizationUnit implements organizationUnitStoreInterface.
-func (f *fileBasedStore) UpdateOrganizationUnit(ctx context.Context, ou providers.OrganizationUnit) error {
+func (f *fileBasedStore) UpdateOrganizationUnit(ctx context.Context, ou OrganizationUnit) error {
 	return errors.New("UpdateOrganizationUnit is not supported in file-based store")
+}
+
+// UpdateOrganizationUnitsProject implements organizationUnitStoreInterface.
+func (f *fileBasedStore) UpdateOrganizationUnitsProject(
+	ctx context.Context, ids []string, projectID string, updatedAt time.Time,
+) error {
+	return errors.New("UpdateOrganizationUnitsProject is not supported in file-based store")
 }
 
 // GetOrganizationUnitChildrenCount implements organizationUnitStoreInterface.
@@ -296,7 +371,7 @@ func (f *fileBasedStore) GetOrganizationUnitChildrenCount(
 
 	count := 0
 	for _, item := range list {
-		if ou, ok := item.Data.(*providers.OrganizationUnit); ok {
+		if ou, ok := item.Data.(*OrganizationUnit); ok {
 			if ou.Parent != nil && *ou.Parent == id && matchesOUFilter(ou, fe) {
 				count++
 			}
@@ -306,25 +381,77 @@ func (f *fileBasedStore) GetOrganizationUnitChildrenCount(
 	return count, nil
 }
 
-// GetOrganizationUnitChildrenList implements organizationUnitStoreInterface.
-func (f *fileBasedStore) GetOrganizationUnitChildrenList(
-	ctx context.Context, id string, limit, offset int, fe *tidcommon.FilterGroup,
-) ([]providers.OrganizationUnitBasic, error) {
+// GetOrganizationUnitChildrenCountInProject implements organizationUnitStoreInterface.
+func (f *fileBasedStore) GetOrganizationUnitChildrenCountInProject(
+	ctx context.Context, id, projectID string,
+) (int, error) {
+	children, err := f.childrenInProject(id, projectID)
+	if err != nil {
+		return 0, err
+	}
+	return len(children), nil
+}
+
+// GetOrganizationUnitChildrenListInProject implements organizationUnitStoreInterface.
+func (f *fileBasedStore) GetOrganizationUnitChildrenListInProject(
+	ctx context.Context, id, projectID string, limit, offset int,
+) ([]OrganizationUnitBasic, error) {
+	children, err := f.childrenInProject(id, projectID)
+	if err != nil {
+		return nil, err
+	}
+	start := min(offset, len(children))
+	return children[start:min(start+limit, len(children))], nil
+}
+
+// childrenInProject returns the child organization units of a parent that belong to the given project.
+func (f *fileBasedStore) childrenInProject(id, projectID string) ([]OrganizationUnitBasic, error) {
 	list, err := f.GenericFileBasedStore.List()
 	if err != nil {
 		return nil, err
 	}
 
-	var children []providers.OrganizationUnitBasic
+	children := make([]OrganizationUnitBasic, 0)
 	for _, item := range list {
-		if ou, ok := item.Data.(*providers.OrganizationUnit); ok {
+		ou, ok := item.Data.(*OrganizationUnit)
+		if !ok || ou.Parent == nil || *ou.Parent != id || ou.ProjectID != projectID {
+			continue
+		}
+		children = append(children, OrganizationUnitBasic{
+			ID:          ou.ID,
+			Handle:      ou.Handle,
+			Name:        ou.Name,
+			Description: ou.Description,
+			ProjectID:   ou.ProjectID,
+			Parent:      ou.Parent,
+			LogoURL:     ou.LogoURL,
+			IsReadOnly:  true,
+		})
+	}
+	return children, nil
+}
+
+// GetOrganizationUnitChildrenList implements organizationUnitStoreInterface.
+func (f *fileBasedStore) GetOrganizationUnitChildrenList(
+	ctx context.Context, id string, limit, offset int, fe *tidcommon.FilterGroup,
+) ([]OrganizationUnitBasic, error) {
+	list, err := f.GenericFileBasedStore.List()
+	if err != nil {
+		return nil, err
+	}
+
+	var children []OrganizationUnitBasic
+	for _, item := range list {
+		if ou, ok := item.Data.(*OrganizationUnit); ok {
 			if ou.Parent != nil && *ou.Parent == id && matchesOUFilter(ou, fe) {
-				children = append(children, providers.OrganizationUnitBasic{
+				children = append(children, OrganizationUnitBasic{
 					ID:          ou.ID,
 					Handle:      ou.Handle,
 					Name:        ou.Name,
 					Description: ou.Description,
+					ProjectID:   ou.ProjectID,
 					LogoURL:     ou.LogoURL,
+					IsReadOnly:  true,
 				})
 			}
 		}
@@ -332,7 +459,7 @@ func (f *fileBasedStore) GetOrganizationUnitChildrenList(
 
 	start := offset
 	if start > len(children) {
-		return []providers.OrganizationUnitBasic{}, nil
+		return []OrganizationUnitBasic{}, nil
 	}
 	end := start + limit
 	if end > len(children) {
@@ -345,7 +472,7 @@ func (f *fileBasedStore) GetOrganizationUnitChildrenList(
 // matchesOUFilter reports whether an OU satisfies all clauses in the filter group.
 // Returns true when g is nil (no filter applied).
 // AND has higher precedence than OR, matching standard SQL behavior.
-func matchesOUFilter(ou *providers.OrganizationUnit, g *tidcommon.FilterGroup) bool {
+func matchesOUFilter(ou *OrganizationUnit, g *tidcommon.FilterGroup) bool {
 	if g == nil || len(g.Clauses) == 0 {
 		return true
 	}
@@ -368,10 +495,10 @@ func matchesOUFilter(ou *providers.OrganizationUnit, g *tidcommon.FilterGroup) b
 	return andGroupResult
 }
 
-// matchesOUBasicFilter reports whether an providers.OrganizationUnitBasic satisfies all clauses in the filter group.
+// matchesOUBasicFilter reports whether an OrganizationUnitBasic satisfies all clauses in the filter group.
 // Used by the service layer when filtering the authorization-restricted ID set in memory.
-func matchesOUBasicFilter(ou providers.OrganizationUnitBasic, g *tidcommon.FilterGroup) bool {
-	ouFull := &providers.OrganizationUnit{
+func matchesOUBasicFilter(ou OrganizationUnitBasic, g *tidcommon.FilterGroup) bool {
+	ouFull := &OrganizationUnit{
 		Handle:      ou.Handle,
 		Name:        ou.Name,
 		Description: ou.Description,
@@ -382,7 +509,7 @@ func matchesOUBasicFilter(ou providers.OrganizationUnitBasic, g *tidcommon.Filte
 }
 
 // evaluateSingleClause tests one FilterExpression against an OU.
-func evaluateSingleClause(ou *providers.OrganizationUnit, expr *tidcommon.FilterExpression) bool {
+func evaluateSingleClause(ou *OrganizationUnit, expr *tidcommon.FilterExpression) bool {
 	var fieldVal string
 	switch expr.Attribute {
 	case "name":
@@ -411,6 +538,8 @@ func evaluateSingleClause(ou *providers.OrganizationUnit, expr *tidcommon.Filter
 		return fieldVal > strTarget
 	case tidcommon.OperatorLt:
 		return fieldVal < strTarget
+	case tidcommon.OperatorSw:
+		return strings.HasPrefix(strings.ToLower(fieldVal), strings.ToLower(strTarget))
 	}
 	return false
 }

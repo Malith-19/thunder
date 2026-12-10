@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
@@ -100,9 +85,14 @@ func (n *promptNode) Execute(ctx *providers.NodeContext) (*common.NodeResponse, 
 					log.String("errorCode", errResp.Code))
 			}
 			delete(ctx.RuntimeData, "failureReasonJSON")
-			// Clear this prompt's inputs and current action
+			// Clear this prompt's inputs, the ones forwarded to it, and current action
 			for _, input := range n.getAllInputs() {
 				delete(ctx.UserInputs, input.Identifier)
+			}
+			if forwarded, ok := ctx.ForwardedData[common.ForwardedDataKeyInputs].([]providers.Input); ok {
+				for _, input := range forwarded {
+					delete(ctx.UserInputs, input.Identifier)
+				}
 			}
 			ctx.CurrentAction = ""
 		}
@@ -132,6 +122,10 @@ func (n *promptNode) Execute(ctx *providers.NodeContext) (*common.NodeResponse, 
 		return n.executeLoginOptions(ctx, nodeResp)
 	}
 
+	if svcErr := n.rejectConstantInputs(ctx, logger); svcErr != nil {
+		return nil, svcErr
+	}
+
 	if n.resolvePromptInputs(ctx, nodeResp) {
 		logger.Debug(ctx.Context, "All required inputs and actions are available")
 		if n.applyValidationFailureRePrompt(ctx, nodeResp) {
@@ -149,6 +143,8 @@ func (n *promptNode) Execute(ctx *providers.NodeContext) (*common.NodeResponse, 
 				return nodeResp, nil
 			}
 		}
+
+		n.consumeActionInputs(ctx)
 
 		// Forward the action type to the next node
 		if actionType := n.getActionTypeForRef(ctx.CurrentAction); actionType != "" {
@@ -205,6 +201,7 @@ func (n *promptNode) applyValidationFailureRePrompt(ctx *providers.NodeContext, 
 	// via RuntimeData or ForwardedData. UserInputs holds the current submission and
 	// is excluded here because it was empty when the initial prompt was rendered.
 	rePromptInputs := make([]providers.Input, 0, len(actionInputs))
+	extIdentity := GetExternalIdentity(ctx.RuntimeData)
 	for _, input := range actionInputs {
 		if _, inRuntime := ctx.RuntimeData[input.Identifier]; inRuntime {
 			continue
@@ -213,6 +210,12 @@ func (n *promptNode) applyValidationFailureRePrompt(ctx *providers.NodeContext, 
 			if _, isString := val.(string); isString {
 				continue
 			}
+		}
+		// External claims are only a fallback and must never take priority over runtime data. A
+		// credential is never taken from a claim.
+		if val, isClaim := extIdentity.Claim(input.Identifier); isClaim && val != "" &&
+			input.Type != providers.InputTypePassword {
+			continue
 		}
 		rePromptInputs = append(rePromptInputs, input)
 	}
@@ -324,6 +327,7 @@ func (n *promptNode) finalizeLoginOptionsAction(ctx *providers.NodeContext, node
 		return nodeResp, nil
 	}
 	nodeResp.NextNodeID = nextNode
+	n.consumeActionInputs(ctx)
 	for authClass, ref := range authClassToAction {
 		if ref == ctx.CurrentAction {
 			nodeResp.RuntimeData[common.RuntimeKeySelectedAuthClass] = authClass
@@ -412,6 +416,19 @@ func (n *promptNode) SetVariant(variant providers.NodeVariant) {
 	n.variant = variant
 }
 
+// rejectConstantInputs fails the node when a prompt input is marked constant, which only executor
+// inputs support.
+func (n *promptNode) rejectConstantInputs(ctx *providers.NodeContext, logger *log.Logger) *tidcommon.ServiceError {
+	for _, input := range n.getAllInputs() {
+		if input.Constant {
+			logger.Error(ctx.Context, "Prompt input is marked constant",
+				log.String("identifier", input.Identifier))
+			return &tidcommon.InternalServerError
+		}
+	}
+	return nil
+}
+
 // resolvePromptInputs resolves the inputs and actions for the prompt node.
 // It checks for missing required inputs, validates action selection, attempts auto-selection
 // if applicable, and enriches inputs with dynamic data from ForwardedData.
@@ -436,6 +453,7 @@ func (n *promptNode) resolvePromptInputs(ctx *providers.NodeContext, nodeResp *c
 		hasAction = true
 		// Clear actions from response since we auto-selected
 		nodeResp.Actions = make([]common.Action, 0)
+		applyInputDefaults(ctx, n.getInputsForCurrentAction(ctx.CurrentAction))
 	}
 
 	return hasAllInputs && hasAction
@@ -455,6 +473,7 @@ func (n *promptNode) hasRequiredInputs(ctx *providers.NodeContext, nodeResp *com
 		// If the selected action matches a prompt, validate inputs for that prompt only
 		for _, prompt := range n.prompts {
 			if prompt.Action != nil && prompt.Action.Ref == ctx.CurrentAction {
+				applyInputDefaults(ctx, prompt.Inputs)
 				return !n.appendMissingInputs(ctx, nodeResp, prompt.Inputs)
 			}
 		}
@@ -477,6 +496,17 @@ func (n *promptNode) appendMissingInputs(ctx *providers.NodeContext, nodeResp *c
 	missing := collectMissingInputs(ctx, GetPresentedOptionalInputs(ctx.RuntimeData), requiredInputs, logger)
 	nodeResp.Inputs = append(nodeResp.Inputs, missing...)
 	return len(missing) > 0
+}
+
+// applyInputDefaults writes the default of each input that a submission left empty or missing, so the
+// submitted prompt does not ask for it again and later nodes see the value. An input that already has a
+// usable value keeps it.
+func applyInputDefaults(ctx *providers.NodeContext, inputs []providers.Input) {
+	for _, input := range inputs {
+		if input.DefaultValue != "" && !hasUsableInputValue(ctx, input) {
+			writeInputDefault(ctx, input)
+		}
+	}
 }
 
 // enrichInputsFromForwardedData enriches the inputs in the node response with dynamic data
@@ -509,6 +539,7 @@ func (n *promptNode) enrichInputsFromForwardedData(ctx *providers.NodeContext, n
 
 	// Single pass: upsert forwarded inputs — replace existing entries (updating required/options)
 	// or append dynamically derived inputs not yet satisfied by the user.
+	extIdentity := GetExternalIdentity(ctx.RuntimeData)
 	for _, fwdInput := range forwardedInputs {
 		if idx, exists := existingIndexMap[fwdInput.Identifier]; exists {
 			if fwdInput.Required && !nodeResp.Inputs[idx].Required {
@@ -543,6 +574,15 @@ func (n *promptNode) enrichInputsFromForwardedData(ctx *providers.NodeContext, n
 				continue
 			}
 		}
+		// External claims are only a fallback and must never take priority over runtime data. A
+		// credential is never taken from a claim, and neither is a choice between offered options,
+		// which is the user's to make.
+		if val, ok := extIdentity.Claim(fwdInput.Identifier); ok && val != "" &&
+			fwdInput.Type != providers.InputTypePassword && len(fwdInput.Options) == 0 {
+			continue
+		}
+		// A forwarded input's default belongs to the executor that sent it.
+		fwdInput.DefaultValue = ""
 		nodeResp.Inputs = append(nodeResp.Inputs, fwdInput)
 		existingIndexMap[fwdInput.Identifier] = len(nodeResp.Inputs) - 1
 		n.logger.Debug(ctx.Context, "Added dynamically-derived input from ForwardedData",
@@ -592,6 +632,14 @@ func (n *promptNode) tryAutoSelectSingleAction(ctx *providers.NodeContext) bool 
 		return true
 	}
 	return false
+}
+
+// consumeActionInputs consumes the inputs of the action taken. Inputs only another action asks for are not
+// consumed.
+func (n *promptNode) consumeActionInputs(ctx *providers.NodeContext) {
+	for _, input := range n.getInputsForCurrentAction(ctx.CurrentAction) {
+		ctx.ConsumeInput(input.Identifier)
+	}
 }
 
 // getInputsForCurrentAction returns the inputs of the prompt whose action matches
@@ -774,7 +822,8 @@ func (n *promptNode) buildSyntheticComponentList(
 		if inMeta {
 			needsRequired := input.Required && comp["required"] != true
 			needsPassword := input.Type == providers.InputTypePassword && comp["type"] != providers.InputTypePassword
-			if needsRequired || needsPassword {
+			needsValue := input.DefaultValue != "" && comp["value"] != input.DefaultValue
+			if needsRequired || needsPassword || needsValue {
 				cloned := make(map[string]interface{}, len(comp))
 				for k, v := range comp {
 					cloned[k] = v
@@ -785,6 +834,10 @@ func (n *promptNode) buildSyntheticComponentList(
 				if needsPassword {
 					cloned["type"] = providers.InputTypePassword
 				}
+				if needsValue {
+					cloned["value"] = input.DefaultValue
+				}
+
 				promotions[ref] = cloned
 			}
 			continue
@@ -800,13 +853,18 @@ func (n *promptNode) buildSyntheticComponentList(
 		if inputType == "" {
 			inputType = providers.InputTypeText
 		}
-		synthetic = append(synthetic, map[string]interface{}{
+		syntheticComp := map[string]interface{}{
 			"id":       input.Identifier,
 			"ref":      input.Identifier,
 			"type":     inputType,
 			"label":    label,
 			"required": input.Required,
-		})
+		}
+		// Include the input's permitted values on a synthetic SELECT component.
+		if inputType == providers.InputTypeSelect && len(input.Options) > 0 {
+			syntheticComp["options"] = input.Options
+		}
+		synthetic = append(synthetic, syntheticComp)
 	}
 	return synthetic, promotions
 }
@@ -858,7 +916,7 @@ func applyComponentPromotions(comps []interface{}, promotions map[string]map[str
 
 // appendSyntheticMetaComponents ensures every input in the list has a corresponding meta
 // component. For inputs whose component already exists (matched by ref or id), a cloned
-// component with the promoted fields (required, type) is swapped in — the original shared
+// component with the promoted fields (required, type, value) is swapped in — the original shared
 // metadata is never mutated. For inputs with no existing component, a minimal synthetic
 // component is created and inserted into the first BLOCK before any ACTION. If no BLOCK
 // exists, a new one is appended.

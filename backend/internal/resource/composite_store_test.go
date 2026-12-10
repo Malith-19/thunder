@@ -1,32 +1,19 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -233,9 +220,10 @@ func (s *CompositeResourceStoreTestSuite) TestGetResourceServerList_VerifiesIsRe
 
 	// Verify all resource servers have correct IsReadOnly flags
 	for _, rs := range result {
-		if rs.ID == "rs-db1" || rs.ID == "rs-db2" {
+		switch rs.ID {
+		case "rs-db1", "rs-db2":
 			assert.False(s.T(), rs.IsReadOnly, "DB resource server %s should have IsReadOnly=false", rs.ID)
-		} else if rs.ID == "rs-file1" {
+		case "rs-file1":
 			assert.True(s.T(), rs.IsReadOnly, "File resource server %s should have IsReadOnly=true", rs.ID)
 		}
 	}
@@ -267,9 +255,10 @@ func (s *CompositeResourceStoreTestSuite) TestGetResourceServerList_Deduplicates
 
 	// Verify IsReadOnly flags are correct
 	for _, rs := range result {
-		if rs.ID == testRS1ID || rs.ID == "rs2" {
+		switch rs.ID {
+		case testRS1ID, "rs2":
 			assert.False(s.T(), rs.IsReadOnly, "DB resource server %s should have IsReadOnly=false", rs.ID)
-		} else if rs.ID == "rs3" {
+		case "rs3":
 			assert.True(s.T(), rs.IsReadOnly, "File resource server %s should have IsReadOnly=true", rs.ID)
 		}
 	}
@@ -351,6 +340,145 @@ func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListCount_SumsBot
 	assert.Equal(s.T(), 3, count)
 	s.dbStoreMock.AssertExpectations(s.T())
 	s.fileStoreMock.AssertExpectations(s.T())
+}
+
+// ouServersReturner returns a store mock result that honors the requested limit, as the stores do.
+func ouServersReturner(
+	servers []providers.ResourceServer,
+) func(context.Context, string, int, int) []providers.ResourceServer {
+	return func(_ context.Context, _ string, limit, offset int) []providers.ResourceServer {
+		start := min(offset, len(servers))
+		return servers[start:min(start+limit, len(servers))]
+	}
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListByOUID_MergesAndPaginates() {
+	dbServers := []providers.ResourceServer{
+		{ID: "rs1", OUID: "ou1"},
+		{ID: "rs2", OUID: "ou1"},
+	}
+	fileServers := []providers.ResourceServer{
+		{ID: "rs3", OUID: "ou1"},
+	}
+	s.dbStoreMock.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(len(dbServers), nil)
+	s.fileStoreMock.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(len(fileServers), nil)
+	s.dbStoreMock.On("GetResourceServerListByOUID", s.ctx, "ou1", mock.Anything, 0).
+		Return(ouServersReturner(dbServers), nil)
+	s.fileStoreMock.On("GetResourceServerListByOUID", s.ctx, "ou1", mock.Anything, 0).
+		Return(ouServersReturner(fileServers), nil)
+
+	result, err := s.compositeStore.GetResourceServerListByOUID(s.ctx, "ou1", 2, 1)
+	s.NoError(err)
+	s.Require().Len(result, 2)
+	s.Equal("rs2", result[0].ID)
+	s.False(result[0].IsReadOnly)
+	s.Equal("rs3", result[1].ID)
+	s.True(result[1].IsReadOnly)
+
+	pages := make([]string, 0, 3)
+	for offset := range 3 {
+		page, err := s.compositeStore.GetResourceServerListByOUID(s.ctx, "ou1", 1, offset)
+		s.Require().NoError(err)
+		for _, rs := range page {
+			pages = append(pages, rs.ID)
+		}
+	}
+	s.Equal([]string{"rs1", "rs2", "rs3"}, pages)
+
+	result, err = s.compositeStore.GetResourceServerListByOUID(s.ctx, "ou1", 2, 4)
+	s.NoError(err)
+	s.Empty(result)
+
+	count, err := s.compositeStore.GetResourceServerListCountByOUID(s.ctx, "ou1")
+	s.NoError(err)
+	s.Equal(3, count)
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListByOUID_EmptyStores() {
+	s.dbStoreMock.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(0, nil)
+	s.fileStoreMock.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(0, nil)
+
+	result, err := s.compositeStore.GetResourceServerListByOUID(s.ctx, "ou1", 10, 0)
+
+	s.NoError(err)
+	s.Empty(result)
+	s.dbStoreMock.AssertNotCalled(s.T(), "GetResourceServerListByOUID")
+	s.fileStoreMock.AssertNotCalled(s.T(), "GetResourceServerListByOUID")
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListByOUID_LimitExceeded() {
+	s.dbStoreMock.On("GetResourceServerListCountByOUID", s.ctx, "ou1").
+		Return(serverconst.MaxCompositeStoreRecords, nil)
+	s.fileStoreMock.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(1, nil)
+
+	_, err := s.compositeStore.GetResourceServerListByOUID(s.ctx, "ou1", 10, 0)
+	s.ErrorIs(err, errResultLimitExceededInCompositeMode)
+
+	_, err = s.compositeStore.GetResourceServerListCountByOUID(s.ctx, "ou1")
+	s.ErrorIs(err, errResultLimitExceededInCompositeMode)
+	s.dbStoreMock.AssertNotCalled(s.T(), "GetResourceServerListByOUID")
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListByOUID_StoreErrors() {
+	storeErr := errors.New("store error")
+	testCases := []struct {
+		name      string
+		setup     func(db, file *resourceStoreInterfaceMock)
+		countErrs bool
+	}{
+		{
+			name: "DBCountError",
+			setup: func(db, _ *resourceStoreInterfaceMock) {
+				db.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(0, storeErr)
+			},
+			countErrs: true,
+		},
+		{
+			name: "FileCountError",
+			setup: func(db, file *resourceStoreInterfaceMock) {
+				db.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(1, nil)
+				file.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(0, storeErr)
+			},
+			countErrs: true,
+		},
+		{
+			name: "DBListError",
+			setup: func(db, file *resourceStoreInterfaceMock) {
+				db.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(1, nil)
+				file.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(1, nil)
+				db.On("GetResourceServerListByOUID", s.ctx, "ou1", 1, 0).Return(nil, storeErr)
+			},
+		},
+		{
+			name: "FileListError",
+			setup: func(db, file *resourceStoreInterfaceMock) {
+				db.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(1, nil)
+				file.On("GetResourceServerListCountByOUID", s.ctx, "ou1").Return(1, nil)
+				db.On("GetResourceServerListByOUID", s.ctx, "ou1", 1, 0).
+					Return([]providers.ResourceServer{{ID: "rs1"}}, nil)
+				file.On("GetResourceServerListByOUID", s.ctx, "ou1", 1, 0).Return(nil, storeErr)
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			db := newResourceStoreInterfaceMock(s.T())
+			file := newResourceStoreInterfaceMock(s.T())
+			store := newCompositeResourceStore(file, db)
+			tc.setup(db, file)
+
+			_, err := store.GetResourceServerListByOUID(s.ctx, "ou1", 10, 0)
+			s.ErrorIs(err, storeErr)
+
+			_, err = store.GetResourceServerListCountByOUID(s.ctx, "ou1")
+			if tc.countErrs {
+				s.ErrorIs(err, storeErr)
+			} else {
+				s.NoError(err)
+			}
+		})
+	}
 }
 
 func (s *CompositeResourceStoreTestSuite) TestUpdateResourceServer_DelegatesToDB() {
@@ -1159,9 +1287,10 @@ func (s *CompositeResourceStoreTestSuite) TestMergeAndDeduplicateResourceServers
 
 	// Verify IsReadOnly flags are correct
 	for _, rs := range result {
-		if rs.ID == "rs-db1" || rs.ID == "rs-db2" {
+		switch rs.ID {
+		case "rs-db1", "rs-db2":
 			assert.False(s.T(), rs.IsReadOnly, "DB resource server %s should have IsReadOnly=false", rs.ID)
-		} else if rs.ID == "rs-file1" || rs.ID == "rs-file2" {
+		case "rs-file1", "rs-file2":
 			assert.True(s.T(), rs.IsReadOnly, "File resource server %s should have IsReadOnly=true", rs.ID)
 		}
 	}
@@ -1198,4 +1327,234 @@ func (s *CompositeResourceStoreTestSuite) TestMergeAndDeduplicateResourceServers
 	result = mergeAndDeduplicateResourceServers([]providers.ResourceServer{}, fileServers)
 	assert.Len(s.T(), result, 1)
 	assert.True(s.T(), result[0].IsReadOnly, "File resource server should have IsReadOnly=true")
+}
+
+// projectServersReturner returns a mock return function that pages the given resource servers like a
+// project listing does.
+func projectServersReturner(
+	servers []providers.ResourceServer,
+) func(context.Context, string, string, int, int) []providers.ResourceServer {
+	return func(_ context.Context, _, _ string, limit, offset int) []providers.ResourceServer {
+		start := min(offset, len(servers))
+		return servers[start:min(start+limit, len(servers))]
+	}
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListByProject_MergesAndPaginates() {
+	dbServers := []providers.ResourceServer{
+		{ID: "rs1", ProjectID: "proj1"},
+		{ID: "rs2", ProjectID: "proj1"},
+	}
+	fileServers := []providers.ResourceServer{
+		{ID: "rs3", ProjectID: "proj1"},
+	}
+	s.dbStoreMock.On("GetResourceServerListCountByProject", s.ctx, "proj1", "ou1").Return(len(dbServers), nil)
+	s.fileStoreMock.On("GetResourceServerListCountByProject", s.ctx, "proj1", "ou1").Return(len(fileServers), nil)
+	s.dbStoreMock.On("GetResourceServerListByProject", s.ctx, "proj1", "ou1", mock.Anything, 0).
+		Return(projectServersReturner(dbServers), nil)
+	s.fileStoreMock.On("GetResourceServerListByProject", s.ctx, "proj1", "ou1", mock.Anything, 0).
+		Return(projectServersReturner(fileServers), nil)
+
+	result, err := s.compositeStore.GetResourceServerListByProject(s.ctx, "proj1", "ou1", 2, 1)
+	s.NoError(err)
+	s.Require().Len(result, 2)
+	s.Equal("rs2", result[0].ID)
+	s.Equal("rs3", result[1].ID)
+	s.True(result[1].IsReadOnly)
+
+	count, err := s.compositeStore.GetResourceServerListCountByProject(s.ctx, "proj1", "ou1")
+	s.NoError(err)
+	s.Equal(3, count)
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListByProject_LimitExceeded() {
+	s.dbStoreMock.On("GetResourceServerListCountByProject", s.ctx, "proj1", "ou1").
+		Return(serverconst.MaxCompositeStoreRecords, nil)
+	s.fileStoreMock.On("GetResourceServerListCountByProject", s.ctx, "proj1", "ou1").Return(1, nil)
+
+	_, err := s.compositeStore.GetResourceServerListByProject(s.ctx, "proj1", "ou1", 10, 0)
+	s.ErrorIs(err, errResultLimitExceededInCompositeMode)
+
+	_, err = s.compositeStore.GetResourceServerListCountByProject(s.ctx, "proj1", "ou1")
+	s.ErrorIs(err, errResultLimitExceededInCompositeMode)
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListCountByProject_StoreErrors() {
+	storeErr := errors.New("store error")
+
+	db := newResourceStoreInterfaceMock(s.T())
+	file := newResourceStoreInterfaceMock(s.T())
+	db.On("GetResourceServerListCountByProject", s.ctx, "proj1", "ou1").Return(0, storeErr)
+	_, err := newCompositeResourceStore(file, db).GetResourceServerListCountByProject(s.ctx, "proj1", "ou1")
+	s.ErrorIs(err, storeErr)
+
+	db = newResourceStoreInterfaceMock(s.T())
+	file = newResourceStoreInterfaceMock(s.T())
+	db.On("GetResourceServerListCountByProject", s.ctx, "proj1", "ou1").Return(1, nil)
+	file.On("GetResourceServerListCountByProject", s.ctx, "proj1", "ou1").Return(0, storeErr)
+	_, err = newCompositeResourceStore(file, db).GetResourceServerListCountByProject(s.ctx, "proj1", "ou1")
+	s.ErrorIs(err, storeErr)
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListOutsideProjects_MergesAndPaginates() {
+	dbServers := []providers.ResourceServer{{ID: testRS1ID, Name: "Server 1"}, {ID: "rs2"}}
+	fileServers := []providers.ResourceServer{{ID: testRS1ID, Name: "Server 1 File"}, {ID: "rs3"}}
+	s.dbStoreMock.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(len(dbServers), nil)
+	s.fileStoreMock.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(len(fileServers), nil)
+	s.dbStoreMock.On("GetResourceServerListOutsideProjects", s.ctx, len(dbServers), 0).Return(dbServers, nil)
+	s.fileStoreMock.On("GetResourceServerListOutsideProjects", s.ctx, len(fileServers), 0).
+		Return(fileServers, nil)
+
+	result, err := s.compositeStore.GetResourceServerListOutsideProjects(s.ctx, 2, 1)
+	s.NoError(err)
+	s.Require().Len(result, 2)
+	s.Equal("rs2", result[0].ID)
+	s.Equal("rs3", result[1].ID)
+	s.True(result[1].IsReadOnly)
+
+	result, err = s.compositeStore.GetResourceServerListOutsideProjects(s.ctx, 2, 5)
+	s.NoError(err)
+	s.Empty(result)
+
+	count, err := s.compositeStore.GetResourceServerListCountOutsideProjects(s.ctx)
+	s.NoError(err)
+	s.Equal(3, count)
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListOutsideProjects_EmptyStores() {
+	s.dbStoreMock.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(0, nil)
+	s.fileStoreMock.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(0, nil)
+
+	result, err := s.compositeStore.GetResourceServerListOutsideProjects(s.ctx, 10, 0)
+	s.NoError(err)
+	s.Empty(result)
+
+	count, err := s.compositeStore.GetResourceServerListCountOutsideProjects(s.ctx)
+	s.NoError(err)
+	s.Zero(count)
+	s.dbStoreMock.AssertNotCalled(s.T(), "GetResourceServerListOutsideProjects", mock.Anything, mock.Anything,
+		mock.Anything)
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListOutsideProjects_LimitExceeded() {
+	dbServers := make([]providers.ResourceServer, serverconst.MaxCompositeStoreRecords)
+	for i := range dbServers {
+		dbServers[i] = providers.ResourceServer{ID: fmt.Sprintf("rs-db-%d", i)}
+	}
+	s.dbStoreMock.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(len(dbServers), nil)
+	s.fileStoreMock.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(1, nil)
+	s.dbStoreMock.On("GetResourceServerListOutsideProjects", s.ctx, len(dbServers), 0).Return(dbServers, nil)
+	s.fileStoreMock.On("GetResourceServerListOutsideProjects", s.ctx, 1, 0).
+		Return([]providers.ResourceServer{{ID: "rs-file"}}, nil)
+
+	_, err := s.compositeStore.GetResourceServerListOutsideProjects(s.ctx, 10, 0)
+	s.ErrorIs(err, errResultLimitExceededInCompositeMode)
+
+	_, err = s.compositeStore.GetResourceServerListCountOutsideProjects(s.ctx)
+	s.ErrorIs(err, errResultLimitExceededInCompositeMode)
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetResourceServerListOutsideProjects_StoreErrors() {
+	storeErr := errors.New("store error")
+	testCases := []struct {
+		name  string
+		setup func(db, file *resourceStoreInterfaceMock)
+	}{
+		{name: "DBCount", setup: func(db, _ *resourceStoreInterfaceMock) {
+			db.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(0, storeErr)
+		}},
+		{name: "FileCount", setup: func(db, file *resourceStoreInterfaceMock) {
+			db.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(1, nil)
+			file.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(0, storeErr)
+		}},
+		{name: "DBList", setup: func(db, file *resourceStoreInterfaceMock) {
+			db.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(1, nil)
+			file.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(1, nil)
+			db.On("GetResourceServerListOutsideProjects", s.ctx, 1, 0).Return(nil, storeErr)
+		}},
+		{name: "FileList", setup: func(db, file *resourceStoreInterfaceMock) {
+			db.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(1, nil)
+			file.On("GetResourceServerListCountOutsideProjects", s.ctx).Return(1, nil)
+			db.On("GetResourceServerListOutsideProjects", s.ctx, 1, 0).
+				Return([]providers.ResourceServer{{ID: "rs1"}}, nil)
+			file.On("GetResourceServerListOutsideProjects", s.ctx, 1, 0).Return(nil, storeErr)
+		}},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			db := newResourceStoreInterfaceMock(s.T())
+			file := newResourceStoreInterfaceMock(s.T())
+			tc.setup(db, file)
+			store := newCompositeResourceStore(file, db)
+
+			_, err := store.GetResourceServerListOutsideProjects(s.ctx, 10, 0)
+			s.ErrorIs(err, storeErr)
+
+			_, err = store.GetResourceServerListCountOutsideProjects(s.ctx)
+			s.ErrorIs(err, storeErr)
+		})
+	}
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetDeclaredPermissionsMergesBothStores() {
+	roots := []string{"reports"}
+	s.dbStoreMock.On("GetDeclaredPermissions", s.ctx, "api", roots, ":").
+		Return([]string{"reports", "reports:view"}, nil).Once()
+	s.fileStoreMock.On("GetDeclaredPermissions", s.ctx, "api", roots, ":").
+		Return([]string{"reports", "reports:create"}, nil).Once()
+	permissions, err := s.compositeStore.GetDeclaredPermissions(s.ctx, "api", roots, ":")
+	s.NoError(err)
+	s.Equal([]string{"reports", "reports:create", "reports:view"}, permissions)
+}
+
+func (s *CompositeResourceStoreTestSuite) TestGetDeclaredPermissionsPropagatesStoreErrors() {
+	for _, fileFailure := range []bool{false, true} {
+		s.Run(fmt.Sprint(fileFailure), func() {
+			s.SetupTest()
+			failure := errors.New("read failed")
+			if fileFailure {
+				s.dbStoreMock.On("GetDeclaredPermissions", s.ctx, "api", []string{"reports"}, ":").
+					Return([]string{"reports"}, nil).Once()
+				s.fileStoreMock.On("GetDeclaredPermissions", s.ctx, "api", []string{"reports"}, ":").
+					Return([]string(nil), failure).Once()
+			} else {
+				s.dbStoreMock.On("GetDeclaredPermissions", s.ctx, "api", []string{"reports"}, ":").
+					Return([]string(nil), failure).Once()
+			}
+			permissions, err := s.compositeStore.GetDeclaredPermissions(s.ctx, "api", []string{"reports"}, ":")
+			s.ErrorIs(err, failure)
+			s.Empty(permissions)
+		})
+	}
+}
+
+// A read by IDs merges both stores, and a declared resource server is read only.
+func (suite *CompositeResourceStoreTestSuite) TestGetResourceServersByIDs() {
+	ids := []string{"rs-db", "rs-file"}
+	suite.dbStoreMock.On("GetResourceServersByIDs", suite.ctx, ids).
+		Return([]providers.ResourceServer{{ID: "rs-db"}}, nil).Once()
+	suite.fileStoreMock.On("GetResourceServersByIDs", suite.ctx, ids).
+		Return([]providers.ResourceServer{{ID: "rs-file"}}, nil).Once()
+
+	servers, err := suite.compositeStore.GetResourceServersByIDs(suite.ctx, ids)
+
+	suite.Require().NoError(err)
+	suite.Equal([]providers.ResourceServer{{ID: "rs-db"}, {ID: "rs-file", IsReadOnly: true}}, servers)
+}
+
+func (suite *CompositeResourceStoreTestSuite) TestGetResourceServersByIDs_StoreErrors() {
+	ids := []string{"rs-1"}
+	suite.dbStoreMock.On("GetResourceServersByIDs", suite.ctx, ids).Return(nil, errors.New("db down")).Once()
+
+	servers, err := suite.compositeStore.GetResourceServersByIDs(suite.ctx, ids)
+	suite.Error(err)
+	suite.Nil(servers)
+
+	suite.dbStoreMock.On("GetResourceServersByIDs", suite.ctx, ids).Return([]providers.ResourceServer{}, nil).Once()
+	suite.fileStoreMock.On("GetResourceServersByIDs", suite.ctx, ids).Return(nil, errors.New("disk")).Once()
+
+	servers, err = suite.compositeStore.GetResourceServersByIDs(suite.ctx, ids)
+	suite.Error(err)
+	suite.Nil(servers)
 }

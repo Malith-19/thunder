@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package agent
 
 import (
 	"strings"
+	"time"
 
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
@@ -43,4 +29,16 @@ func getAgentStoreMode() serverconst.StoreMode {
 		return serverconst.StoreModeDeclarative
 	}
 	return serverconst.StoreModeMutable
+}
+
+// getAgentIndexedAttributes returns the entity attribute names that agents need indexed for fast
+// lookups and schema uniqueness checks.
+func getAgentIndexedAttributes() []string {
+	return []string{"name"}
+}
+
+// getTokenLeeway returns the deployment's JWT leeway. A revocation's cutoff is placed that far ahead, so a token
+// issued while it is written is still covered.
+func getTokenLeeway() time.Duration {
+	return time.Duration(max(config.GetServerRuntime().Config.JWT.Leeway, 0)) * time.Second
 }

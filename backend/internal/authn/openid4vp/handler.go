@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package openid4vp
 
@@ -34,11 +19,10 @@ const requestObjectContentType = "application/oauth-authz-req+jwt"
 
 // Route paths for the OpenID4VP endpoints.
 const (
-	requestURIPath      = "/openid4vp/request"
-	responseURIPath     = "/openid4vp/response"
-	apiTrustAnchorsPath = "/openid4vp/trust-anchors"
-	initiateURIPath     = "/openid4vp/initiate"
-	statusURIPath       = "/openid4vp/status/{txn_id}"
+	requestURIPath  = "/openid4vp/request"
+	responseURIPath = "/openid4vp/response"
+	initiateURIPath = "/openid4vp/initiate"
+	statusURIPath   = "/openid4vp/status/{txn_id}"
 )
 
 // openID4VPHandler serves the OpenID4VP endpoints.
@@ -74,7 +58,7 @@ func (h *openID4VPHandler) HandleRequestObject(w http.ResponseWriter, r *http.Re
 	w.Header().Set("Content-Type", requestObjectContentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	if _, werr := w.Write([]byte(jar)); werr != nil {
+	if _, werr := w.Write([]byte(jar)); werr != nil { //nolint:gosec // G705: server-signed JWT, not HTML
 		h.logger.Error(r.Context(), "Failed to write request object response", log.Error(werr))
 	}
 }
@@ -122,11 +106,6 @@ func (h *openID4VPHandler) HandleResponse(w http.ResponseWriter, r *http.Request
 	sysutils.WriteSuccessResponse(r.Context(), w, http.StatusOK, body)
 }
 
-// HandleTrustAnchors returns the configured trust anchors (root CAs) as JSON.
-func (h *openID4VPHandler) HandleTrustAnchors(w http.ResponseWriter, r *http.Request) {
-	sysutils.WriteSuccessResponse(r.Context(), w, http.StatusOK, h.walletSvc.GetTrustAnchors())
-}
-
 // initiateRequestDTO is the request body for POST /openid4vp/initiate.
 type initiateRequestDTO struct {
 	DefinitionID string `json:"definition_id" native:"required"`
@@ -149,7 +128,7 @@ func (h *openID4VPHandler) HandleInitiate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	init, svcErr := h.verifySvc.Initiate(ctx, req.DefinitionID)
+	init, svcErr := h.verifySvc.Initiate(ctx, req.DefinitionID, false)
 	if svcErr != nil {
 		writeServiceErrorResponse(ctx, w, svcErr)
 		return

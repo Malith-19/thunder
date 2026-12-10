@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package presentation
 
@@ -27,7 +12,11 @@ import (
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
+	"github.com/thunder-id/thunderid/internal/system/projectscope"
+	"github.com/thunder-id/thunderid/internal/system/security"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 )
 
 // Initialize builds the presentation-definition store and service, registers the
@@ -48,14 +37,27 @@ import (
 //
 // The single service built here is shared by both the management API and the
 // verifier engine, which resolves definitions through it on demand.
+//
+// projectValidator is nil on a deployment that serves no projects.
 func Initialize(
 	mux *http.ServeMux, ouService ou.OrganizationUnitServiceInterface,
+	authzService sysauthz.SystemAuthorizationServiceInterface,
+	projectValidator projectOUValidator,
 ) (PresentationDefinitionServiceInterface, declarativeresource.ResourceExporter, error) {
-	store, err := initializeStore()
+	store, fileStore, dbStore, err := initializeStore()
 	if err != nil {
 		return nil, nil, err
 	}
-	svc := newPresentationDefinitionService(store, ouService)
+	projectRequired := projectValidator != nil &&
+		projectscope.ProjectRequired(security.ResourceTypeVerifiableCredential)
+	svc := newPresentationDefinitionService(store, ouService, authzService, projectValidator,
+		projectRequired)
+	setManagedStore(svc, managedresource.GetStore())
+	if fileStore != nil {
+		if err := loadDeclarativeResources(fileStore, dbStore, svc); err != nil {
+			return nil, nil, err
+		}
+	}
 	registerRoutes(mux, newDefinitionHandler(svc))
 	return svc, newDefinitionExporter(svc), nil
 }
@@ -95,31 +97,31 @@ func registerRoutes(mux *http.ServeMux, h *definitionHandler) {
 }
 
 // initializeStore builds the presentation-definition store based on the configured store mode.
-func initializeStore() (definitionStoreInterface, error) {
+func initializeStore() (definitionStoreInterface, *definitionFileBasedStore, definitionStoreInterface, error) {
 	storeMode, err := getDefinitionStoreMode()
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	switch storeMode {
 	case serverconst.StoreModeComposite:
 		fileStore := newDefinitionFileBasedStore()
 		dbStore := newDefinitionStore()
-		if err := loadDeclarativeResources(&definitionStorer{store: fileStore}); err != nil {
-			return nil, err
-		}
-		return newCompositeDefinitionStore(fileStore, dbStore), nil
+		return newCompositeDefinitionStore(fileStore, dbStore), fileStore, dbStore, nil
 
 	case serverconst.StoreModeDeclarative:
 		fileStore := newDefinitionFileBasedStore()
-		if err := loadDeclarativeResources(&definitionStorer{store: fileStore}); err != nil {
-			return nil, err
-		}
-		return fileStore, nil
+		return fileStore, fileStore, nil, nil
 
 	default:
-		return newDefinitionStore(), nil
+		return newDefinitionStore(), nil, nil, nil
 	}
+}
+
+// isDeclarativeModeEnabled checks if immutable-only store mode is enabled for presentation definitions.
+func isDeclarativeModeEnabled() bool {
+	mode, err := getDefinitionStoreMode()
+	return err == nil && mode == serverconst.StoreModeDeclarative
 }
 
 // getDefinitionStoreMode determines the store mode for presentation definitions.

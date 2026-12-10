@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package flowmeta provides functionality for retrieving aggregated flow metadata.
 package flowmeta
@@ -27,9 +12,11 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/actorprovider"
 	"github.com/thunder-id/thunderid/internal/entityprovider"
+	flowconfig "github.com/thunder-id/thunderid/internal/flow/config"
 	"github.com/thunder-id/thunderid/internal/ou"
 	i18nmgt "github.com/thunder-id/thunderid/internal/system/i18n/mgt"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -40,13 +27,16 @@ const (
 	loggerComponentName = "FlowMetaService"
 	// MetaTypeAPP represents the APP type for flow metadata.
 	MetaTypeAPP MetaType = "APP"
+	// MetaTypeRef represents an entity named by the opaque reference a sign-in page URL carries. A reference
+	// names an application today.
+	MetaTypeRef MetaType = "REF"
 	// MetaTypeOU represents the OU type for flow metadata.
 	MetaTypeOU MetaType = "OU"
 )
 
 // IsValid checks if the MetaType is valid.
 func (mt MetaType) IsValid() bool {
-	return mt == MetaTypeAPP || mt == MetaTypeOU
+	return mt == MetaTypeAPP || mt == MetaTypeRef || mt == MetaTypeOU
 }
 
 // FlowMetaServiceInterface defines the interface for flow metadata operations.
@@ -66,6 +56,7 @@ type flowMetaService struct {
 	ouService     providers.OrganizationUnitProvider
 	designResolve providers.DesignProvider
 	i18nService   providers.I18nProvider
+	serverConfig  flowconfig.ServerConfigReader
 	logger        *log.Logger
 }
 
@@ -75,6 +66,7 @@ func newFlowMetaService(
 	ouService providers.OrganizationUnitProvider,
 	designResolve providers.DesignProvider,
 	i18nService providers.I18nProvider,
+	serverConfig flowconfig.ServerConfigReader,
 ) FlowMetaServiceInterface {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentName))
 	return &flowMetaService{
@@ -82,6 +74,7 @@ func newFlowMetaService(
 		ouService:     ouService,
 		designResolve: designResolve,
 		i18nService:   i18nService,
+		serverConfig:  serverConfig,
 		logger:        logger,
 	}
 }
@@ -99,11 +92,20 @@ func (fms *flowMetaService) GetFlowMetadata(
 
 	if metaType == "" {
 		fms.populateI18nMetadata(ctx, response, lang, ns)
+		response.DefaultReturnURL = flowconfig.ReadFlowSectionConfig(ctx, fms.serverConfig).DefaultReturnURL
 		return response, nil
 	}
 
 	if !metaType.IsValid() {
 		return nil, &ErrorInvalidType
+	}
+
+	if metaType == MetaTypeRef {
+		appID, err := sysutils.DecodeURLSafeID(id)
+		if err != nil {
+			return nil, &ErrorApplicationNotFound
+		}
+		metaType, id = MetaTypeAPP, appID
 	}
 
 	ouID, svcErr := fms.populateTypeMetadata(ctx, metaType, id, response)
@@ -117,6 +119,7 @@ func (fms *flowMetaService) GetFlowMetadata(
 
 	fms.populateDesignMetadata(ctx, metaType, id, ouID, response)
 	fms.populateI18nMetadata(ctx, response, lang, ns)
+	response.DefaultReturnURL = flowconfig.ReadFlowSectionConfig(ctx, fms.serverConfig).DefaultReturnURL
 
 	fms.logger.Debug(ctx, "Successfully retrieved flow metadata",
 		log.String("type", string(metaType)),
@@ -177,7 +180,7 @@ func (fms *flowMetaService) populateTypeMetadata(
 		return "", &ErrorApplicationNotFound
 	}
 
-	entity, epErr := fms.actorProvider.GetActor(id)
+	entity, epErr := fms.actorProvider.GetActor(ctx, id)
 	if epErr != nil && epErr.Code != string(entityprovider.ErrorCodeEntityNotFound) {
 		fms.logger.Error(ctx, "Failed to get actor", log.String("appID", id),
 			log.String("error", epErr.Error.DefaultValue))
@@ -188,23 +191,11 @@ func (fms *flowMetaService) populateTypeMetadata(
 	response.IsRecoveryFlowEnabled = client.IsRecoveryFlowEnabled
 	response.Application = actorprovider.BuildApplicationMetadata(client.ID, entity, client.Properties)
 
-	ouList, ouErr := fms.ouService.GetOrganizationUnitList(ctx, 1, 0, nil)
-	if ouErr != nil {
-		if ouErr.Code == ou.ErrorOrganizationUnitNotFound.Code {
-			return "", &ErrorOUNotFound
-		}
-
-		fms.logger.Error(ctx, "Failed to get root organization unit",
-			log.String("error", ouErr.Error.DefaultValue),
-			log.String("code", ouErr.Code))
-		return "", &ErrorOUFetchFailed
+	if entity == nil {
+		return "", nil
 	}
 
-	if ouList != nil && ouList.TotalResults == 1 && len(ouList.OrganizationUnits) > 0 {
-		return ouList.OrganizationUnits[0].ID, nil
-	}
-
-	return "", nil
+	return entity.OUID, nil
 }
 
 func (fms *flowMetaService) populateOUMetadata(

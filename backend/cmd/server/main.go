@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package main is the entry point for starting the server.
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -36,13 +22,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thunder-id/thunderid/internal/gateway"
+	"github.com/thunder-id/thunderid/internal/identitygovernance"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/logout/backchannel"
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/constants"
+	sysContext "github.com/thunder-id/thunderid/internal/system/context"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/defaultaudit"
 	"github.com/thunder-id/thunderid/internal/system/jose/jwt"
-	"github.com/thunder-id/thunderid/internal/system/kmprovider"
+	"github.com/thunder-id/thunderid/internal/system/kmprovider/common"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/mcp"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
 	"github.com/thunder-id/thunderid/internal/system/revocationcache"
 	"github.com/thunder-id/thunderid/internal/system/security"
@@ -83,11 +76,15 @@ func main() {
 		logger.Fatal(ctx, "Failed to configure log output", log.Error(err))
 	}
 
+	// Build the event bus and its subscribers before any service, so nothing that publishes can start
+	// without them.
+	eventBus, busStopper := initEventBus(ctx, logger, cfg)
+
 	// Initialize the cache manager.
 	cacheManager := cache.Initialize(cfg.Cache, cfg.Server.Identifier)
 
 	// Initialize system permission strings before any service or middleware uses them.
-	security.InitSystemPermissions(cfg.Server.SecurityConfig.SystemPermissionPrefix)
+	initSystemPermissions(cfg)
 
 	// Create a new HTTP multiplexer.
 	mux := http.NewServeMux()
@@ -96,12 +93,16 @@ func main() {
 	}
 
 	// Register the services.
-	jwtService, runtimeCryptoSvc, importService := registerServices(mux, cacheManager)
+	jwtService, runtimeCryptoSvc, importService, mcpServer, backchannelDispatcher, lockNotifier, gatewayStopper :=
+		registerServices(mux, cacheManager, eventBus)
 
 	// When invoked as the bootstrap one-shot (`thunderid bootstrap`), create the
 	// default resources in-process and exit without starting the HTTP server.
 	if isBootstrapInvocation() {
-		if err := runBootstrap(ctx, logger, serverHome, importService, cacheManager); err != nil {
+		err := runBootstrap(ctx, logger, serverHome, importService, cacheManager)
+		// The bootstrap creates audited resources, whose events must be written before the process exits.
+		busStopper.Stop()
+		if err != nil {
 			logger.Error(ctx, "In-process bootstrap failed; exiting", log.Error(err))
 			os.Exit(1)
 		}
@@ -114,6 +115,13 @@ func main() {
 	// still starts and the syncer repopulates the cache on its next tick.
 	revocationEnforcer, revocationSyncer := initRevocationCache(ctx, logger, cfg)
 	revocationSyncer.Start(ctx)
+
+	backchannelDispatcher.Start(ctx)
+
+	// Mount the MCP server's routes now that the revocation enforcer exists — DefaultGuard uses it
+	// to authenticate MCP requests with the same verification and revocation logic as the REST gate.
+	mcpGuard, mcpResourceMeta := mcp.DefaultGuard(jwtService, revocationEnforcer)
+	mcp.Initialize(mux, mcpServer, mcpGuard, mcpResourceMeta)
 
 	// Register static file handlers for frontend applications.
 	registerStaticFileHandlers(ctx, logger, mux, serverHome)
@@ -129,19 +137,24 @@ func main() {
 		logger.Info(ctx, "TLS is not enabled, starting server without TLS")
 		ln = createListener(ctx, logger, server)
 	} else {
-		tlsConfig := loadCertConfig(ctx, logger, runtimeCryptoSvc)
+		tlsConfigProvider, ok := runtimeCryptoSvc.(common.TLSConfigProvider)
+		if !ok {
+			logger.Fatal(ctx, "Runtime crypto provider does not support TLS material retrieval")
+		}
+		tlsConfig := loadCertConfig(ctx, logger, tlsConfigProvider)
 		ln = createTLSListener(ctx, logger, server, tlsConfig)
 	}
 
 	serverURL := config.GetServerURL(&cfg.Server)
 	consoleURL := fmt.Sprintf("%s/console", strings.TrimSuffix(serverURL, "/"))
-	logger.Info(ctx, "ThunderID Server URL", log.String("url", serverURL))
-	logger.Info(ctx, "ThunderID Console URL", log.String("url", consoleURL))
+	logger.Info(ctx, cfg.Server.ProductName+" Server URL", log.String("url", serverURL))
+	logger.Info(ctx, cfg.Server.ProductName+" Console URL", log.String("url", consoleURL))
 
 	// Start server in a goroutine
 	go func() {
 		startupDuration := time.Since(startupStartedAt)
-		logger.Info(ctx, "ThunderID Server started", log.String("startup_time", startupDuration.String()))
+		logger.Info(ctx, cfg.Server.ProductName+" Server started",
+			log.String("mode", string(config.GetServerMode())), log.String("startup_time", startupDuration.String()))
 		if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
 			logger.Fatal(ctx, "Failed to serve requests", log.Error(err))
 		}
@@ -150,7 +163,28 @@ func main() {
 	// Wait for shutdown signal
 	<-sigChan
 	logger.Info(ctx, "Shutting down server...")
-	gracefulShutdown(ctx, logger, server, cacheManager, revocationSyncer)
+	gracefulShutdown(ctx, logger, server, cacheManager, revocationSyncer, backchannelDispatcher, lockNotifier,
+		gatewayStopper, busStopper)
+}
+
+// initSystemPermissions activates the Data Plane's permissions: the deployment-wide system root and the org
+// tree bounded to the organization unit a token names.
+func initSystemPermissions(cfg *config.Config) {
+	security.InitDataPlanePermissions(cfg.Server.SecurityConfig.SystemPermissionPrefix)
+}
+
+// initEventBus builds the event bus and subscribes the default audit sink to it. The registry stays
+// here, so only this composition root decides who receives events. A failure stops startup, so the
+// server never runs with audit silently missing.
+func initEventBus(ctx context.Context, logger *log.Logger,
+	cfg *config.Config) (eventbus.EventBusInterface, eventbus.StopperInterface) {
+	bus, registry, stopper := eventbus.Initialize()
+	if err := defaultaudit.Initialize(cfg.Audit, registry); err != nil {
+		stopper.Stop()
+		logger.Fatal(ctx, "Failed to initialize audit", log.Error(err))
+	}
+	logger.Info(ctx, "Audit events", log.Bool("enabled", cfg.Audit.IsEnabled()))
+	return bus, stopper
 }
 
 // initRevocationCache builds the Resource Server token-revocation enforcer and its background syncer
@@ -160,7 +194,7 @@ func initRevocationCache(ctx context.Context, logger *log.Logger,
 	cfg *config.Config) (revocationcache.EnforcerInterface, revocationcache.Syncer) {
 	rc := cfg.Server.SecurityConfig.TokenRevocation
 	enforcer, syncer, err := revocationcache.Initialize(revocationcache.Config{
-		Enabled:      rc.Enabled,
+		Enabled:      rc.IsEnabled(),
 		Source:       rc.Source,
 		SyncInterval: time.Duration(rc.SyncIntervalSeconds) * time.Second,
 	})
@@ -174,7 +208,7 @@ func initRevocationCache(ctx context.Context, logger *log.Logger,
 func getThunderHome(ctx context.Context, logger *log.Logger) string {
 	// Parse project directory from command line arguments.
 	projectHome := ""
-	projectHomeFlag := flag.String("serverHome", "", "Path to ThunderID home directory")
+	projectHomeFlag := flag.String("serverHome", "", "Path to the server home directory")
 	flag.Parse()
 
 	if *projectHomeFlag != "" {
@@ -212,7 +246,7 @@ func initThunderConfigurations(ctx context.Context, logger *log.Logger, serverHo
 }
 
 // loadCertConfig loads the TLS material via the runtime crypto provider.
-func loadCertConfig(ctx context.Context, logger *log.Logger, runtimeSvc kmprovider.RuntimeCryptoProvider) *tls.Config {
+func loadCertConfig(ctx context.Context, logger *log.Logger, runtimeSvc common.TLSConfigProvider) *tls.Config {
 	mat, err := runtimeSvc.GetTLSMaterial(ctx)
 	if err != nil {
 		logger.Fatal(ctx, "Failed to load TLS material", log.Error(err))
@@ -240,25 +274,38 @@ func accessLogExcludePaths(configured []string) []string {
 // createHTTPServer creates and configures an HTTP server with common settings.
 func createHTTPServer(ctx context.Context, logger *log.Logger, cfg *config.Config, mux *http.ServeMux,
 	jwtService jwt.JWTServiceInterface, revocationEnforcer revocationcache.EnforcerInterface) *http.Server {
-	securityMiddleware := createSecurityMiddleware(ctx, logger, mux, jwtService, revocationEnforcer)
+	securityMiddleware := createSecurityMiddleware(ctx, logger, cfg, mux, jwtService, revocationEnforcer)
 
 	// Build the middleware chain with proper execution order.
-	// Request flow: CorrelationID (outermost) -> AccessLog -> Security -> Route Handler (innermost)
+	// Request flow: CorrelationID (outermost) -> RequestMetadata -> Client -> DeploymentID -> SecurityHeaders ->
+	// AccessLog -> Security -> Route Handler (innermost)
 	// Note: Middlewares are wrapped in reverse order - the last added will execute first.
 	// The Gate and Console frontend paths are always excluded from the access log to keep it
 	// focused on API traffic. Additional prefixes can be excluded via log.access.exclude_paths.
 	handler := log.AccessLogHandler(logger, accessLogExcludePaths(cfg.Log.Access.ExcludePaths), securityMiddleware)
+	handler = middleware.SecurityHeadersMiddleware()(handler)
+	// Outside the security layer, so that every request carries the deployment id it acts for by the
+	// time any store is reached.
+	handler = middleware.DeploymentIDMiddleware(handler)
+	// Records the client every audit event a service publishes for the request carries.
+	handler = middleware.ClientMiddleware(handler)
+	requestMetadataMiddleware, err := middleware.RequestMetadataMiddleware(cfg.Server.TrustedProxies)
+	if err != nil {
+		logger.Fatal(ctx, "Failed to initialize request metadata middleware", log.Error(err))
+	}
+	handler = requestMetadataMiddleware(handler)
 	handler = middleware.CorrelationIDMiddleware(handler)
 
 	// Build the server address using hostname and port from the configurations.
 	serverAddr := fmt.Sprintf("%s:%d", cfg.Server.Hostname, cfg.Server.Port)
 
+	timeouts := cfg.Server.Timeouts
 	server := &http.Server{
 		Addr:              serverAddr,
 		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second, // Mitigate Slowloris attacks
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		ReadHeaderTimeout: timeouts.ReadHeader(), // Mitigate Slowloris attacks
+		WriteTimeout:      timeouts.Write(),
+		IdleTimeout:       timeouts.Idle(),
 		ErrorLog:          log.NewServerErrorLog(logger),
 	}
 
@@ -284,9 +331,22 @@ func createTLSListener(ctx context.Context, logger *log.Logger, server *http.Ser
 	return ln
 }
 
-func createSecurityMiddleware(ctx context.Context, logger *log.Logger, mux *http.ServeMux,
-	jwtService jwt.JWTServiceInterface, revocationEnforcer revocationcache.EnforcerInterface) http.Handler {
-	middlewareFunc, err := security.Initialize(jwtService, revocationEnforcer)
+func createSecurityMiddleware(ctx context.Context, logger *log.Logger, cfg *config.Config,
+	mux *http.ServeMux, jwtService jwt.JWTServiceInterface,
+	revocationEnforcer revocationcache.EnforcerInterface) http.Handler {
+	// Record which posture is in force, so it is not inferred from a missing config key. Info, not
+	// Warn: leaving the audience unchecked is the documented default, and config validation already
+	// rejects the one value that would be a mistake.
+	expectedAud := ""
+	if restAudience := cfg.Server.SecurityConfig.REST.Audience; restAudience != nil {
+		expectedAud = *restAudience
+		logger.Info(ctx, "REST API audience validation enabled")
+	} else {
+		logger.Info(ctx, "REST API audience validation not enabled, accepting tokens for any audience")
+	}
+
+	middlewareFunc, err := security.Initialize(jwtService, revocationEnforcer, expectedAud,
+		cfg.Server.SecurityConfig.ManagementAPIKeyHash)
 	if err != nil {
 		logger.Fatal(ctx, "Failed to initialize security middleware", log.Error(err))
 	}
@@ -300,6 +360,10 @@ func gracefulShutdown(
 	server *http.Server,
 	cacheManager cache.CacheManagerInterface,
 	revocationSyncer revocationcache.Syncer,
+	backchannelDispatcher backchannel.DispatcherInterface,
+	lockNotifier identitygovernance.LockNotifierInterface,
+	gatewayStopper gateway.StopperInterface,
+	busStopper eventbus.StopperInterface,
 ) {
 	ctx, cancel := context.WithTimeout(ctx, shutdownTimeout)
 	defer cancel()
@@ -313,6 +377,21 @@ func gracefulShutdown(
 
 	// Stop the token-revocation cache syncer.
 	revocationSyncer.Stop()
+
+	// Stop back-channel logout delivery and lock email notices before observability shuts down, so
+	// the final delivery outcomes still reach a subscriber.
+	backchannelDispatcher.Stop()
+	if lockNotifier != nil {
+		lockNotifier.Stop()
+	}
+	// Stop the sweeps of gateways' stores that applies started, before the database closes under them.
+	if gatewayStopper != nil {
+		gatewayStopper.Stop()
+	}
+
+	// Stop the event bus once the HTTP server and the background workers have stopped, so their last
+	// events are still delivered.
+	busStopper.Stop()
 
 	// Shutdown services
 	unregisterServices()
@@ -381,16 +460,23 @@ func createStaticFileHandler(routePrefix, directory string, logger *log.Logger) 
 	rootFS := root.FS()
 	fileServer := http.FileServerFS(rootFS)
 
-	// serveIndex serves index.html with no-cache headers. It reports whether index.html
-	// existed and was served.
+	// serveIndex serves index.html with no-cache headers, substituting the request's CSP nonce
+	// (see SecurityHeadersMiddleware) for the placeholder in its <meta property="csp-nonce"> tag, so
+	// the frontend can apply the same nonce to its own inline <style> tags. It reports whether
+	// index.html existed and was served.
 	serveIndex := func(w http.ResponseWriter, r *http.Request) bool {
-		if _, err := root.Stat("index.html"); err != nil {
+		content, err := fs.ReadFile(rootFS, "index.html")
+		if err != nil {
 			return false
 		}
+		nonce := sysContext.GetCSPNonce(r.Context())
+		content = bytes.ReplaceAll(content, []byte(constants.CSPNoncePlaceholder), []byte(nonce))
+
 		w.Header().Set(constants.CacheControlHeaderName, constants.CacheControlNoCacheComposite)
 		w.Header().Set(constants.PragmaHeaderName, constants.PragmaNoCache)
 		w.Header().Set(constants.ExpiresHeaderName, constants.ExpiresZero)
-		http.ServeFileFS(w, r, rootFS, "index.html")
+		w.Header().Set(constants.ContentTypeHeaderName, constants.ContentTypeHTML)
+		_, _ = w.Write(content)
 		return true
 	}
 

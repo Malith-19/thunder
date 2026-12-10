@@ -1,25 +1,9 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
-import {Box, Button, Typography} from '@wso2/oxygen-ui';
-import {Check, Copy} from '@wso2/oxygen-ui-icons-react';
-import type {JSX} from 'react';
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {Box, IconButton, InputAdornment, TextField, Typography} from '@wso2/oxygen-ui';
+import {Check, Copy, Eye, EyeOff} from '@wso2/oxygen-ui-icons-react';
+import {useCallback, useEffect, useRef, useState, type JSX} from 'react';
 import {useTranslation} from 'react-i18next';
 import type {FlowComponent} from '../../../models/flow';
 
@@ -38,6 +22,10 @@ interface CopyableTextAdapterProps {
  * in the component configuration. When the copy button is clicked, it attempts to copy the value to the clipboard
  * and provides feedback to the user.
  *
+ * The copy control is an icon button inside the field in both layouts. When the component is `masked`, the value
+ * sits in a read-only password field that can be revealed and copied, so a secret is copyable without being readable
+ * at a glance.
+ *
  * @param {CopyableTextAdapterProps} props - The properties for the adapter, including the flow component
  * configuration, the resolve function for template strings, and any additional data needed to source the value.
  * @returns {JSX.Element} The rendered copyable text field with label and copy button.
@@ -49,6 +37,7 @@ export default function CopyableTextAdapter({
 }: CopyableTextAdapterProps): JSX.Element {
   const {t} = useTranslation();
   const [copied, setCopied] = useState(false);
+  const [isRevealed, setIsRevealed] = useState(false);
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
@@ -83,6 +72,62 @@ export default function CopyableTextAdapter({
     copyTimeoutRef.current = setTimeout(() => setCopied(false), 3000);
   }, [value]);
 
+  const copyLabel = copied ? t('common:actions.copied', 'Copied!') : t('common:actions.copy', 'Copy');
+
+  const copyButton = (
+    <IconButton
+      aria-label={copyLabel}
+      onClick={() => {
+        void handleCopy();
+      }}
+      edge="end"
+      size="small"
+    >
+      {copied ? <Check size={16} /> : <Copy size={16} />}
+    </IconButton>
+  );
+
+  if (component.masked) {
+    return (
+      <Box sx={{display: 'flex', flexDirection: 'column', gap: 0.5, width: '100%'}}>
+        {label && (
+          <Typography variant="body2" color="text.secondary" sx={{fontWeight: 500}}>
+            {label}
+          </Typography>
+        )}
+        <TextField
+          fullWidth
+          size="small"
+          id={component.id ?? sourceKey}
+          data-testid={component.id ?? sourceKey}
+          type={isRevealed ? 'text' : 'password'}
+          value={value}
+          slotProps={{
+            htmlInput: {'aria-label': label, autoComplete: 'off'},
+            input: {
+              readOnly: true,
+              endAdornment: (
+                <InputAdornment position="end">
+                  <IconButton
+                    aria-label={isRevealed ? t('common:actions.hide', 'Hide') : t('common:actions.show', 'Show')}
+                    onClick={() => setIsRevealed((previous) => !previous)}
+                    edge="end"
+                    size="small"
+                  >
+                    {isRevealed ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </IconButton>
+                  <Box component="span" sx={{ml: 0.5}}>
+                    {copyButton}
+                  </Box>
+                </InputAdornment>
+              ),
+            },
+          }}
+        />
+      </Box>
+    );
+  }
+
   return (
     <Box sx={{display: 'flex', flexDirection: 'column', gap: 0.5, width: '100%'}}>
       {label && (
@@ -99,7 +144,9 @@ export default function CopyableTextAdapter({
           borderRadius: 1,
           display: 'flex',
           gap: 1,
-          p: 1.5,
+          pl: 1.5,
+          pr: 1,
+          py: 0.75,
         }}
       >
         <Typography
@@ -115,18 +162,7 @@ export default function CopyableTextAdapter({
         >
           {value}
         </Typography>
-        <Button
-          variant={copied ? 'text' : 'outlined'}
-          size="small"
-          color={copied ? 'success' : 'primary'}
-          startIcon={copied ? <Check size={16} /> : <Copy size={16} />}
-          onClick={() => {
-            void handleCopy();
-          }}
-          aria-label={copied ? t('common:actions.copied', 'Copied!') : t('common:actions.copy', 'Copy')}
-        >
-          {copied ? t('common:actions.copied', 'Copied!') : t('common:actions.copy', 'Copy')}
-        </Button>
+        {copyButton}
       </Box>
     </Box>
   );

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package presentation
 
@@ -28,6 +13,9 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 const testDeploymentID = "test-deployment-id"
@@ -44,11 +32,11 @@ func TestDefinitionStoreTestSuite(t *testing.T) {
 }
 
 func (suite *DefinitionStoreTestSuite) SetupTest() {
+	loadRuntimeForScope()
 	suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 	suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 	suite.store = &definitionStore{
-		dbProvider:   suite.mockDBProvider,
-		deploymentID: testDeploymentID,
+		dbProvider: suite.mockDBProvider,
 	}
 }
 
@@ -56,8 +44,7 @@ func (suite *DefinitionStoreTestSuite) refreshMocks() {
 	suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 	suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
 	suite.store = &definitionStore{
-		dbProvider:   suite.mockDBProvider,
-		deploymentID: testDeploymentID,
+		dbProvider: suite.mockDBProvider,
 	}
 }
 
@@ -78,9 +65,6 @@ func rowFromDTO(t *testing.T, dto PresentationDefinitionDTO) map[string]interfac
 		"format":      dto.Format,
 		"claims":      claimsJSON,
 	}
-	if dto.EnforceTrustedIssuer != nil {
-		row["enforce_trusted_issuer"] = *dto.EnforceTrustedIssuer
-	}
 	if authorities != nil {
 		row["trusted_authorities"] = authorities
 	}
@@ -88,48 +72,33 @@ func rowFromDTO(t *testing.T, dto PresentationDefinitionDTO) map[string]interfac
 }
 
 func (suite *DefinitionStoreTestSuite) TestDefinitionStoreRoundTripTrustFields() {
-	enforce := true
 	original := PresentationDefinitionDTO{
-		ID:                   "id-1",
-		Handle:               "eudi-pid",
-		VCT:                  "urn:eudi:pid:de:1",
-		Format:               DefaultCredentialFormat,
-		MandatoryClaims:      []string{"given_name"},
-		EnforceTrustedIssuer: &enforce,
-		TrustedAuthorities:   []string{"root-a", "root-b"},
+		ID:              "id-1",
+		Handle:          "eudi-pid",
+		VCT:             "urn:eudi:pid:de:1",
+		Format:          DefaultCredentialFormat,
+		MandatoryClaims: []string{"given_name"},
+		TrustedAuthorities: []TrustedAuthority{
+			{Name: "root-a", Certificate: "pem-a"}, {Name: "root-b", Certificate: "pem-b"},
+		},
+		SubjectClaim: "given_name",
 	}
 
 	got, err := buildDefinitionDTOFromRow(rowFromDTO(suite.T(), original))
 	suite.Require().NoError(err)
-	suite.Require().NotNil(got.EnforceTrustedIssuer)
-	suite.True(*got.EnforceTrustedIssuer)
-	suite.Equal([]string{"root-a", "root-b"}, got.TrustedAuthorities)
+	suite.Equal(original.TrustedAuthorities, got.TrustedAuthorities)
+	suite.Equal(original.SubjectClaim, got.SubjectClaim)
 }
 
 func (suite *DefinitionStoreTestSuite) TestDefinitionStoreRoundTripTrustFieldsNull() {
-	// Omitted (nil) enforce + empty authorities persist as NULL and reload as
-	// nil/empty, preserving the "inherit / accept any" semantics.
+	// Empty authorities persist as NULL and reload empty.
 	got, err := buildDefinitionDTOFromRow(rowFromDTO(suite.T(), PresentationDefinitionDTO{
 		ID:     "id-2",
 		Handle: "h",
 		VCT:    "v",
 	}))
 	suite.Require().NoError(err)
-	suite.Nil(got.EnforceTrustedIssuer)
 	suite.Empty(got.TrustedAuthorities)
-}
-
-func (suite *DefinitionStoreTestSuite) TestColumnNullableBoolFromInt() {
-	// SQLite returns INTEGER for BOOLEAN columns.
-	got := columnNullableBool(int64(1))
-	suite.Require().NotNil(got)
-	suite.True(*got)
-
-	got = columnNullableBool(int64(0))
-	suite.Require().NotNil(got)
-	suite.False(*got)
-
-	suite.Nil(columnNullableBool(nil))
 }
 
 func (suite *DefinitionStoreTestSuite) TestCreate() {
@@ -204,17 +173,15 @@ func (suite *DefinitionStoreTestSuite) TestGetByID() {
 			id:   "def-1",
 			setupMocks: func() {
 				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
-				enforce := true
 				suite.mockDBClient.On("QueryContext", mock.Anything, queryGetDefinitionByID,
 					"def-1", testDeploymentID,
 				).Return([]map[string]interface{}{
 					rowFromDTO(suite.T(), PresentationDefinitionDTO{
 						ID: "def-1", Handle: "eudi-pid", OUID: "ou-1",
 						VCT: "urn:eudi:pid:de:1", Format: "dc+sd-jwt",
-						MandatoryClaims:      []string{"given_name"},
-						OptionalClaims:       []string{"birthdate"},
-						EnforceTrustedIssuer: &enforce,
-						TrustedAuthorities:   []string{"root-ca"},
+						MandatoryClaims:    []string{"given_name"},
+						OptionalClaims:     []string{"birthdate"},
+						TrustedAuthorities: []TrustedAuthority{{Name: "root-ca", Certificate: "pem"}},
 					}),
 				}, nil)
 			},
@@ -223,9 +190,7 @@ func (suite *DefinitionStoreTestSuite) TestGetByID() {
 				suite.Equal("eudi-pid", got.Handle)
 				suite.Equal([]string{"given_name"}, got.MandatoryClaims)
 				suite.Equal([]string{"birthdate"}, got.OptionalClaims)
-				suite.Require().NotNil(got.EnforceTrustedIssuer)
-				suite.True(*got.EnforceTrustedIssuer)
-				suite.Equal([]string{"root-ca"}, got.TrustedAuthorities)
+				suite.Equal([]TrustedAuthority{{Name: "root-ca", Certificate: "pem"}}, got.TrustedAuthorities)
 			},
 		},
 		{
@@ -591,25 +556,6 @@ func (suite *DefinitionStoreTestSuite) TestIsDeclarative() {
 	suite.False(isDeclarative)
 }
 
-func (suite *DefinitionStoreTestSuite) TestNullableBool() {
-	suite.Nil(nullableBool(nil))
-
-	enforce := true
-	suite.Equal(true, nullableBool(&enforce))
-
-	disable := false
-	suite.Equal(false, nullableBool(&disable))
-}
-
-func (suite *DefinitionStoreTestSuite) TestColumnNullableBoolFromBool() {
-	got := columnNullableBool(true)
-	suite.Require().NotNil(got)
-	suite.True(*got)
-
-	// An unsupported type yields a nil pointer (inherit the engine default).
-	suite.Nil(columnNullableBool("not-a-bool"))
-}
-
 func (suite *DefinitionStoreTestSuite) TestColumnStringFromBytesAndDefault() {
 	suite.Equal("from-bytes", columnString([]byte("from-bytes")))
 	suite.Equal("from-string", columnString("from-string"))
@@ -646,4 +592,134 @@ func (suite *DefinitionStoreTestSuite) TestBuildDefinitionDTOFromRowMalformedTru
 	got, err := buildDefinitionDTOFromRow(row)
 	suite.Error(err)
 	suite.Nil(got)
+}
+
+func (suite *DefinitionStoreTestSuite) TestBuildDefinitionDTOFromRowRejectsNameOnlyTrustedAuthorities() {
+	row := map[string]interface{}{
+		"id":                  "def-1",
+		"handle":              "h",
+		"vct":                 "v",
+		"trusted_authorities": `["root-a"]`,
+	}
+	got, err := buildDefinitionDTOFromRow(row)
+	suite.Error(err)
+	suite.Nil(got)
+}
+
+// loadRuntimeForScope loads a server runtime naming the deployment these tests assert on. The store
+// resolves its deployment from the runtime rather than holding one, and other suites in this package
+// reset the runtime, so it is loaded per test rather than once for the package.
+func loadRuntimeForScope() {
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: testDeploymentID},
+	})
+}
+
+func (suite *DefinitionStoreTestSuite) TestListSummariesByOUID() {
+	testCases := []struct {
+		name       string
+		setupMocks func()
+		shouldErr  bool
+	}{
+		{
+			name: "ReturnsOwnedRows",
+			setupMocks: func() {
+				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+				suite.mockDBClient.On("QueryContext", mock.Anything, queryListDefinitionSummariesByOUID,
+					"ou-1", testDeploymentID).
+					Return([]map[string]interface{}{
+						{
+							"id": "id-1", "handle": "h1", "ou_id": "ou-1",
+							"name": "N1", "vct": "v1", "format": "f",
+						},
+					}, nil)
+			},
+		},
+		{
+			name: "QueryError",
+			setupMocks: func() {
+				suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+				suite.mockDBClient.On("QueryContext", mock.Anything, queryListDefinitionSummariesByOUID,
+					"ou-1", testDeploymentID).
+					Return(nil, errors.New("query failed"))
+			},
+			shouldErr: true,
+		},
+		{
+			name: "DBClientError",
+			setupMocks: func() {
+				suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("db error"))
+			},
+			shouldErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			suite.refreshMocks()
+			tc.setupMocks()
+			summaries, err := suite.store.ListPresentationDefinitionSummariesByOUID(context.Background(), "ou-1")
+			if tc.shouldErr {
+				suite.Error(err)
+				suite.Nil(summaries)
+				return
+			}
+			suite.NoError(err)
+			suite.Require().Len(summaries, 1)
+			suite.Equal("id-1", summaries[0].ID)
+			suite.Equal("ou-1", summaries[0].OUID)
+		})
+	}
+}
+
+func (suite *DefinitionStoreTestSuite) TestListSummariesByProject() {
+	suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+	suite.mockDBClient.On("QueryContext", mock.Anything, queryListDefinitionSummariesByProject,
+		"proj-1", testDeploymentID).
+		Return([]map[string]interface{}{
+			{"id": "id-1", "handle": "h1", "ou_id": "ou-1", "project_id": "proj-1", "name": "N1", "vct": "v1"},
+		}, nil)
+
+	summaries, err := suite.store.ListPresentationDefinitionSummariesByProject(context.Background(), "proj-1")
+	suite.Require().NoError(err)
+	suite.Require().Len(summaries, 1)
+	suite.Equal("proj-1", summaries[0].ProjectID)
+}
+
+func (suite *DefinitionStoreTestSuite) TestCountByProject() {
+	for name, tc := range map[string]struct {
+		rows    []map[string]interface{}
+		err     error
+		want    int
+		wantErr bool
+	}{
+		"int64":       {rows: []map[string]interface{}{{"total": int64(2)}}, want: 2},
+		"int":         {rows: []map[string]interface{}{{"total": 3}}, want: 3},
+		"float64":     {rows: []map[string]interface{}{{"total": float64(4)}}, want: 4},
+		"no row":      {rows: []map[string]interface{}{}, wantErr: true},
+		"bad type":    {rows: []map[string]interface{}{{"total": "2"}}, wantErr: true},
+		"query error": {err: errors.New("boom"), wantErr: true},
+	} {
+		suite.Run(name, func() {
+			suite.refreshMocks()
+			suite.mockDBProvider.On("GetConfigDBClient").Return(suite.mockDBClient, nil)
+			suite.mockDBClient.On("QueryContext", mock.Anything, queryCountDefinitionsByProject, "proj-1",
+				testDeploymentID).
+				Return(tc.rows, tc.err)
+
+			count, err := suite.store.CountPresentationDefinitionsByProject(context.Background(), "proj-1")
+			if tc.wantErr {
+				suite.Error(err)
+				return
+			}
+			suite.Require().NoError(err)
+			suite.Equal(tc.want, count)
+		})
+	}
+
+	suite.refreshMocks()
+	suite.mockDBProvider.On("GetConfigDBClient").Return(nil, errors.New("db error"))
+	_, err := suite.store.CountPresentationDefinitionsByProject(context.Background(), "proj-1")
+	suite.Error(err)
 }

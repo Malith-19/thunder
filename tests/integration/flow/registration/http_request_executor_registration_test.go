@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package registration
 
@@ -22,13 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/suite"
 	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
-	"github.com/stretchr/testify/suite"
-)
-
-const (
-	mockHTTPServerPortReg = 9091
 )
 
 var (
@@ -147,7 +128,7 @@ var (
 				"id":   "create_external_profile",
 				"type": "TASK_EXECUTION",
 				"properties": map[string]interface{}{
-					"url":    "http://localhost:9091/api/users",
+					"url":    common.MockHTTPBaseURL + "/api/users",
 					"method": "POST",
 					"headers": map[string]interface{}{
 						"Content-Type":  "application/json",
@@ -194,7 +175,8 @@ var (
 	}
 
 	httpRequestRegTestEntityType = testutils.UserType{
-		Name: "http_request_reg_test_person",
+		Handle:      "http_request_reg_test_person",
+		DisplayName: "Http Request Reg Test Person",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -219,9 +201,9 @@ var (
 		Name:                      "HTTP Request Executor Registration Test Application",
 		Description:               "Application for testing HTTP request executor in registration flows",
 		IsRegistrationFlowEnabled: true,
-		AllowedUserTypes:          []string{httpRequestRegTestEntityType.Name},
+		AllowedUserTypes:          []string{httpRequestRegTestEntityType.Handle},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 )
@@ -262,6 +244,13 @@ func (ts *HTTPRequestRegistrationFlowTestSuite) SetupSuite() {
 	}
 	httpRequestRegEntityTypeID = schemaID
 
+	// Create mock HTTP server
+	ts.mockServer, err = testutils.NewMockHTTPServer()
+	if err != nil {
+		ts.T().Fatalf("Failed to create mock HTTP server: %v", err)
+	}
+	common.UseMockHTTPServer(httpRequestRegistrationFlow, ts.mockServer)
+
 	// Create registration flow
 	flowID, err := testutils.CreateFlow(httpRequestRegistrationFlow)
 	if err != nil {
@@ -285,15 +274,6 @@ func (ts *HTTPRequestRegistrationFlowTestSuite) SetupSuite() {
 		ts.T().Fatalf("Failed to create test application during setup: %v", err)
 	}
 	httpRequestRegTestAppID = appID
-
-	// Start mock HTTP server
-	ts.mockServer = testutils.NewMockHTTPServer(mockHTTPServerPortReg)
-	err = ts.mockServer.Start()
-	if err != nil {
-		ts.T().Fatalf("Failed to start mock HTTP server: %v", err)
-	}
-	time.Sleep(100 * time.Millisecond)
-	ts.T().Log("Mock HTTP server started successfully")
 }
 
 func (ts *HTTPRequestRegistrationFlowTestSuite) TearDownSuite() {
@@ -324,17 +304,17 @@ func (ts *HTTPRequestRegistrationFlowTestSuite) TearDownSuite() {
 		}
 	}
 
-	// Delete test organization unit
-	if httpRequestRegTestOUID != "" {
-		if err := testutils.DeleteOrganizationUnit(httpRequestRegTestOUID); err != nil {
-			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
 	// Delete test user type
 	if httpRequestRegEntityTypeID != "" {
 		if err := testutils.DeleteUserType(httpRequestRegEntityTypeID); err != nil {
 			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
+		}
+	}
+
+	// Delete test organization unit
+	if httpRequestRegTestOUID != "" {
+		if err := testutils.DeleteOrganizationUnit(httpRequestRegTestOUID); err != nil {
+			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
 		}
 	}
 }

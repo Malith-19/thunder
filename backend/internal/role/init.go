@@ -1,24 +1,11 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package role
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -27,13 +14,20 @@ import (
 	"github.com/thunder-id/thunderid/internal/group"
 	oupkg "github.com/thunder-id/thunderid/internal/ou"
 	resourcepkg "github.com/thunder-id/thunderid/internal/resource"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
 // Initialize initializes the role service and registers its routes.
+//
+// bus is required: the role and role assignment services publish the audit event of every role they
+// create, update or delete, and of every assignee they add or remove, on it.
 func Initialize(
 	mux *http.ServeMux,
 	entityService entity.EntityServiceInterface,
@@ -41,10 +35,18 @@ func Initialize(
 	ouService oupkg.OrganizationUnitServiceInterface,
 	resourceService resourcepkg.ResourceServiceInterface,
 	entityTypeService entitytype.EntityTypeServiceInterface,
+	authzService sysauthz.SystemAuthorizationServiceInterface,
+	sharingService sharing.SharingServiceInterface,
+	bus eventbus.EventBusInterface,
+	projectValidator projectOUValidator,
 ) (
 	RoleServiceInterface, RoleAssignmentServiceInterface, oupkg.OURoleResolver,
 	declarativeresource.ResourceExporter, error,
 ) {
+	if bus == nil {
+		return nil, nil, nil, nil, errNilEventBus
+	}
+
 	// Step 1: Initialize store and transactioner based on store mode (no declarative loading yet)
 	roleStore, transactioner, fileStore, dbStore, err := initializeStore()
 	if err != nil {
@@ -53,24 +55,45 @@ func Initialize(
 
 	// Step 2: Create service with store
 	roleService := newRoleService(
-		roleStore, entityService, groupService, ouService, resourceService,
-		transactioner,
+		roleStore, entityService, groupService, ouService, resourceService, transactioner, authzService,
+		sharingService, bus, projectValidator)
+	assignmentService := newRoleAssignmentService(
+		roleStore, entityService, groupService, entityTypeService, resourceService, transactioner, authzService,
+		sharingService, bus,
 	)
+	managed := managedresource.GetStore()
+	setManagedStore(roleService, managed)
+	assignmentService.managed = managed
+
+	// Registered before declarative resources load, because loading seeds the sharing policies those
+	// files declare and the framework refuses a type it does not know.
+	sharingService.RegisterResourceType(newRoleSharingDeclaration(roleService, assignmentService, roleStore, ouService))
 
 	// Step 3: Load declarative resources into store (if applicable)
 	if fileStore != nil {
-		if err := loadDeclarativeResources(fileStore, dbStore, roleService); err != nil {
+		// One document, read once per thing it carries: the role, then its sharing policies.
+		if err := loadDeclarativeResources(fileStore, dbStore, roleService, resourceService); err != nil {
 			return nil, nil, nil, nil, err
+		}
+		if err := sharingService.LoadDeclarativeResources(
+			context.Background(), makeRoleSharingConfig(roleService)); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if err := placeDeclaredAssignments(
+			context.Background(), fileStore, entityService, groupService, sharingService); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("failed to load role resources: %w", err)
 		}
 	}
 
-	assignmentService := newRoleAssignmentService(
-		roleStore, entityService, groupService, entityTypeService, transactioner,
-	)
+	// Step 4: Drop the mandates no user share holds up any longer, once the declared role policies are in.
+	if err := assignmentService.reconcileMandatedAssignments(context.Background()); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("failed to reconcile mandated role assignments: %w", err)
+	}
+
 	roleHandler := newRoleHandler(roleService, assignmentService)
 	registerRoutes(mux, roleHandler)
-	exporter := newRoleExporter(roleService, assignmentService)
-	ouRoleResolver := newOURoleResolver(roleStore)
+	exporter := newRoleExporter(roleService, assignmentService, sharingService)
+	ouRoleResolver := newOURoleResolver(roleService)
 	return roleService, assignmentService, ouRoleResolver, exporter, nil
 }
 
@@ -201,4 +224,70 @@ func registerRoutes(mux *http.ServeMux, roleHandler *roleHandler) {
 		func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		}, opts3))
+
+	// Sharing policies live under the role they govern: a policy has no life of its own.
+	opts5 := middleware.CORSOptions{
+		AllowedMethods:   []string{"GET", "POST"},
+		AllowedHeaders:   middleware.DefaultAllowedHeaders,
+		AllowCredentials: true,
+		MaxAge:           600,
+	}
+	mux.HandleFunc(middleware.WithCORS("POST /roles/{id}/sharing-policies",
+		roleHandler.HandleSharingPolicyPostRequest, opts5))
+	mux.HandleFunc(middleware.WithCORS("GET /roles/{id}/sharing-policies",
+		roleHandler.HandleSharingPolicyListRequest, opts5))
+	// Without its own preflight route this collection falls to OPTIONS /roles/{id}, which does not
+	// allow POST, and the browser blocks the create.
+	mux.HandleFunc(middleware.WithCORS("OPTIONS /roles/{id}/sharing-policies",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, opts5))
+	mux.HandleFunc(middleware.WithCORS("GET /roles/{id}/overlay-rules",
+		roleHandler.HandleOverlayRuleGetRequest, opts5))
+	mux.HandleFunc(middleware.WithCORS("OPTIONS /roles/{id}/overlay-rules",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, opts5))
+
+	opts6 := middleware.CORSOptions{
+		AllowedMethods:   []string{"GET", "PUT", "DELETE"},
+		AllowedHeaders:   middleware.DefaultAllowedHeaders,
+		AllowCredentials: true,
+		MaxAge:           600,
+	}
+	mux.HandleFunc(middleware.WithCORS("GET /roles/{id}/sharing-policies/{policyId}",
+		roleHandler.HandleSharingPolicyGetRequest, opts6))
+	mux.HandleFunc(middleware.WithCORS("PUT /roles/{id}/sharing-policies/{policyId}",
+		roleHandler.HandleSharingPolicyPutRequest, opts6))
+	mux.HandleFunc(middleware.WithCORS("DELETE /roles/{id}/sharing-policies/{policyId}",
+		roleHandler.HandleSharingPolicyDeleteRequest, opts6))
+	mux.HandleFunc(middleware.WithCORS("OPTIONS /roles/{id}/sharing-policies/{policyId}",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, opts6))
+}
+
+// SetSystemFlowProvider gives the role service the engine that runs the system flows around its writes.
+// It is bound after the service, once the engine exists, and only on a server that issues tokens. A
+// service that cannot take it is reported rather than left without one.
+func SetSystemFlowProvider(service RoleServiceInterface, provider systemFlowProvider) error {
+	rs, ok := service.(*roleService)
+	if !ok {
+		return fmt.Errorf("role service does not support system flow provider injection")
+	}
+	rs.systemFlows = provider
+	return nil
+}
+
+// SetAssignmentSystemFlowProvider gives the role assignment service the engine that runs the system flows around
+// its writes. It is bound after the service, once the engine exists, and only on a server that issues
+// tokens. A service that cannot take it is reported rather than left without one.
+func SetAssignmentSystemFlowProvider(service RoleAssignmentServiceInterface,
+	provider systemFlowProvider) error {
+	as, ok := service.(*roleAssignmentService)
+	if !ok {
+		return fmt.Errorf("role assignment service does not support system flow provider injection")
+	}
+	as.systemFlows = provider
+	return nil
 }

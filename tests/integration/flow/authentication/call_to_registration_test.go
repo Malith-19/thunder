@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -59,8 +44,9 @@ func (ts *CallToRegistrationFlowTestSuite) SetupSuite() {
 	ts.ouID = ouID
 
 	userType := testutils.UserType{
-		Name: "call-reg-user-type",
-		OUID: ts.ouID,
+		Handle:      "call-reg-user-type",
+		DisplayName: "Call Reg User Type",
+		OUID:        ts.ouID,
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type":   "string",
@@ -83,7 +69,7 @@ func (ts *CallToRegistrationFlowTestSuite) SetupSuite() {
 
 	// Pre-create a user whose username the error-path test will attempt to duplicate
 	existingUser := testutils.User{
-		Type: userType.Name,
+		Type: userType.Handle,
 		OUID: ts.ouID,
 		Attributes: []byte(`{
 			"username": "call_reg_existing_user",
@@ -246,9 +232,9 @@ func (ts *CallToRegistrationFlowTestSuite) SetupSuite() {
 		ClientID:                  "call_to_reg_test_client",
 		ClientSecret:              "call_to_reg_test_secret",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{userType.Name},
+		AllowedUserTypes:          []string{userType.Handle},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId"},
+			"userAttributes": []string{"userTypeHandle", "ouId"},
 		},
 	}
 	appID, err := testutils.CreateApplication(app)

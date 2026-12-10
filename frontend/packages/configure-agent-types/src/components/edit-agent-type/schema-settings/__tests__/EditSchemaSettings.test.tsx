@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {render, screen, waitFor, within, userEvent} from '@thunderid/test-utils';
 import {describe, it, expect, vi, beforeEach} from 'vitest';
@@ -22,9 +7,18 @@ import type {SchemaPropertyInput} from '../../../../models/property-definition';
 import EditSchemaSettings from '../EditSchemaSettings';
 
 // I18nTextInput renders a complex i18n-aware widget; replace it with a simple text input.
-vi.mock('@thunderid/components', () => ({
-  I18nTextInput: ({value, onChange}: {value: string; onChange: (val: string) => void}) => (
-    <input data-testid="i18n-text-input" value={value} onChange={(e) => onChange(e.target.value)} />
+vi.mock('@thunderid/components', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@thunderid/components')>()),
+  I18nTextInput: ({
+    value,
+    onChange,
+    disabled = false,
+  }: {
+    value: string;
+    onChange: (val: string) => void;
+    disabled?: boolean;
+  }) => (
+    <input data-testid="i18n-text-input" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} />
   ),
 }));
 
@@ -60,12 +54,40 @@ describe('EditSchemaSettings (agent-type)', () => {
     vi.clearAllMocks();
   });
 
+  it.each(['email', 'mobile'] as const)('requires a regex for %s attributes', async (type) => {
+    const user = userEvent.setup();
+    const {rerender} = render(
+      <EditSchemaSettings
+        properties={[{...baseProperties[0], type, regex: '^custom$'}]}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+      />,
+    );
+    const input = screen.getByDisplayValue('^custom$');
+    expect(input).toBeRequired();
+    await user.clear(input);
+    rerender(
+      <EditSchemaSettings
+        properties={[{...baseProperties[0], type, regex: ''}]}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+      />,
+    );
+    expect(
+      screen.getByText(
+        type === 'email'
+          ? 'Enter a regular expression for email attributes.'
+          : 'Enter a regular expression for mobile attributes.',
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('resets unique and credential when changing type to boolean', async () => {
     const user = userEvent.setup();
     const props = {
       properties: [{...baseProperties[0], unique: true, credential: true}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -86,12 +108,54 @@ describe('EditSchemaSettings (agent-type)', () => {
     );
   });
 
+  it.each([
+    ['email', 'Email', '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$'],
+    ['mobile', 'Mobile', '^\\+[1-9]\\d{1,14}$'],
+  ] as const)('applies the default regex and hides allowed values for %s', async (type, label, regex) => {
+    const user = userEvent.setup();
+    const {rerender} = render(
+      <EditSchemaSettings
+        properties={[{...baseProperties[0], regex: '^[a-z]+$'}]}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+      />,
+    );
+    await user.click(screen.getByRole('combobox'));
+    await user.click(await screen.findByRole('option', {name: label}));
+    expect(mockOnPropertiesChange).toHaveBeenCalledWith([expect.objectContaining({type, regex, enum: []})]);
+    rerender(
+      <EditSchemaSettings
+        properties={[{...baseProperties[0], type, regex}]}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+      />,
+    );
+    expect(screen.getByDisplayValue(regex)).toBeInTheDocument();
+    expect(screen.queryByText(/Allowed Values/i)).not.toBeInTheDocument();
+  });
+
+  it.each(['email', 'mobile'] as const)('preserves uniqueness when changing type to %s', async (type) => {
+    const user = userEvent.setup();
+    render(
+      <EditSchemaSettings
+        properties={[{...baseProperties[0], unique: true, credential: true}]}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+      />,
+    );
+    await user.click(screen.getByRole('combobox'));
+    await user.click(await screen.findByRole('option', {name: type === 'email' ? 'Email' : 'Mobile'}));
+    expect(mockOnPropertiesChange).toHaveBeenCalledWith([
+      expect.objectContaining({type, unique: true, credential: false}),
+    ]);
+  });
+
   it('preserves enum values when changing type to enum', async () => {
     const user = userEvent.setup();
     const props = {
       properties: [{...baseProperties[0], enum: ['ACTIVE', 'INACTIVE']}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -116,7 +180,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], type: 'enum' as const, enum: ['A', 'B']}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -142,7 +206,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], type: 'enum' as const, enum: ['ACTIVE']}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -160,7 +224,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], type: 'enum' as const, enum: []}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -178,7 +242,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], type: 'enum' as const, enum: ['ACTIVE', 'INACTIVE']}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -197,7 +261,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], credential: true}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -210,12 +274,75 @@ describe('EditSchemaSettings (agent-type)', () => {
     });
   });
 
+  it.each([
+    [true, true],
+    [false, false],
+  ])('warns about existing hashed values only for an existing agent type (edit mode %s)', async (isEditMode, warns) => {
+    const user = userEvent.setup();
+    render(
+      <EditSchemaSettings
+        properties={[{...baseProperties[0], credential: true}]}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+        isEditMode={isEditMode}
+      />,
+    );
+
+    await user.click(screen.getByRole('checkbox', {name: /values will be hashed/i}));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/removing the credential flag/i)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/existing hashed values may become inaccessible/i) !== null).toBe(warns);
+  });
+
+  it('moves a property and sets whether an optional one is asked for on create', async () => {
+    const user = userEvent.setup();
+    render(
+      <EditSchemaSettings
+        properties={baseProperties}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+      />,
+    );
+
+    await user.click(screen.getAllByRole('button', {name: 'Move down'})[0]);
+    expect(mockOnPropertiesChange).toHaveBeenLastCalledWith([baseProperties[1], baseProperties[0]]);
+
+    // Only the optional property offers the choice.
+    const [askOnCreate] = screen.getAllByLabelText(/ask when created/i);
+    expect(screen.getAllByLabelText(/ask when created/i)).toHaveLength(1);
+    expect(askOnCreate).toBeChecked();
+    await user.click(askOnCreate);
+    expect(mockOnPropertiesChange).toHaveBeenLastCalledWith([
+      baseProperties[0],
+      {...baseProperties[1], hiddenOnCreate: true},
+    ]);
+  });
+
+  it('shows the remove button when it gets keyboard focus', async () => {
+    const user = userEvent.setup();
+    render(
+      <EditSchemaSettings
+        properties={baseProperties}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+      />,
+    );
+
+    // Move down comes first in tab order; Move up is disabled on the first property.
+    await user.tab();
+    await user.tab();
+    const [firstRemove] = screen.getAllByRole('button', {name: 'Remove property'});
+    expect(firstRemove).toHaveFocus();
+    await waitFor(() => expect(getComputedStyle(firstRemove).opacity).toBe('1'));
+  });
+
   it('confirms credential removal via the dialog', async () => {
     const user = userEvent.setup();
     const props = {
       properties: [{...baseProperties[0], credential: true}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -237,7 +364,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], credential: true}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -258,7 +385,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], credential: false, unique: true}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -276,7 +403,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: baseProperties,
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -293,7 +420,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [baseProperties[0]],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -306,7 +433,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: baseProperties,
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -322,12 +449,12 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [baseProperties[0]],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
 
-    const nameInput = screen.getByPlaceholderText(/e\.g\., email, age, address/i);
+    const nameInput = screen.getByPlaceholderText(/e\.g\., model, environment, team/i);
     await user.type(nameInput, 'X');
 
     expect(mockOnPropertiesChange).toHaveBeenCalledWith(
@@ -340,12 +467,12 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], required: false}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
 
-    const requiredCheckbox = screen.getByRole('checkbox', {name: /this field must be provided/i});
+    const requiredCheckbox = screen.getByRole('checkbox', {name: /agents must provide a value for this field/i});
     await user.click(requiredCheckbox);
 
     expect(mockOnPropertiesChange).toHaveBeenCalledWith(
@@ -358,12 +485,12 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], unique: false}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
 
-    const uniqueCheckbox = screen.getByRole('checkbox', {name: /each user must have a distinct value/i});
+    const uniqueCheckbox = screen.getByRole('checkbox', {name: /each agent must have a distinct value/i});
     await user.click(uniqueCheckbox);
 
     expect(mockOnPropertiesChange).toHaveBeenCalledWith(
@@ -376,7 +503,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [baseProperties[0]],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -394,7 +521,7 @@ describe('EditSchemaSettings (agent-type)', () => {
     const props = {
       properties: [{...baseProperties[0], type: 'enum' as const, enum: []}],
       onPropertiesChange: mockOnPropertiesChange,
-      agentTypeName: 'Test',
+      agentTypeHandle: 'test',
     };
 
     render(<EditSchemaSettings {...props} />);
@@ -403,5 +530,24 @@ describe('EditSchemaSettings (agent-type)', () => {
     await user.click(addButton);
 
     expect(mockOnPropertiesChange).not.toHaveBeenCalled();
+  });
+
+  it('offers no editing when disabled', () => {
+    render(
+      <EditSchemaSettings
+        properties={[...baseProperties, {...baseProperties[1], id: '2', name: 'tier', type: 'enum', enum: ['gold']}]}
+        onPropertiesChange={mockOnPropertiesChange}
+        agentTypeHandle="test"
+        disabled
+      />,
+    );
+
+    expect(screen.getByDisplayValue('email')).toBeDisabled();
+    screen.getAllByTestId('i18n-text-input').forEach((input) => expect(input).toBeDisabled());
+    screen.getAllByRole('checkbox').forEach((checkbox) => expect(checkbox).toBeDisabled());
+    expect(screen.getByRole('button', {name: /^add$/i})).toBeDisabled();
+    expect(screen.queryByRole('button', {name: 'Add property'})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: 'Remove property'})).not.toBeInTheDocument();
+    expect(screen.getByText('gold').closest('.MuiChip-root')?.querySelector('.MuiChip-deleteIcon')).toBeNull();
   });
 });

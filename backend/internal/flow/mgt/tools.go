@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
@@ -22,6 +7,7 @@ import (
 	"context"
 	"fmt"
 
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -42,8 +28,11 @@ func registerMCPTools(server *mcp.Server, flowService FlowMgtServiceInterface) {
 	}
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "thunderid_list_flows",
-		Description: `List available flows. Supports optional filtering by flow_type.`,
+		Name: "list_flows",
+		Description: `List available flows. Supports optional filtering by flow_type.
+
+Behavior:
+- With project_id, lists only the flows of the project. A project that does not exist has no flows.`,
 		InputSchema: getListFlowsSchema(),
 		Annotations: &mcp.ToolAnnotations{
 			Title:        "List Flows",
@@ -52,7 +41,7 @@ func registerMCPTools(server *mcp.Server, flowService FlowMgtServiceInterface) {
 	}, tools.listFlows)
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "thunderid_get_flow_by_handle",
+		Name:        "get_flow_by_handle",
 		Description: `Retrieve a complete definition of a flow by its handle (human-readable identifier).`,
 		InputSchema: getFlowByHandleSchema(),
 		Annotations: &mcp.ToolAnnotations{
@@ -62,7 +51,7 @@ func registerMCPTools(server *mcp.Server, flowService FlowMgtServiceInterface) {
 	}, tools.getFlowByHandle)
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "thunderid_get_flow_by_id",
+		Name:        "get_flow_by_id",
 		Description: `Retrieve a complete definition of a flow by its unique ID (UUID).`,
 		InputSchema: getFlowByIDSchema(),
 		Annotations: &mcp.ToolAnnotations{
@@ -72,7 +61,7 @@ func registerMCPTools(server *mcp.Server, flowService FlowMgtServiceInterface) {
 	}, tools.getFlowByID)
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "thunderid_create_flow",
+		Name: "create_flow",
 		Description: `Create a new authentication or registration flow.
 
 Prerequisites:
@@ -81,19 +70,23 @@ Prerequisites:
 
 Key Requirements:
 - Handle: Lowercase alphanumeric, dashes/underscores allowed (not at start/end). Unique per flow type.
+- Owner: Give ouId, projectId, or both. projectId is required where the deployment serves projects.
+  With only projectId, the flow is placed in the system organization unit. With both, the organization
+  unit must belong to the project.
 - Structure: Must include START and END nodes with at least one functional node in between.
 - Node types: START, END, TASK_EXECUTION, PROMPT.
 - PROMPT nodes: Require 'meta.components' array for UI rendering.
 - Transitions: Use onSuccess/onFailure node IDs to define the path.`,
 		InputSchema: getCreateFlowSchema(),
 		Annotations: &mcp.ToolAnnotations{
-			Title:          "Create Flow",
-			IdempotentHint: false,
+			Title:           "Create Flow",
+			DestructiveHint: new(false),
+			IdempotentHint:  false,
 		},
 	}, tools.createFlow)
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "thunderid_update_flow",
+		Name: "update_flow",
 		Description: `Update an existing flow definition (full replacement for updateable fields).
 
 Provide the COMPLETE flow object to update the flow. Use get_flow_by_handle first to get current state (including ID).
@@ -106,8 +99,9 @@ Workflow:
 Flow versions are automatically tracked. Updating creates a new version.`,
 		InputSchema: getUpdateFlowSchema(),
 		Annotations: &mcp.ToolAnnotations{
-			Title:          "Update Flow",
-			IdempotentHint: true,
+			Title:           "Update Flow",
+			DestructiveHint: new(true),
+			IdempotentHint:  true,
 		},
 	}, tools.updateFlow)
 }
@@ -125,7 +119,13 @@ func (t *flowTools) listFlows(
 
 	flowType := providers.FlowType(input.FlowType)
 
-	listResponse, svcErr := t.flowService.ListFlows(ctx, limit, input.Offset, flowType)
+	var listResponse *FlowListResponse
+	var svcErr *tidcommon.ServiceError
+	if input.ProjectID != "" {
+		listResponse, svcErr = t.flowService.ListFlowsByProject(ctx, input.ProjectID, "", flowType, limit, input.Offset)
+	} else {
+		listResponse, svcErr = t.flowService.ListFlows(ctx, limit, input.Offset, flowType)
+	}
 	if svcErr != nil {
 		return nil, flowListOutput{}, fmt.Errorf("failed to list flows: %s", svcErr.ErrorDescription)
 	}
@@ -196,6 +196,7 @@ func (t *flowTools) updateFlow(
 	updateDef := &FlowDefinition{
 		Handle:       currentFlow.Handle,
 		FlowType:     currentFlow.FlowType,
+		OUID:         currentFlow.OUID,
 		Name:         input.Name,
 		Nodes:        input.Nodes,
 		Interceptors: input.Interceptors,

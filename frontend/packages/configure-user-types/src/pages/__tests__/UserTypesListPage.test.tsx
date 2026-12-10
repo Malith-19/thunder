@@ -1,21 +1,7 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import {CapabilitiesProvider} from '@thunderid/contexts';
 import {render, screen, waitFor, userEvent} from '@thunderid/test-utils';
 import {describe, it, expect, vi, beforeEach} from 'vitest';
 import UserTypesListPage from '../UserTypesListPage';
@@ -46,10 +32,15 @@ vi.mock('@thunderid/logger/react', () => ({
 vi.mock('../../components/UserTypesList', () => ({
   default: () => (
     <div data-testid="user-types-list">
-      <span>Organization Unit: Root Organization</span>
+      <span>Organization unit: Root Organization</span>
     </div>
   ),
 }));
+
+const viewOnly = {
+  can: (_resource: string, action = 'view') => action === 'view',
+  isLoading: false,
+};
 
 describe('UserTypesListPage', () => {
   beforeEach(() => {
@@ -60,7 +51,13 @@ describe('UserTypesListPage', () => {
   it('renders page title', () => {
     render(<UserTypesListPage />);
 
-    expect(screen.getByText('User Types')).toBeInTheDocument();
+    expect(screen.getByText('User types')).toBeInTheDocument();
+  });
+
+  it('sets the document title', async () => {
+    render(<UserTypesListPage />);
+
+    await waitFor(() => expect(document.title).toBe('User types | ThunderID'));
   });
 
   it('renders page description', () => {
@@ -76,6 +73,16 @@ describe('UserTypesListPage', () => {
     expect(createButton).toBeInTheDocument();
   });
 
+  it('hides the create user type button when the admin may not create user types', () => {
+    render(
+      <CapabilitiesProvider capabilities={viewOnly}>
+        <UserTypesListPage />
+      </CapabilitiesProvider>,
+    );
+
+    expect(screen.queryByRole('button', {name: /create user type/i})).not.toBeInTheDocument();
+  });
+
   it('renders UserTypesList component', () => {
     render(<UserTypesListPage />);
 
@@ -85,7 +92,7 @@ describe('UserTypesListPage', () => {
   it('shows organization unit name within the list component', () => {
     render(<UserTypesListPage />);
 
-    expect(screen.getByText('Organization Unit: Root Organization')).toBeInTheDocument();
+    expect(screen.getByText('Organization unit: Root Organization')).toBeInTheDocument();
   });
 
   it('navigates to create page when create button is clicked', async () => {

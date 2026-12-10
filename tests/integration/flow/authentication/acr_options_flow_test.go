@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -24,9 +9,9 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/stretchr/testify/suite"
 	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
-	"github.com/stretchr/testify/suite"
 )
 
 // acrOptionsFlow is a flow that contains a login_options PROMPT node followed by two
@@ -267,7 +252,8 @@ var acrOptionsTestOU = testutils.OrganizationUnit{
 }
 
 var acrOptionsUserType = testutils.UserType{
-	Name: "acr_options_test_person",
+	Handle:      "acr_options_test_person",
+	DisplayName: "Acr Options Test Person",
 	Schema: map[string]interface{}{
 		"username": map[string]interface{}{"type": "string"},
 		"password": map[string]interface{}{"type": "string", "credential": true},
@@ -276,7 +262,7 @@ var acrOptionsUserType = testutils.UserType{
 }
 
 var acrOptionsTestUser = testutils.User{
-	Type: acrOptionsUserType.Name,
+	Type: acrOptionsUserType.Handle,
 	Attributes: json.RawMessage(`{
 		"username": "acroptionsuser",
 		"password": "testpassword",
@@ -285,11 +271,11 @@ var acrOptionsTestUser = testutils.User{
 }
 
 var (
-	acrOptionsTestAppID        string
-	acrOptionsNativeTestAppID  string
-	acrOptionsTestOUID         string
-	acrOptionsFlowID           string
-	acrOptionsUserTypeID       string
+	acrOptionsTestAppID       string
+	acrOptionsNativeTestAppID string
+	acrOptionsTestOUID        string
+	acrOptionsFlowID          string
+	acrOptionsUserTypeID      string
 )
 
 // AcrOptionsFlowTestSuite tests the login_options PROMPT node filtering, ordering,

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package token
 
@@ -27,6 +12,8 @@ import (
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/dpop"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/model"
 	sysconst "github.com/thunder-id/thunderid/internal/system/constants"
+	syscontext "github.com/thunder-id/thunderid/internal/system/context"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/utils"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -41,16 +28,19 @@ type TokenHandlerInterface interface {
 type tokenHandler struct {
 	tokenService     TokenServiceInterface
 	observabilitySvc providers.ObservabilityProvider
+	bus              eventbus.EventBusInterface
 }
 
 // newTokenHandler creates a new instance of tokenHandler.
 func newTokenHandler(
 	tokenService TokenServiceInterface,
 	observabilitySvc providers.ObservabilityProvider,
+	bus eventbus.EventBusInterface,
 ) TokenHandlerInterface {
 	return &tokenHandler{
 		tokenService:     tokenService,
 		observabilitySvc: observabilitySvc,
+		bus:              bus,
 	}
 }
 
@@ -63,8 +53,9 @@ func (th *tokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Reques
 
 	// Parse the form data from the request body.
 	if err := r.ParseForm(); err != nil {
-		publishTokenIssuanceFailedEvent(th.observabilitySvc, r.Context(), "", "", "",
+		publishTokenIssuanceFailedEvent(th.observabilitySvc, r.Context(), nil, "", "", "",
 			http.StatusBadRequest, err.Error(), startTime)
+		th.publishRefusal(r, constants.ErrorInvalidRequest)
 		utils.WriteJSONError(r.Context(), w, constants.ErrorInvalidRequest,
 			"Failed to parse request body", http.StatusBadRequest, nil)
 		return
@@ -73,8 +64,9 @@ func (th *tokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Reques
 	// The DPoP header must appear at most once.
 	dpopHeaders := r.Header.Values(constants.HeaderDPoP)
 	if len(dpopHeaders) > 1 {
-		publishTokenIssuanceFailedEvent(th.observabilitySvc, r.Context(), "", "", "",
+		publishTokenIssuanceFailedEvent(th.observabilitySvc, r.Context(), nil, "", "", "",
 			http.StatusBadRequest, "Multiple DPoP headers", startTime)
+		th.publishRefusal(r, constants.ErrorInvalidDPoPProof)
 		utils.WriteJSONError(r.Context(), w, constants.ErrorInvalidDPoPProof,
 			"Multiple DPoP headers", http.StatusBadRequest, nil)
 		return
@@ -82,6 +74,9 @@ func (th *tokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Reques
 	ctx := r.Context()
 	if len(dpopHeaders) == 1 {
 		ctx = dpop.WithProof(ctx, dpopHeaders[0])
+		// The proof is bound to the URI this request was sent to, and one handler serves both the
+		// bare and the organization-unit-scoped path.
+		ctx = dpop.WithRequestPath(ctx, r.URL.EscapedPath())
 	}
 
 	// Get authenticated client from context (set by ClientAuthMiddleware).
@@ -95,25 +90,41 @@ func (th *tokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Reques
 
 	// Build the token request domain model from the HTTP form values.
 	tokenRequest := &model.TokenRequest{
-		GrantType:          r.FormValue(constants.RequestParamGrantType),
-		ClientID:           clientInfo.ClientID,
-		ClientSecret:       clientInfo.ClientSecret,
-		Scope:              r.FormValue("scope"),
-		Username:           r.FormValue("username"),
-		Password:           r.FormValue("password"),
-		RefreshToken:       r.FormValue("refresh_token"),
-		CodeVerifier:       r.FormValue("code_verifier"),
-		Code:               r.FormValue("code"),
-		RedirectURI:        r.FormValue("redirect_uri"),
-		Resources:          r.Form[constants.RequestParamResource],
-		SubjectToken:       r.FormValue(constants.RequestParamSubjectToken),
-		SubjectTokenType:   r.FormValue(constants.RequestParamSubjectTokenType),
-		ActorToken:         r.FormValue(constants.RequestParamActorToken),
-		ActorTokenType:     r.FormValue(constants.RequestParamActorTokenType),
-		RequestedTokenType: r.FormValue(constants.RequestParamRequestedTokenType),
-		Audiences:          r.Form[constants.RequestParamAudience],
-		AuthReqID:          r.FormValue(constants.RequestParamAuthReqID),
-		Assertion:          r.FormValue(constants.RequestParamAssertion),
+		GrantType:            r.FormValue(constants.RequestParamGrantType),
+		ClientID:             clientInfo.ClientID,
+		ClientSecret:         clientInfo.ClientSecret,
+		Scope:                r.FormValue("scope"),
+		Username:             r.FormValue("username"),
+		Password:             r.FormValue("password"),
+		RefreshToken:         r.FormValue("refresh_token"),
+		CodeVerifier:         r.FormValue("code_verifier"),
+		Code:                 r.FormValue("code"),
+		RedirectURI:          r.FormValue("redirect_uri"),
+		Resources:            r.Form[constants.RequestParamResource],
+		SubjectToken:         r.FormValue(constants.RequestParamSubjectToken),
+		SubjectTokenType:     r.FormValue(constants.RequestParamSubjectTokenType),
+		ActorToken:           r.FormValue(constants.RequestParamActorToken),
+		ActorTokenType:       r.FormValue(constants.RequestParamActorTokenType),
+		RequestedTokenType:   r.FormValue(constants.RequestParamRequestedTokenType),
+		Audiences:            r.Form[constants.RequestParamAudience],
+		AuthReqID:            r.FormValue(constants.RequestParamAuthReqID),
+		DeviceCode:           r.FormValue(constants.RequestParamDeviceCode),
+		Assertion:            r.FormValue(constants.RequestParamAssertion),
+		AuthorizationDetails: r.FormValue(constants.RequestParamAuthorizationDetails),
+	}
+
+	// Only client_credentials, the authorization code and token exchange act for an organization unit; the
+	// authorization code grant narrows itself to a code issued for the unit, and token exchange to a device secret.
+	if syscontext.GetAccessingOUID(ctx) != "" &&
+		tokenRequest.GrantType != string(providers.GrantTypeClientCredentials) &&
+		tokenRequest.GrantType != string(providers.GrantTypeAuthorizationCode) &&
+		tokenRequest.GrantType != string(providers.GrantTypeTokenExchange) {
+		logger.Debug(ctx, "Grant type is not available on the organization-unit-scoped endpoint",
+			log.String("grant_type", tokenRequest.GrantType))
+		th.publishRefusal(r, constants.ErrorInvalidRequest)
+		utils.WriteJSONError(r.Context(), w, constants.ErrorInvalidRequest,
+			constants.OUScopedGrantRefusal, http.StatusBadRequest, nil)
+		return
 	}
 
 	// Delegate all business logic to the token service.
@@ -140,11 +151,22 @@ func (th *tokenHandler) HandleTokenRequest(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	logger.Debug(ctx, "Token response sending", log.String("client_id", clientInfo.ClientID))
+	logger.Debug(ctx, "Token response sending", log.String("clientID", clientInfo.ClientID))
 
 	// Must include the following headers when sensitive data is returned.
 	w.Header().Set(sysconst.CacheControlHeaderName, sysconst.CacheControlNoStore)
 	w.Header().Set(sysconst.PragmaHeaderName, sysconst.PragmaNoCache)
 
 	utils.WriteSuccessResponse(r.Context(), w, http.StatusOK, tokenResponse)
+}
+
+// publishRefusal publishes the audit event of a token request the handler refuses before the token
+// service sees it.
+func (th *tokenHandler) publishRefusal(r *http.Request, errorCode string) {
+	var oauthApp *providers.OAuthClient
+	if clientInfo := clientauth.GetOAuthClient(r.Context()); clientInfo != nil {
+		oauthApp = clientInfo.OAuthApp
+	}
+	publishTokenIssue(r.Context(), th.bus, oauthApp, r.FormValue(constants.RequestParamGrantType), nil,
+		&model.ErrorResponse{Error: errorCode})
 }

@@ -1,25 +1,26 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import {useCapabilitiesContext} from '@thunderid/contexts';
 import {Box, Button, FormControl, FormLabel, IconButton, TextField, Tooltip, Typography} from '@wso2/oxygen-ui';
 import {Plus, RotateCcw} from '@wso2/oxygen-ui-icons-react';
-import {useMemo, useState, type JSX} from 'react';
+import {useMemo, type JSX} from 'react';
 import {useTranslation} from 'react-i18next';
+
+/**
+ * The in-progress "add new key" draft. It is owned by the parent page so it can be cleared
+ * centrally on Save, Discard, and namespace change rather than lingering in child state.
+ *
+ * @public
+ */
+export interface AddKeyDraft {
+  /** Whether the add-key form is open. */
+  adding: boolean;
+  /** The draft key being entered. */
+  key: string;
+  /** The draft value being entered. */
+  value: string;
+}
 
 /**
  * Props for the {@link TranslationFieldsView} component.
@@ -33,12 +34,16 @@ export interface TranslationFieldsViewProps {
   serverValues: Record<string, string>;
   /** Current search query used to filter visible translation keys. */
   search: string;
-  /** Whether the active namespace is "custom", which allows adding new keys. */
-  isCustomNamespace: boolean;
+  /** Whether the active namespace permits admins to add brand-new keys (e.g. the custom and notification namespaces). */
+  allowNewKeys: boolean;
   /** Callback invoked when the user edits a translation field value. */
   onChange: (key: string, value: string) => void;
   /** Callback invoked when the user resets a field back to its saved value. */
   onResetField: (key: string) => void;
+  /** The in-progress add-key draft, owned by the parent so it can be cleared centrally. */
+  draft: AddKeyDraft;
+  /** Callback invoked when the add-key draft changes. */
+  onDraftChange: (draft: AddKeyDraft) => void;
 }
 
 /**
@@ -83,15 +88,14 @@ export default function TranslationFieldsView({
   localValues,
   serverValues,
   search,
-  isCustomNamespace,
+  allowNewKeys,
   onChange,
   onResetField,
+  draft,
+  onDraftChange,
 }: TranslationFieldsViewProps): JSX.Element {
   const {t} = useTranslation('translations');
-
-  const [addingKey, setAddingKey] = useState(false);
-  const [newKey, setNewKey] = useState('');
-  const [newValue, setNewValue] = useState('');
+  const {can} = useCapabilitiesContext();
 
   const allKeys = Object.keys(localValues);
 
@@ -101,32 +105,28 @@ export default function TranslationFieldsView({
     return allKeys.filter((k) => k.toLowerCase().includes(q) || (localValues[k] ?? '').toLowerCase().includes(q));
   }, [allKeys, localValues, search]);
 
-  const isDuplicateKey = newKey.trim() !== '' && newKey.trim() in localValues;
+  const isDuplicateKey = draft.key.trim() !== '' && draft.key.trim() in localValues;
 
   const handleAddSubmit = () => {
-    const key = newKey.trim();
+    const key = draft.key.trim();
     if (!key || isDuplicateKey) return;
-    onChange(key, newValue);
-    setNewKey('');
-    setNewValue('');
-    setAddingKey(false);
+    onChange(key, draft.value);
+    onDraftChange({adding: false, key: '', value: ''});
   };
 
   const handleAddCancel = () => {
-    setNewKey('');
-    setNewValue('');
-    setAddingKey(false);
+    onDraftChange({adding: false, key: '', value: ''});
   };
 
   return (
     <Box sx={{display: 'flex', flexDirection: 'column', gap: 2}}>
-      {isCustomNamespace && (
+      {allowNewKeys && can('i18n', 'update') && (
         <Box>
-          {!addingKey ? (
+          {!draft.adding ? (
             <Button
               size="small"
               startIcon={<Plus size={14} />}
-              onClick={() => setAddingKey(true)}
+              onClick={() => onDraftChange({...draft, adding: true})}
               sx={{textTransform: 'none'}}
             >
               {t('editor.addKey')}
@@ -143,38 +143,38 @@ export default function TranslationFieldsView({
                 borderRadius: 1,
               }}
             >
-              <FormControl fullWidth>
-                <FormLabel htmlFor="new-translation-key">{t('editor.addKey.keyLabel')}</FormLabel>
-                <TextField
-                  id="new-translation-key"
-                  size="small"
-                  placeholder={t('editor.addKey.keyPlaceholder')}
-                  value={newKey}
-                  onChange={(e) => setNewKey(e.target.value)}
-                  error={isDuplicateKey}
-                  helperText={isDuplicateKey ? t('editor.addKey.duplicateKey') : undefined}
-                  sx={{'& .MuiInputBase-input': {fontFamily: 'monospace', fontSize: '0.8rem'}}}
-                />
-              </FormControl>
-              <FormControl fullWidth>
-                <FormLabel htmlFor="new-translation-value">{t('editor.addKey.valueLabel')}</FormLabel>
-                <TextField
-                  id="new-translation-value"
-                  size="small"
-                  placeholder={t('editor.addKey.valuePlaceholder')}
-                  value={newValue}
-                  onChange={(e) => setNewValue(e.target.value)}
-                  multiline
-                  minRows={1}
-                  maxRows={4}
-                />
-              </FormControl>
+              <TextField
+                labelPlacement="top"
+                label={t('editor.addKey.keyLabel')}
+                fullWidth
+                id="new-translation-key"
+                size="small"
+                placeholder={t('editor.addKey.keyPlaceholder')}
+                value={draft.key}
+                onChange={(e) => onDraftChange({...draft, key: e.target.value})}
+                error={isDuplicateKey}
+                helperText={isDuplicateKey ? t('editor.addKey.duplicateKey') : undefined}
+                sx={{'& .MuiInputBase-input': {fontFamily: 'monospace', fontSize: '0.8rem'}}}
+              />
+              <TextField
+                labelPlacement="top"
+                label={t('editor.addKey.valueLabel')}
+                fullWidth
+                id="new-translation-value"
+                size="small"
+                placeholder={t('editor.addKey.valuePlaceholder')}
+                value={draft.value}
+                onChange={(e) => onDraftChange({...draft, value: e.target.value})}
+                multiline
+                minRows={1}
+                maxRows={4}
+              />
               <Box sx={{display: 'flex', gap: 1}}>
                 <Button
                   size="small"
                   variant="contained"
                   onClick={handleAddSubmit}
-                  disabled={!newKey.trim() || isDuplicateKey}
+                  disabled={!draft.key.trim() || isDuplicateKey}
                   sx={{textTransform: 'none'}}
                 >
                   {t('editor.addKey.submit')}
@@ -220,6 +220,7 @@ export default function TranslationFieldsView({
                   minRows={1}
                   maxRows={5}
                   value={value}
+                  InputProps={{readOnly: !can('i18n', 'update')}}
                   onChange={(e) => onChange(key, e.target.value)}
                   sx={{
                     '& .MuiOutlinedInput-root': isDirty

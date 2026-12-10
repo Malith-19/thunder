@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package consent
 
@@ -28,6 +13,10 @@ import (
 
 	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 const testDeploymentID = "test-server-id"
@@ -44,11 +33,16 @@ func TestConsentStoreTestSuite(t *testing.T) {
 }
 
 func (s *ConsentStoreTestSuite) SetupTest() {
+	// The store resolves its deployment from the loaded runtime rather than holding one, and
+	// other suites in this package reset the runtime, so load it per test.
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: testDeploymentID},
+	})
 	s.mockDBProvider = providermock.NewDBProviderInterfaceMock(s.T())
 	s.mockDBClient = providermock.NewDBClientInterfaceMock(s.T())
 	s.store = &consentStore{
-		dbProvider:   s.mockDBProvider,
-		deploymentID: testDeploymentID,
+		dbProvider: s.mockDBProvider,
 	}
 }
 
@@ -95,7 +89,7 @@ func sampleAuthRow(consentID, id string) map[string]interface{} {
 
 func (s *ConsentStoreTestSuite) TestCreateConsent_Success() {
 	s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
-	s.mockDBClient.On("ExecuteContext", anyArgs(QueryCreateConsent, 8)...).Return(int64(1), nil).Once()
+	s.mockDBClient.On("ExecuteContext", anyArgs(QueryCreateConsent, 9)...).Return(int64(1), nil).Once()
 	s.mockDBClient.On("ExecuteContext", anyArgs(queryWithID("CNQ-CONSENT_MGT-05"), 7)...).
 		Return(int64(1), nil).Once()
 
@@ -113,7 +107,7 @@ func (s *ConsentStoreTestSuite) TestCreateConsent_Success() {
 
 func (s *ConsentStoreTestSuite) TestCreateConsent_NoAuthorizations_SkipsInsert() {
 	s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
-	s.mockDBClient.On("ExecuteContext", anyArgs(QueryCreateConsent, 8)...).Return(int64(1), nil).Once()
+	s.mockDBClient.On("ExecuteContext", anyArgs(QueryCreateConsent, 9)...).Return(int64(1), nil).Once()
 
 	consent := &Consent{ID: "c1", GroupID: "app1", Status: ConsentStatusActive}
 
@@ -121,7 +115,46 @@ func (s *ConsentStoreTestSuite) TestCreateConsent_NoAuthorizations_SkipsInsert()
 	s.mockDBClient.AssertNotCalled(s.T(), "ExecuteContext", anyArgs(queryWithID("CNQ-CONSENT_MGT-05"), 7)...)
 }
 
+func (s *ConsentStoreTestSuite) TestCreateConsent_StoresProperties() {
+	tests := []struct {
+		name       string
+		properties ConsentProperties
+		stored     interface{}
+	}{
+		{"one time is written as JSON", ConsentProperties{OneTime: true}, `{"oneTime":true}`},
+		{"no properties are written as NULL", ConsentProperties{}, nil},
+	}
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
+			args := anyArgs(QueryCreateConsent, 9)
+			args[7] = tc.stored
+			s.mockDBClient.On("ExecuteContext", args...).Return(int64(1), nil).Once()
+
+			consent := &Consent{ID: "c1", GroupID: "app1", Status: ConsentStatusActive, Properties: tc.properties}
+
+			s.NoError(s.store.CreateConsent(context.Background(), consent))
+		})
+	}
+}
+
 // GetConsent
+
+func (s *ConsentStoreTestSuite) TestGetConsent_ReadsProperties() {
+	row := sampleConsentRow("c1")
+	row["properties"] = `{"oneTime":true}`
+	s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
+	s.mockDBClient.On("QueryContext", anyArgs(QueryGetConsentByID, 2)...).
+		Return([]map[string]interface{}{row}, nil).Once()
+	s.mockDBClient.On("QueryContext", anyArgs(queryWithID("CNQ-CONSENT_MGT-06"), 2)...).
+		Return([]map[string]interface{}{}, nil).Once()
+
+	consent, err := s.store.GetConsent(context.Background(), "c1")
+
+	s.NoError(err)
+	s.Equal(ConsentProperties{OneTime: true}, consent.Properties)
+}
 
 func (s *ConsentStoreTestSuite) TestGetConsent_Found() {
 	s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
@@ -158,7 +191,7 @@ func (s *ConsentStoreTestSuite) TestGetConsent_NotFound() {
 
 func (s *ConsentStoreTestSuite) TestUpdateConsent_Success() {
 	s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
-	s.mockDBClient.On("ExecuteContext", anyArgs(QueryUpdateConsent, 6)...).Return(int64(1), nil).Once()
+	s.mockDBClient.On("ExecuteContext", anyArgs(QueryUpdateConsent, 7)...).Return(int64(1), nil).Once()
 	s.mockDBClient.On("ExecuteContext", anyArgs(QueryDeleteConsentAuthorizations, 2)...).
 		Return(int64(1), nil).Once()
 	s.mockDBClient.On("ExecuteContext", anyArgs(queryWithID("CNQ-CONSENT_MGT-05"), 7)...).
@@ -176,9 +209,35 @@ func (s *ConsentStoreTestSuite) TestUpdateConsent_Success() {
 	s.NoError(s.store.UpdateConsent(context.Background(), consent))
 }
 
+func (s *ConsentStoreTestSuite) TestUpdateConsent_StoresProperties() {
+	tests := []struct {
+		name       string
+		properties ConsentProperties
+		stored     interface{}
+	}{
+		{"one time is written as JSON", ConsentProperties{OneTime: true}, `{"oneTime":true}`},
+		{"a later decision that is remembered clears it to NULL", ConsentProperties{}, nil},
+	}
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
+			args := anyArgs(QueryUpdateConsent, 7)
+			args[6] = tc.stored
+			s.mockDBClient.On("ExecuteContext", args...).Return(int64(1), nil).Once()
+			s.mockDBClient.On("ExecuteContext", anyArgs(QueryDeleteConsentAuthorizations, 2)...).
+				Return(int64(1), nil).Once()
+
+			consent := &Consent{ID: "c1", GroupID: "app1", Status: ConsentStatusActive, Properties: tc.properties}
+
+			s.NoError(s.store.UpdateConsent(context.Background(), consent))
+		})
+	}
+}
+
 func (s *ConsentStoreTestSuite) TestUpdateConsent_NotFound() {
 	s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
-	s.mockDBClient.On("ExecuteContext", anyArgs(QueryUpdateConsent, 6)...).Return(int64(0), nil).Once()
+	s.mockDBClient.On("ExecuteContext", anyArgs(QueryUpdateConsent, 7)...).Return(int64(0), nil).Once()
 
 	consent := &Consent{ID: "c1", GroupID: "app1", Status: ConsentStatusActive}
 
@@ -242,6 +301,14 @@ func (s *ConsentStoreTestSuite) TestBuildSearchConsentsQuery() {
 	s.Run("deployment only", func() {
 		_, args := buildSearchConsentsQuery(ConsentFilter{}, testDeploymentID)
 		s.Equal([]interface{}{testDeploymentID}, args)
+	})
+
+	s.Run("selects the properties", func() {
+		q, _ := buildSearchConsentsQuery(ConsentFilter{GroupID: "app1"}, testDeploymentID)
+		s.Contains(q.Query, "C.PROPERTIES")
+
+		q, _ = buildSearchConsentsQuery(ConsentFilter{GroupID: "app1", UserID: "user1"}, testDeploymentID)
+		s.Contains(q.Query, "C.PROPERTIES")
 	})
 }
 
@@ -309,6 +376,43 @@ func (s *ConsentStoreTestSuite) TestUnmarshalPurposes() {
 	})
 }
 
+func (s *ConsentStoreTestSuite) TestMarshalProperties() {
+	s.Run("empty properties are NULL", func() {
+		got, err := marshalProperties(ConsentProperties{})
+		s.NoError(err)
+		s.Nil(got)
+	})
+	s.Run("one time is JSON", func() {
+		got, err := marshalProperties(ConsentProperties{OneTime: true})
+		s.NoError(err)
+		s.Equal(`{"oneTime":true}`, got)
+	})
+}
+
+func (s *ConsentStoreTestSuite) TestUnmarshalProperties() {
+	s.Run("nil", func() {
+		s.Equal(ConsentProperties{}, unmarshalProperties(nil))
+	})
+	s.Run("blank", func() {
+		s.Equal(ConsentProperties{}, unmarshalProperties("   "))
+	})
+	s.Run("text", func() {
+		s.Equal(ConsentProperties{OneTime: true}, unmarshalProperties(`{"oneTime":true}`))
+	})
+	s.Run("bytes", func() {
+		s.Equal(ConsentProperties{OneTime: true}, unmarshalProperties([]byte(`{"oneTime":true}`)))
+	})
+	s.Run("keys this version does not know are ignored", func() {
+		s.Equal(ConsentProperties{OneTime: true}, unmarshalProperties(`{"oneTime":true,"other":"x"}`))
+	})
+	s.Run("invalid json is empty", func() {
+		s.Equal(ConsentProperties{}, unmarshalProperties(`{not json`))
+	})
+	s.Run("unexpected type is empty", func() {
+		s.Equal(ConsentProperties{}, unmarshalProperties(42))
+	})
+}
+
 // Column parsers
 
 func (s *ConsentStoreTestSuite) TestParseStringColumn() {
@@ -363,4 +467,21 @@ func (s *ConsentStoreTestSuite) TestBuildAuthorizationFromResultRow() {
 	s.Equal("user1", auth.UserID)
 	s.Equal(AuthorizationTypeAuthorization, auth.Type)
 	s.Equal(AuthorizationStatusApproved, auth.Status)
+}
+
+// A request names the deployment it acts for, and the store must scope by that rather than by the
+// identifier this server was configured with. Getting this wrong reads another deployment's rows,
+// which no other assertion here would catch: every other test runs on an unscoped context, where
+// the two values coincide.
+func (s *ConsentStoreTestSuite) TestGetConsent_ScopesByTheRequestDeployment() {
+	s.mockDBProvider.On("GetRuntimePersistentDBClient").Return(s.mockDBClient, nil)
+	s.mockDBClient.On("QueryContext", mock.Anything, QueryGetConsentByID, "c1", "acme").
+		Return([]map[string]interface{}{}, nil).Once()
+
+	_, err := s.store.GetConsent(deployment.WithID(context.Background(), "acme"), "c1")
+
+	// The row set is empty, so not-found is the expected outcome. What this asserts is the query
+	// argument: the mock only matches when the store scoped by "acme".
+	s.ErrorIs(err, errConsentNotFound)
+	s.mockDBClient.AssertExpectations(s.T())
 }

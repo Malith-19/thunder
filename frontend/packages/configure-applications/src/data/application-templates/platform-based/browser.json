@@ -1,0 +1,70 @@
+{
+  "id": "browser",
+  "type": "browser",
+  "displayName": "Browser",
+  "description": "Web application running in browser",
+  "quickstarts": [
+    {
+      "label": "React",
+      "docsUrl": "{{applications.templates.react.docs}}",
+      "promptUrl": "{{applications.templates.react.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "Vue",
+      "docsUrl": "{{applications.templates.vue.docs}}",
+      "promptUrl": "{{applications.templates.vue.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "JavaScript",
+      "docsUrl": "{{applications.templates.browser.docs}}",
+      "promptUrl": "{{applications.templates.browser.llmPrompt.redirectBased}}"
+    }
+  ],
+  "playgrounds": [
+    {
+      "label": "JavaScript",
+      "environment": "stackblitz",
+      "url": "{{applications.templates.browser.playground}}"
+    }
+  ],
+  "capabilities": {
+    "cors": true
+  },
+  "creationFlow": {
+    "steps": ["ORGANIZATION_UNIT", "DETAILS", "SECURITY", "DESIGN", "CONFIGURE", "COMPLETE"],
+    "previewSteps": ["DETAILS", "SECURITY", "DESIGN"]
+  },
+  "defaults": {
+    "name": "Browser Application",
+    "inboundAuthConfig": [
+      {
+        "type": "oauth2",
+        "config": {
+          "grantTypes": ["authorization_code", "refresh_token"],
+          "responseTypes": ["code"],
+          "redirectUris": [],
+          "pkceRequired": true,
+          "tokenEndpointAuthMethod": "none",
+          "publicClient": true
+        }
+      }
+    ],
+    "allowedUserTypes": []
+  },
+  "fieldConstraints": {
+    "oauth2": {
+      "publicClient": {
+        "readOnly": true,
+        "value": true
+      },
+      "pkceRequired": {
+        "readOnly": true,
+        "value": true
+      },
+      "tokenEndpointAuthMethod": {
+        "readOnly": true,
+        "value": "none"
+      }
+    }
+  }
+}

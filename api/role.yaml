@@ -18,6 +18,8 @@ servers:
 tags:
   - name: Roles
     description: Create roles, define their permission scopes, and assign them to users or groups.
+  - name: Role Sharing
+    description: Share a role with other organization units.
 
 security:
   - OAuth2: [system]
@@ -28,9 +30,17 @@ paths:
       tags:
         - Roles
       summary: List roles
+      description: |
+        Lists every role in the deployment. A `filter` naming an organization unit lists the roles that unit
+        owns, followed by the roles shared with it. A caller whose permission is limited to an organization
+        unit lists that unit the same way without the filter. Each role says whether the listed unit owns it. A
+        filter naming a unit whose roles the caller may not list returns an empty list.
       parameters:
         - $ref: '#/components/parameters/limitQueryParam'
         - $ref: '#/components/parameters/offsetQueryParam'
+        - $ref: '#/components/parameters/roleFilterQueryParam'
+        - $ref: '#/components/parameters/roleProjectIdQueryParam'
+        - $ref: '#/components/parameters/roleIncludeAllQueryParam'
       responses:
         "200":
           description: List of roles
@@ -49,12 +59,14 @@ paths:
                     ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                     ouHandle: "default"
                     isReadOnly: false
+                    isOwnedByOU: true
                   - id: "257e528f-eb24-48b6-884d-20460e190957"
                     name: "hotel-manager"
                     description: "Hotel manager with full property access"
                     ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                     ouHandle: "default"
                     isReadOnly: true
+                    isOwnedByOU: true
                 links:
                   - href: "roles?offset=2&limit=2"
                     rel: "next"
@@ -95,6 +107,26 @@ paths:
                     description:
                       key: "error.roleservice.invalid_offset_parameter_description"
                       defaultValue: "The offset parameter must be a non-negative integer"
+                invalid-filter:
+                  summary: Invalid filter
+                  value:
+                    code: "ROL-1033"
+                    message:
+                      key: "error.roleservice.invalid_filter"
+                      defaultValue: "Invalid filter"
+                    description:
+                      key: "error.roleservice.invalid_filter_description"
+                      defaultValue: "The filter must be a single expression of the form ouId eq \"<id>\""
+                invalid-include-all:
+                  summary: An includeAll value that is not a boolean
+                  value:
+                    code: "ROL-1048"
+                    message:
+                      key: "error.roleservice.invalid_include_all_parameter"
+                      defaultValue: "Invalid includeAll parameter"
+                    description:
+                      key: "error.roleservice.invalid_include_all_parameter_description"
+                      defaultValue: "The includeAll parameter must be true or false"
         "500":
           description: Internal server error
           content:
@@ -174,9 +206,11 @@ paths:
                 assignments:
                   - type: "user"
                     id: "7a4b1f8e-5c69-4b60-9232-2b0aaf65ef3c"
+                    ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                     display: "John Doe"
                   - type: "group"
                     id: "6b1e7b8d-7e19-41eb-8fa2-c0ee5bb67a94"
+                    ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                     display: "Front Desk Team"
         "400":
           description: Bad request
@@ -195,6 +229,16 @@ paths:
                     description:
                       key: "error.roleservice.invalid_request_format_description"
                       defaultValue: "The request body is malformed or contains invalid data"
+                personal-agent-not-assignable:
+                  summary: Personal agent cannot be assigned roles
+                  value:
+                    code: "ROL-1046"
+                    message:
+                      key: "error.roleservice.personal_agent_not_assignable"
+                      defaultValue: "Personal agent cannot be assigned roles"
+                    description:
+                      key: "error.roleservice.personal_agent_not_assignable_description"
+                      defaultValue: "A personal agent acts only on behalf of its owner, so it cannot be assigned roles"
                 invalid-assignment-id:
                   summary: Invalid assignment ID
                   value:
@@ -215,6 +259,26 @@ paths:
                     description:
                       key: "error.roleservice.organization_unit_not_found_description"
                       defaultValue: "Organization unit not found"
+                invalid-project:
+                  summary: The project does not exist
+                  value:
+                    code: "ROL-1040"
+                    message:
+                      key: "error.roleservice.invalid_project"
+                      defaultValue: "Invalid project"
+                    description:
+                      key: "error.roleservice.invalid_project_description"
+                      defaultValue: "No project exists with the given project ID"
+                ou-not-in-project:
+                  summary: The organization unit is outside the project
+                  value:
+                    code: "ROL-1041"
+                    message:
+                      key: "error.roleservice.ou_not_in_project"
+                      defaultValue: "Organization unit not in project"
+                    description:
+                      key: "error.roleservice.ou_not_in_project_description"
+                      defaultValue: "A role in a project must be in the system organization unit or in an organization unit of the project"
                 invalid-permissions:
                   summary: Invalid permissions
                   value:
@@ -225,6 +289,16 @@ paths:
                     description:
                       key: "error.roleservice.invalid_permissions_description"
                       defaultValue: "One or more permissions do not exist in the resource management system"
+                resource-server-not-available:
+                  summary: A permission of a resource server the role's organization unit may not use
+                  value:
+                    code: "ROL-1047"
+                    message:
+                      key: "error.roleservice.resource_server_not_available_in_ou"
+                      defaultValue: "Resource server not available in the organization unit"
+                    description:
+                      key: "error.roleservice.resource_server_not_available_in_ou_description"
+                      defaultValue: "A role can hold permissions only of resource servers its organization unit owns or has shared with it"
                 declarative-mode:
                   summary: Role creation not allowed in declarative-only mode
                   value:
@@ -235,6 +309,20 @@ paths:
                     description:
                       key: "error.roleservice.cannot_create_role_in_declarative_only_mode_description"
                       defaultValue: "Role creation is not allowed when running in declarative-only mode. Roles must be defined in declarative configuration files"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "SAZ-4030"
+                message:
+                  key: "error.sysauthz.grant_not_permitted"
+                  defaultValue: "Insufficient privileges to grant these permissions"
+                description:
+                  key: "error.sysauthz.grant_not_permitted_description"
+                  defaultValue: "The operation would grant permissions that the caller does not hold"
         "409":
           description: Conflict
           content:
@@ -248,7 +336,7 @@ paths:
                   defaultValue: "Role name conflict"
                 description:
                   key: "error.roleservice.role_name_conflict_description"
-                  defaultValue: "A role with the same name exists under the same organization unit"
+                  defaultValue: "A role with the same name is owned by or shared with the organization unit"
         "500":
           description: Internal server error
           content:
@@ -269,7 +357,17 @@ paths:
       tags:
         - Roles
       summary: Get role details
-      description: Returns role metadata with permissions list
+      description: |
+        Returns role metadata with permissions list. With `ouId`, returns the role as that organization
+        unit sees it: the role itself when the unit owns it, and the shared role, read under the unit,
+        when the role is shared with it. A role not shared with the unit is not found. A shared role lists
+        only the permissions of resource servers the unit owns or has shared with it, since it confers no others
+        there.
+
+        Without `ouId`, a caller confined to one organization unit reads the role as that unit sees it:
+        a role the unit owns has `isOwnedByOU` set to true, and a role shared into the unit is read under
+        it, with the unit's `ouId` and `isOwnedByOU` set to false. A role the unit neither owns nor has
+        shared with it is forbidden. Any other caller reads the role in the organization unit that owns it.
       parameters:
         - in: path
           name: id
@@ -277,6 +375,7 @@ paths:
           schema:
             type: string
             format: uuid
+        - $ref: '#/components/parameters/roleOUIdQueryParam'
       responses:
         "200":
           description: Role details
@@ -290,6 +389,7 @@ paths:
                 description: "Front desk agent role with booking and customer management permissions"
                 ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                 ouHandle: "default"
+                isOwnedByOU: true
                 permissions:
                   - resourceServerId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
                     permissions:
@@ -313,20 +413,35 @@ paths:
                 description:
                   key: "error.roleservice.missing_role_id_description"
                   defaultValue: "Role ID is required"
+        "403":
+          $ref: '#/components/responses/Forbidden'
         "404":
-          description: Role not found
+          description: Role not found, or not shared with the organization unit named in ouId
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-              example:
-                code: "ROL-1003"
-                message:
-                  key: "error.roleservice.role_not_found"
-                  defaultValue: "Role not found"
-                description:
-                  key: "error.roleservice.role_not_found_description"
-                  defaultValue: "The role with the specified id does not exist"
+              examples:
+                role-not-found:
+                  summary: Role not found
+                  value:
+                    code: "ROL-1003"
+                    message:
+                      key: "error.roleservice.role_not_found"
+                      defaultValue: "Role not found"
+                    description:
+                      key: "error.roleservice.role_not_found_description"
+                      defaultValue: "The role with the specified id does not exist"
+                role-not-shared:
+                  summary: Role not shared to the organization unit
+                  value:
+                    code: "ROL-1026"
+                    message:
+                      key: "error.roleservice.role_not_shared_to_ou"
+                      defaultValue: "Role is not shared to the organization unit"
+                    description:
+                      key: "error.roleservice.role_not_shared_to_ou_description"
+                      defaultValue: "No sharing policy reaches the specified organization unit, so the role is not available there"
         "500":
           description: Internal server error
           content:
@@ -346,7 +461,22 @@ paths:
       tags:
         - Roles
       summary: Update role
-      description: Updates role name, description, organization unit, and permissions
+      description: |
+        Updates role name, description, organization unit, and permissions.
+
+        The `ouId` decides what the update is. The organization unit that owns the role updates it in
+        place. An organization unit the role is shared with cannot update it: a role's name,
+        description and permissions stay with its owner, so such an update is refused with ROL-1034.
+        A shared organization unit manages its own assignments of the role through
+        `/roles/{id}/assignments`. Any other organization unit is somewhere to move the role to, which
+        is refused while the role has sharing policies or assignments.
+
+        A caller confined to an organization unit the role is shared into cannot update the role at all:
+        such an update is refused with ROL-1045 and status 403.
+
+        An update that drops a permission revokes it from the role's holders' tokens first. When the
+        server reads roles from both files and the database and the role has more assignments than it
+        can read in that mode, such an update is refused with ROL-1017 and the role is left as it was.
       parameters:
         - in: path
           name: id
@@ -442,6 +572,26 @@ paths:
                     description:
                       key: "error.roleservice.organization_unit_not_found_description"
                       defaultValue: "Organization unit not found"
+                invalid-project:
+                  summary: The project does not exist
+                  value:
+                    code: "ROL-1040"
+                    message:
+                      key: "error.roleservice.invalid_project"
+                      defaultValue: "Invalid project"
+                    description:
+                      key: "error.roleservice.invalid_project_description"
+                      defaultValue: "No project exists with the given project ID"
+                ou-not-in-project:
+                  summary: The organization unit is outside the project
+                  value:
+                    code: "ROL-1041"
+                    message:
+                      key: "error.roleservice.ou_not_in_project"
+                      defaultValue: "Organization unit not in project"
+                    description:
+                      key: "error.roleservice.ou_not_in_project_description"
+                      defaultValue: "A role in a project must be in the system organization unit or in an organization unit of the project"
                 invalid-permissions:
                   summary: Invalid permissions
                   value:
@@ -452,6 +602,16 @@ paths:
                     description:
                       key: "error.roleservice.invalid_permissions_description"
                       defaultValue: "One or more permissions do not exist in the resource management system"
+                resource-server-not-available:
+                  summary: A permission of a resource server the role's organization unit may not use
+                  value:
+                    code: "ROL-1047"
+                    message:
+                      key: "error.roleservice.resource_server_not_available_in_ou"
+                      defaultValue: "Resource server not available in the organization unit"
+                    description:
+                      key: "error.roleservice.resource_server_not_available_in_ou_description"
+                      defaultValue: "A role can hold permissions only of resource servers its organization unit owns or has shared with it"
                 immutable-role:
                   summary: Cannot modify declarative role
                   value:
@@ -462,6 +622,73 @@ paths:
                     description:
                       key: "error.roleservice.cannot_modify_declarative_role_description"
                       defaultValue: "The role is defined in declarative configuration and cannot be modified"
+                shared-role-moved:
+                  summary: Role with sharing policies moved to another organization unit or project
+                  value:
+                    code: "ROL-1029"
+                    message:
+                      key: "error.roleservice.shared_role_cannot_move"
+                      defaultValue: "Role with sharing policies cannot be moved"
+                    description:
+                      key: "error.roleservice.shared_role_cannot_move_description"
+                      defaultValue: "The role is shared into other organization units. Delete its sharing policies before moving it to another organization unit or project"
+                assigned-role-moved:
+                  summary: Role with assignments moved to another organization unit
+                  value:
+                    code: "ROL-1032"
+                    message:
+                      key: "error.roleservice.role_with_assignments_cannot_move"
+                      defaultValue: "Role with assignments cannot be moved"
+                    description:
+                      key: "error.roleservice.role_with_assignments_cannot_move_description"
+                      defaultValue: "The role is assigned in its organization unit. Remove its assignments before moving it to another organization unit"
+                shared-role-updated:
+                  summary: Role updated in an organization unit it is shared with
+                  value:
+                    code: "ROL-1034"
+                    message:
+                      key: "error.roleservice.shared_role_not_editable"
+                      defaultValue: "Role cannot be edited in this organization unit"
+                    description:
+                      key: "error.roleservice.shared_role_not_editable_description"
+                      defaultValue: "A role's name, description and permissions can be changed only in the organization unit that owns it, not in one it is shared with"
+                composite-limit-exceeded:
+                  summary: Permission dropped from a role with more assignments than composite mode can read
+                  value:
+                    code: "ROL-1017"
+                    message:
+                      key: "error.roleservice.result_limit_exceeded_in_composite_mode"
+                      defaultValue: "Result limit exceeded in composite mode"
+                    description:
+                      key: "error.roleservice.result_limit_exceeded_in_composite_mode_description"
+                      defaultValue: "The total number of records exceeds the maximum limit in composite mode"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                grant-not-permitted:
+                  summary: Update grants permissions the caller does not hold
+                  value:
+                    code: "SAZ-4030"
+                    message:
+                      key: "error.sysauthz.grant_not_permitted"
+                      defaultValue: "Insufficient privileges to grant these permissions"
+                    description:
+                      key: "error.sysauthz.grant_not_permitted_description"
+                      defaultValue: "The operation would grant permissions that the caller does not hold"
+                shared-role-read-only:
+                  summary: Role updated by a caller confined to an organization unit it is shared into
+                  value:
+                    code: "ROL-1045"
+                    message:
+                      key: "error.roleservice.shared_role_read_only"
+                      defaultValue: "Shared role is read only"
+                    description:
+                      key: "error.roleservice.shared_role_read_only_description"
+                      defaultValue: "Only the organization unit that owns the role can change or delete it. Manage its assignments in this organization unit instead"
         "404":
           description: Role not found
           content:
@@ -489,7 +716,7 @@ paths:
                   defaultValue: "Role name conflict"
                 description:
                   key: "error.roleservice.role_name_conflict_description"
-                  defaultValue: "A role with the same name exists under the same organization unit"
+                  defaultValue: "A role with the same name is owned by or shared with the organization unit"
         "500":
           description: Internal server error
           content:
@@ -509,6 +736,9 @@ paths:
       tags:
         - Roles
       summary: Delete a role by id
+      description: |
+        Deletes the role with its assignments and sharing policies. A caller confined to an organization
+        unit the role is shared into cannot delete it: such a delete is refused with ROL-1045 and status 403.
       parameters:
         - in: path
           name: id
@@ -536,16 +766,6 @@ paths:
                     description:
                       key: "error.roleservice.missing_role_id_description"
                       defaultValue: "Role ID is required"
-                cannot-delete-role:
-                  summary: Cannot delete role
-                  value:
-                    code: "ROL-1006"
-                    message:
-                      key: "error.roleservice.cannot_delete_role"
-                      defaultValue: "Cannot delete role"
-                    description:
-                      key: "error.roleservice.cannot_delete_role_description"
-                      defaultValue: "Cannot delete role that is currently assigned to users or groups"
                 immutable-role:
                   summary: Cannot modify declarative role
                   value:
@@ -556,6 +776,63 @@ paths:
                     description:
                       key: "error.roleservice.cannot_modify_declarative_role_description"
                       defaultValue: "The role is defined in declarative configuration and cannot be modified"
+                revocation-entry-limit-exceeded:
+                  summary: Revoking the role's scopes from its holders needs more entries than one change may record
+                  value:
+                    code: "RVS-1001"
+                    message:
+                      key: "error.revocationservice.entry_limit_exceeded"
+                      defaultValue: "Too many revocation entries"
+                    description:
+                      key: "error.revocationservice.entry_limit_exceeded_description"
+                      defaultValue: "The change would record 12000 revocation entries, more than the 10000 allowed for one change"
+                group-nesting-too-deep:
+                  summary: A holder reaches the role through a group nested too deep to expand
+                  value:
+                    code: "GRP-1017"
+                    message:
+                      key: "error.groupservice.group_nesting_too_deep"
+                      defaultValue: "Group nesting is too deep"
+                    description:
+                      key: "error.groupservice.group_nesting_too_deep_description"
+                      defaultValue: "The group's members are nested more than 32 levels deep, which cannot be expanded"
+                result-limit-exceeded-in-composite-mode:
+                  summary: The role has more assignments than composite mode can read
+                  value:
+                    code: "ROL-1017"
+                    message:
+                      key: "error.roleservice.result_limit_exceeded_in_composite_mode"
+                      defaultValue: "Result limit exceeded in composite mode"
+                    description:
+                      key: "error.roleservice.result_limit_exceeded_in_composite_mode_description"
+                      defaultValue: "The total number of records exceeds the maximum limit in composite mode"
+        "403":
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                unauthorized:
+                  summary: The caller may not delete roles in the role's organization unit
+                  value:
+                    code: "SSE-4030"
+                    message:
+                      key: "error.unauthorized"
+                      defaultValue: "Unauthorized"
+                    description:
+                      key: "error.unauthorized_description"
+                      defaultValue: "The caller is not authorized to perform this operation"
+                shared-role-read-only:
+                  summary: Role deleted by a caller confined to an organization unit it is shared into
+                  value:
+                    code: "ROL-1045"
+                    message:
+                      key: "error.roleservice.shared_role_read_only"
+                      defaultValue: "Shared role is read only"
+                    description:
+                      key: "error.roleservice.shared_role_read_only_description"
+                      defaultValue: "Only the organization unit that owns the role can change or delete it. Manage its assignments in this organization unit instead"
         "404":
           description: Role not found
           content:
@@ -570,6 +847,20 @@ paths:
                 description:
                   key: "error.roleservice.role_not_found_description"
                   defaultValue: "The role with the specified id does not exist"
+        "409":
+          description: A user share still mandates the role
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                code: "ROL-1039"
+                message:
+                  key: "error.roleservice.mandated_role_cannot_be_deleted"
+                  defaultValue: "Role is mandated by a user share"
+                description:
+                  key: "error.roleservice.mandated_role_cannot_be_deleted_description"
+                  defaultValue: "A user sharing policy still mandates the role. Remove the role from those policies before deleting it"
         "500":
           description: Internal server error
           content:
@@ -590,7 +881,10 @@ paths:
       tags:
         - Roles
       summary: Get role assignments
-      description: Returns user and group assignments for the role. Use type to filter by assignee type and include=display to get display names.
+      description: |
+        Returns the role's assignments in every organization unit, each naming the unit it was made in.
+        A `filter` naming an organization unit returns only the assignments made there. Use type to
+        filter by assignee type and include=display to get display names.
       parameters:
         - in: path
           name: id
@@ -599,6 +893,7 @@ paths:
             type: string
             format: uuid
         - $ref: '#/components/parameters/assigneeTypeQueryParam'
+        - $ref: '#/components/parameters/assignmentFilterQueryParam'
         - $ref: '#/components/parameters/includeQueryParam'
         - $ref: '#/components/parameters/limitQueryParam'
         - $ref: '#/components/parameters/offsetQueryParam'
@@ -619,8 +914,12 @@ paths:
                     assignments:
                       - type: "user"
                         id: "7a4b1f8e-5c69-4b60-9232-2b0aaf65ef3c"
+                        ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
+                        isReadOnly: false
                       - type: "group"
                         id: "8c2f8e9e-8f2a-4f5b-9c3d-4e5f6a7b8c9d"
+                        ouId: "b5f1c2d3-6e7f-4a8b-9c0d-1e2f3a4b5c6d"
+                        isReadOnly: false
                     links:
                       - href: "roles/3fa85f64-5717-4562-b3fc-2c963f66afa6/assignments?offset=2&limit=2"
                         rel: "next"
@@ -633,10 +932,14 @@ paths:
                     assignments:
                       - type: "user"
                         id: "7a4b1f8e-5c69-4b60-9232-2b0aaf65ef3c"
+                        ouId: "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"
                         display: "John Doe"
+                        isReadOnly: false
                       - type: "group"
                         id: "8c2f8e9e-8f2a-4f5b-9c3d-4e5f6a7b8c9d"
+                        ouId: "b5f1c2d3-6e7f-4a8b-9c0d-1e2f3a4b5c6d"
                         display: "Front Desk Team"
+                        isReadOnly: false
                     links:
                       - href: "roles/3fa85f64-5717-4562-b3fc-2c963f66afa6/assignments?offset=2&limit=2"
                         rel: "next"
@@ -677,6 +980,8 @@ paths:
                     description:
                       key: "error.roleservice.invalid_offset_parameter_description"
                       defaultValue: "The offset parameter must be a non-negative integer"
+        "403":
+          $ref: '#/components/responses/Forbidden'
         "404":
           description: Role not found
           content:
@@ -711,7 +1016,12 @@ paths:
       tags:
         - Roles
       summary: Add assignments to a role
-      description: Adds one or more user or group assignments to the specified role
+      description: |
+        Adds one or more user or group assignments to the specified role in the organization unit named
+        in `ouId`, or in the role's owner when it is omitted. An organization unit the role is shared
+        with may assign it unless the role's sharing policies turn its assignments off there. Each
+        assignee must be available in that organization unit: a user, application or agent it owns or
+        that is shared with it, or a group it owns.
       parameters:
         - in: path
           name: id
@@ -726,6 +1036,7 @@ paths:
             schema:
               $ref: '#/components/schemas/AssignmentsRequest'
             example:
+              ouId: "b5f1c2d3-6e7f-4a8b-9c0d-1e2f3a4b5c6d"
               assignments:
                 - type: "user"
                   id: "7a4b1f8e-5c69-4b60-9232-2b0aaf65ef3c"
@@ -751,6 +1062,16 @@ paths:
                     description:
                       key: "error.roleservice.invalid_request_format_description"
                       defaultValue: "The request body is malformed or contains invalid data"
+                personal-agent-not-assignable:
+                  summary: Personal agent cannot be assigned roles
+                  value:
+                    code: "ROL-1046"
+                    message:
+                      key: "error.roleservice.personal_agent_not_assignable"
+                      defaultValue: "Personal agent cannot be assigned roles"
+                    description:
+                      key: "error.roleservice.personal_agent_not_assignable_description"
+                      defaultValue: "A personal agent acts only on behalf of its owner, so it cannot be assigned roles"
                 invalid-assignment-id:
                   summary: Invalid assignment ID
                   value:
@@ -771,30 +1092,67 @@ paths:
                     description:
                       key: "error.roleservice.empty_assignments_list_description"
                       defaultValue: "At least one assignment must be provided"
-                immutable-assignment:
-                  summary: Cannot modify declarative assignment
+                assignee-not-in-ou:
+                  summary: Assignee not available in the organization unit
                   value:
-                    code: "ROL-1014"
+                    code: "ROL-1030"
                     message:
-                      key: "error.roleservice.cannot_modify_declarative_assignment"
-                      defaultValue: "Cannot modify declarative assignment"
+                      key: "error.roleservice.assignee_not_in_ou"
+                      defaultValue: "Assignee is not available in the organization unit"
                     description:
-                      key: "error.roleservice.cannot_modify_declarative_assignment_description"
-                      defaultValue: "The assignment is defined in declarative configuration and cannot be modified"
-        "404":
-          description: Role not found
+                      key: "error.roleservice.assignee_not_in_ou_description"
+                      defaultValue: "A role can only be assigned to users, applications and agents owned by or shared with the organization unit the assignment is made in, and to groups owned by it"
+                assignments-turned-off:
+                  summary: Assignments turned off in the organization unit
+                  value:
+                    code: "ROL-1031"
+                    message:
+                      key: "error.roleservice.shared_role_field_not_editable"
+                      defaultValue: "Field cannot be changed in this organization unit"
+                    description:
+                      key: "error.roleservice.shared_role_field_not_editable_description"
+                      defaultValue: "An organization unit the role is shared with can only change what the role's sharing policies make editable there"
+        "403":
+          description: Forbidden
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               example:
-                code: "ROL-1003"
+                code: "SAZ-4030"
                 message:
-                  key: "error.roleservice.role_not_found"
-                  defaultValue: "Role not found"
+                  key: "error.sysauthz.grant_not_permitted"
+                  defaultValue: "Insufficient privileges to grant these permissions"
                 description:
-                  key: "error.roleservice.role_not_found_description"
-                  defaultValue: "The role with the specified id does not exist"
+                  key: "error.sysauthz.grant_not_permitted_description"
+                  defaultValue: "The operation would grant permissions that the caller does not hold"
+        "404":
+          description: Role not found, or not shared with the organization unit named in the body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                role-not-found:
+                  summary: Role not found
+                  value:
+                    code: "ROL-1003"
+                    message:
+                      key: "error.roleservice.role_not_found"
+                      defaultValue: "Role not found"
+                    description:
+                      key: "error.roleservice.role_not_found_description"
+                      defaultValue: "The role with the specified id does not exist"
+                role-not-shared:
+                  summary: Role not shared to the organization unit
+                  value:
+                    code: "ROL-1026"
+                    message:
+                      key: "error.roleservice.role_not_shared_to_ou"
+                      defaultValue: "Role is not shared to the organization unit"
+                    description:
+                      key: "error.roleservice.role_not_shared_to_ou_description"
+                      defaultValue: "No sharing policy reaches the specified organization unit, so the role is not available there"
         "500":
           description: Internal server error
           content:
@@ -815,7 +1173,13 @@ paths:
       tags:
         - Roles
       summary: Remove assignments from a role
-      description: Removes one or more user or group assignments from the specified role
+      description: |
+        Removes one or more user or group assignments from the specified role. A request can
+        name at most 100 assignments.
+
+        An assignment that a user share mandates goes only when the user share stops naming the
+        role. A direct assignment of the same role to the same user in the same organization unit
+        is separate and can still be removed.
       parameters:
         - in: path
           name: id
@@ -865,30 +1229,67 @@ paths:
                     description:
                       key: "error.roleservice.empty_assignments_list_description"
                       defaultValue: "At least one assignment must be provided"
-                immutable-assignment:
-                  summary: Cannot modify declarative assignment
+                too-many-assignments:
+                  summary: More assignments than one request can remove
                   value:
-                    code: "ROL-1014"
+                    code: "ROL-1042"
                     message:
-                      key: "error.roleservice.cannot_modify_declarative_assignment"
-                      defaultValue: "Cannot modify declarative assignment"
+                      key: "error.roleservice.too_many_assignments"
+                      defaultValue: "Too many assignments"
                     description:
-                      key: "error.roleservice.cannot_modify_declarative_assignment_description"
-                      defaultValue: "The assignment is defined in declarative configuration and cannot be modified"
-        "404":
-          description: Role not found
+                      key: "error.roleservice.too_many_assignments_description"
+                      defaultValue: "A request can remove at most 100 assignments"
+                assignment-mandated:
+                  summary: The assignment exists only because a user share mandates it
+                  value:
+                    code: "ROL-1036"
+                    message:
+                      key: "error.roleservice.assignment_mandated"
+                      defaultValue: "Assignment is mandated by a sharing policy"
+                    description:
+                      key: "error.roleservice.assignment_mandated_description"
+                      defaultValue: "The assignment goes away only when the sharing policy that mandates it stops naming the role"
+        "403":
+          description: Forbidden
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               example:
-                code: "ROL-1003"
+                code: "SAZ-4030"
                 message:
-                  key: "error.roleservice.role_not_found"
-                  defaultValue: "Role not found"
+                  key: "error.sysauthz.grant_not_permitted"
+                  defaultValue: "Insufficient privileges to grant these permissions"
                 description:
-                  key: "error.roleservice.role_not_found_description"
-                  defaultValue: "The role with the specified id does not exist"
+                  key: "error.sysauthz.grant_not_permitted_description"
+                  defaultValue: "The operation would grant permissions that the caller does not hold"
+        "404":
+          description: Role not found, or not shared with the organization unit named in the body
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                role-not-found:
+                  summary: Role not found
+                  value:
+                    code: "ROL-1003"
+                    message:
+                      key: "error.roleservice.role_not_found"
+                      defaultValue: "Role not found"
+                    description:
+                      key: "error.roleservice.role_not_found_description"
+                      defaultValue: "The role with the specified id does not exist"
+                role-not-shared:
+                  summary: Role not shared to the organization unit
+                  value:
+                    code: "ROL-1026"
+                    message:
+                      key: "error.roleservice.role_not_shared_to_ou"
+                      defaultValue: "Role is not shared to the organization unit"
+                    description:
+                      key: "error.roleservice.role_not_shared_to_ou_description"
+                      defaultValue: "No sharing policy reaches the specified organization unit, so the role is not available there"
         "500":
           description: Internal server error
           content:
@@ -903,6 +1304,370 @@ paths:
                 description:
                   key: "error.internal_server_error_description"
                   defaultValue: "An unexpected error occurred while processing the request"
+
+  /roles/{id}/sharing-policies:
+    parameters:
+      - $ref: '#/components/parameters/roleIdPathParam'
+    post:
+      tags:
+        - Role Sharing
+      summary: Create a sharing policy
+      description: |
+        Records one organization unit's decision about which other organization units this role is
+        shared with. Exactly one policy exists per role per initiating organization unit; a second
+        create is refused.
+
+        A role declared in a resource file declares its owner's policy there too, so this
+        endpoint refuses one for it. An organization unit the declared policy shares with can still
+        record its own reshare here, unless roles are configured to load from resource files
+        only: then all of their sharing, reshares included, is declared, and this endpoint refuses
+        every policy.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleSharingPolicyRequest'
+            examples:
+              allChildUnits:
+                summary: Every organization unit beneath the issuer
+                value:
+                  childUnits:
+                    mode: all
+              allChildUnitsWithExclusion:
+                summary: Every organization unit beneath the issuer except one branch
+                value:
+                  childUnits:
+                    mode: all
+                    excludedOuIds: ["acme-trial-customers"]
+              selectedChildUnits:
+                summary: Named children, one at a time
+                value:
+                  childUnits:
+                    mode: selected
+                    units:
+                      - ouId: "acme-customer-a"
+                        reach: unit
+                      - ouId: "acme-customer-b"
+                        reach: unit
+              childAndItsSubtree:
+                summary: One direct child and everything beneath it
+                value:
+                  childUnits:
+                    mode: selected
+                    units:
+                      - ouId: "acme-customer-a"
+                        reach: subtree
+              selectedRoots:
+                summary: Named roots of other trees, owner only
+                value:
+                  otherTreeRoots:
+                    mode: selected
+                    units:
+                      - ouId: "partner-root"
+              childUnitsAndRoots:
+                summary: Child units and roots of other trees together, owner only
+                value:
+                  childUnits:
+                    mode: all
+                  otherTreeRoots:
+                    mode: selected
+                    units:
+                      - ouId: "partner-root"
+              reshare:
+                summary: A reshare issued by a sharee
+                value:
+                  initiatingOuId: "acme-customer-a"
+                  childUnits:
+                    mode: selected
+                    units:
+                      - ouId: "acme-customer-a-eu"
+                        reach: unit
+      responses:
+        "201":
+          description: Sharing policy created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleSharingPolicy'
+              example:
+                id: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                initiatingOuId: "acme-root"
+                stage: share
+                isReadOnly: false
+                version: 1
+                childUnits:
+                  mode: all
+                  excludedOuIds: ["acme-trial-customers"]
+        "400":
+          $ref: '#/components/responses/RoleSharingPolicyCreateBadRequest'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/RoleNotFound'
+        "409":
+          $ref: '#/components/responses/RoleSharingPolicyConflict'
+        "500":
+          $ref: '#/components/responses/RoleSharingServerError'
+
+    get:
+      tags:
+        - Role Sharing
+      summary: List sharing policies
+      description: |
+        Returns the role's sharing policies, declared ones included. A policy a resource file
+        declares is listed with `isReadOnly` set to true and cannot be edited or deleted here.
+      parameters:
+        - $ref: '#/components/parameters/limitQueryParam'
+        - $ref: '#/components/parameters/offsetQueryParam'
+      responses:
+        "200":
+          description: Sharing policies
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleSharingPolicyListResponse'
+              example:
+                totalResults: 2
+                startIndex: 1
+                count: 2
+                policies:
+                  # The owner's decision: two named customers, each reached and stopped at, which
+                  # leaves each free to carry the role on itself.
+                  - id: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                    initiatingOuId: "acme-root"
+                    stage: share
+                    isReadOnly: false
+                    version: 2
+                    childUnits:
+                      mode: selected
+                      units:
+                        - ouId: "acme-customer-a"
+                          reach: unit
+                        - ouId: "acme-customer-b"
+                          reach: unit
+                  # One of those customers carrying the role one hop further, which is why
+                  # this one names the policy that reached it.
+                  - id: "0195a2c0-7b41-7c66-8f03-9d1e6a2b4c57"
+                    initiatingOuId: "acme-customer-a"
+                    stage: reshare
+                    parentPolicyId: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                    isReadOnly: false
+                    version: 1
+                    childUnits:
+                      mode: selected
+                      units:
+                        - ouId: "acme-customer-a-eu"
+                          reach: unit
+                links: []
+        "400":
+          $ref: '#/components/responses/RoleSharingPolicyListBadRequest'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/RoleNotFound'
+        "500":
+          $ref: '#/components/responses/RoleSharingServerError'
+
+
+  /roles/{id}/sharing-policies/{policyId}:
+    parameters:
+      - $ref: '#/components/parameters/roleIdPathParam'
+      - $ref: '#/components/parameters/roleSharingPolicyIdPathParam'
+    get:
+      tags:
+        - Role Sharing
+      summary: Get a sharing policy
+      responses:
+        "200":
+          description: Sharing policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleSharingPolicy'
+              example:
+                id: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                initiatingOuId: "acme-root"
+                stage: share
+                isReadOnly: false
+                version: 2
+                childUnits:
+                  mode: all
+                  excludedOuIds: ["acme-trial-customers"]
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/RoleSharingPolicyNotFound'
+        "500":
+          $ref: '#/components/responses/RoleSharingServerError'
+
+    put:
+      tags:
+        - Role Sharing
+      summary: Replace a sharing policy
+      description: |
+        Replaces the policy's sections. `version` must be the policy's current version; a stale one
+        is refused.
+
+        A section reaching a whole group (`mode: all`, or `allUnits`) keeps that reach and can only
+        change its `excludedOuIds`. A section naming units can add or drop them, but cannot become
+        one that reaches a whole group.
+
+        An edit that takes the role away from an organization unit revokes, there, the role's
+        permissions from the tokens of those holding it through an assignment made in that unit.
+        If revoking before the change fails, the policy is left as it was. If revoking after it fails, the change is
+        saved but the request returns an error. The change is refused, and the policy kept, with `RVS-1001`, `GRP-1017` or `ROL-1017` when the
+        revocation cannot be planned, as a role deletion is.
+
+        Refused for roles that load from resource files only.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoleSharingPolicyUpdateRequest'
+            examples:
+              addAnExclusion:
+                summary: Exclude one organization unit from every child unit
+                value:
+                  version: 1
+                  childUnits:
+                    mode: all
+                    excludedOuIds: ["acme-trial-customers"]
+              widenANamedUnit:
+                summary: Carry the role on beneath a named child
+                value:
+                  version: 1
+                  childUnits:
+                    mode: selected
+                    units:
+                      - ouId: "acme-customer-a"
+                        reach: subtree
+              excludeFromAllUnits:
+                summary: Rewrite the exclusions on an imported deployment-wide policy
+                description: |
+                  The section is restated, which is what lets its exclusions move. A create may not
+                  state `allUnits`, and an edit may not introduce it.
+                value:
+                  version: 2
+                  allUnits:
+                    excludedOuIds: ["acme-trial-customers", "partner-sandbox"]
+      responses:
+        "200":
+          description: Sharing policy replaced
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleSharingPolicy'
+              example:
+                id: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+                initiatingOuId: "acme-root"
+                stage: share
+                isReadOnly: false
+                version: 2
+                childUnits:
+                  mode: all
+                  excludedOuIds: ["acme-trial-customers"]
+        "400":
+          $ref: '#/components/responses/RoleSharingPolicyUpdateBadRequest'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/RoleSharingPolicyNotFound'
+        "409":
+          $ref: '#/components/responses/RoleSharingPolicyConflict'
+        "500":
+          $ref: '#/components/responses/RoleSharingServerError'
+
+    delete:
+      tags:
+        - Role Sharing
+      summary: Delete a sharing policy
+      description: |
+        Removes the policy and the policies its sharees issued beneath it. In each organization unit
+        that loses the role, the tokens carrying the role's permissions that were issued to those
+        holding it through an assignment made there are revoked. If revoking before the change fails, the policy is left as it was. If revoking after it fails, the change is
+        saved but the request returns an error. The change is refused, and the policy kept, with `RVS-1001`, `GRP-1017` or `ROL-1017` when the
+        revocation cannot be planned, as a role deletion is.
+
+        A declared policy cannot be deleted here. Its existence belongs to the resource file that
+        declares it, so it goes away by being removed from that file. Where roles load from
+        resource files only, no policy is deleted here.
+      responses:
+        "204":
+          description: |
+            Sharing policy deleted, or the role holds no policy under that id.
+        "400":
+          $ref: '#/components/responses/RoleSharingPolicyDeleteBadRequest'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/RoleNotFound'
+        "409":
+          $ref: '#/components/responses/RoleSharingPolicyDeleteConflict'
+        "500":
+          $ref: '#/components/responses/RoleSharingServerError'
+
+
+  /roles/{id}/overlay-rules:
+    parameters:
+      - $ref: '#/components/parameters/roleIdPathParam'
+    get:
+      tags:
+        - Role Sharing
+      summary: Overlay rules for an organization unit
+      description: |
+        Answers for one organization unit, named in the `ouId` query parameter: whether it owns the
+        role, which policies reached it, and whether it may assign the role.
+
+        An organization unit no policy reaches answers `404`, because the role is not
+        available there and so has no terms to resolve.
+      parameters:
+        - in: query
+          name: ouId
+          required: true
+          description: The organization unit to resolve for.
+          schema:
+            type: string
+          example: "acme-customer-a"
+      responses:
+        "200":
+          description: Resolved overlay
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoleResolvedOverlay'
+              examples:
+                reached:
+                  summary: An organization unit a policy reached
+                  value:
+                    ouId: "acme-customer-a"
+                    isOwnedByOU: false
+                    visible: true
+                    policyIds: ["0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"]
+                    rules:
+                      assignments:
+                        editable: true
+                owner:
+                  summary: The organization unit that owns the role
+                  value:
+                    ouId: "acme-root"
+                    isOwnedByOU: true
+                    visible: true
+                    policyIds: []
+                    rules:
+                      assignments:
+                        editable: true
+        "400":
+          $ref: '#/components/responses/RoleOverlayRulesBadRequest'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/RoleOverlayNotResolvable'
+        "500":
+          $ref: '#/components/responses/RoleSharingServerError'
+
+
 
 components:
   securitySchemes:
@@ -953,6 +1718,56 @@ components:
           - agent
       description: |
         Filter assignments by assignee type. When omitted, assignments of all types are returned.
+    roleFilterQueryParam:
+      in: query
+      name: filter
+      required: false
+      description: |
+        Lists the roles one organization unit owns, followed by the roles shared with it. With
+        `projectId`, lists only the project's roles that organization unit owns. The only supported
+        filter is `ouId eq "<organization unit ID>"`.
+      schema:
+        type: string
+      example: 'ouId eq "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"'
+    roleIncludeAllQueryParam:
+      in: query
+      name: includeAll
+      required: false
+      description: |
+        Without `projectId`, a Control Plane lists only the roles that belong to no project when the caller
+        can list the roles of every organization unit. An `ouId` filter, or a caller limited to some
+        organization units, lists the roles of those units, project roles included. Set to `true` to list the
+        roles of every project as well. A Data Plane always lists every one, so it ignores this parameter.
+      schema:
+        type: boolean
+        default: false
+    roleProjectIdQueryParam:
+      in: query
+      name: projectId
+      required: false
+      description: |
+        Lists the roles of the project. A project that does not exist has no roles.
+      schema:
+        type: string
+      example: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+    assignmentFilterQueryParam:
+      in: query
+      name: filter
+      required: false
+      description: |
+        Lists only the assignments made in one organization unit. The only supported filter is
+        `ouId eq "<organization unit ID>"`.
+      schema:
+        type: string
+      example: 'ouId eq "a839f4bd-39dc-4eaa-b5cc-210d8ecaee87"'
+    roleOUIdQueryParam:
+      in: query
+      name: ouId
+      required: false
+      description: Organization unit to read the role as.
+      schema:
+        type: string
+        format: uuid
     includeQueryParam:
       in: query
       name: include
@@ -965,10 +1780,399 @@ components:
         Optional parameter to include additional information.
         - `display` - Include display names for users and groups. For users, the display value is resolved from the schema-configured display attribute (`systemAttributes.display`). Falls back to the user ID if no display attribute is configured, the configured attribute path does not exist in the user's data, or the attribute value is empty. For groups, the group name is used.
 
+    roleIdPathParam:
+      in: path
+      name: id
+      required: true
+      description: Role ID
+      schema:
+        type: string
+      example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+    roleSharingPolicyIdPathParam:
+      in: path
+      name: policyId
+      required: true
+      description: Sharing policy ID
+      schema:
+        type: string
+      example: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+
+  responses:
+    Forbidden:
+      description: The caller may not perform the operation in the organization unit of the resource
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: "SSE-4030"
+            message:
+              key: "error.unauthorized"
+              defaultValue: "Unauthorized"
+            description:
+              key: "error.unauthorized_description"
+              defaultValue: "The caller is not authorized to perform this operation"
+    RoleSharingPolicyCreateBadRequest:
+      description: |
+        The policy is not one the issuing organization unit may write. The code says which kind of
+        mistake it is, and the description says what is wrong with this request in particular.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            declaredRole:
+              summary: The owner's policy of a role declared in a resource file
+              value:
+                code: "ROL-1013"
+                message:
+                  key: "error.roleservice.cannot_modify_declarative_role"
+                  defaultValue: "Cannot modify declarative role"
+                description:
+                  key: "error.roleservice.cannot_modify_declarative_role_description"
+                  defaultValue: "The role is defined in declarative configuration and cannot be modified"
+            noSection:
+              summary: No section stated
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_request_format_description"
+                  defaultValue: "The request body is malformed, reaches no organization unit, or states a section with fields its mode does not take: the policy reaches no organization unit"
+            fieldTheModeDoesNotTake:
+              summary: A section carrying a field its mode does not take
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_request_format_description"
+                  defaultValue: "The request body is malformed, reaches no organization unit, or states a section with fields its mode does not take: childUnits with mode all takes no units"
+            unitNamedTwice:
+              summary: An organization unit named twice, or one the issuer may not name
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_target_ou_description"
+                  defaultValue: "The target organization unit does not satisfy the policy's constraints: acme-customer-a is named more than once"
+            assignmentsRuleBeyondEditable:
+              summary: An assignments rule leaving editable out or naming members
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.editable_only_rule_description"
+                  defaultValue: "A rule for this field must state editable and nothing else: assignments"
+            deploymentWideReach:
+              summary: A reach this endpoint may not create
+              value:
+                code: "ROL-1028"
+                message:
+                  key: "error.roleservice.deployment_wide_sharing_not_allowed"
+                  defaultValue: "Deployment-wide sharing is not allowed"
+                description:
+                  key: "error.roleservice.deployment_wide_sharing_not_allowed_description"
+                  defaultValue: "A policy reaching all organization units or the roots of all other trees can only be created from a declarative resource file or an import"
+
+    RoleSharingPolicyListBadRequest:
+      description: The page the listing asked for is not one it can return.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            invalidPage:
+              summary: A limit or offset outside its bounds, or not a number at all
+              description: |
+                A value this endpoint cannot parse and one the sharing framework refuses answer the
+                same way, so a caller sees one error for one mistake.
+              value:
+                code: "ROL-1008"
+                message:
+                  key: "error.roleservice.invalid_limit_parameter"
+                  defaultValue: "Invalid limit parameter"
+                description:
+                  key: "error.roleservice.invalid_limit_parameter_description"
+                  defaultValue: "The limit parameter must be a positive integer"
+
+    RoleSharingPolicyUpdateBadRequest:
+      description: |
+        The replacement is not one this policy may become. Alongside the mistakes a create can
+        make, an edit answers for the reach the policy already has.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            noSection:
+              summary: No section stated
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_request_format_description"
+                  defaultValue: "The request body is malformed, reaches no organization unit, or states a section with fields its mode does not take: the policy reaches no organization unit"
+            fieldTheModeDoesNotTake:
+              summary: A section carrying a field its mode does not take
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_request_format_description"
+                  defaultValue: "The request body is malformed, reaches no organization unit, or states a section with fields its mode does not take: childUnits with mode all takes no units"
+            unitNamedTwice:
+              summary: An organization unit named twice, or one the issuer may not name
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.invalid_target_ou_description"
+                  defaultValue: "The target organization unit does not satisfy the policy's constraints: acme-customer-a is named more than once"
+            assignmentsRuleBeyondEditable:
+              summary: An assignments rule leaving editable out or naming members
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.editable_only_rule_description"
+                  defaultValue: "A rule for this field must state editable and nothing else: assignments"
+            sectionKindChange:
+              summary: An edit that turns a section naming units into one reaching a whole group, or the reverse
+              value:
+                code: "ROL-1021"
+                message:
+                  key: "error.roleservice.invalid_sharing_policy"
+                  defaultValue: "Invalid sharing policy"
+                description:
+                  key: "error.sharingservice.scope_family_change_description"
+                  defaultValue: "A section naming organization units individually cannot become one reaching a whole family, or the reverse; delete the policy and issue the one you want instead"
+            declaredPolicy:
+              summary: An edit aimed at a policy a resource file declares
+              value:
+                code: "ROL-1025"
+                message:
+                  key: "error.roleservice.sharing_policy_declared"
+                  defaultValue: "Sharing policy is declared"
+                description:
+                  key: "error.roleservice.sharing_policy_declared_description"
+                  defaultValue: "The sharing policy is declared in a resource file and cannot be changed through the API"
+
+    RoleSharingPolicyDeleteBadRequest:
+      description: |
+        The policy exists but is not this endpoint's to remove. A policy that is simply absent
+        answers 204, because a delete says what the state should be afterwards.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            declaredPolicy:
+              summary: A delete aimed at a policy a resource file declares
+              value:
+                code: "ROL-1025"
+                message:
+                  key: "error.roleservice.sharing_policy_declared"
+                  defaultValue: "Sharing policy is declared"
+                description:
+                  key: "error.roleservice.sharing_policy_declared_description"
+                  defaultValue: "The sharing policy is declared in a resource file and cannot be changed through the API"
+
+    RoleOverlayRulesBadRequest:
+      description: The request does not say which organization unit to resolve for.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            missingOuId:
+              summary: The ouId query parameter is absent or empty
+              value:
+                code: "ROL-1027"
+                message:
+                  key: "error.roleservice.missing_ou_id_parameter"
+                  defaultValue: "Missing required parameter"
+                description:
+                  key: "error.roleservice.missing_ou_id_parameter_description"
+                  defaultValue: "The 'ouId' query parameter is required"
+
+    RoleNotFound:
+      description: No such role
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: "ROL-1003"
+            message:
+              key: "error.roleservice.role_not_found"
+              defaultValue: "Role not found"
+            description:
+              key: "error.roleservice.role_not_found_description"
+              defaultValue: "The role with the specified id does not exist"
+
+    RoleOverlayNotResolvable:
+      description: |
+        No such role, or no sharing policy reaches the organization unit, so the role
+        is not available there and has no terms to resolve.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            notShared:
+              summary: An organization unit no policy reaches
+              value:
+                code: "ROL-1026"
+                message:
+                  key: "error.roleservice.role_not_shared_to_ou"
+                  defaultValue: "Role is not shared to the organization unit"
+                description:
+                  key: "error.roleservice.role_not_shared_to_ou_description"
+                  defaultValue: "No sharing policy reaches the specified organization unit, so the role is not available there"
+            noSuchRole:
+              summary: No such role
+              value:
+                code: "ROL-1003"
+                message:
+                  key: "error.roleservice.role_not_found"
+                  defaultValue: "Role not found"
+                description:
+                  key: "error.roleservice.role_not_found_description"
+                  defaultValue: "The role with the specified id does not exist"
+
+    RoleSharingPolicyNotFound:
+      description: No such role, or no such sharing policy on this role
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            roleNotFound:
+              summary: No role with the specified id
+              value:
+                code: "ROL-1003"
+                message:
+                  key: "error.roleservice.role_not_found"
+                  defaultValue: "Role not found"
+                description:
+                  key: "error.roleservice.role_not_found_description"
+                  defaultValue: "The role with the specified id does not exist"
+            policyNotFound:
+              summary: The role holds no policy with the specified id
+              value:
+                code: "ROL-1022"
+                message:
+                  key: "error.roleservice.sharing_policy_not_found"
+                  defaultValue: "Sharing policy not found"
+                description:
+                  key: "error.roleservice.sharing_policy_not_found_description"
+                  defaultValue: "The role has no sharing policy with the specified id"
+
+    RoleSharingPolicyConflict:
+      description: |
+        The organization unit already holds a policy for this role, the policy moved since it
+        was read, or the edit would unshare the role from a unit where a user share mandates it.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            alreadyExists:
+              summary: A second policy for the same organization unit
+              value:
+                code: "ROL-1023"
+                message:
+                  key: "error.roleservice.sharing_policy_exists"
+                  defaultValue: "Sharing policy already exists"
+                description:
+                  key: "error.roleservice.sharing_policy_exists_description"
+                  defaultValue: "This organization unit already has a sharing policy for the role; edit it instead"
+            staleVersion:
+              summary: An edit against a stale version
+              value:
+                code: "ROL-1024"
+                message:
+                  key: "error.roleservice.sharing_policy_version_mismatch"
+                  defaultValue: "Sharing policy version mismatch"
+                description:
+                  key: "error.roleservice.sharing_policy_version_mismatch_description"
+                  defaultValue: "The sharing policy changed since it was read; read it again and retry the edit"
+            roleMandatedInOU:
+              summary: An edit that would unshare the role from a unit a user share mandates it in
+              value:
+                code: "ROL-1037"
+                message:
+                  key: "error.roleservice.role_mandated_in_ou"
+                  defaultValue: "Role is mandated in an organization unit"
+                description:
+                  key: "error.roleservice.role_mandated_in_ou_description"
+                  defaultValue: "The change would stop sharing the role with an organization unit where a user sharing policy mandates it. Remove the role from that policy first"
+
+    RoleSharingPolicyDeleteConflict:
+      description: |
+        The delete would unshare the role from a unit where a user share mandates it, or the role's
+        sharing changed while its holders' tokens were being revoked.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            roleMandatedInOU:
+              summary: A delete that would unshare the role from a unit a user share mandates it in
+              value:
+                code: "ROL-1037"
+                message:
+                  key: "error.roleservice.role_mandated_in_ou"
+                  defaultValue: "Role is mandated in an organization unit"
+                description:
+                  key: "error.roleservice.role_mandated_in_ou_description"
+                  defaultValue: "The change would stop sharing the role with an organization unit where a user sharing policy mandates it. Remove the role from that policy first"
+            sharingChangedDuringRevocation:
+              summary: The role's sharing changed while its holders' tokens were being revoked
+              value:
+                code: "ROL-1024"
+                message:
+                  key: "error.roleservice.sharing_policy_version_mismatch"
+                  defaultValue: "Sharing policy version mismatch"
+                description:
+                  key: "error.sharingservice.sharing_changed_during_revocation_description"
+                  defaultValue: "The resource's sharing changed while access was being revoked; retry the change"
+
+    RoleSharingServerError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: "ROL-5000"
+            message:
+              key: "error.internal_server_error"
+              defaultValue: "Internal server error"
+            description:
+              key: "error.internal_server_error_description"
+              defaultValue: "An unexpected error occurred while processing the request"
+
   schemas:
     Assignment:
       type: object
-      required: [id, type]
+      required: [id, type, ouId]
       properties:
         id:
           type: string
@@ -982,10 +2186,19 @@ components:
             - app
             - agent
           description: "Type of entity being assigned (user, app, agent, or group)"
+        ouId:
+          type: string
+          format: uuid
+          readOnly: true
+          description: "ID of the organization unit the assignment was made in: the role's owner, or an organization unit the role is shared with"
         display:
           type: string
           readOnly: true
           description: "Display name of the user or group (only included when include=display query parameter is used). For users, resolved from the schema-configured display attribute; falls back to the user ID if the attribute is not configured, the path does not exist, or the value is empty. For groups, the group name is used."
+        isReadOnly:
+          type: boolean
+          readOnly: true
+          description: "True on an assignment the organization unit cannot remove because a user share mandates it"
 
     AssignmentInput:
       type: object
@@ -1041,15 +2254,29 @@ components:
           type: string
           readOnly: true
           description: "Handle of the organization unit this role belongs to"
+        projectId:
+          type: string
+          description: "ID of the project this role belongs to. Absent when it belongs to no project."
         isReadOnly:
           type: boolean
           readOnly: true
-          description: "Indicates if the role is defined in declarative configuration and cannot be modified"
+          description: "Indicates if the role cannot be modified: it is defined in declarative configuration, or it is shared with the listed organization unit, which cannot change its name, description or permissions"
+        isOwnedByOU:
+          type: boolean
+          readOnly: true
+          description: "Whether the organization unit the role is listed under owns it. A role shared with that organization unit is listed under it with this set to false."
 
     Role:
       type: object
       required: [id, name, ouId, permissions]
       properties:
+        isReadOnly:
+          type: boolean
+          readOnly: true
+          description: |
+            Whether the role is read only: declared in a resource file, or deployed by a control
+            plane, which only a later deploy from the control plane changes.
+          example: false
         id:
           type: string
           format: uuid
@@ -1069,11 +2296,18 @@ components:
           type: string
           readOnly: true
           description: "Handle of the organization unit this role belongs to"
+        projectId:
+          type: string
+          description: "ID of the project this role belongs to. Absent when it belongs to no project."
+        isOwnedByOU:
+          type: boolean
+          readOnly: true
+          description: "Whether the organization unit the role is read as owns it. A role read as an organization unit it is shared with carries that unit's ouId and ouHandle, with this set to false."
         permissions:
           type: array
           items:
             $ref: '#/components/schemas/ResourcePermissions'
-          description: "List of resource permissions grouped by resource server"
+          description: "List of resource permissions grouped by resource server. Always returned as an array, with an empty array when the role has no permissions."
 
     RoleWithAssignments:
       allOf:
@@ -1088,7 +2322,7 @@ components:
 
     CreateRoleRequest:
       type: object
-      required: [name, ouId]
+      required: [name]
       properties:
         name:
           type: string
@@ -1099,7 +2333,12 @@ components:
         ouId:
           type: string
           format: uuid
-          description: "ID of the organization unit this role belongs to"
+          description: "ID of the organization unit this role belongs to. Defaults to the system organization unit."
+        projectId:
+          type: string
+          description: |
+            ID of the project this role belongs to. A role in a project must be in the system
+            organization unit. Without `projectId`, the role belongs to no project.
         permissions:
           type: array
           items:
@@ -1113,7 +2352,7 @@ components:
 
     UpdateRoleRequest:
       type: object
-      required: [name, ouId, permissions]
+      required: [name, permissions]
       properties:
         name:
           type: string
@@ -1124,7 +2363,12 @@ components:
         ouId:
           type: string
           format: uuid
-          description: "ID of the organization unit this role belongs to"
+          description: "The organization unit the update is made as: the owner, an organization unit the role is shared with, or one to move the role to. When omitted, the role stays in its organization unit."
+        projectId:
+          type: string
+          description: |
+            ID of the project this role belongs to. Leaving it out keeps the role in its current
+            project, and a different project moves it, unless the role is shared.
         permissions:
           type: array
           items:
@@ -1135,6 +2379,10 @@ components:
       type: object
       required: [assignments]
       properties:
+        ouId:
+          type: string
+          format: uuid
+          description: "ID of the organization unit the assignments are made in or removed from: the role's owner when omitted, or an organization unit the role is shared with"
         assignments:
           type: array
           items:
@@ -1189,6 +2437,370 @@ components:
           items:
             $ref: '#/components/schemas/Link'
 
+    RoleSharingPolicyRequest:
+      type: object
+      additionalProperties: false
+      description: |
+        One organization unit's decision about this role. A policy states up to two
+        sections through this endpoint, and at least one: `childUnits` for the organization units
+        beneath the issuer, and `otherTreeRoots` for the roots of other trees. Each section either
+        reaches a whole group or names the organization units it reaches, never both.
+
+        A role shared with nobody has no policy at all.
+      anyOf:
+        - required: [childUnits]
+        - required: [otherTreeRoots]
+      properties:
+        initiatingOuId:
+          type: string
+          description: |
+            The organization unit whose decision this is. Omitted means the role's owner. A
+            unit other than the owner may only issue a policy where the role already reached
+            it and stopped there, and such a policy may state `childUnits` only.
+          example: "acme-root"
+        childUnits:
+          $ref: '#/components/schemas/RoleChildUnits'
+        otherTreeRoots:
+          $ref: '#/components/schemas/RoleOtherTreeRootsSelected'
+        version:
+          type: integer
+          description: |
+            The policy version the caller believes it is editing. Required on an edit, ignored on a
+            create.
+          example: 1
+
+    RoleSharingPolicyUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [version]
+      description: |
+        A replacement for a policy's sections. Whose decision the policy is cannot change, so an
+        edit names no `initiatingOuId`. It differs from a create in what it may state: a
+        policy that already reaches every organization unit, or the root of every other tree, keeps
+        that reach here.
+
+        An edit may not reach wider than the policy already does. A section that reaches a whole
+        group is fixed once the policy exists, so a deployment-wide section can be kept and its
+        exclusions rewritten, but one cannot be introduced by editing a narrower policy into it.
+      anyOf:
+        - required: [allUnits]
+        - required: [childUnits]
+        - required: [otherTreeRoots]
+      properties:
+        allUnits:
+          $ref: '#/components/schemas/RoleAllUnits'
+        childUnits:
+          $ref: '#/components/schemas/RoleChildUnits'
+        otherTreeRoots:
+          $ref: '#/components/schemas/RoleOtherTreeRoots'
+        version:
+          type: integer
+          description: |
+            The policy version the caller believes it is editing. An edit against any other version
+            is refused, so a caller that has not seen the current one cannot overwrite it.
+          example: 1
+
+    RoleAllUnits:
+      type: object
+      additionalProperties: false
+      description: |
+        Every organization unit in the deployment, at any depth, including units created later. It
+        stands alone: a policy that states it states neither `childUnits` nor `otherTreeRoots`.
+
+        A reach not bounded by the issuer's own position in the tree is a deployment decision, so
+        it is written where such decisions are reviewed: a resource file, or a document imported
+        from one. A create through this API may not state it. A policy written that way still
+        reads back through these endpoints, and an edit restates it to rewrite its exclusions.
+      properties:
+        excludedOuIds:
+          type: array
+          description: |
+            Organization units withheld from the section, each taking everything beneath it out of
+            reach as well. Any organization unit may be excluded.
+          items:
+            type: string
+          example: ["acme-trial-customers"]
+        overlayRules:
+          $ref: '#/components/schemas/RoleOverlayRules'
+
+    RoleChildUnits:
+      description: |
+        The organization units beneath the issuer. Exactly one of the two shapes below, chosen by
+        `mode`.
+      oneOf:
+        - $ref: '#/components/schemas/RoleChildUnitsAll'
+        - $ref: '#/components/schemas/RoleChildUnitsSelected'
+      discriminator:
+        propertyName: mode
+        mapping:
+          all: '#/components/schemas/RoleChildUnitsAll'
+          selected: '#/components/schemas/RoleChildUnitsSelected'
+
+    RoleChildUnitsAll:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      description: Everything beneath the issuing organization unit, at any depth, including units created later.
+      properties:
+        mode:
+          type: string
+          enum: [all]
+        excludedOuIds:
+          type: array
+          description: |
+            Organization units withheld from the section, each taking everything beneath it out of
+            reach as well. Only organization units directly beneath the issuer may be excluded.
+          items:
+            type: string
+          example: ["acme-trial-customers"]
+        overlayRules:
+          $ref: '#/components/schemas/RoleOverlayRules'
+
+    RoleChildUnitsSelected:
+      type: object
+      additionalProperties: false
+      required: [mode, units]
+      description: |
+        Named organization units directly beneath the issuer. It takes no `excludedOuIds`: an
+        organization unit is withheld by leaving it out of `units`.
+      properties:
+        mode:
+          type: string
+          enum: [selected]
+        units:
+          type: array
+          minItems: 1
+          description: The organization units reached. An organization unit is listed only once in a policy.
+          items:
+            $ref: '#/components/schemas/RoleChildUnit'
+
+    RoleChildUnit:
+      type: object
+      additionalProperties: false
+      required: [ouId, reach]
+      properties:
+        ouId:
+          type: string
+          description: A direct child of the issuing organization unit.
+          example: "acme-customer-a"
+        reach:
+          type: string
+          enum: [unit, subtree]
+          description: |
+            How far the role carries from the named organization unit. `unit` reaches it and
+            nothing below it, which leaves it free to pass the role on itself. `subtree`
+            reaches it and everything below it at any depth.
+          example: unit
+        overlayRules:
+          $ref: '#/components/schemas/RoleOverlayRules'
+
+    RoleOtherTreeRoots:
+      description: |
+        The root organization units of other trees, as a policy carries them. Every shape a create
+        may send, plus the one that only a resource file or an imported document may introduce.
+
+        An edit sends this shape rather than the create's, because a policy that already reaches
+        the root of every other tree has to be able to restate that to rewrite its exclusions.
+      oneOf:
+        - $ref: '#/components/schemas/RoleOtherTreeRootsSelected'
+        - $ref: '#/components/schemas/RoleOtherTreeRootsAll'
+      discriminator:
+        propertyName: mode
+        mapping:
+          selected: '#/components/schemas/RoleOtherTreeRootsSelected'
+          all: '#/components/schemas/RoleOtherTreeRootsAll'
+
+    RoleOtherTreeRootsSelected:
+      type: object
+      additionalProperties: false
+      required: [mode, units]
+      description: |
+        Named root organization units of other trees, and nothing below them. Owner only. Another
+        tree is reached at its root alone; that root passes the role on within its own tree.
+        The root of the owner's own tree is not another tree and cannot be named.
+
+        When the owner sits below a root, this additionally requires
+        `resource_sharing.allow_child_ou_cross_tree_sharing`.
+      properties:
+        mode:
+          type: string
+          enum: [selected]
+        units:
+          type: array
+          minItems: 1
+          description: The root organization units reached. An organization unit is listed only once in a policy.
+          items:
+            $ref: '#/components/schemas/RoleRootUnit'
+
+    RoleOtherTreeRootsAll:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      description: |
+        The root organization unit of every other tree, including trees created later. Only a
+        resource file or an imported document may introduce it, so a create never sends it.
+      properties:
+        mode:
+          type: string
+          enum: [all]
+        excludedOuIds:
+          type: array
+          description: Root organization units withheld from the section, and with them their trees.
+          items:
+            type: string
+          example: ["partner-root"]
+        overlayRules:
+          $ref: '#/components/schemas/RoleOverlayRules'
+
+    RoleRootUnit:
+      type: object
+      additionalProperties: false
+      required: [ouId]
+      properties:
+        ouId:
+          type: string
+          description: The root organization unit of another tree.
+          example: "partner-root"
+        overlayRules:
+          $ref: '#/components/schemas/RoleOverlayRules'
+
+    RoleOverlayRules:
+      type: object
+      additionalProperties: false
+      description: |
+        The terms the organization units a section reaches hold the role on. A role declares one
+        field, `assignments`: whether those organization units may assign the role to their own
+        users and groups. They may unless a policy says otherwise, so a policy names `assignments`
+        only to turn them off. A reshare cannot turn back on what the policy it came through
+        turned off.
+      properties:
+        assignments:
+          $ref: '#/components/schemas/RoleAssignmentsRule'
+
+    RoleAssignmentsRule:
+      type: object
+      additionalProperties: false
+      required: [editable]
+      properties:
+        editable:
+          type: boolean
+          description: Whether the organization units reached may assign the role.
+          example: false
+
+    RoleSharingPolicy:
+      type: object
+      description: |
+        A recorded sharing policy. Its sections come back in the shape a request states them in, so
+        an edit copies them, with `version`, into a `RoleSharingPolicyUpdateRequest`. The other fields
+        are set by the server and are refused in a request body. A section the policy does not state
+        is left out.
+      properties:
+        id:
+          type: string
+          description: The policy's own identifier.
+          example: "0195a2c0-6f3e-7a21-9f2a-2c4f8f1d9a10"
+        initiatingOuId:
+          type: string
+          description: |
+            The organization unit whose decision this policy is. The owning organization unit is
+            not repeated here: it belongs to the role, which this path already names.
+          example: "acme-root"
+        stage:
+          type: string
+          enum: [share, reshare]
+          description: "`share` when the owner issued it, `reshare` when a sharee did."
+        parentPolicyId:
+          type: string
+          description: The policy that made this one's issuer able to see the role. Empty for an owner-issued policy.
+        isReadOnly:
+          type: boolean
+          readOnly: true
+          description: Indicates if the policy is defined in declarative configuration and cannot be modified.
+        version:
+          type: integer
+          description: Bumped on every edit, and carried back on the next one.
+          example: 1
+        allUnits:
+          $ref: '#/components/schemas/RoleAllUnits'
+        childUnits:
+          $ref: '#/components/schemas/RoleChildUnits'
+        otherTreeRoots:
+          $ref: '#/components/schemas/RoleOtherTreeRoots'
+
+    RoleSharingPolicyListResponse:
+      type: object
+      properties:
+        totalResults:
+          type: integer
+          description: How many policies the role has, not how many this page holds.
+          example: 2
+        startIndex:
+          type: integer
+          description: The one-based position of the first policy in this page.
+          example: 1
+        count:
+          type: integer
+          description: How many policies this page holds.
+          example: 2
+        policies:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoleSharingPolicy'
+        links:
+          type: array
+          description: Links to the first, previous, next and last pages, where they exist.
+          items:
+            $ref: '#/components/schemas/Link'
+          example:
+            - href: "/roles/550e8400-e29b-41d4-a716-446655440000/sharing-policies?offset=30&limit=30"
+              rel: "next"
+
+    RoleResolvedOverlay:
+      type: object
+      description: What one organization unit may do with the role.
+      properties:
+        ouId:
+          type: string
+          example: "acme-customer-a"
+        isOwnedByOU:
+          type: boolean
+          description: Whether the organization unit owns the role rather than being shared it.
+        visible:
+          type: boolean
+          description: |
+            Whether the role is shared with the organization unit, or owned by it.
+        policyIds:
+          type: array
+          description: Every policy that contributed, so an answer is traceable to its inputs.
+          items:
+            type: string
+        rules:
+          type: object
+          description: |
+            The effective rule per field. A role declares one field, `assignments`, answered
+            whether or not a policy names it.
+          additionalProperties:
+            $ref: '#/components/schemas/RoleOverlayRule'
+
+    RoleOverlayRule:
+      type: object
+      description: What a reached organization unit may do with one field.
+      properties:
+        editable:
+          type: boolean
+        value:
+          type: array
+          items:
+            type: string
+        allowedValues:
+          type: array
+          items:
+            type: string
+        excludedValues:
+          type: array
+          items:
+            type: string
+
     Link:
       type: object
       properties:
@@ -1205,7 +2817,7 @@ components:
       properties:
         code:
           type: string
-          description: "Error code. Codes follow the ROL-XXXX convention."
+          description: "Error code. The prefix identifies the service that produced the error, for example ROL for role management or SAZ for system authorization."
           example: "ROL-1001"
         message:
           $ref: '#/components/schemas/I18nMessage'
@@ -1225,3 +2837,8 @@ components:
         defaultValue:
           type: string
           description: Default message in English (fallback).
+        params:
+          type: object
+          description: Values substituted for the `{{param(name)}}` placeholders in the message.
+          additionalProperties:
+            type: string

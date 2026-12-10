@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package group
 
@@ -55,6 +40,7 @@ func (suite *DeclarativeModeGroupServiceTestSuite) SetupTest() {
 	suite.entityService = entitymock.NewEntityServiceInterfaceMock(suite.T())
 	mtx := new(stubTransactioner)
 	suite.service = &groupService{
+		bus:           discardingBus{},
 		groupStore:    suite.store,
 		authzService:  newAllowAllAuthz(suite.T()),
 		transactioner: mtx,
@@ -126,7 +112,8 @@ func (suite *DeclarativeModeGroupServiceTestSuite) TestDeleteGroup_FailsWhenDecl
 	suite.store.AssertNotCalled(suite.T(), "DeleteGroup", mock.Anything, mock.Anything)
 }
 
-// Add/RemoveGroupMembers must succeed for declarative groups — member assignments are always DB-backed.
+// Add/RemoveGroupMembers must succeed for declarative groups when the members are not declared: members
+// added through the API are held by the database.
 func (suite *DeclarativeModeGroupServiceTestSuite) TestGroupMemberMutations_AllowedForDeclarativeGroup() {
 	cases := []struct {
 		name   string
@@ -157,8 +144,10 @@ func (suite *DeclarativeModeGroupServiceTestSuite) TestGroupMemberMutations_Allo
 
 			suite.store.On("GetGroup", mock.Anything, "group-1").Return(grpDAO, nil)
 			suite.entityService.On("GetEntitiesByIDs", mock.Anything, []string{"user-1"}).
-				Return([]providers.Entity{{ID: "user-1", Category: providers.EntityCategoryUser}}, nil)
+				Return([]providers.Entity{{ID: "user-1", Category: providers.EntityCategoryUser, OUID: "ou-1"}}, nil)
 			suite.store.On(tc.method, mock.Anything, "group-1", normalizedMembers).Return(nil)
+			suite.store.On("IsGroupDeclarative", mock.Anything, "group-1").Return(true, nil).Maybe()
+			suite.store.On("IsGroupMemberDeclarative", mock.Anything, "group-1", "user-1").Return(false, nil).Maybe()
 
 			grp, err := tc.invoke([]Member{{ID: "user-1", Type: MemberTypeUser}})
 

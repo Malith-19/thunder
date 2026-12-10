@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
@@ -386,6 +371,7 @@ func (s *FileBasedStoreTestSuite) TestCreate_WithCompleteFlow() {
 		Name:          "Complete Flow",
 		FlowType:      testFlowTypeAuthentication,
 		ActiveVersion: 5,
+		OUID:          "ou-1",
 		Nodes: []providers.NodeDefinition{
 			{ID: "start", Type: "START"},
 			{ID: "end", Type: "END"},
@@ -402,8 +388,117 @@ func (s *FileBasedStoreTestSuite) TestCreate_WithCompleteFlow() {
 	assert.Equal(s.T(), "complete-flow", retrieved.Handle)
 	// Note: ActiveVersion should be 1 as CreateFlow sets it
 	assert.Equal(s.T(), 1, retrieved.ActiveVersion)
+	assert.Equal(s.T(), "ou-1", retrieved.OUID)
 }
 
 func TestFileBasedStoreTestSuite(t *testing.T) {
 	suite.Run(t, new(FileBasedStoreTestSuite))
+}
+
+func (s *FileBasedStoreTestSuite) TestListFlows_CarriesTheOrganizationUnit() {
+	flowDef := s.createTestFlow("owned-flow")
+	flowDef.OUID = "ou-1"
+	_, err := s.store.CreateFlow(context.Background(), "flow-001", flowDef)
+	require.NoError(s.T(), err)
+
+	flows, _, err := s.store.ListFlows(context.Background(), 10, 0, "")
+
+	require.NoError(s.T(), err)
+	require.Len(s.T(), flows, 1)
+	assert.Equal(s.T(), "ou-1", flows[0].OUID)
+}
+
+func (s *FileBasedStoreTestSuite) createFlowOwnedBy(id, name, ouID string, flowType providers.FlowType) {
+	flowDef := s.createTestFlow(name)
+	flowDef.OUID = ouID
+	flowDef.FlowType = flowType
+	_, err := s.store.CreateFlow(context.Background(), id, flowDef)
+	require.NoError(s.T(), err)
+}
+
+func (s *FileBasedStoreTestSuite) TestListFlowsByOU_ListsOnlyThatUnitsFlowsAndPages() {
+	s.createFlowOwnedBy("flow-001", "a", "ou-1", providers.FlowTypeAuthentication)
+	s.createFlowOwnedBy("flow-002", "b", "ou-1", providers.FlowTypeRegistration)
+	s.createFlowOwnedBy("flow-003", "c", "ou-2", providers.FlowTypeAuthentication)
+
+	all, total, err := s.store.ListFlowsByOU(context.Background(), "ou-1", 10, 0, "")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), 2, total)
+	assert.Len(s.T(), all, 2)
+
+	typed, total, err := s.store.ListFlowsByOU(
+		context.Background(), "ou-1", 10, 0, string(providers.FlowTypeRegistration))
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), 1, total)
+	require.Len(s.T(), typed, 1)
+	assert.Equal(s.T(), "flow-002", typed[0].ID)
+
+	page, total, err := s.store.ListFlowsByOU(context.Background(), "ou-1", 1, 1, "")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), 2, total)
+	assert.Len(s.T(), page, 1)
+
+	beyond, total, err := s.store.ListFlowsByOU(context.Background(), "ou-1", 5, 9, "")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), 2, total)
+	assert.Empty(s.T(), beyond)
+}
+
+func (s *FileBasedStoreTestSuite) TestListFlowsByIDs_ReadsTheNamedFlowsThatExist() {
+	s.createFlowOwnedBy("flow-001", "a", "ou-1", providers.FlowTypeAuthentication)
+	s.createFlowOwnedBy("flow-002", "b", "ou-1", providers.FlowTypeRegistration)
+
+	found, err := s.store.ListFlowsByIDs(context.Background(), []string{"flow-002", "missing"}, "")
+	require.NoError(s.T(), err)
+	require.Len(s.T(), found, 1)
+	assert.Equal(s.T(), "flow-002", found[0].ID)
+
+	none, err := s.store.ListFlowsByIDs(context.Background(), []string{"flow-002"},
+		string(providers.FlowTypeAuthentication))
+	require.NoError(s.T(), err)
+	assert.Empty(s.T(), none, "a flow of another type is left out")
+}
+
+func (s *FileBasedStoreTestSuite) TestListFlowsByProject_ListsOnlyThatProjectsFlowsAndPages() {
+	for _, f := range []struct{ id, name, ouID, projectID string }{
+		{"flow-001", "a", "ou-1", "project-1"},
+		{"flow-002", "b", "ou-2", "project-1"},
+		{"flow-003", "c", "ou-1", "project-2"},
+		{"flow-004", "d", "ou-1", ""},
+	} {
+		flowDef := s.createTestFlow(f.name)
+		flowDef.OUID = f.ouID
+		flowDef.ProjectID = f.projectID
+		_, err := s.store.CreateFlow(context.Background(), f.id, flowDef)
+		require.NoError(s.T(), err)
+	}
+
+	all, total, err := s.store.ListFlowsByProject(context.Background(), "project-1", "", 10, 0, "")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), 2, total)
+	assert.Len(s.T(), all, 2)
+	assert.Equal(s.T(), "project-1", all[0].ProjectID)
+
+	inUnit, total, err := s.store.ListFlowsByProject(context.Background(), "project-1", "ou-2", 10, 0, "")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), 1, total)
+	require.Len(s.T(), inUnit, 1)
+	assert.Equal(s.T(), "flow-002", inUnit[0].ID)
+
+	beyond, total, err := s.store.ListFlowsByProject(context.Background(), "project-1", "", 5, 9, "")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), 2, total)
+	assert.Empty(s.T(), beyond)
+}
+
+func (s *FileBasedStoreTestSuite) TestCreate_CarriesTheProject() {
+	err := s.store.(*fileBasedStore).Create("flow-001", &providers.CompleteFlowDefinition{
+		ID: "flow-001", Handle: "a", Name: "A", FlowType: providers.FlowTypeAuthentication, OUID: "ou-1",
+		ProjectID: "project-1",
+	})
+	require.NoError(s.T(), err)
+
+	flow, err := s.store.GetFlowByID(context.Background(), "flow-001")
+	require.NoError(s.T(), err)
+	assert.Equal(s.T(), "project-1", flow.ProjectID)
 }

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package notification contains the implementation of notification and otp sender services.
 package notification
@@ -23,12 +8,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/internal/notification/common"
+	"github.com/thunder-id/thunderid/internal/ou"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
@@ -46,29 +35,57 @@ type NotificationSenderMgtSvcInterface interface {
 	UpdateSender(ctx context.Context, id string, sender common.NotificationSenderDTO) (*common.NotificationSenderDTO,
 		*tidcommon.ServiceError)
 	DeleteSender(ctx context.Context, id string) *tidcommon.ServiceError
+	GetSenderUsages(ctx context.Context, id string) (*resourcedependency.DependenciesResponse,
+		*tidcommon.ServiceError)
 	SetDependencyRegistry(r resourcedependency.Registry)
+	ResolveSenderOU(ctx context.Context, sender *common.NotificationSenderDTO) *tidcommon.ServiceError
+}
+
+// ownerErrors are the errors given when the organization unit of a notification sender is refused.
+var ownerErrors = ou.OwnerErrors{
+	Required: ErrorSenderOURequired,
+	NotFound: ErrorInvalidSenderOU,
+	Changed:  ErrorSenderOUUpdateNotAllowed,
 }
 
 // notificationSenderMgtService implements the NotificationSenderMgtSvcInterface.
 type notificationSenderMgtService struct {
 	notificationStore  notificationStoreInterface
+	ouService          ou.OrganizationUnitServiceInterface
 	transactioner      providers.Transactioner
 	dependencyRegistry resourcedependency.Registry
 	uuidGenerator      func() (string, error)
+	bus                eventbus.EventBusInterface
 }
 
 // newNotificationSenderMgtService returns a new instance of NotificationSenderMgtSvcInterface.
 func newNotificationSenderMgtService(
-	store notificationStoreInterface, tx providers.Transactioner) NotificationSenderMgtSvcInterface {
+	store notificationStoreInterface, tx providers.Transactioner,
+	ouService ou.OrganizationUnitServiceInterface, bus eventbus.EventBusInterface) NotificationSenderMgtSvcInterface {
 	return &notificationSenderMgtService{
 		notificationStore: store,
+		ouService:         ouService,
 		transactioner:     tx,
 		uuidGenerator:     sysutils.GenerateUUIDv7,
+		bus:               bus,
 	}
 }
 
 // CreateSender creates a new notification sender.
 func (s *notificationSenderMgtService) CreateSender(
+	ctx context.Context, sender common.NotificationSenderDTO) (
+	*common.NotificationSenderDTO, *tidcommon.ServiceError) {
+	created, svcErr := s.createSender(ctx, sender)
+	var senderID string
+	if svcErr == nil {
+		senderID = created.ID
+	}
+	s.publishSenderEvent(ctx, audit.EventNotificationSenderCreate, audit.ActionCreate, senderID, svcErr)
+	return created, svcErr
+}
+
+// createSender creates a new notification sender without publishing its audit event.
+func (s *notificationSenderMgtService) createSender(
 	ctx context.Context, sender common.NotificationSenderDTO) (
 	*common.NotificationSenderDTO, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "NotificationSenderMgtService"))
@@ -80,6 +97,9 @@ func (s *notificationSenderMgtService) CreateSender(
 
 	if err := validateNotificationSender(sender); err != nil {
 		return nil, err
+	}
+	if svcErr := s.ResolveSenderOU(ctx, &sender); svcErr != nil {
+		return nil, svcErr
 	}
 
 	applyDefaultSenderProperties(&sender)
@@ -129,9 +149,23 @@ func (s *notificationSenderMgtService) CreateSender(
 		Name:        sender.Name,
 		Description: sender.Description,
 		Type:        sender.Type,
+		OUID:        sender.OUID,
 		Provider:    sender.Provider,
 		Properties:  sender.Properties,
 	}, nil
+}
+
+// ResolveSenderOU sets the organization unit a notification sender is owned by. The owner is named by id or by handle,
+// and a handle is resolved to the id of the unit it names; when both are given the id wins. A sender has to name an
+// organization unit, and it has to exist.
+func (s *notificationSenderMgtService) ResolveSenderOU(
+	ctx context.Context, sender *common.NotificationSenderDTO) *tidcommon.ServiceError {
+	ouID, svcErr := s.ouService.ResolveOwner(ctx, sender.OUID, sender.OUHandle, ownerErrors)
+	if svcErr != nil {
+		return svcErr
+	}
+	sender.OUID = ouID
+	return nil
 }
 
 // ListSenders retrieves all notification senders.
@@ -215,6 +249,14 @@ func (s *notificationSenderMgtService) GetSenderByName(ctx context.Context, name
 // UpdateSender updates an existing notification sender
 func (s *notificationSenderMgtService) UpdateSender(ctx context.Context, id string,
 	sender common.NotificationSenderDTO) (*common.NotificationSenderDTO, *tidcommon.ServiceError) {
+	updated, svcErr := s.updateSender(ctx, id, sender)
+	s.publishSenderEvent(ctx, audit.EventNotificationSenderUpdate, audit.ActionUpdate, id, svcErr)
+	return updated, svcErr
+}
+
+// updateSender updates an existing notification sender without publishing its audit event.
+func (s *notificationSenderMgtService) updateSender(ctx context.Context, id string,
+	sender common.NotificationSenderDTO) (*common.NotificationSenderDTO, *tidcommon.ServiceError) {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "NotificationSenderMgtService"))
 	logger.Debug(ctx, "Updating notification sender", log.String("id", id), log.String("name", sender.Name))
 
@@ -258,6 +300,15 @@ func (s *notificationSenderMgtService) UpdateSender(ctx context.Context, id stri
 			}
 		}
 
+		// An owner cannot change. Leaving it out keeps the one the sender has.
+		ouID, ouErr := s.ouService.ResolveOwnerForUpdate(
+			txCtx, sender.OUID, sender.OUHandle, senderRetv.OUID, ownerErrors)
+		if ouErr != nil {
+			svcErr = ouErr
+			return errors.New("organization unit of a notification sender cannot be resolved")
+		}
+		sender.OUID = ouID
+
 		// Ensure the type is not changed
 		if sender.Type != senderRetv.Type {
 			logger.Debug(ctx, "Attempting to change sender type", log.String("id", id),
@@ -288,6 +339,7 @@ func (s *notificationSenderMgtService) UpdateSender(ctx context.Context, id stri
 		Name:        sender.Name,
 		Description: sender.Description,
 		Type:        sender.Type,
+		OUID:        sender.OUID,
 		Provider:    sender.Provider,
 		Properties:  sender.Properties,
 	}, nil
@@ -295,6 +347,18 @@ func (s *notificationSenderMgtService) UpdateSender(ctx context.Context, id stri
 
 // DeleteSender deletes a notification sender
 func (s *notificationSenderMgtService) DeleteSender(ctx context.Context, id string) *tidcommon.ServiceError {
+	svcErr := s.deleteSender(ctx, id)
+	// A delete that found nothing to remove succeeds without an event, so no caller can record a
+	// deletion of an ID it made up.
+	if svcErr == errSenderNotFoundNoop {
+		return nil
+	}
+	s.publishSenderEvent(ctx, audit.EventNotificationSenderDelete, audit.ActionDelete, id, svcErr)
+	return svcErr
+}
+
+// deleteSender deletes a notification sender without publishing its audit event.
+func (s *notificationSenderMgtService) deleteSender(ctx context.Context, id string) *tidcommon.ServiceError {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "NotificationSenderMgtService"))
 	logger.Debug(ctx, "Deleting notification sender", log.String("id", id))
 
@@ -311,7 +375,17 @@ func (s *notificationSenderMgtService) DeleteSender(ctx context.Context, id stri
 		return svcErr
 	}
 
+	// The store deletes without reporting whether a row matched, so the sender is looked up first.
+	missing := false
 	transactErr := s.transactioner.Transact(ctx, func(txCtx context.Context) error {
+		existing, err := s.notificationStore.getSenderByID(txCtx, id)
+		if err != nil {
+			return err
+		}
+		if existing == nil {
+			missing = true
+			return nil
+		}
 		if err := s.notificationStore.deleteSender(txCtx, id); err != nil {
 			return err
 		}
@@ -323,14 +397,70 @@ func (s *notificationSenderMgtService) DeleteSender(ctx context.Context, id stri
 			log.Error(transactErr), log.String("id", id))
 		return &tidcommon.InternalServerError
 	}
+	if missing {
+		return errSenderNotFoundNoop
+	}
 
 	return nil
+}
+
+// publishSenderEvent publishes the audit event of an attempt on the notification sender with id, after
+// the change committed or was refused. No property of the sender is recorded: its properties hold the
+// credentials of the provider it sends through.
+func (s *notificationSenderMgtService) publishSenderEvent(ctx context.Context, name string, action audit.Action,
+	id string, svcErr *tidcommon.ServiceError) {
+	// A failed attempt keeps the ID the caller asked for, even one that matches no sender, as forensic
+	// evidence of what was probed; the payload caps it and the sink escapes it.
+	target := audit.Ref{Type: audit.TargetTypeNotificationSender, ID: id}
+	eventbus.TryPublish(ctx, s.bus,
+		eventbus.NewEvent(ctx, name).With(audit.ChangePayload(ctx, target, action, svcErr)))
 }
 
 // SetDependencyRegistry injects the dependency registry. Called by servicemanager after the
 // provider services are initialized to avoid a cyclic import.
 func (s *notificationSenderMgtService) SetDependencyRegistry(r resourcedependency.Registry) {
 	s.dependencyRegistry = r
+}
+
+// GetSenderUsages returns the resources that reference this notification sender, such as flows that
+// use it. It is informational — it drives the pre-delete confirmation dialog and does not gate
+// deletion on the server (deletion is gated separately by ensureNoBlockingDependencies).
+func (s *notificationSenderMgtService) GetSenderUsages(
+	ctx context.Context, id string,
+) (*resourcedependency.DependenciesResponse, *tidcommon.ServiceError) {
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "NotificationSenderMgtService"))
+
+	if strings.TrimSpace(id) == "" {
+		return nil, &ErrorInvalidSenderID
+	}
+
+	sender, err := s.notificationStore.getSenderByID(ctx, id)
+	if err != nil {
+		logger.Error(ctx, "Failed to retrieve notification sender", log.String("id", id), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+	if sender == nil {
+		return nil, &ErrorSenderNotFound
+	}
+
+	if s.dependencyRegistry == nil {
+		logger.Warn(ctx, "Dependency registry not set; returning unknown dependencies", log.String("id", id))
+		return &resourcedependency.DependenciesResponse{
+			TotalResults: nil,
+			Count:        0,
+			Summary:      nil,
+			Usages:       []resourcedependency.ResourceDependency{},
+		}, nil
+	}
+
+	result, depErr := s.dependencyRegistry.GetDependencies(
+		ctx, resourcedependency.ResourceTypeNotificationSender, id)
+	if depErr != nil {
+		logger.Error(ctx, "Failed to get notification sender usages", log.Error(depErr), log.String("id", id))
+		return nil, &tidcommon.InternalServerError
+	}
+
+	return result, nil
 }
 
 // ensureNoBlockingDependencies refuses deletion when other resources depend on the notification

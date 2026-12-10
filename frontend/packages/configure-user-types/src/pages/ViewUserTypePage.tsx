@@ -1,24 +1,18 @@
-/**
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
-import {PageLoadingAnimation, UnsavedChangesBar} from '@thunderid/components';
-import {useToast} from '@thunderid/contexts';
+import {DocumentTitle, PageLoadingAnimation, QueryErrorNotice, UnsavedChangesBar} from '@thunderid/components';
+import {useRecordAccess} from '@thunderid/contexts';
 import {useLogger} from '@thunderid/logger/react';
+import {
+  getContactTypesMissingRegex,
+  getErrorMessage,
+  isContactAttributeType,
+  isEqualIgnoringEmpty,
+  isHiddenOnCreate,
+  orderAttributes,
+  resolveAttributeRegex,
+} from '@thunderid/utils';
 import {
   Box,
   Stack,
@@ -43,12 +37,21 @@ import {useTranslation} from 'react-i18next';
 import {Link, useNavigate, useParams} from 'react-router';
 import useGetUserType from '../api/useGetUserType';
 import useUpdateUserType from '../api/useUpdateUserType';
+import EditAdvancedSettings from '../components/edit-user-type/advanced-settings/EditAdvancedSettings';
 import EditGeneralSettings from '../components/edit-user-type/general-settings/EditGeneralSettings';
 import EditSchemaSettings from '../components/edit-user-type/schema-settings/EditSchemaSettings';
 import UserTypeDeleteDialog from '../components/edit-user-type/UserTypeDeleteDialog';
+import UserTypeConstraints from '../constants/user-type-constraints';
 import useUserTypeRoutes from '../hooks/useUserTypeRoutes';
-import type {PropertyDefinition, UserTypeDefinition, PropertyType, SchemaPropertyInput} from '../types/user-types';
+import type {UserTypeDefinition, SchemaPropertyInput} from '../types/user-types';
+import convertPropertiesToSchema from '../utils/convertPropertiesToSchema';
 import getBreakingSchemaChanges from '../utils/getBreakingSchemaChanges';
+
+import {
+  getMissingPrimaryContactTypes,
+  normalizePrimaryContacts,
+  primaryContactMappings,
+} from '../utils/primaryContacts';
 
 interface TabPanelProps {
   children?: ReactNode;
@@ -74,8 +77,9 @@ function TabPanel({children = null, value, index, ...other}: TabPanelProps): JSX
  * Convert API schema to editable property inputs.
  */
 function convertSchemaToProperties(schema: UserTypeDefinition): SchemaPropertyInput[] {
-  return Object.entries(schema).map(([key, value], index) => ({
-    id: `${index}`,
+  // Rows are keyed by name, so an expanded row stays with its attribute after a reorder is saved.
+  return orderAttributes(schema).map(([key, value]) => ({
+    id: `attr-${key}`,
     name: key,
     displayName: 'displayName' in value ? (value.displayName ?? '') : '',
     type:
@@ -86,72 +90,38 @@ function convertSchemaToProperties(schema: UserTypeDefinition): SchemaPropertyIn
     unique: 'unique' in value ? (value.unique ?? false) : false,
     credential: 'credential' in value ? (value.credential ?? false) : false,
     enum: 'enum' in value ? (value.enum ?? []) : [],
-    regex: 'regex' in value ? (value.regex ?? '') : '',
+    regex: resolveAttributeRegex(value.type, 'regex' in value ? value.regex : undefined),
+    hiddenOnCreate: isHiddenOnCreate(value),
     ...('items' in value ? {items: value.items} : {}),
     ...('properties' in value ? {properties: value.properties} : {}),
   }));
-}
-
-/**
- * Convert editable property inputs back to API schema format.
- */
-function convertPropertiesToSchema(properties: SchemaPropertyInput[]): UserTypeDefinition {
-  const schema: UserTypeDefinition = {};
-
-  properties
-    .filter((prop) => prop.name.trim())
-    .forEach((prop) => {
-      const actualType: PropertyType = prop.type === 'enum' ? 'string' : prop.type;
-
-      const propDef: Partial<PropertyDefinition> = {
-        type: actualType,
-        required: prop.required,
-        ...(prop.displayName.trim() ? {displayName: prop.displayName.trim()} : {}),
-      };
-
-      if (prop.unique) {
-        (propDef as {unique?: boolean}).unique = true;
-      }
-
-      if ((prop.type === 'string' || prop.type === 'number' || prop.type === 'enum') && prop.credential) {
-        (propDef as {credential?: boolean}).credential = true;
-      }
-
-      if (prop.type === 'string' || prop.type === 'enum') {
-        if (prop.enum.length > 0) {
-          (propDef as {enum?: string[]}).enum = prop.enum;
-        }
-        if (prop.regex.trim()) {
-          (propDef as {regex?: string}).regex = prop.regex;
-        }
-      }
-
-      if (prop.type === 'array') {
-        (propDef as {items?: {type: string}}).items = prop.items ?? {type: 'string'};
-      } else if (prop.type === 'object') {
-        (propDef as {properties?: Record<string, PropertyDefinition>}).properties = prop.properties ?? {};
-      }
-
-      schema[prop.name.trim()] = propDef as PropertyDefinition;
-    });
-
-  return schema;
 }
 
 export default function ViewUserTypePage(): JSX.Element {
   const navigate = useNavigate();
   const {t} = useTranslation();
   const logger = useLogger('ViewUserTypePage');
-  const {showToast} = useToast();
   const {id} = useParams<{id: string}>();
   const routes = useUserTypeRoutes();
   const listUrl = routes.list();
 
-  const {data: userType, isLoading, error: fetchError} = useGetUserType(id);
+  const {data: userType, isLoading, error: fetchError, refetch} = useGetUserType(id);
   const updateUserTypeMutation = useUpdateUserType();
+
+  // Resolves an error through the `userTypes` catalog. `t` defaults to the `common` namespace, so
+  // this forwards explicit `ns:` prefixes unchanged and prefixes bare keys with `userTypes:`,
+  // per getErrorMessage's namespace-resolution contract.
+  const tForErrors = useCallback(
+    (key: string, options?: Record<string, unknown>): string =>
+      t(key.includes(':') ? key : `userTypes:${key}`, options),
+    [t],
+  );
 
   // Tab state
   const [activeTab, setActiveTab] = useState(0);
+
+  // Validation error from the last save attempt. Takes precedence over the mutation's own error.
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   // Inline name editing
   const [isEditingName, setIsEditingName] = useState(false);
@@ -159,7 +129,7 @@ export default function ViewUserTypePage(): JSX.Element {
 
   // Edited fields (partial — only fields the user has changed)
   const [editedUserType, setEditedUserType] = useState<
-    Partial<{name: string; ouId: string; allowSelfRegistration: boolean; displayAttribute: string}>
+    Partial<{displayName: string; ouId: string; allowSelfRegistration: boolean; displayAttribute: string}>
   >({});
 
   // Edited schema properties (null = no changes, non-null = user edited)
@@ -173,20 +143,32 @@ export default function ViewUserTypePage(): JSX.Element {
   const [breakingAttributes, setBreakingAttributes] = useState<string[]>([]);
 
   // Base properties from server data (useMemo so they're available synchronously)
-  const baseProperties = useMemo(() => (userType ? convertSchemaToProperties(userType.schema) : []), [userType]);
+  const baseProperties = useMemo(
+    () =>
+      userType
+        ? convertSchemaToProperties(userType.schema).map((property) => ({
+            ...property,
+            primary:
+              property.type === 'email'
+                ? userType.systemAttributes?.primaryEmail === property.name
+                : property.type === 'mobile' && userType.systemAttributes?.primaryMobile === property.name,
+          }))
+        : [],
+    [userType],
+  );
 
   // Effective properties (edited or from server)
   const effectiveProperties = editedProperties ?? baseProperties;
 
-  // Effective name
-  const effectiveName = editedUserType.name ?? userType?.name ?? '';
+  // Effective display name
+  const effectiveName = editedUserType.displayName ?? userType?.displayName ?? '';
 
   // Eligible display properties (computed from effective properties)
   const eligibleDisplayProperties = useMemo(
     () =>
       effectiveProperties.filter(
         (p) =>
-          (p.type === 'string' || p.type === 'number' || p.type === 'enum') &&
+          (p.type === 'string' || isContactAttributeType(p.type) || p.type === 'number' || p.type === 'enum') &&
           !p.credential &&
           p.name.trim().length > 0,
       ),
@@ -206,11 +188,23 @@ export default function ViewUserTypePage(): JSX.Element {
     }
   }
 
-  // Change detection
-  const hasChanges = useMemo(
-    () => Object.keys(editedUserType).length > 0 || editedProperties !== null,
-    [editedUserType, editedProperties],
-  );
+  // Change detection — compares each edited field against its saved value (fields don't map 1:1
+  // to userType keys, e.g. displayAttribute lives under systemAttributes.display) and the edited
+  // schema properties against the server's, so reverting every edit by hand clears the bar.
+  const hasChanges = useMemo(() => {
+    const originalOf: Record<string, unknown> = {
+      displayName: userType?.displayName,
+      ouId: userType?.ouId,
+      allowSelfRegistration: userType?.allowSelfRegistration,
+      displayAttribute: userType?.systemAttributes?.display ?? '',
+    };
+    const fieldsChanged = Object.entries(editedUserType).some(
+      ([key, value]) => !isEqualIgnoringEmpty(value, originalOf[key]),
+    );
+    const propertiesChanged = editedProperties !== null && !isEqualIgnoringEmpty(editedProperties, baseProperties);
+
+    return fieldsChanged || propertiesChanged;
+  }, [editedUserType, editedProperties, userType, baseProperties]);
 
   const handleBack = async (): Promise<void> => {
     await navigate(listUrl);
@@ -220,37 +214,69 @@ export default function ViewUserTypePage(): JSX.Element {
     setActiveTab(newValue);
   };
 
-  const handleFieldChange = useCallback((field: string, value: unknown): void => {
-    setEditedUserType((prev) => ({...prev, [field]: value}));
-  }, []);
+  const handleFieldChange = useCallback(
+    (field: string, value: unknown): void => {
+      updateUserTypeMutation.reset(); // a save error is stale once the form changes
+      setValidationError(null);
+      setEditedUserType((prev) => ({...prev, [field]: value}));
+    },
+    [updateUserTypeMutation],
+  );
 
-  const handlePropertiesChange = useCallback((newProperties: SchemaPropertyInput[]): void => {
-    setEditedProperties(newProperties);
-  }, []);
+  const commitName = useCallback(
+    (value: string, currentName: string): void => {
+      const trimmedName = value.trim();
+      // The API rejects names outside these bounds, so an out of range rename is discarded here.
+      if (
+        trimmedName === currentName ||
+        trimmedName.length < UserTypeConstraints.NAME_MIN_LENGTH ||
+        trimmedName.length > UserTypeConstraints.NAME_MAX_LENGTH
+      ) {
+        return;
+      }
+      handleFieldChange('displayName', trimmedName);
+    },
+    [handleFieldChange],
+  );
+
+  const handlePropertiesChange = useCallback(
+    (newProperties: SchemaPropertyInput[]): void => {
+      updateUserTypeMutation.reset(); // a save error is stale once the form changes
+      setValidationError(null);
+      setEditedProperties(normalizePrimaryContacts(newProperties));
+    },
+    [updateUserTypeMutation],
+  );
 
   const handleReset = useCallback((): void => {
     setEditedUserType({});
     setEditedProperties(null);
+    setValidationError(null);
     updateUserTypeMutation.reset();
   }, [updateUserTypeMutation]);
 
   const performSave = useCallback(async (): Promise<void> => {
     if (!id || !userType) return;
 
-    const name = (editedUserType.name ?? userType.name).trim();
+    const displayName = (editedUserType.displayName ?? userType.displayName).trim();
     const ouId = (editedUserType.ouId ?? userType.ouId).trim();
     const allowSelfRegistration = editedUserType.allowSelfRegistration ?? userType.allowSelfRegistration;
     const displayAttribute = editedUserType.displayAttribute ?? userType.systemAttributes?.display ?? '';
+
     const schema = convertPropertiesToSchema(effectiveProperties);
+    const systemAttributes = {
+      ...primaryContactMappings(effectiveProperties),
+      ...(displayAttribute ? {display: displayAttribute} : {}),
+    };
 
     try {
       await updateUserTypeMutation.mutateAsync({
         userTypeId: id,
         data: {
-          name,
+          displayName,
           ouId,
           allowSelfRegistration,
-          ...(displayAttribute ? {systemAttributes: {display: displayAttribute}} : {}),
+          ...(Object.keys(systemAttributes).length ? {systemAttributes} : {}),
           schema,
         },
       });
@@ -258,17 +284,17 @@ export default function ViewUserTypePage(): JSX.Element {
       setEditedProperties(null);
     } catch (err: unknown) {
       logger.error('Failed to update user type', {error: err});
-      const message = err instanceof Error ? err.message : t('userTypes:edit.saveError', 'Failed to save user type');
-      showToast(message, 'error');
     }
-  }, [id, userType, editedUserType, effectiveProperties, updateUserTypeMutation, logger, showToast, t]);
+  }, [id, userType, editedUserType, effectiveProperties, updateUserTypeMutation, logger]);
 
   const handleSave = useCallback(async (): Promise<void> => {
     if (!id || !userType) return;
 
+    setValidationError(null);
+
     const ouId = (editedUserType.ouId ?? userType.ouId).trim();
     if (!ouId) {
-      showToast(t('userTypes:validationErrors.ouIdRequired'), 'error');
+      setValidationError(t('userTypes:validationErrors.ouIdRequired', 'Please provide an organization unit ID'));
       return;
     }
 
@@ -276,9 +302,52 @@ export default function ViewUserTypePage(): JSX.Element {
     const trimmedNames = effectiveProperties.filter((p) => p.name.trim()).map((p) => p.name.trim());
     const duplicates = trimmedNames.filter((n, i) => trimmedNames.indexOf(n) !== i);
     if (duplicates.length > 0) {
-      showToast(
-        t('userTypes:validationErrors.duplicateProperties', {duplicates: [...new Set(duplicates)].join(', ')}),
-        'error',
+      setValidationError(
+        t('userTypes:validationErrors.duplicateProperties', {
+          duplicates: [...new Set(duplicates)].join(', '),
+          defaultValue: 'Duplicate property names found: {{duplicates}}',
+        }),
+      );
+      return;
+    }
+
+    const emptyEnums = effectiveProperties.filter((p) => p.name.trim() && p.type === 'enum' && p.enum.length === 0);
+    if (emptyEnums.length > 0) {
+      setValidationError(
+        t('userTypes:validationErrors.enumValuesRequired', {
+          properties: emptyEnums.map((p) => p.name.trim()).join(', '),
+          defaultValue: 'Add at least one allowed value to: {{properties}}',
+        }),
+      );
+      return;
+    }
+
+    const missingPrimaryContacts = getMissingPrimaryContactTypes(effectiveProperties);
+    if (missingPrimaryContacts.length > 0) {
+      setValidationError(
+        missingPrimaryContacts
+          .map((type) =>
+            type === 'email'
+              ? t('userTypes:validationErrors.primaryEmail', 'Select one email attribute as the primary email.')
+              : t('userTypes:validationErrors.primaryMobile', 'Select one mobile attribute as the primary mobile.'),
+          )
+          .join(' '),
+      );
+      return;
+    }
+    const missingRegexTypes = getContactTypesMissingRegex(effectiveProperties);
+    if (missingRegexTypes.length > 0) {
+      setValidationError(
+        missingRegexTypes
+          .map((type) =>
+            type === 'email'
+              ? t('userTypes:validationErrors.emailRegexRequired', 'Enter a regular expression for email attributes.')
+              : t(
+                  'userTypes:validationErrors.mobileRegexRequired',
+                  'Enter a regular expression for mobile attributes.',
+                ),
+          )
+          .join(' '),
       );
       return;
     }
@@ -295,7 +364,7 @@ export default function ViewUserTypePage(): JSX.Element {
     }
 
     await performSave();
-  }, [id, userType, editedUserType, effectiveProperties, baseProperties, showToast, t, performSave]);
+  }, [id, userType, editedUserType, effectiveProperties, baseProperties, t, performSave]);
 
   const handleConfirmSchemaChange = useCallback((): void => {
     setShowSchemaWarning(false);
@@ -311,25 +380,42 @@ export default function ViewUserTypePage(): JSX.Element {
   };
 
   // Loading state
+  const resourceTypeTitle = t('navigation:pages.userTypes', 'User types');
+  const {readOnly: isReadOnly, canDelete} = useRecordAccess('usertype', userType);
+
   if (isLoading) {
-    return <PageLoadingAnimation />;
+    return (
+      <>
+        <DocumentTitle title={resourceTypeTitle} />
+        <PageLoadingAnimation />
+      </>
+    );
   }
 
   // Error state
   if (fetchError) {
     return (
       <PageContent>
-        <Alert severity="error" sx={{mb: 2}}>
-          {fetchError.message ?? t('userTypes:edit.loadError', 'Failed to load user type information')}
-        </Alert>
-        <Button
-          onClick={() => {
-            handleBack().catch(() => null);
-          }}
-          startIcon={<ArrowLeft size={16} />}
-        >
-          {t('userTypes:edit.back', 'Back to User Types')}
-        </Button>
+        <DocumentTitle title={resourceTypeTitle} />
+        <QueryErrorNotice
+          error={fetchError}
+          t={tForErrors}
+          variant="block"
+          title={t('userTypes:edit.loadErrorTitle', 'Failed to load user type')}
+          fallbackKey="userTypes:edit.loadError"
+          fallbackDefaultValue="Failed to load user type information"
+          onRetry={() => void refetch()}
+          action={
+            <Button
+              onClick={() => {
+                handleBack().catch(() => null);
+              }}
+              startIcon={<ArrowLeft size={16} />}
+            >
+              {t('userTypes:edit.back', 'Back to user types')}
+            </Button>
+          }
+        />
       </PageContent>
     );
   }
@@ -338,6 +424,7 @@ export default function ViewUserTypePage(): JSX.Element {
   if (!userType) {
     return (
       <PageContent>
+        <DocumentTitle title={resourceTypeTitle} />
         <Alert severity="warning" sx={{mb: 2}}>
           {t('userTypes:edit.notFound', 'User type not found')}
         </Alert>
@@ -347,7 +434,7 @@ export default function ViewUserTypePage(): JSX.Element {
           }}
           startIcon={<ArrowLeft size={16} />}
         >
-          {t('userTypes:edit.back', 'Back to User Types')}
+          {t('userTypes:edit.back', 'Back to user types')}
         </Button>
       </PageContent>
     );
@@ -355,6 +442,7 @@ export default function ViewUserTypePage(): JSX.Element {
 
   return (
     <PageContent>
+      <DocumentTitle title={userType.displayName} />
       {userType.isReadOnly && (
         <Alert severity="info" sx={{mb: 2}}>
           {t('common:messages.readOnlyResource', 'This resource is read-only and cannot be modified.')}
@@ -363,7 +451,7 @@ export default function ViewUserTypePage(): JSX.Element {
       {/* Header */}
       <PageTitle>
         <PageTitle.BackButton component={<Link to={listUrl} />}>
-          {t('userTypes:edit.back', 'Back to User Types')}
+          {t('userTypes:edit.back', 'Back to user types')}
         </PageTitle.BackButton>
         <PageTitle.Header>
           <Stack direction="row" alignItems="center" spacing={1} mb={1}>
@@ -372,18 +460,12 @@ export default function ViewUserTypePage(): JSX.Element {
                 value={tempName}
                 onChange={(e) => setTempName(e.target.value)}
                 onBlur={() => {
-                  const trimmedName = tempName.trim();
-                  if (trimmedName && trimmedName !== effectiveName) {
-                    handleFieldChange('name', trimmedName);
-                  }
+                  commitName(tempName, effectiveName);
                   setIsEditingName(false);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
-                    const trimmedName = tempName.trim();
-                    if (trimmedName && trimmedName !== effectiveName) {
-                      handleFieldChange('name', trimmedName);
-                    }
+                    commitName(tempName, effectiveName);
                     setIsEditingName(false);
                   } else if (e.key === 'Escape') {
                     setTempName(effectiveName);
@@ -396,7 +478,7 @@ export default function ViewUserTypePage(): JSX.Element {
             ) : (
               <>
                 <Typography variant="h3">{effectiveName}</Typography>
-                {!userType.isReadOnly && (
+                {!isReadOnly && (
                   <IconButton
                     size="small"
                     aria-label={t('userTypes:edit.editName', 'Edit user type name')}
@@ -432,6 +514,14 @@ export default function ViewUserTypePage(): JSX.Element {
           aria-controls="usertype-tabpanel-1"
           sx={{textTransform: 'none'}}
         />
+        {canDelete && (
+          <Tab
+            label={t('userTypes:edit.tabs.advanced', 'Advanced')}
+            id="usertype-tab-2"
+            aria-controls="usertype-tabpanel-2"
+            sx={{textTransform: 'none'}}
+          />
+        )}
       </Tabs>
 
       {/* Tab Panels */}
@@ -443,7 +533,6 @@ export default function ViewUserTypePage(): JSX.Element {
             editedAllowSelfRegistration={editedUserType.allowSelfRegistration}
             editedDisplayAttribute={editedUserType.displayAttribute}
             onFieldChange={handleFieldChange}
-            onDeleteClick={userType.isReadOnly ? undefined : () => setDeleteDialogOpen(true)}
             eligibleDisplayProperties={eligibleDisplayProperties}
           />
         </TabPanel>
@@ -452,10 +541,16 @@ export default function ViewUserTypePage(): JSX.Element {
           <EditSchemaSettings
             properties={effectiveProperties}
             onPropertiesChange={handlePropertiesChange}
-            userTypeName={effectiveName}
-            disabled={userType.isReadOnly}
+            userTypeHandle={userType.handle}
+            disabled={isReadOnly}
           />
         </TabPanel>
+
+        {canDelete && (
+          <TabPanel value={activeTab} index={2}>
+            <EditAdvancedSettings onDeleteClick={() => setDeleteDialogOpen(true)} />
+          </TabPanel>
+        )}
       </>
 
       {/* Delete Dialog */}
@@ -506,7 +601,18 @@ export default function ViewUserTypePage(): JSX.Element {
           saveLabel={t('common:actions.save', 'Save')}
           savingLabel={t('common:status.saving', 'Saving...')}
           isSaving={updateUserTypeMutation.isPending}
-          saveDisabled={userType.isReadOnly === true}
+          saveDisabled={isReadOnly}
+          error={
+            validationError ??
+            (updateUserTypeMutation.error
+              ? getErrorMessage(
+                  updateUserTypeMutation.error,
+                  tForErrors,
+                  'update.error',
+                  'Failed to update user type. Please try again.',
+                )
+              : undefined)
+          }
           onReset={handleReset}
           onSave={() => {
             handleSave().catch(() => null);

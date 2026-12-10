@@ -17,7 +17,7 @@ graph LR
 
     subgraph Backend["Backend Services"]
         Agent["AI Agent<br/>(HTTP API)"]
-        Wayfinder["Wayfinder Server<br/>(REST + MCP + SQLite)"]
+        Wayfinder["Wayfinder Server<br/>(REST + MCP + in-memory data)"]
     end
 
     ThunderID["ThunderID<br/>(Identity Provider)"]
@@ -74,7 +74,7 @@ AuthZEN mode uses the server-level Direct Auth Secret for the backend-to-PDP cal
 wayfinder-sample/
 ├── frontend/          React + Vite UI. Hosts the chat widget, the
 │                      /agent-callback route, and the Sky Pass issuance QR.
-├── backend/           Node server backed by SQLite. Hosts both the REST API
+├── backend/           Node server with in-memory sample data. Hosts both the REST API
 │                      (/api/*) and the MCP server (/mcp), validates JWTs,
 │                      enforces scopes per route and per MCP tool.
 ├── smtp-server/       Sample SMTP server with a web inbox UI.
@@ -101,7 +101,9 @@ Each subdirectory has its own README with the environment variables it reads.
 
 The Wayfinder web app runs on `http://localhost:5173` and calls ThunderID directly for `/oauth2/authorize`, `/oauth2/token`, and `/users/me`. Browsers block these calls unless the CORS allow-list includes the frontend origin.
 
-The importable bundle already adds `http://localhost:5173` to the server-config `cors` section. If you serve the frontend from a different host or port, update the `# resource_type: server_config` document in `thunderid-config/thunderid-config.yaml` before importing, or use `PUT /server-config/cors` after startup.
+The importable bundle sets the server-config `cors` section to `http://localhost:5173`. An import replaces the section's runtime layer, so origins added earlier with `PUT /server-config/cors` are dropped. Origins from a declarative `server_configs/cors.yaml` file stay. If you serve the frontend from a different host or port, update the `cors` server-config document in `thunderid-config/<mode>/thunderid-config.yaml` before importing, or use `PUT /server-config/cors` after startup.
+
+The bundle's `flow` server-config document makes `wayfinder-onboarding-flow` the user onboarding flow. It repeats every other default flow handle the server ships with, because an import replaces the whole section. Importing the bundle therefore resets any flow defaults you changed before the import.
 
 ## ThunderID Setup
 
@@ -114,13 +116,32 @@ The `thunderid-config/redirect/` directory contains an importable YAML that crea
 Import the bundle:
 
 1. Start ThunderID and open the Console.
-2. On the **welcome screen** (shown on first login, or accessible from the user profile menu), choose **Open** and upload `thunderid-config/redirect/thunderid-config.yaml`. Then for environment variables, upload `thunderid-config/redirect/thunderid.env`.
+2. Set `SKYPASS_ISSUER_CERTIFICATE` in `thunderid-config/redirect/thunderid.env`. The Skyline Lounge only accepts a Sky Pass signed by a certificate it trusts, and setup generates a signing certificate for each ThunderID deployment. Paste the certificate after `SKYPASS_ISSUER_CERTIFICATE=` on one line, with `\n` between its lines. To print it that way, run this from the extracted ThunderID directory on Linux or macOS:
+
+   ```bash
+   awk '{printf "%s\\n", $0}' dp/config/certs/ecdsa-signing.cert
+   ```
+
+   Or in PowerShell on Windows:
+
+   ```powershell
+   (Get-Content dp\config\certs\ecdsa-signing.cert) -join '\n'
+   ```
+
+   With Docker Compose, the certificate is in a volume. Copy it out first, from the directory you started ThunderID in, then run the command for your system on `ecdsa-signing.cert`:
+
+   ```bash
+   docker compose -f oci://ghcr.io/thunder-id/thunderid-quick-start:latest cp thunderid:/opt/thunderid/config/certs/ecdsa-signing.cert .
+   ```
+
+   A gateway distribution keeps the certificate at `config/certs/ecdsa-signing.cert` instead. Running the sample with `npx thunderid try wayfinder` fills the value for you.
+3. On the **welcome screen** (shown on first login, or accessible from the user profile menu), choose **Open** and upload `thunderid-config/redirect/thunderid-config.yaml`. Then for environment variables, upload `thunderid-config/redirect/thunderid.env`.
 
 The import creates:
 
 | Resource | Type | What it creates |
 |----------|------|-----------------|
-| `Customer` | User type | Consumer schema (`username`, `email`, `password`, `given_name`, `family_name`, `mobile_number`, `sub`) with self-registration enabled |
+| `Customer` | User type | Consumer schema (`username`, `email`, `password`, `given_name`, `family_name`, `mobile_number`) with self-registration enabled |
 | `Staff` | User type | Internal team schema (`username`, `email`, `password`, `displayName`) |
 | `wayfinder-agent` | Resource server | `agent:access` permission. Identifier: `http://localhost:8790/chat` |
 | `wayfinder` | Resource server | Booking and upgrade permissions, such as `booking:read` and `upgrade:process`. Protects both `/api/*` (REST) and `/mcp` (MCP tools) on the Wayfinder server. |
@@ -151,6 +172,7 @@ The agent's client secret defaults to `wayfinder-agent-secret` (set in `thunderi
 | Variable | Required | Description |
 |---|---|---|
 | `WAYFINDER_CLIENT_ID` | Yes | Client ID for the `WAYFINDER` application |
+| `AGENT_OWNER_ID` | Yes | ID of the user that owns both agents. It must exist on the server you import into and, on the quickstart pack, on the Data Plane it syncs to; otherwise the import or the sync fails with `Owner not found`. The default is the quickstart pack's Service Desk Admin (`01900000-0000-7000-8000-0000000000f3`). On a standalone Data Plane, set it to the default admin (`01900000-0000-7000-8000-000000000030`). `app-native/thunderid.env` sets the same variable. |
 | `AGENT_CLIENT_ID` | Yes | Client ID for the `WAYFINDER-CONCIERGE` agent |
 | `AGENT_CLIENT_SECRET` | Yes | Client secret for the Wayfinder Concierge |
 | `UPGRADE_AGENT_CLIENT_ID` | Yes | Client ID for the `WAYFINDER-UPGRADE-AGENT` |
@@ -158,35 +180,24 @@ The agent's client secret defaults to `wayfinder-agent-secret` (set in `thunderi
 | `JOHN_DOE_PASSWORD` | Yes | Password for the `john.doe` demo user |
 | `JANE_SMITH_PASSWORD` | Yes | Password for the `jane.smith` demo user |
 | `ALEX_CARTER_PASSWORD` | Yes | Password for the `alex.carter` demo user |
+| `SKYPASS_ISSUER_CERTIFICATE` | Yes | The certificate the `wayfinder-skypass` presentation definition trusts: the server's credential signing certificate (`dp/config/certs/ecdsa-signing.cert` in the release artifact), on one line with `\n` between its PEM lines. Setup generates one for each deployment, so the file ships without a value. See [Import Resources](#import-resources) for the command that prints it. |
 | `CIBA_LOGIN_HINT_ATTRIBUTE` | Yes | Attribute used by the CIBA flow's `IdentifyingExecutor` to resolve the login hint to a user. Set to `email` (default) when using `login_hint`, or `userID` when using `id_token_hint`. |
 | `SMS_SENDER_ID` | **SMS only** | Notification sender ID for the CIBA SMS flow. Required only if you switch the upgrade agent to `wayfinder-ciba-sms-flow`. Obtain the sender ID after completing the [SMS setup](#sms-notifications-optional) in Manual Setup. |
 
 ### Manual Setup
 
-After the import, complete the following local configuration and restart the server:
-
-- Activate the Wayfinder onboarding flow. ThunderID permits only one `USER_ONBOARDING` flow at a time, selected by handle:
-
-  ```yaml
-  flow:
-    user_onboarding_flow_handle: "wayfinder-onboarding-flow"
-  ```
-
-- Configure SMTP so recovery and invitation emails can be delivered. The sample ships with a built-in local SMTP server (`smtp-server/`) that listens on `127.0.0.1:2525`. No external relay is required. The defaults below match its credentials exactly, so no further editing is needed for local development:
-
-  ```yaml
-  email:
-    smtp:
-      host: "127.0.0.1"
-      port: 2525
-      username: "dev"
-      password: "dev"
-      from_address: "noreply@thunderid.dev"
-      enable_start_tls: false
-      enable_authentication: true
-  ```
+- Recovery and invitation emails are delivered through the `Wayfinder Mock SMTP` email provider connection that the bundle imports. It points at the sample's built-in local SMTP server (`smtp-server/`) on `127.0.0.1:2525`, and every email step in the bundled flows selects it, so no SMTP configuration is needed for local development. To use a real relay instead, update that connection's host, port, TLS, and authentication through the `/connections/email-smtp` API.
 
   Once the sample is running, open `http://localhost:8788` to view captured emails in the inbox UI.
+
+- Allow the Data Plane to reach the local SMTP server. By default ThunderID refuses to connect to a loopback, link-local or private address for an administrator-configured destination such as an email provider. The quickstart pack already allows it. Otherwise, set `allow_private_addresses` in the `server` section of the Data Plane's `deployment.yaml` and restart it:
+
+  ```yaml
+  server:
+    allow_private_addresses: true
+  ```
+
+  The same setting is needed for a local SMS gateway or any other provider on `localhost`. Leave it off when the sample uses only public providers.
 
 - Configure the Direct Auth Secret used by AuthZEN mode. Keep the file-backed setting in `deployment.yaml` unchanged:
 
@@ -230,7 +241,7 @@ Notifications now arrive as SMS. If you already approved the consent during the 
 
 ## Configure the Sample
 
-`backend/`, `smtp-server/`, `ai-agent/`, `frontend/`, and `lounge/` each ship with a `.env.example` listing only the variables you actually need to set. In each of those folders, copy it to `.env` and fill the placeholders. The `smtp-server/.env.example` defaults already match the `email.smtp` settings in `deployment.yaml`, so it works as-is.
+`backend/`, `smtp-server/`, `ai-agent/`, `frontend/`, and `lounge/` each ship with a `.env.example` listing only the variables you actually need to set. In each of those folders, copy it to `.env` and fill the placeholders. The `smtp-server/.env.example` defaults already match the email provider connection the bundle imports, so it works as-is.
 
 The only placeholder you must replace is in `ai-agent/.env`:
 
@@ -295,18 +306,33 @@ The background scheduler that processes CIBA upgrade requests is **disabled by d
 
 ## Run
 
-From the sample root, install all workspace dependencies:
+The services are npm workspaces that share one `node_modules` at the sample root. From the sample root, install the dependencies of every service once:
 
 ```bash
-cd backend     && npm install && npm run seed && npm start   # http://localhost:8787 (REST + /mcp)
-cd smtp-server && npm install && npm run dev                 # SMTP :2525 | Inbox http://localhost:8788
-cd ai-agent    && npm install && npm run dev                 # http://localhost:8790/chat
-cd frontend    && npm install && npm run dev                 # http://localhost:5173
+npm install
 ```
 
-The Wayfinder server hosts both the REST API on `/api/*` and the MCP server on `/mcp`. `npm run seed` initializes the local SQLite database with sample flights, hotels, and trips. Run it once on first setup.
+Run only one `npm install` at a time. Installs that run at once in different folders write to the same `node_modules` and break each other.
 
-The SMTP server captures all emails sent by ThunderID (password recovery, staff invitations, CIBA upgrade notifications) and displays them at `http://localhost:8788`. It accepts any username/password, matching the `deployment.yaml` defaults (`dev` / `dev`).
+Then start every service, including the Skyline Lounge kiosk on `http://localhost:8795`:
+
+```bash
+npm run dev
+```
+
+`npm run dev:b2c` starts the same services without the AI agent. To run each service in its own terminal instead, start it from its folder:
+
+```bash
+cd backend     && npm start                   # http://localhost:8787 (REST + /mcp)
+cd smtp-server && npm run dev                 # SMTP :2525 | Inbox http://localhost:8788
+cd ai-agent    && npm run dev                 # http://localhost:8790/chat
+cd frontend    && npm run dev                 # http://localhost:5173
+cd lounge      && npm start                   # http://localhost:8795
+```
+
+The Wayfinder server hosts both the REST API on `/api/*` and the MCP server on `/mcp`. Sample flights, hotels, and trips are held in memory and reloaded on every start, so there is no database to set up. Bookings and upgrade requests are in memory too, and reset when the server restarts.
+
+The SMTP server captures all emails sent by ThunderID (password recovery, staff invitations, CIBA upgrade notifications) and displays them at `http://localhost:8788`. It accepts any username/password, so the bundled email provider connects to it without authentication.
 
 ## Try It
 

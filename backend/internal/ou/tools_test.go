@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -23,14 +8,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
-
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+
+	"github.com/thunder-id/thunderid/internal/system/security"
 )
 
 type OUToolsTestSuite struct {
@@ -46,7 +31,7 @@ func (suite *OUToolsTestSuite) TestListOrganizationUnits_Success() {
 	tools := &ouTools{ouService: mockService}
 
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	expectedOUs := []providers.OrganizationUnitBasic{
+	expectedOUs := []OrganizationUnitBasic{
 		{
 			ID:          "ou1",
 			Handle:      "engineering",
@@ -68,7 +53,7 @@ func (suite *OUToolsTestSuite) TestListOrganizationUnits_Success() {
 	}
 
 	mockService.On("GetOrganizationUnitList", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(&providers.OrganizationUnitListResponse{
+		Return(&OrganizationUnitListResponse{
 			TotalResults:      2,
 			OrganizationUnits: expectedOUs,
 		}, nil)
@@ -76,7 +61,7 @@ func (suite *OUToolsTestSuite) TestListOrganizationUnits_Success() {
 	ctx := context.Background()
 	req := &mcp.CallToolRequest{}
 
-	result, output, err := tools.listOrganizationUnits(ctx, req, nil)
+	result, output, err := tools.listOrganizationUnits(ctx, req, ouListMCPInput{})
 
 	assert.NoError(suite.T(), err)
 	assert.Nil(suite.T(), result)
@@ -113,7 +98,7 @@ func (suite *OUToolsTestSuite) TestListOrganizationUnits_Error() {
 	ctx := context.Background()
 	req := &mcp.CallToolRequest{}
 
-	result, output, err := tools.listOrganizationUnits(ctx, req, nil)
+	result, output, err := tools.listOrganizationUnits(ctx, req, ouListMCPInput{})
 
 	assert.Error(suite.T(), err)
 	assert.Nil(suite.T(), result)
@@ -121,4 +106,54 @@ func (suite *OUToolsTestSuite) TestListOrganizationUnits_Error() {
 	assert.Contains(suite.T(), err.Error(), "failed to list organization units")
 
 	mockService.AssertExpectations(suite.T())
+}
+
+// TestRegisteredToolsRequireOUPermissions verifies that every organization unit MCP tool is mapped to an
+// organization unit catalog permission, so none falls back to root by accident.
+func (suite *OUToolsTestSuite) TestRegisteredToolsRequireOUPermissions() {
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	registerMCPTools(server, NewOrganizationUnitServiceInterfaceMock(suite.T()))
+
+	ctx := context.Background()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	_, err := server.Connect(ctx, serverTransport, nil)
+	suite.Require().NoError(err)
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil).
+		Connect(ctx, clientTransport, nil)
+	suite.Require().NoError(err)
+	defer func() { _ = session.Close() }()
+	tools, err := session.ListTools(ctx, nil)
+	suite.Require().NoError(err)
+
+	suite.Require().NotEmpty(tools.Tools)
+	security.ForEachPermissionPlaneForTest(func(plane string) {
+		suite.Run(plane, func() {
+			p := security.GetSystemPermissions()
+			for _, registered := range tools.Tools {
+				suite.Contains([]string{p.OUListRoots, p.OUView, p.OUCreate, p.OUUpdate, p.OUDelete},
+					security.ResolveMCPToolPermission(registered.Name),
+					"tool %q must require an organization unit permission", registered.Name)
+			}
+			suite.Equal(p.OUListRoots, security.ResolveMCPToolPermission("list_organization_units"),
+				"listing the root organization units needs the permission that lists them")
+		})
+	})
+}
+
+// With a project, the tool lists the project's organization units.
+func (suite *OUToolsTestSuite) TestListOrganizationUnitsInProject() {
+	mockService := NewOrganizationUnitServiceInterfaceMock(suite.T())
+	tools := &ouTools{ouService: mockService}
+	mockService.On("GetOrganizationUnitListByProject", mock.Anything, "project-1", mock.Anything, 0,
+		(*tidcommon.FilterGroup)(nil)).
+		Return(&OrganizationUnitListResponse{
+			TotalResults:      1,
+			OrganizationUnits: []OrganizationUnitBasic{{ID: "ou1", ProjectID: "project-1"}},
+		}, nil).Once()
+
+	_, output, err := tools.listOrganizationUnits(context.Background(), &mcp.CallToolRequest{},
+		ouListMCPInput{ProjectID: "project-1"})
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "project-1", output.OrganizationUnits[0].ProjectID)
 }

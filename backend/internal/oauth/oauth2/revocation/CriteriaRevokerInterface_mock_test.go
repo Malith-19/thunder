@@ -8,6 +8,7 @@ import (
 	"context"
 
 	mock "github.com/stretchr/testify/mock"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 )
 
 // NewCriteriaRevokerInterfaceMock creates a new instance of CriteriaRevokerInterfaceMock. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
@@ -16,10 +17,19 @@ func NewCriteriaRevokerInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *CriteriaRevokerInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &CriteriaRevokerInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -35,6 +45,131 @@ type CriteriaRevokerInterfaceMock_Expecter struct {
 
 func (_m *CriteriaRevokerInterfaceMock) EXPECT() *CriteriaRevokerInterfaceMock_Expecter {
 	return &CriteriaRevokerInterfaceMock_Expecter{mock: &_m.Mock}
+}
+
+// IsTokenFamilyRevoked provides a mock function for the type CriteriaRevokerInterfaceMock
+func (_mock *CriteriaRevokerInterfaceMock) IsTokenFamilyRevoked(ctx context.Context, tokenFamilyID string) (bool, error) {
+	ret := _mock.Called(ctx, tokenFamilyID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsTokenFamilyRevoked")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (bool, error)); ok {
+		return returnFunc(ctx, tokenFamilyID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) bool); ok {
+		r0 = returnFunc(ctx, tokenFamilyID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, tokenFamilyID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsTokenFamilyRevoked'
+type CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call struct {
+	*mock.Call
+}
+
+// IsTokenFamilyRevoked is a helper method to define mock.On call
+//   - ctx context.Context
+//   - tokenFamilyID string
+func (_e *CriteriaRevokerInterfaceMock_Expecter) IsTokenFamilyRevoked(ctx any, tokenFamilyID any) *CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call {
+	return &CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call{Call: _e.mock.On("IsTokenFamilyRevoked", ctx, tokenFamilyID)}
+}
+
+func (_c *CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call) Run(run func(ctx context.Context, tokenFamilyID string)) *CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call) Return(b bool, err error) *CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call) RunAndReturn(run func(ctx context.Context, tokenFamilyID string) (bool, error)) *CriteriaRevokerInterfaceMock_IsTokenFamilyRevoked_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RevokeCriteriaBatch provides a mock function for the type CriteriaRevokerInterfaceMock
+func (_mock *CriteriaRevokerInterfaceMock) RevokeCriteriaBatch(ctx context.Context, revocations []CriteriaRevocation) *common.ServiceError {
+	ret := _mock.Called(ctx, revocations)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RevokeCriteriaBatch")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []CriteriaRevocation) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, revocations)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RevokeCriteriaBatch'
+type CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call struct {
+	*mock.Call
+}
+
+// RevokeCriteriaBatch is a helper method to define mock.On call
+//   - ctx context.Context
+//   - revocations []CriteriaRevocation
+func (_e *CriteriaRevokerInterfaceMock_Expecter) RevokeCriteriaBatch(ctx any, revocations any) *CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call {
+	return &CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call{Call: _e.mock.On("RevokeCriteriaBatch", ctx, revocations)}
+}
+
+func (_c *CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call) Run(run func(ctx context.Context, revocations []CriteriaRevocation)) *CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 []CriteriaRevocation
+		if args[1] != nil {
+			arg1 = args[1].([]CriteriaRevocation)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call) Return(serviceError *common.ServiceError) *CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call) RunAndReturn(run func(ctx context.Context, revocations []CriteriaRevocation) *common.ServiceError) *CriteriaRevokerInterfaceMock_RevokeCriteriaBatch_Call {
+	_c.Call.Return(run)
+	return _c
 }
 
 // RevokeTokenFamily provides a mock function for the type CriteriaRevokerInterfaceMock
@@ -63,7 +198,7 @@ type CriteriaRevokerInterfaceMock_RevokeTokenFamily_Call struct {
 //   - ctx context.Context
 //   - tokenFamilyID string
 //   - reason RevocationReason
-func (_e *CriteriaRevokerInterfaceMock_Expecter) RevokeTokenFamily(ctx interface{}, tokenFamilyID interface{}, reason interface{}) *CriteriaRevokerInterfaceMock_RevokeTokenFamily_Call {
+func (_e *CriteriaRevokerInterfaceMock_Expecter) RevokeTokenFamily(ctx any, tokenFamilyID any, reason any) *CriteriaRevokerInterfaceMock_RevokeTokenFamily_Call {
 	return &CriteriaRevokerInterfaceMock_RevokeTokenFamily_Call{Call: _e.mock.On("RevokeTokenFamily", ctx, tokenFamilyID, reason)}
 }
 

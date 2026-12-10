@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -32,11 +17,9 @@ import (
 	"strings"
 	"time"
 
-	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/internal/flow/core"
-	"github.com/thunder-id/thunderid/internal/ou"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	sysContext "github.com/thunder-id/thunderid/internal/system/context"
 	httpservice "github.com/thunder-id/thunderid/internal/system/http"
@@ -82,8 +65,9 @@ type errorHandlingConfig struct {
 // httpRequestExecutor implements the ExecutorInterface for making HTTP requests to external endpoints.
 type httpRequestExecutor struct {
 	providers.Executor
-	ouService     ou.OrganizationUnitServiceInterface
+	ouService     providers.OrganizationUnitProvider
 	authnProvider providers.AuthnProviderManager
+	clients       httpservice.OutboundClientFactoryInterface
 	logger        *log.Logger
 }
 
@@ -92,8 +76,9 @@ var _ providers.Executor = (*httpRequestExecutor)(nil)
 // newHTTPRequestExecutor creates a new instance of HTTPRequestExecutor.
 func newHTTPRequestExecutor(
 	flowFactory core.FlowFactoryInterface,
-	ouService ou.OrganizationUnitServiceInterface,
+	ouService providers.OrganizationUnitProvider,
 	authnProvider providers.AuthnProviderManager,
+	clients httpservice.OutboundClientFactoryInterface,
 ) *httpRequestExecutor {
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, httpRequestLoggerComponentName),
 		log.String(log.LoggerKeyExecutorName, ExecutorNameHTTPRequest))
@@ -115,6 +100,7 @@ func newHTTPRequestExecutor(
 		Executor:      base,
 		ouService:     ouService,
 		authnProvider: authnProvider,
+		clients:       clients,
 		logger:        logger,
 	}
 }
@@ -364,11 +350,11 @@ func (h *httpRequestExecutor) enrichOURuntimeData(ctx *providers.NodeContext, co
 // resolvePlaceholders resolves placeholders in the configuration using context data.
 func (h *httpRequestExecutor) resolvePlaceholders(
 	ctx *providers.NodeContext, config *httpRequestConfig, execResp *providers.ExecutorResponse) {
-	config.URL = core.ResolvePlaceholder(ctx, config.URL, execResp, h.authnProvider, h.logger)
+	config.URL = core.ResolvePlaceholder(ctx, config.URL, execResp, h.authnProvider, true, h.logger)
 
 	// Resolve headers
 	for key, value := range config.Headers {
-		config.Headers[key] = core.ResolvePlaceholder(ctx, value, execResp, h.authnProvider, h.logger)
+		config.Headers[key] = core.ResolvePlaceholder(ctx, value, execResp, h.authnProvider, true, h.logger)
 	}
 
 	// Resolve body
@@ -392,7 +378,7 @@ func (h *httpRequestExecutor) resolveMapPlaceholders(
 		}
 		return result
 	case string:
-		return core.ResolvePlaceholder(ctx, v, execResp, h.authnProvider, h.logger)
+		return core.ResolvePlaceholder(ctx, v, execResp, h.authnProvider, true, h.logger)
 	default:
 		return v
 	}
@@ -411,8 +397,9 @@ func (h *httpRequestExecutor) executeRequestWithRetry(ctx *providers.NodeContext
 		retryDelay = config.ErrorHandling.RetryDelay
 	}
 
-	httpClient := httpservice.NewHTTPClientWithTimeout(
-		time.Duration(config.Timeout) * time.Second)
+	// A step's headers can carry a credential, such as an API key, that a redirect to another host would
+	// resend, so a 3xx response is returned rather than followed.
+	httpClient := h.clients.NewHTTPClientWithoutRedirects(time.Duration(config.Timeout) * time.Second)
 
 	var lastErr error
 	attempts := retryCount + 1
@@ -499,8 +486,9 @@ func (h *httpRequestExecutor) processResponse(ctx *providers.NodeContext, config
 	logger.Debug(ctx.Context, "Received HTTP response", log.Int("statusCode", response.StatusCode),
 		log.String("status", response.Status))
 
-	// Check for error status codes
-	if response.StatusCode >= 400 {
+	// Check for error status codes. A redirect counts as one: it is not followed, since the step's headers
+	// can carry a credential, so the endpoint did not answer the request.
+	if response.StatusCode >= 300 {
 		return fmt.Errorf("HTTP request failed with status %d: %s", response.StatusCode, string(bodyBytes))
 	}
 
@@ -572,10 +560,7 @@ func (h *httpRequestExecutor) handleRequestError(
 	if failOnError {
 		logger.Debug(ctx, "Failing execution due to HTTP request error", log.String("error", errorMessage))
 		execResp.Status = providers.ExecFailure
-		execResp.Error = tidcommon.CustomServiceError(ErrHTTPRequestFailed, tidcommon.I18nMessage{
-			Key:          ErrHTTPRequestFailed.ErrorDescription.Key,
-			DefaultValue: errorMessage,
-		})
+		execResp.Error = &ErrHTTPRequestFailed
 	} else {
 		logger.Debug(ctx, "Continuing execution despite HTTP request error",
 			log.String("error", errorMessage))

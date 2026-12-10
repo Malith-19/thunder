@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package idp handles the identity provider management operations.
 package idp
@@ -23,27 +8,44 @@ import (
 	"strings"
 
 	"github.com/thunder-id/thunderid/internal/entitytype"
+	"github.com/thunder-id/thunderid/internal/group"
+	"github.com/thunder-id/thunderid/internal/ou"
+	"github.com/thunder-id/thunderid/internal/role"
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
 // Initialize initializes the IDP service. Declarative resource loading and HTTP routing for
 // identity providers now happen in the connection package (/connections/{vendor}), which is the
 // sole owner of the "connection" declarative resource type.
+//
+// bus is required: the service publishes the audit event of every identity provider connection it
+// creates, updates or deletes on it.
 func Initialize(
 	cacheManager cache.CacheManagerInterface,
 	entityTypeService entitytype.EntityTypeServiceInterface,
+	roleService role.RoleServiceInterface,
+	groupService group.GroupServiceInterface,
+	resourceService providers.ResourceServerProvider,
+	ouService ou.OrganizationUnitServiceInterface,
+	bus eventbus.EventBusInterface,
 ) (IDPServiceInterface, error) {
+	if bus == nil {
+		return nil, errNilEventBus
+	}
+
 	// Create store and transactioner based on store mode
 	idpStore, transactioner, err := initializeStore(cacheManager)
 	if err != nil {
 		return nil, err
 	}
 
-	idpService := newIDPService(idpStore, entityTypeService, transactioner)
+	idpService := newIDPService(idpStore, entityTypeService, roleService, groupService, resourceService, transactioner,
+		ouService, bus)
 	return idpService, nil
 }
 

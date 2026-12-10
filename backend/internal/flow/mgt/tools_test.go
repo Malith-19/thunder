@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
@@ -31,6 +16,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/internal/system/mcp/tool"
+	"github.com/thunder-id/thunderid/internal/system/security"
 )
 
 type FlowToolsTestSuite struct {
@@ -358,6 +344,7 @@ func (suite *FlowToolsTestSuite) TestUpdateFlow_Success() {
 		Handle:   "existing-flow",
 		Name:     "Old Name",
 		FlowType: providers.FlowTypeAuthentication,
+		OUID:     "ou-1",
 		Nodes: []providers.NodeDefinition{
 			{
 				ID:   "start",
@@ -386,6 +373,7 @@ func (suite *FlowToolsTestSuite) TestUpdateFlow_Success() {
 		Handle:   "existing-flow",
 		Name:     "Updated Name",
 		FlowType: providers.FlowTypeAuthentication,
+		OUID:     "ou-1",
 		Nodes:    inputUpdate.Nodes,
 	}
 
@@ -393,6 +381,7 @@ func (suite *FlowToolsTestSuite) TestUpdateFlow_Success() {
 	mockService.On("UpdateFlow", mock.Anything, "flow123", &FlowDefinition{
 		Handle:   "existing-flow",
 		FlowType: providers.FlowTypeAuthentication,
+		OUID:     "ou-1",
 		Name:     "Updated Name",
 		Nodes:    inputUpdate.Nodes,
 	}).Return(updatedFlow, nil)
@@ -502,6 +491,46 @@ func (suite *FlowToolsTestSuite) TestRegisterMCPTools() {
 	assert.NotNil(suite.T(), server)
 }
 
+// TestRegisteredToolsRequireFlowPermissions verifies that every flow MCP tool is mapped to a flow
+// catalog permission, so none falls back to root by accident, and that each write tool states whether
+// it is destructive.
+func (suite *FlowToolsTestSuite) TestRegisteredToolsRequireFlowPermissions() {
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	registerMCPTools(server, NewFlowMgtServiceInterfaceMock(suite.T()))
+
+	ctx := context.Background()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	_, err := server.Connect(ctx, serverTransport, nil)
+	suite.Require().NoError(err)
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil).
+		Connect(ctx, clientTransport, nil)
+	suite.Require().NoError(err)
+	defer func() { _ = session.Close() }()
+	tools, err := session.ListTools(ctx, nil)
+	suite.Require().NoError(err)
+
+	suite.Require().NotEmpty(tools.Tools)
+	byName := map[string]*mcp.Tool{}
+	for _, registered := range tools.Tools {
+		byName[registered.Name] = registered
+	}
+	for name, destructive := range map[string]bool{"create_flow": false, "update_flow": true} {
+		suite.Require().Contains(byName, name)
+		suite.Require().NotNil(byName[name].Annotations.DestructiveHint, name)
+		suite.Equal(destructive, *byName[name].Annotations.DestructiveHint, name)
+	}
+	security.ForEachPermissionPlaneForTest(func(plane string) {
+		suite.Run(plane, func() {
+			p := security.GetSystemPermissions()
+			for _, registered := range tools.Tools {
+				assert.Contains(suite.T(), []string{p.FlowView, p.FlowCreate, p.FlowUpdate, p.FlowDelete},
+					security.ResolveMCPToolPermission(registered.Name),
+					"tool %q must require a flow permission", registered.Name)
+			}
+		})
+	})
+}
+
 func (suite *FlowToolsTestSuite) TestGetListFlowsSchema() {
 	schema := getListFlowsSchema()
 
@@ -524,10 +553,71 @@ func (suite *FlowToolsTestSuite) TestGetCreateFlowSchema() {
 	schema := getCreateFlowSchema()
 
 	assert.NotNil(suite.T(), schema)
+	assert.NotContains(suite.T(), schema.Required, "ouId")
+	assert.Contains(suite.T(), schema.Properties, "projectId")
 }
 
 func (suite *FlowToolsTestSuite) TestGetUpdateFlowSchema() {
 	schema := getUpdateFlowSchema()
 
 	assert.NotNil(suite.T(), schema)
+}
+
+func (suite *FlowToolsTestSuite) TestListFlows_ForAProject() {
+	mockService := NewFlowMgtServiceInterfaceMock(suite.T())
+	tools := &flowTools{flowService: mockService}
+
+	expectedFlows := []BasicFlowDefinition{{ID: "flow1", ProjectID: "project-1"}}
+	mockService.EXPECT().ListFlowsByProject(mock.Anything, "project-1", "",
+		providers.FlowTypeAuthentication, 30, 0).Return(&FlowListResponse{TotalResults: 1, Flows: expectedFlows}, nil)
+
+	result, output, err := tools.listFlows(context.Background(), &mcp.CallToolRequest{}, listFlowsInput{
+		FlowType:  string(providers.FlowTypeAuthentication),
+		ProjectID: "project-1",
+	})
+
+	assert.NoError(suite.T(), err)
+	assert.Nil(suite.T(), result)
+	assert.Equal(suite.T(), 1, output.TotalCount)
+	assert.Equal(suite.T(), expectedFlows, output.Flows)
+}
+
+func (suite *FlowToolsTestSuite) TestListFlows_ForAProjectError() {
+	mockService := NewFlowMgtServiceInterfaceMock(suite.T())
+	tools := &flowTools{flowService: mockService}
+
+	mockService.EXPECT().ListFlowsByProject(mock.Anything, "project-1", "", providers.FlowType(""), 30, 0).
+		Return(nil, &tidcommon.InternalServerError)
+
+	_, _, err := tools.listFlows(context.Background(), &mcp.CallToolRequest{}, listFlowsInput{ProjectID: "project-1"})
+
+	assert.Error(suite.T(), err)
+	assert.Contains(suite.T(), err.Error(), "failed to list flows")
+}
+
+func (suite *FlowToolsTestSuite) TestCreateFlow_WithProject() {
+	mockService := NewFlowMgtServiceInterfaceMock(suite.T())
+	tools := &flowTools{flowService: mockService}
+
+	input := FlowDefinition{
+		Handle:    "basic-login",
+		Name:      "Basic Login",
+		FlowType:  providers.FlowTypeAuthentication,
+		ProjectID: "project-1",
+	}
+	mockService.EXPECT().CreateFlow(mock.Anything, &input).Return(&providers.CompleteFlowDefinition{
+		ID:        "flow1",
+		ProjectID: "project-1",
+	}, nil)
+
+	_, output, err := tools.createFlow(context.Background(), &mcp.CallToolRequest{}, input)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "project-1", output.ProjectID)
+}
+
+func (suite *FlowToolsTestSuite) TestGetListFlowsSchema_HasProjectID() {
+	schema := getListFlowsSchema()
+
+	assert.Contains(suite.T(), schema.Properties, "project_id")
 }

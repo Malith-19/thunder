@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -104,7 +89,7 @@ var (
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
 		AllowedUserTypes:          []string{"attr_collect_flow_user"},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 
@@ -116,7 +101,8 @@ var (
 	}
 
 	attrCollectEntityType = testutils.UserType{
-		Name: "attr_collect_flow_user",
+		Handle:      "attr_collect_flow_user",
+		DisplayName: "Attr Collect Flow User",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -142,7 +128,7 @@ var (
 
 	// User templates with different attribute configurations
 	testUserNoAttributes = testutils.User{
-		Type: attrCollectEntityType.Name,
+		Type: attrCollectEntityType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "noattrsuser",
 			"password": "testpassword"
@@ -150,7 +136,7 @@ var (
 	}
 
 	testUserPartialAttributes = testutils.User{
-		Type: attrCollectEntityType.Name,
+		Type: attrCollectEntityType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "partialuser",
 			"password": "testpassword",
@@ -160,7 +146,7 @@ var (
 	}
 
 	testUserFullAttributes = testutils.User{
-		Type: attrCollectEntityType.Name,
+		Type: attrCollectEntityType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "fulluser",
 			"password": "testpassword",
@@ -172,7 +158,7 @@ var (
 	}
 
 	testUserNoAttributes2 = testutils.User{
-		Type: attrCollectEntityType.Name,
+		Type: attrCollectEntityType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "noattrsuser2",
 			"password": "testpassword"
@@ -316,16 +302,16 @@ func (ts *AttributeCollectFlowTestSuite) TearDownSuite() {
 		}
 	}
 
+	if attrCollectEntityTypeID != "" {
+		if err := testutils.DeleteUserType(attrCollectEntityTypeID); err != nil {
+			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
+		}
+	}
+
 	// Delete test organization unit
 	if attrCollectTestOUID != "" {
 		if err := testutils.DeleteOrganizationUnit(attrCollectTestOUID); err != nil {
 			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
-	if attrCollectEntityTypeID != "" {
-		if err := testutils.DeleteUserType(attrCollectEntityTypeID); err != nil {
-			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
 		}
 	}
 
@@ -425,6 +411,45 @@ func (ts *AttributeCollectFlowTestSuite) TestSingleRequestLogin_WithAllInputs() 
 	ts.Require().NotEmpty(finalStep.Assertion, "Expected assertion after completing flow with all inputs")
 }
 
+func (ts *AttributeCollectFlowTestSuite) TestStoredAttributesAreKept() {
+	username := common.GenerateUniqueUsername("attrstored")
+	userIDs, err := testutils.CreateMultipleUsers(testutils.User{
+		OUID: attrCollectTestOUID,
+		Type: attrCollectEntityType.Handle,
+		Attributes: json.RawMessage(`{
+			"username": "` + username + `",
+			"password": "testpassword",
+			"given_name": "Stored",
+			"family_name": "User",
+			"email": "` + username + `@example.com",
+			"mobile_number": "+1222333444"
+		}`),
+	})
+	ts.Require().NoError(err, "Failed to create the user with stored attributes")
+	defer func() {
+		if err := testutils.CleanupUsers(userIDs); err != nil {
+			ts.T().Logf("Failed to delete the user with stored attributes: %v", err)
+		}
+	}()
+
+	finalStep, err := common.InitiateAuthenticationFlow(attrCollectTestAppID, false, map[string]string{
+		"username":      username,
+		"password":      "testpassword",
+		"email":         "other@example.com",
+		"mobile_number": "+1999888777",
+	}, "")
+	ts.Require().NoError(err, "Failed to complete authentication")
+	ts.Require().Equal("COMPLETE", finalStep.FlowStatus, "Expected flow status to be COMPLETE")
+
+	user, err := testutils.FindUserByAttribute("username", username)
+	ts.Require().NoError(err, "Failed to read the user back")
+	ts.Require().NotNil(user, "The user should exist")
+	attrs, err := testutils.GetUserAttributes(*user)
+	ts.Require().NoError(err, "Failed to read the user's attributes")
+	ts.Equal(username+"@example.com", attrs["email"], "The stored email is kept")
+	ts.Equal("+1222333444", attrs["mobile_number"], "The stored mobile number is kept")
+}
+
 func (ts *AttributeCollectFlowTestSuite) TestInvalidCredentials() {
 	invalidCredentials := map[string]string{
 		"username": "invaliduser",
@@ -437,8 +462,8 @@ func (ts *AttributeCollectFlowTestSuite) TestInvalidCredentials() {
 	errorResp, err := common.CompleteFlow(flowStep.ExecutionID, invalidCredentials, "", flowStep.ChallengeToken)
 	ts.Require().NoError(err, "Expected error response for invalid credentials")
 	ts.Require().NotNil(errorResp.Error, "Expected error for invalid credentials")
-	ts.Require().Contains(errorResp.Error.Message.DefaultValue, "User not found",
-		"Expected error message to indicate user not found")
+	ts.Require().Contains(errorResp.Error.Message.DefaultValue, "The user could not be found",
+		"Expected error message to indicate the user was not found")
 }
 
 func (ts *AttributeCollectFlowTestSuite) validateRequiredInputs(actualInputs []common.Inputs,

@@ -1,33 +1,11 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import userEvent from '@testing-library/user-event';
-import {render, screen} from '@thunderid/test-utils';
+import {CapabilitiesProvider} from '@thunderid/contexts';
+import {act, render, screen} from '@thunderid/test-utils';
 import {describe, expect, it, vi, beforeEach} from 'vitest';
 import TranslationsEditPage from '@/pages/TranslationsEditPage';
-
-vi.mock('react-i18next', async () => {
-  const actual = await vi.importActual<typeof import('react-i18next')>('react-i18next');
-  return {
-    ...actual,
-    useTranslation: () => ({t: (key: string) => key}),
-  };
-});
 
 const mockNavigate = vi.fn();
 vi.mock('react-router', async () => {
@@ -47,15 +25,21 @@ vi.mock('@wso2/oxygen-ui', async () => {
   };
 });
 
-const {mockMutateAsync, mockUseGetTranslations, mockUseUpdateTranslation} = vi.hoisted(() => ({
+const {mockMutateAsync, mockRefetch, mockUseGetTranslations, mockUseUpdateTranslation} = vi.hoisted(() => ({
   mockMutateAsync: vi.fn(),
+  mockRefetch: vi.fn(),
   mockUseGetTranslations: vi.fn(),
   mockUseUpdateTranslation: vi.fn(),
 }));
 
-vi.mock('@thunderid/i18n', () => ({
+vi.mock('@thunderid/i18n', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@thunderid/i18n')>()),
   useGetTranslations: mockUseGetTranslations,
   useUpdateTranslation: mockUseUpdateTranslation,
+  // UnsavedChangesBar is imported from the `@thunderid/components` barrel, which also re-exports
+  // components that statically import useGetLanguages from this module — an ESM named export must
+  // exist here even though nothing in this test exercises it.
+  useGetLanguages: vi.fn(),
   NamespaceConstants: {
     CUSTOM_NAMESPACE: 'custom',
     COMMON: 'common',
@@ -79,15 +63,12 @@ const mockTranslationEditorCard = vi.fn();
 vi.mock('@/components/edit-translation/TranslationEditorHeader', () => ({
   default: (props: {
     onBack: () => void;
-    onSave: () => void;
-    onDiscard: () => void;
     onResetToDefault: () => void;
-    hasDirtyChanges: boolean;
     isSaving: boolean;
     selectedLanguage: string | null;
     isFallbackLanguage: boolean;
     hasNamespace: boolean;
-    dirtyCount: number;
+    error?: string;
   }) => {
     mockTranslationEditorHeader(props);
     return (
@@ -95,18 +76,12 @@ vi.mock('@/components/edit-translation/TranslationEditorHeader', () => ({
         <button type="button" onClick={props.onBack}>
           back
         </button>
-        <button type="button" onClick={props.onSave} disabled={!props.hasDirtyChanges || props.isSaving}>
-          save
-        </button>
-        <button type="button" onClick={props.onDiscard} disabled={!props.hasDirtyChanges}>
-          discard
-        </button>
         <button type="button" onClick={props.onResetToDefault} disabled={!props.hasNamespace || props.isSaving}>
           reset
         </button>
         <span data-testid="header-language">{props.selectedLanguage}</span>
-        <span data-testid="header-dirty-count">{props.dirtyCount}</span>
         <span data-testid="header-is-english">{String(props.isFallbackLanguage)}</span>
+        {props.error && <span data-testid="header-error">{props.error}</span>}
       </div>
     );
   },
@@ -159,12 +134,18 @@ const sampleTranslations = {
   },
 };
 
+const viewOnly = {
+  can: (_resource: string, action = 'view') => action === 'view',
+  isLoading: false,
+};
+
 describe('TranslationsEditPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockUseGetTranslations.mockReturnValue({
       data: sampleTranslations,
       isLoading: false,
+      refetch: mockRefetch.mockResolvedValue({}),
     });
     mockUseUpdateTranslation.mockReturnValue({
       mutateAsync: mockMutateAsync.mockResolvedValue(undefined),
@@ -259,16 +240,29 @@ describe('TranslationsEditPage', () => {
     it('starts with no dirty changes', () => {
       render(<TranslationsEditPage />);
 
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('0');
+      expect(screen.queryByText('Save changes')).not.toBeInTheDocument();
     });
 
-    it('increments the dirty count after a field is changed', async () => {
+    it('shows the unsaved-changes bar after a field is changed', async () => {
       const user = userEvent.setup();
       render(<TranslationsEditPage />);
 
       await user.click(screen.getByText('change field'));
 
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('1');
+      expect(screen.getByText('Save changes')).toBeInTheDocument();
+    });
+
+    it('disables Save when the admin may not update translations', async () => {
+      const user = userEvent.setup();
+      render(
+        <CapabilitiesProvider capabilities={viewOnly}>
+          <TranslationsEditPage />
+        </CapabilitiesProvider>,
+      );
+
+      await user.click(screen.getByText('change field'));
+
+      expect(screen.getByText('Save changes').closest('button')).toBeDisabled();
     });
 
     it('resets dirty changes after Discard is clicked', async () => {
@@ -276,11 +270,11 @@ describe('TranslationsEditPage', () => {
       render(<TranslationsEditPage />);
 
       await user.click(screen.getByText('change field'));
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('1');
+      expect(screen.getByText('Save changes')).toBeInTheDocument();
 
-      await user.click(screen.getByText('discard'));
+      await user.click(screen.getByText('Discard changes'));
 
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('0');
+      expect(screen.queryByText('Save changes')).not.toBeInTheDocument();
     });
 
     it('removes a single dirty key when reset field is called', async () => {
@@ -288,11 +282,11 @@ describe('TranslationsEditPage', () => {
       render(<TranslationsEditPage />);
 
       await user.click(screen.getByText('change field'));
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('1');
+      expect(screen.getByText('Save changes')).toBeInTheDocument();
 
       await user.click(screen.getByText('reset field'));
 
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('0');
+      expect(screen.queryByText('Save changes')).not.toBeInTheDocument();
     });
   });
 
@@ -302,7 +296,7 @@ describe('TranslationsEditPage', () => {
       render(<TranslationsEditPage />);
 
       await user.click(screen.getByText('change field'));
-      await user.click(screen.getByText('save'));
+      await user.click(screen.getByText('Save changes'));
 
       expect(mockMutateAsync).toHaveBeenCalledWith({
         language: 'fr-FR',
@@ -317,9 +311,9 @@ describe('TranslationsEditPage', () => {
       render(<TranslationsEditPage />);
 
       await user.click(screen.getByText('change field'));
-      await user.click(screen.getByText('save'));
+      await user.click(screen.getByText('Save changes'));
 
-      expect(screen.getByText('editor.jsonSaveSuccess')).toBeInTheDocument();
+      expect(screen.getByText('All translations saved.')).toBeInTheDocument();
     });
 
     it('clears dirty changes after a successful save', async () => {
@@ -327,20 +321,56 @@ describe('TranslationsEditPage', () => {
       render(<TranslationsEditPage />);
 
       await user.click(screen.getByText('change field'));
-      await user.click(screen.getByText('save'));
+      await user.click(screen.getByText('Save changes'));
 
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('0');
+      expect(screen.queryByText('Save changes')).not.toBeInTheDocument();
     });
 
-    it('shows an error toast when at least one save request fails', async () => {
+    it('keeps local changes until the saved translations are refetched', async () => {
+      let resolveRefetch: (value: unknown) => void = () => undefined;
+      mockRefetch.mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveRefetch = resolve;
+        }),
+      );
+      const user = userEvent.setup();
+      render(<TranslationsEditPage />);
+
+      await user.click(screen.getByText('change field'));
+      await user.click(screen.getByText('Save changes'));
+
+      expect(mockRefetch).toHaveBeenCalled();
+      expect(screen.getByText('Saving...')).toBeInTheDocument();
+
+      await act(async () => {
+        resolveRefetch({});
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByText('Saving...')).not.toBeInTheDocument();
+      expect(screen.getByText('All translations saved.')).toBeInTheDocument();
+    });
+
+    it('does not refetch when a save request fails', async () => {
       mockMutateAsync.mockRejectedValueOnce(new Error('Network error'));
       const user = userEvent.setup();
       render(<TranslationsEditPage />);
 
       await user.click(screen.getByText('change field'));
-      await user.click(screen.getByText('save'));
+      await user.click(screen.getByText('Save changes'));
 
-      expect(screen.getByText('editor.jsonSaveError')).toBeInTheDocument();
+      expect(mockRefetch).not.toHaveBeenCalled();
+    });
+
+    it('shows the resolved error inline on the page when at least one save request fails', async () => {
+      mockMutateAsync.mockRejectedValueOnce(new Error('Network error'));
+      const user = userEvent.setup();
+      render(<TranslationsEditPage />);
+
+      await user.click(screen.getByText('change field'));
+      await user.click(screen.getByText('Save changes'));
+
+      expect(screen.getByRole('alert')).toHaveTextContent('Failed to save some translations.');
     });
   });
 
@@ -359,11 +389,11 @@ describe('TranslationsEditPage', () => {
       render(<TranslationsEditPage />);
 
       await user.click(screen.getByText('change field'));
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('1');
+      expect(screen.getByText('Save changes')).toBeInTheDocument();
 
       await user.click(screen.getByText('select namespace'));
 
-      expect(screen.getByTestId('header-dirty-count')).toHaveTextContent('0');
+      expect(screen.queryByText('Save changes')).not.toBeInTheDocument();
     });
   });
 

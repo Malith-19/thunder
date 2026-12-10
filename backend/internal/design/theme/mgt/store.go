@@ -1,70 +1,64 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package thememgt
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
-	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
+	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
 var errThemeNotFound = errors.New("theme not found")
 
 // themeMgtStoreInterface defines the interface for theme management store operations.
 type themeMgtStoreInterface interface {
-	GetThemeListCount() (int, error)
-	GetThemeList(limit, offset int) ([]Theme, error)
-	CreateTheme(id string, theme CreateThemeRequest) error
-	GetTheme(id string) (Theme, error)
-	IsThemeExist(id string) (bool, error)
-	UpdateTheme(id string, theme UpdateThemeRequest) error
-	DeleteTheme(id string) error
-	IsThemeDeclarative(id string) bool
-	IsThemeHandleConflict(handle string, excludeID string) (bool, error)
+	GetThemeListCount(ctx context.Context) (int, error)
+	GetThemeList(ctx context.Context, limit, offset int) ([]Theme, error)
+	GetThemeListCountByProject(ctx context.Context, projectID string) (int, error)
+	GetThemeListByProject(ctx context.Context, projectID string, limit, offset int) ([]Theme, error)
+	CreateTheme(ctx context.Context, id string, theme CreateThemeRequest) error
+	GetTheme(ctx context.Context, id string) (Theme, error)
+	IsThemeExist(ctx context.Context, id string) (bool, error)
+	UpdateTheme(ctx context.Context, id string, theme UpdateThemeRequest) error
+	DeleteTheme(ctx context.Context, id string) error
+	IsThemeDeclarative(ctx context.Context, id string) bool
+	IsThemeHandleConflict(ctx context.Context, handle string, excludeID string) (bool, error)
 }
 
 // themeMgtStore is the default implementation of themeMgtStoreInterface.
 type themeMgtStore struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
+}
+
+// scope returns the deployment id this request acts for. The id is put on the context at the
+// edge, so a request scopes by what it names; a context that never passed through the edge,
+// such as a start-up task or a background job, falls back to the configured identifier.
+func (s *themeMgtStore) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // newThemeMgtStore creates a new instance of themeMgtStore.
 func newThemeMgtStore() themeMgtStoreInterface {
 	return &themeMgtStore{
-		dbProvider:   provider.GetDBProvider(),
-		deploymentID: config.GetServerRuntime().Config.Server.Identifier,
+		dbProvider: provider.GetDBProvider(),
 	}
 }
 
 // GetThemeListCount retrieves the total count of theme configurations.
-func (s *themeMgtStore) GetThemeListCount() (int, error) {
+func (s *themeMgtStore) GetThemeListCount(ctx context.Context) (int, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return 0, err
 	}
 
-	countResults, err := dbClient.Query(queryGetThemeListCount, s.deploymentID)
+	countResults, err := dbClient.Query(queryGetThemeListCount, s.scope(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("failed to execute count query: %w", err)
 	}
@@ -73,18 +67,54 @@ func (s *themeMgtStore) GetThemeListCount() (int, error) {
 }
 
 // GetThemeList retrieves theme configurations with pagination.
-func (s *themeMgtStore) GetThemeList(limit, offset int) ([]Theme, error) {
+func (s *themeMgtStore) GetThemeList(ctx context.Context, limit, offset int) ([]Theme, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return nil, err
 	}
 
-	results, err := dbClient.Query(queryGetThemeList, limit, offset, s.deploymentID)
+	results, err := dbClient.Query(queryGetThemeList, limit, offset, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute theme list query: %w", err)
 	}
 
-	themes := make([]Theme, 0)
+	return s.buildThemeListFromResultRows(results)
+}
+
+// GetThemeListCountByProject retrieves the number of themes of a project.
+func (s *themeMgtStore) GetThemeListCountByProject(ctx context.Context, projectID string) (int, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return 0, err
+	}
+
+	countResults, err := dbClient.Query(queryGetThemeListCountByProject, projectID, s.scope(ctx))
+	if err != nil {
+		return 0, fmt.Errorf("failed to execute count query: %w", err)
+	}
+
+	return parseCountResult(countResults)
+}
+
+// GetThemeListByProject retrieves a page of the themes of a project.
+func (s *themeMgtStore) GetThemeListByProject(ctx context.Context, projectID string, limit, offset int) (
+	[]Theme, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := dbClient.Query(queryGetThemeListByProject, limit, offset, projectID, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to execute theme list query: %w", err)
+	}
+
+	return s.buildThemeListFromResultRows(results)
+}
+
+// buildThemeListFromResultRows builds the themes of a list from its database result rows.
+func (s *themeMgtStore) buildThemeListFromResultRows(results []map[string]any) ([]Theme, error) {
+	themes := make([]Theme, 0, len(results))
 	for _, row := range results {
 		theme, err := s.buildThemeListItemFromResultRow(row)
 		if err != nil {
@@ -97,7 +127,7 @@ func (s *themeMgtStore) GetThemeList(limit, offset int) ([]Theme, error) {
 }
 
 // CreateTheme creates a new theme configuration in the database.
-func (s *themeMgtStore) CreateTheme(id string, theme CreateThemeRequest) error {
+func (s *themeMgtStore) CreateTheme(ctx context.Context, id string, theme CreateThemeRequest) error {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return err
@@ -109,7 +139,7 @@ func (s *themeMgtStore) CreateTheme(id string, theme CreateThemeRequest) error {
 	}
 
 	_, err = dbClient.Execute(queryCreateTheme, id, theme.Handle, theme.DisplayName, theme.Description,
-		themeJSON, s.deploymentID)
+		themeJSON, sysutils.NullableString(theme.ProjectID), s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -118,13 +148,13 @@ func (s *themeMgtStore) CreateTheme(id string, theme CreateThemeRequest) error {
 }
 
 // GetTheme retrieves a theme configuration by its id.
-func (s *themeMgtStore) GetTheme(id string) (Theme, error) {
+func (s *themeMgtStore) GetTheme(ctx context.Context, id string) (Theme, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return Theme{}, err
 	}
 
-	results, err := dbClient.Query(queryGetThemeByID, id, s.deploymentID)
+	results, err := dbClient.Query(queryGetThemeByID, id, s.scope(ctx))
 	if err != nil {
 		return Theme{}, fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -141,13 +171,13 @@ func (s *themeMgtStore) GetTheme(id string) (Theme, error) {
 }
 
 // IsThemeExist checks if a theme configuration exists by its ID.
-func (s *themeMgtStore) IsThemeExist(id string) (bool, error) {
+func (s *themeMgtStore) IsThemeExist(ctx context.Context, id string) (bool, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return false, err
 	}
 
-	results, err := dbClient.Query(queryCheckThemeExists, id, s.deploymentID)
+	results, err := dbClient.Query(queryCheckThemeExists, id, s.scope(ctx))
 	if err != nil {
 		return false, fmt.Errorf("failed to check theme existence: %w", err)
 	}
@@ -165,7 +195,7 @@ func (s *themeMgtStore) IsThemeExist(id string) (bool, error) {
 }
 
 // UpdateTheme updates a theme configuration.
-func (s *themeMgtStore) UpdateTheme(id string, theme UpdateThemeRequest) error {
+func (s *themeMgtStore) UpdateTheme(ctx context.Context, id string, theme UpdateThemeRequest) error {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return err
@@ -176,7 +206,8 @@ func (s *themeMgtStore) UpdateTheme(id string, theme UpdateThemeRequest) error {
 		return fmt.Errorf("failed to marshal theme: %w", err)
 	}
 
-	_, err = dbClient.Execute(queryUpdateTheme, theme.DisplayName, theme.Description, themeJSON, id, s.deploymentID)
+	_, err = dbClient.Execute(queryUpdateTheme, theme.DisplayName, theme.Description, themeJSON,
+		sysutils.NullableString(theme.ProjectID), id, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -185,13 +216,13 @@ func (s *themeMgtStore) UpdateTheme(id string, theme UpdateThemeRequest) error {
 }
 
 // DeleteTheme deletes a theme configuration.
-func (s *themeMgtStore) DeleteTheme(id string) error {
+func (s *themeMgtStore) DeleteTheme(ctx context.Context, id string) error {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return err
 	}
 
-	_, err = dbClient.Execute(queryDeleteTheme, id, s.deploymentID)
+	_, err = dbClient.Execute(queryDeleteTheme, id, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -200,7 +231,7 @@ func (s *themeMgtStore) DeleteTheme(id string) error {
 }
 
 // IsThemeDeclarative checks if a theme is immutable (in database store, all themes are mutable).
-func (s *themeMgtStore) IsThemeDeclarative(id string) bool {
+func (s *themeMgtStore) IsThemeDeclarative(ctx context.Context, id string) bool {
 	return false
 }
 
@@ -241,6 +272,12 @@ func parseCountResult(results []map[string]interface{}) (int, error) {
 	}
 
 	return count, nil
+}
+
+// projectIDFromRow reads the project ID of a database result row. A theme in no project has none.
+func projectIDFromRow(row map[string]any) string {
+	projectID, _ := row["project_id"].(string)
+	return projectID
 }
 
 // getTimestamp safely extracts a timestamp value from a database row and formats it as ISO 8601.
@@ -304,6 +341,7 @@ func (s *themeMgtStore) buildThemeListItemFromResultRow(row map[string]interface
 		Handle:      handle,
 		DisplayName: displayName,
 		Description: description,
+		ProjectID:   projectIDFromRow(row),
 		Theme:       themeJSON,
 		CreatedAt:   createdAt,
 		UpdatedAt:   updatedAt,
@@ -362,6 +400,7 @@ func (s *themeMgtStore) buildThemeFromResultRow(row map[string]interface{}) (The
 		Handle:      handle,
 		DisplayName: displayName,
 		Description: description,
+		ProjectID:   projectIDFromRow(row),
 		Theme:       theme,
 		CreatedAt:   createdAt,
 		UpdatedAt:   updatedAt,
@@ -369,13 +408,13 @@ func (s *themeMgtStore) buildThemeFromResultRow(row map[string]interface{}) (The
 }
 
 // IsThemeHandleConflict checks if a theme handle already exists for the deployment, excluding a specific ID.
-func (s *themeMgtStore) IsThemeHandleConflict(handle string, excludeID string) (bool, error) {
+func (s *themeMgtStore) IsThemeHandleConflict(ctx context.Context, handle string, excludeID string) (bool, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return false, err
 	}
 
-	results, err := dbClient.Query(queryCheckThemeHandleConflict, handle, s.deploymentID, excludeID)
+	results, err := dbClient.Query(queryCheckThemeHandleConflict, handle, s.scope(ctx), excludeID)
 	if err != nil {
 		return false, fmt.Errorf("failed to check theme handle conflict: %w", err)
 	}

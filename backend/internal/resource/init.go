@@ -1,50 +1,73 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
+	"github.com/thunder-id/thunderid/internal/connection/authzenpdp"
 	oupkg "github.com/thunder-id/thunderid/internal/ou"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
+// Option adjusts the resource service for the plane it runs on.
+type Option func(*resourceService)
+
+// KeepingValueReferences is for a control plane, which keeps a reference to the identifier each
+// deployment holds where the identifier belongs.
+func KeepingValueReferences() Option {
+	return func(s *resourceService) { s.keepsReferences = true }
+}
+
 // Initialize initializes the resource service and registers its routes.
 // Returns the service interface and resource server exporter for declarative resource export functionality.
+//
+// valueCapturer is optional. Given one, the service hands it every resource server it creates or
+// changes, so the values the resource server's export refers to are kept where a reference finds them.
+// projectValidator is nil on a deployment that serves no projects, where a project ID is kept unchecked.
+//
+// bus is required: the service publishes the audit event of every resource server, resource and action
+// it creates, updates or deletes on it.
 func Initialize(
 	mux *http.ServeMux,
 	ouService oupkg.OrganizationUnitServiceInterface,
+	authZENPDPService authzenpdp.AuthZENPDPServiceInterface,
+	valueCapturer declarativeresource.ValueCapturer,
+	projectValidator projectOUValidator,
+	bus eventbus.EventBusInterface,
+	authzService sysauthz.SystemAuthorizationServiceInterface,
+	sharingService sharing.SharingServiceInterface,
+	options ...Option,
 ) (ResourceServiceInterface, declarativeresource.ResourceExporter, error) {
+	if bus == nil {
+		return nil, nil, errNilEventBus
+	}
+
 	// Initialize store and transactioner based on store mode
 	resourceStore, transactioner, err := initializeStore()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to initialize resource store: %w", err)
 	}
 
-	resourceService, err := newResourceService(ouService, resourceStore, transactioner)
+	options = append(options, func(s *resourceService) { s.managed = managedresource.GetStore() })
+	resourceService, err := newResourceService(ouService, resourceStore, transactioner, authZENPDPService,
+		valueCapturer, projectValidator, bus, authzService, sharingService, options...)
 	if err != nil {
 		return nil, nil, err
 	}
+	// Registered before declarative resources load, because loading seeds the sharing policies those
+	// resource servers declare.
+	sharingService.RegisterResourceType(newResourceServerSharingDeclaration(resourceService))
 
 	// Load declarative resources if applicable (declarative or composite mode)
 	storeMode := getResourceStoreMode()
@@ -52,10 +75,15 @@ func Initialize(
 		if err := loadDeclarativeResources(resourceStore, resourceService); err != nil {
 			return nil, nil, fmt.Errorf("failed to load declarative resources: %w", err)
 		}
+		// One document, read once per thing it carries: the resource server, then its sharing policies.
+		if err := sharingService.LoadDeclarativeResources(
+			context.Background(), makeResourceServerSharingConfig(resourceService)); err != nil {
+			return nil, nil, fmt.Errorf("failed to load declarative resource server sharing policies: %w", err)
+		}
 	}
 
 	// Create exporter for declarative resource export functionality
-	exporter := newResourceServerExporter(resourceService)
+	exporter := newResourceServerExporter(resourceService, sharingService)
 
 	resourceHandler := newResourceHandler(resourceService)
 	registerRoutes(mux, resourceHandler)
@@ -123,6 +151,49 @@ func registerRoutes(mux *http.ServeMux, handler *resourceHandler) {
 		func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		}, resourceServerDetailOpts))
+
+	// Sharing policies live under the resource server they govern: a policy has no life of its own.
+	sharingPolicyOpts := middleware.CORSOptions{
+		AllowedMethods:   []string{"GET", "POST"},
+		AllowedHeaders:   middleware.DefaultAllowedHeaders,
+		AllowCredentials: true,
+		MaxAge:           600,
+	}
+
+	mux.HandleFunc(middleware.WithCORS("POST /resource-servers/{id}/sharing-policies",
+		handler.HandleSharingPolicyPostRequest, sharingPolicyOpts))
+	mux.HandleFunc(middleware.WithCORS("GET /resource-servers/{id}/sharing-policies",
+		handler.HandleSharingPolicyListRequest, sharingPolicyOpts))
+	// Without its own preflight route this collection falls to OPTIONS /resource-servers/{id}, which does not
+	// allow POST, and the browser blocks the create.
+	mux.HandleFunc(middleware.WithCORS("OPTIONS /resource-servers/{id}/sharing-policies",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, sharingPolicyOpts))
+	mux.HandleFunc(middleware.WithCORS("GET /resource-servers/{id}/overlay-rules",
+		handler.HandleOverlayRuleGetRequest, sharingPolicyOpts))
+	mux.HandleFunc(middleware.WithCORS("OPTIONS /resource-servers/{id}/overlay-rules",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, sharingPolicyOpts))
+
+	sharingPolicyDetailOpts := middleware.CORSOptions{
+		AllowedMethods:   []string{"GET", "PUT", "DELETE"},
+		AllowedHeaders:   middleware.DefaultAllowedHeaders,
+		AllowCredentials: true,
+		MaxAge:           600,
+	}
+
+	mux.HandleFunc(middleware.WithCORS("GET /resource-servers/{id}/sharing-policies/{policyId}",
+		handler.HandleSharingPolicyGetRequest, sharingPolicyDetailOpts))
+	mux.HandleFunc(middleware.WithCORS("PUT /resource-servers/{id}/sharing-policies/{policyId}",
+		handler.HandleSharingPolicyPutRequest, sharingPolicyDetailOpts))
+	mux.HandleFunc(middleware.WithCORS("DELETE /resource-servers/{id}/sharing-policies/{policyId}",
+		handler.HandleSharingPolicyDeleteRequest, sharingPolicyDetailOpts))
+	mux.HandleFunc(middleware.WithCORS("OPTIONS /resource-servers/{id}/sharing-policies/{policyId}",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}, sharingPolicyDetailOpts))
 
 	// Resource routes
 	resourceOpts := middleware.CORSOptions{
@@ -228,4 +299,16 @@ func registerRoutes(mux *http.ServeMux, handler *resourceHandler) {
 		func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 		}, actionResourceDetailOpts))
+}
+
+// SetSystemFlowProvider gives the resource service the engine that runs the system flows around its
+// writes. It is bound after the service, once the engine exists, and only on a server that issues
+// tokens. A service that cannot take it is reported rather than left without one.
+func SetSystemFlowProvider(service ResourceServiceInterface, provider systemFlowProvider) error {
+	rs, ok := service.(*resourceService)
+	if !ok {
+		return fmt.Errorf("resource service does not support system flow provider injection")
+	}
+	rs.systemFlows = provider
+	return nil
 }

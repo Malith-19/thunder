@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package testutils
 
@@ -24,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -37,6 +23,7 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"time"
@@ -57,20 +44,21 @@ func getFlowStepErrorMessage(step *FlowStep) string {
 
 // InitiateAuthorizationFlow starts the OAuth2 authorization flow
 func InitiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state string) (*http.Response, error) {
-	return initiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state, "", "", "", "", "", "")
+	return initiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state, "", "", "", "", "", "", "")
 }
 
 // InitiateAuthorizationFlowWithResource starts the OAuth2 authorization flow with resource parameter
 func InitiateAuthorizationFlowWithResource(clientID, redirectURI, responseType, scope, state,
 	resource string) (*http.Response, error) {
-	return initiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state, resource, "", "", "", "", "")
+	return initiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state, resource,
+		"", "", "", "", "", "")
 }
 
 // InitiateAuthorizationFlowWithPKCE starts the OAuth2 authorization flow with PKCE parameters
 func InitiateAuthorizationFlowWithPKCE(clientID, redirectURI, responseType, scope, state, resource,
 	codeChallenge, codeChallengeMethod string) (*http.Response, error) {
 	return initiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state, resource,
-		codeChallenge, codeChallengeMethod, "", "", "")
+		codeChallenge, codeChallengeMethod, "", "", "", "")
 }
 
 // InitiateAuthorizationFlowWithClaims starts the OAuth2 authorization flow with claims parameter
@@ -78,7 +66,16 @@ func InitiateAuthorizationFlowWithClaims(
 	clientID, redirectURI, responseType, scope, state, claimsParam string,
 ) (*http.Response, error) {
 	return initiateAuthorizationFlow(
-		clientID, redirectURI, responseType, scope, state, "", "", "", claimsParam, "", "")
+		clientID, redirectURI, responseType, scope, state, "", "", "", claimsParam, "", "", "")
+}
+
+// InitiateAuthorizationFlowWithClaimsAndPrompt starts the OAuth2 authorization flow with both the
+// claims and the prompt parameters.
+func InitiateAuthorizationFlowWithClaimsAndPrompt(
+	clientID, redirectURI, responseType, scope, state, claimsParam, prompt string,
+) (*http.Response, error) {
+	return initiateAuthorizationFlow(
+		clientID, redirectURI, responseType, scope, state, "", "", "", claimsParam, "", "", prompt)
 }
 
 // InitiateAuthorizationFlowWithClaimsLocales starts the OAuth2 authorization flow with claims_locales parameter
@@ -86,7 +83,7 @@ func InitiateAuthorizationFlowWithClaimsLocales(
 	clientID, redirectURI, responseType, scope, state, claimsLocales string,
 ) (*http.Response, error) {
 	return initiateAuthorizationFlow(
-		clientID, redirectURI, responseType, scope, state, "", "", "", "", claimsLocales, "",
+		clientID, redirectURI, responseType, scope, state, "", "", "", "", claimsLocales, "", "",
 	)
 }
 
@@ -96,15 +93,25 @@ func InitiateAuthorizationFlowWithNonce(
 ) (*http.Response, error) {
 	return initiateAuthorizationFlow(
 		clientID, redirectURI, responseType, scope, state,
-		"", "", "", "", "", nonce,
+		"", "", "", "", "", nonce, "",
+	)
+}
+
+// InitiateAuthorizationFlowWithPrompt starts the OAuth2 authorization flow with the prompt parameter
+func InitiateAuthorizationFlowWithPrompt(
+	clientID, redirectURI, responseType, scope, state, prompt string,
+) (*http.Response, error) {
+	return initiateAuthorizationFlow(
+		clientID, redirectURI, responseType, scope, state, "", "", "", "", "", "", prompt,
 	)
 }
 
 // initiateAuthorizationFlow starts the OAuth2 authorization flow with all optional parameters.
 // clientID, redirectURI, responseType, scope, and state are required parameters.
-// resource, codeChallenge, codeChallengeMethod, claimsParam, and claimsLocales, and nonce are optional parameters.
+// resource, codeChallenge, codeChallengeMethod, claimsParam, claimsLocales, nonce, and prompt are
+// optional parameters.
 func initiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state, resource,
-	codeChallenge, codeChallengeMethod, claimsParam, claimsLocales, nonce string) (*http.Response, error) {
+	codeChallenge, codeChallengeMethod, claimsParam, claimsLocales, nonce, prompt string) (*http.Response, error) {
 	authURL := TestServerURL + "/oauth2/authorize"
 	params := url.Values{}
 	params.Set("client_id", clientID)
@@ -128,6 +135,9 @@ func initiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state
 	if nonce != "" {
 		params.Set("nonce", nonce)
 	}
+	if prompt != "" {
+		params.Set("prompt", prompt)
+	}
 
 	req, err := http.NewRequest("GET", authURL+"?"+params.Encode(), nil)
 	if err != nil {
@@ -149,6 +159,100 @@ func initiateAuthorizationFlow(clientID, redirectURI, responseType, scope, state
 	}
 
 	return resp, nil
+}
+
+// SubmitAuthorizationRequest sends an arbitrary parameter set to the authorization endpoint without
+// following redirects, so the caller can assert on the redirect the server produced. Use this for
+// parameters the InitiateAuthorizationFlow variants do not cover, such as prompt.
+func SubmitAuthorizationRequest(params url.Values) (*http.Response, error) {
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return SubmitAuthorizationRequestWithClient(client, params)
+}
+
+// SubmitAuthorizationRequestWithClient is SubmitAuthorizationRequest through the given client, such as
+// a session client carrying its cookies.
+func SubmitAuthorizationRequestWithClient(client *http.Client, params url.Values) (*http.Response, error) {
+	req, err := http.NewRequest("GET", TestServerURL+"/oauth2/authorize?"+params.Encode(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create authorization request: %w", err)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send authorization request: %w", err)
+	}
+	return resp, nil
+}
+
+// StartAuthorizationWithSession sends an authorization request through a session client and returns
+// the authId and executionId the gate redirect carries.
+func StartAuthorizationWithSession(client *http.Client, params url.Values) (string, string, error) {
+	resp, err := SubmitAuthorizationRequestWithClient(client, params)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusFound {
+		return "", "", fmt.Errorf("authorize should redirect to the gate, got status %d", resp.StatusCode)
+	}
+	return ExtractAuthData(resp.Header.Get("Location"))
+}
+
+// SSOCookiePrefix is the prefix of the per-flow SSO handle cookie the session transport mints.
+const SSOCookiePrefix = "tid_sso_"
+
+// NewSessionClient returns a browser-like HTTP client: a cookie jar carries the per-flow SSO cookie
+// across requests, and redirects are not followed so Location headers can be inspected.
+func NewSessionClient() (*http.Client, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create cookie jar: %w", err)
+	}
+	return &http.Client{
+		Jar:       jar,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
+
+// SSOCookieNames returns the per-flow SSO cookie names the session client's jar holds for the server.
+func SSOCookieNames(client *http.Client) ([]string, error) {
+	serverURL, err := url.Parse(TestServerURL)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, cookie := range client.Jar.Cookies(serverURL) {
+		if strings.HasPrefix(cookie.Name, SSOCookiePrefix) {
+			names = append(names, cookie.Name)
+		}
+	}
+	return names, nil
+}
+
+// SSOCookies returns the per-flow SSO cookies the session client's jar holds for the server, by name.
+func SSOCookies(client *http.Client) (map[string]string, error) {
+	serverURL, err := url.Parse(TestServerURL)
+	if err != nil {
+		return nil, err
+	}
+	cookies := map[string]string{}
+	for _, cookie := range client.Jar.Cookies(serverURL) {
+		if strings.HasPrefix(cookie.Name, SSOCookiePrefix) {
+			cookies[cookie.Name] = cookie.Value
+		}
+	}
+	return cookies, nil
 }
 
 // ExecuteAuthenticationFlow executes an authentication flow and returns the flow step.
@@ -206,11 +310,85 @@ func ExecuteAuthenticationFlow(executionId string, inputs map[string]string, act
 	return &flowStep, nil
 }
 
+// ExecuteAuthenticationFlowExpectingError executes a flow step that is expected to fail at the engine
+// level, and returns the HTTP status along with the parsed error body. ExecuteAuthenticationFlow
+// collapses any non-200 into a Go error, which hides the errorAssertion carried in that body.
+func ExecuteAuthenticationFlowExpectingError(executionId string, inputs map[string]string,
+	action string, challengeToken ...string) (int, *FlowErrorResponse, error) {
+	flowData := map[string]interface{}{
+		"executionId": executionId,
+	}
+
+	if len(inputs) > 0 {
+		flowData["inputs"] = inputs
+	}
+	if action != "" {
+		flowData["action"] = action
+	}
+	if len(challengeToken) > 0 && challengeToken[0] != "" {
+		flowData["challengeToken"] = challengeToken[0]
+	}
+
+	flowJSON, err := json.Marshal(flowData)
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to marshal flow data: %w", err)
+	}
+
+	req, err := http.NewRequest("POST", TestServerURL+"/flow/execute", bytes.NewBuffer(flowJSON))
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to create flow request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to execute flow: %w", err)
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	var errorResponse FlowErrorResponse
+	if err := json.Unmarshal(bodyBytes, &errorResponse); err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("failed to decode flow error response %q: %w",
+			string(bodyBytes), err)
+	}
+
+	return resp.StatusCode, &errorResponse, nil
+}
+
 // CompleteAuthorization completes the authorization using the assertion
 func CompleteAuthorization(authID, assertion string) (*AuthorizationResponse, error) {
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	return CompleteAuthorizationWithClient(client, authID, assertion)
+}
+
+// CompleteAuthorizationWithClient is CompleteAuthorization through the given client, such as a session
+// client carrying its cookies.
+func CompleteAuthorizationWithClient(client *http.Client, authID, assertion string) (
+	*AuthorizationResponse, error) {
+	return CompleteAuthorizationWithSessionData(client, authID, assertion, nil)
+}
+
+// CompleteAuthorizationWithSessionData is CompleteAuthorizationWithClient that also posts the SSO sessions
+// the caller collected from the flow's responses.
+func CompleteAuthorizationWithSessionData(client *http.Client, authID, assertion string,
+	sessionData []FlowSessionData) (*AuthorizationResponse, error) {
 	authzData := map[string]interface{}{
 		"authId":    authID,
 		"assertion": assertion,
+	}
+	if len(sessionData) > 0 {
+		authzData["sessionData"] = sessionData
 	}
 
 	authzJSON, err := json.Marshal(authzData)
@@ -223,12 +401,6 @@ func CompleteAuthorization(authID, assertion string) (*AuthorizationResponse, er
 		return nil, fmt.Errorf("failed to create authorization completion request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -354,6 +526,127 @@ func requestToken(clientID, clientSecret, code, redirectURI, grantType string, t
 	}
 
 	return result, nil
+}
+
+// RequestClientCredentialsToken requests a client_credentials token for the scope and RFC 8707 resource.
+func RequestClientCredentialsToken(clientID, clientSecret, scope, resource string) (*TokenHTTPResult, error) {
+	return RequestOUClientCredentialsToken("", clientID, clientSecret, scope, resource)
+}
+
+// RequestOUClientCredentialsToken requests a client_credentials token at ouID's token endpoint, or at the
+// deployment's when ouID is empty.
+func RequestOUClientCredentialsToken(ouID, clientID, clientSecret, scope, resource string) (*TokenHTTPResult,
+	error) {
+	tokenData := url.Values{}
+	tokenData.Set("grant_type", "client_credentials")
+	if scope != "" {
+		tokenData.Set("scope", scope)
+	}
+	if resource != "" {
+		tokenData.Set("resource", resource)
+	}
+
+	endpoint := TestServerURL + "/oauth2/token"
+	if ouID != "" {
+		endpoint = TestServerURL + "/ou/" + ouID + "/oauth2/token"
+	}
+	req, err := http.NewRequest("POST", endpoint, bytes.NewBufferString(tokenData.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(clientID, clientSecret)
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send token request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	result := &TokenHTTPResult{
+		StatusCode: resp.StatusCode,
+		Body:       body,
+	}
+
+	if resp.StatusCode == http.StatusOK {
+		var tokenResponse TokenResponse
+		if err := json.Unmarshal(body, &tokenResponse); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal token response: %w", err)
+		}
+		result.Token = &tokenResponse
+	}
+
+	return result, nil
+}
+
+// IntrospectToken reports whether the introspection endpoint considers the token active.
+func IntrospectToken(token, clientID, clientSecret string) (bool, error) {
+	result, err := IntrospectTokenResult(token, clientID, clientSecret, false)
+	if err != nil {
+		return false, err
+	}
+	return result.Active, nil
+}
+
+// IntrospectTokenResult introspects the token as the client and returns the answer. The client
+// authenticates with HTTP Basic, or in the request body when credentialsInBody is set, as a
+// client_secret_post client must.
+func IntrospectTokenResult(token, clientID, clientSecret string, credentialsInBody bool) (
+	*IntrospectionResult, error) {
+	introspectData := url.Values{}
+	introspectData.Set("token", token)
+	if credentialsInBody {
+		introspectData.Set("client_id", clientID)
+		introspectData.Set("client_secret", clientSecret)
+	}
+
+	req, err := http.NewRequest("POST", TestServerURL+"/oauth2/introspect",
+		bytes.NewBufferString(introspectData.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create introspection request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if !credentialsInBody {
+		req.SetBasicAuth(clientID, clientSecret)
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send introspection request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("introspection returned status %d: %s", resp.StatusCode, string(body))
+	}
+
+	var result IntrospectionResult
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal introspection response %s: %w", string(body), err)
+	}
+
+	return &result, nil
 }
 
 // ExtractAuthorizationCode extracts the authorization code from the redirect URI
@@ -701,6 +994,61 @@ func RefreshAccessTokenWithClientCredentialsInBody(clientID, clientSecret, refre
 	return refreshAccessToken(clientID, clientSecret, refreshToken, true)
 }
 
+// RefreshAccessTokenRaw uses the refresh token to obtain a new access token with an optional scope
+// parameter, returning the raw HTTP result for both success and failure scenarios (e.g. invalid_scope).
+// client credentials are sent via HTTP Basic Auth header.
+func RefreshAccessTokenRaw(clientID, clientSecret, refreshToken, scope string) (*TokenHTTPResult, error) {
+	tokenURL := TestServerURL + "/oauth2/token"
+	tokenData := url.Values{}
+
+	tokenData.Set("grant_type", "refresh_token")
+	tokenData.Set("refresh_token", refreshToken)
+	if scope != "" {
+		tokenData.Set("scope", scope)
+	}
+
+	req, err := http.NewRequest("POST", tokenURL, bytes.NewBufferString(tokenData.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create refresh token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if clientID != "" {
+		req.SetBasicAuth(clientID, clientSecret)
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send refresh token request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	result := &TokenHTTPResult{
+		StatusCode: resp.StatusCode,
+		Body:       body,
+	}
+
+	if resp.StatusCode == http.StatusOK {
+		var tokenResponse TokenResponse
+		if err := json.Unmarshal(body, &tokenResponse); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal token response: %w", err)
+		}
+		result.Token = &tokenResponse
+	}
+
+	return result, nil
+}
+
 // refreshAccessToken uses the refresh token to obtain a new access token
 func refreshAccessToken(clientID, clientSecret, refreshToken string, tokenAuthInBody bool) (
 	*TokenResponse, error) {
@@ -885,6 +1233,40 @@ func SubmitPARRequestWithoutAuth(params map[string]string) (*PARHTTPResult, erro
 	return result, nil
 }
 
+// InitiateAuthorizationFlowWithExtraParams starts the OAuth2 authorization flow with the standard
+// parameters plus the supplied extra query parameters. It is used to exercise parameters the
+// server rejects, such as a client-supplied request object.
+func InitiateAuthorizationFlowWithExtraParams(
+	clientID, redirectURI, responseType, scope, state string, extra map[string]string,
+) (*http.Response, error) {
+	authURL := TestServerURL + "/oauth2/authorize"
+	params := url.Values{}
+	params.Set("client_id", clientID)
+	params.Set("redirect_uri", redirectURI)
+	params.Set("response_type", responseType)
+	params.Set("scope", scope)
+	params.Set("state", state)
+	for key, value := range extra {
+		params.Set(key, value)
+	}
+
+	req, err := http.NewRequest("GET", authURL+"?"+params.Encode(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create authorization request: %w", err)
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	return client.Do(req)
+}
+
 // InitiateAuthorizationFlowWithRequestURI starts the OAuth2 authorization flow using a PAR request_uri.
 func InitiateAuthorizationFlowWithRequestURI(clientID, requestURI string) (*http.Response, error) {
 	authURL := TestServerURL + "/oauth2/authorize"
@@ -955,7 +1337,8 @@ type DPoPKey struct {
 }
 
 // GenerateDPoPKey generates a fresh key pair for the supplied DPoP signing
-// algorithm. Supported values: ES256, ES384, ES512, PS256, RS256, EdDSA.
+// algorithm. Supported values: ES256, ES384, ES512, PS256, RS256, EdDSA, ML-DSA-44,
+// ML-DSA-65, ML-DSA-87.
 func GenerateDPoPKey(alg string) (*DPoPKey, error) {
 	switch alg {
 	case "ES256":
@@ -970,6 +1353,12 @@ func GenerateDPoPKey(alg string) (*DPoPKey, error) {
 		return generateRSAKey("RS256")
 	case "EdDSA":
 		return generateEdKey()
+	case "ML-DSA-44":
+		return generateMLDSAKey(mldsa.MLDSA44(), alg)
+	case "ML-DSA-65":
+		return generateMLDSAKey(mldsa.MLDSA65(), alg)
+	case "ML-DSA-87":
+		return generateMLDSAKey(mldsa.MLDSA87(), alg)
 	default:
 		return nil, fmt.Errorf("unsupported DPoP alg: %s", alg)
 	}
@@ -1032,6 +1421,23 @@ func generateEdKey() (*DPoPKey, error) {
 	return &DPoPKey{Alg: "EdDSA", Private: priv, JWK: jwk, JKT: jkt}, nil
 }
 
+func generateMLDSAKey(params mldsa.Parameters, alg string) (*DPoPKey, error) {
+	priv, err := mldsa.GenerateKey(params)
+	if err != nil {
+		return nil, err
+	}
+	jwk := map[string]any{
+		"kty": "AKP",
+		"alg": alg,
+		"pub": base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()),
+	}
+	jkt, err := computeJKT(jwk)
+	if err != nil {
+		return nil, err
+	}
+	return &DPoPKey{Alg: alg, Private: priv, JWK: jwk, JKT: jkt}, nil
+}
+
 // computeJKT computes the SHA-256 thumbprint of a JWK using only the
 // required public-key members in lexicographic order.
 func computeJKT(jwk map[string]any) (string, error) {
@@ -1051,6 +1457,10 @@ func computeJKT(jwk map[string]any) (string, error) {
 		crv, _ := jwk["crv"].(string)
 		x, _ := jwk["x"].(string)
 		canonical = fmt.Sprintf(`{"crv":%q,"kty":"OKP","x":%q}`, crv, x)
+	case "AKP":
+		alg, _ := jwk["alg"].(string)
+		pub, _ := jwk["pub"].(string)
+		canonical = fmt.Sprintf(`{"alg":%q,"kty":"AKP","pub":%q}`, alg, pub)
 	default:
 		return "", fmt.Errorf("unsupported kty for JKT: %s", kty)
 	}
@@ -1230,6 +1640,15 @@ func (k *DPoPKey) MakeUnsignedDPoPProof(htm, htu string) (string, error) {
 		base64.RawURLEncoding.EncodeToString(pb) + ".", nil
 }
 
+// JWKS returns an inline JWKS document holding the key's public JWK, tagged with kid and "sig" usage.
+func (k *DPoPKey) JWKS(kid string) string {
+	jwk := cloneJWK(k.JWK)
+	jwk["kid"] = kid
+	jwk["use"] = "sig"
+	jwksJSON, _ := json.Marshal(map[string]any{"keys": []map[string]any{jwk}})
+	return string(jwksJSON)
+}
+
 func signProof(priv crypto.Signer, alg, signingInput string) ([]byte, error) {
 	switch alg {
 	case "ES256", "ES384", "ES512":
@@ -1273,6 +1692,12 @@ func signProof(priv crypto.Signer, alg, signingInput string) ([]byte, error) {
 			return nil, fmt.Errorf("alg EdDSA requires ed25519.PrivateKey")
 		}
 		return ed25519.Sign(k, []byte(signingInput)), nil
+	case "ML-DSA-44", "ML-DSA-65", "ML-DSA-87":
+		k, ok := priv.(*mldsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("alg %s requires *mldsa.PrivateKey", alg)
+		}
+		return k.Sign(nil, []byte(signingInput), &mldsa.Options{})
 	default:
 		return nil, fmt.Errorf("unsupported alg for signing: %s", alg)
 	}
@@ -1339,4 +1764,161 @@ func DecodeJWTPayloadMap(token string) (map[string]any, error) {
 		return nil, err
 	}
 	return claims, nil
+}
+
+// RandomJTI returns a fresh url-safe identifier suitable for the "jti" claim.
+func RandomJTI() string {
+	return randomJTI()
+}
+
+// SignJWT signs a JWS signing input using the given private key and algorithm.
+// Supported algorithms: ES256, ES384, ES512, PS256, RS256, EdDSA, ML-DSA-44, ML-DSA-65, ML-DSA-87.
+func SignJWT(priv crypto.Signer, alg, signingInput string) ([]byte, error) {
+	return signProof(priv, alg, signingInput)
+}
+
+// ClientAssertionTypeJWTBearer is the client_assertion_type of a private_key_jwt client assertion.
+const ClientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+// ClientAssertionOptions configures the JWT built by CreateClientAssertion.
+type ClientAssertionOptions struct {
+	Sub       string
+	Aud       any // string or []string for testing array aud rejection
+	JTI       string
+	OmitJTI   bool
+	Exp       int64
+	OmitExp   bool
+	IAT       int64
+	Kid       string
+	Alg       string
+	Key       crypto.Signer
+	TamperSig bool
+}
+
+// CreateClientAssertion builds and signs a private_key_jwt client assertion JWT from opts. The issuer
+// is the subject, a missing exp is five minutes from now, and a missing jti is random.
+func CreateClientAssertion(opts ClientAssertionOptions) string {
+	header := map[string]any{
+		"alg": opts.Alg,
+		"kid": opts.Kid,
+		"typ": "JWT",
+	}
+
+	now := time.Now().Unix()
+	exp := opts.Exp
+	if exp == 0 {
+		exp = now + 300
+	}
+	iat := opts.IAT
+	if iat == 0 {
+		iat = now
+	}
+
+	payload := map[string]any{
+		"sub": opts.Sub,
+		"aud": opts.Aud,
+		"iss": opts.Sub,
+		"iat": iat,
+	}
+	if !opts.OmitExp {
+		payload["exp"] = exp
+	}
+	if !opts.OmitJTI {
+		jti := opts.JTI
+		if jti == "" {
+			jti = randomJTI()
+		}
+		payload["jti"] = jti
+	}
+
+	headerJSON, err := json.Marshal(header)
+	if err != nil {
+		panic(err)
+	}
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		panic(err)
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(headerJSON) + "." +
+		base64.RawURLEncoding.EncodeToString(payloadJSON)
+
+	sig, err := SignJWT(opts.Key, opts.Alg, signingInput)
+	if err != nil {
+		panic(err)
+	}
+	if opts.TamperSig && len(sig) > 0 {
+		sig[len(sig)-1] ^= 0x01
+	}
+
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// SignOutWithSessions runs RP-initiated logout for the ID token's application, then its sign-out flow with the
+// given SSO sessions, as a browser that holds them does.
+func SignOutWithSessions(idTokenHint string, sessions []FlowSessionData) error {
+	client := GetRawHTTPClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	resp, err := client.PostForm(TestServerURL+"/oauth2/logout", url.Values{"id_token_hint": {idTokenHint}})
+	if err != nil {
+		return fmt.Errorf("logout request failed: %w", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		return fmt.Errorf("logout returned %d, not a redirect to the sign-out page", resp.StatusCode)
+	}
+	location, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		return fmt.Errorf("failed to parse the sign-out redirect: %w", err)
+	}
+
+	status, body, err := ExecuteFlowRaw(client, "", map[string]interface{}{
+		"executionId": location.Query().Get("executionId"),
+		"sessionData": sessions,
+	})
+	if err != nil {
+		return fmt.Errorf("sign-out flow request failed: %w", err)
+	}
+	var step FlowStep
+	if status != http.StatusOK || json.Unmarshal(body, &step) != nil || step.FlowStatus != "COMPLETE" {
+		return fmt.Errorf("sign-out flow did not complete: %d %s", status, string(body))
+	}
+
+	callback, err := client.Post(TestServerURL+"/oauth2/logout/callback", "application/json",
+		strings.NewReader(`{"logoutId":"`+location.Query().Get("logoutId")+`"}`))
+	if err != nil {
+		return fmt.Errorf("logout callback request failed: %w", err)
+	}
+	_ = callback.Body.Close()
+	if callback.StatusCode != http.StatusOK {
+		return fmt.Errorf("logout callback returned %d", callback.StatusCode)
+	}
+	return nil
+}
+
+// IntrospectActive reports whether introspection, with the given client's credentials, finds the token active.
+func IntrospectActive(token, clientID, clientSecret string) (bool, error) {
+	req, err := http.NewRequest(http.MethodPost, TestServerURL+"/oauth2/introspect",
+		strings.NewReader(url.Values{"token": {token}}.Encode()))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(clientID, clientSecret)
+
+	resp, err := GetRawHTTPClient().Do(req)
+	if err != nil {
+		return false, fmt.Errorf("introspection request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("introspection returned %d", resp.StatusCode)
+	}
+	var out struct {
+		Active bool `json:"active"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return false, fmt.Errorf("failed to decode the introspection response: %w", err)
+	}
+	return out.Active, nil
 }

@@ -9,6 +9,8 @@ import (
 
 	mock "github.com/stretchr/testify/mock"
 	"github.com/thunder-id/thunderid/internal/resource"
+	"github.com/thunder-id/thunderid/internal/revocation"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -20,10 +22,19 @@ func NewResourceServiceInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *ResourceServiceInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &ResourceServiceInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -81,7 +92,7 @@ type ResourceServiceInterfaceMock_CreateAction_Call struct {
 //   - resourceServerID string
 //   - resourceID *string
 //   - action providers.Action
-func (_e *ResourceServiceInterfaceMock_Expecter) CreateAction(ctx interface{}, resourceServerID interface{}, resourceID interface{}, action interface{}) *ResourceServiceInterfaceMock_CreateAction_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) CreateAction(ctx any, resourceServerID any, resourceID any, action any) *ResourceServiceInterfaceMock_CreateAction_Call {
 	return &ResourceServiceInterfaceMock_CreateAction_Call{Call: _e.mock.On("CreateAction", ctx, resourceServerID, resourceID, action)}
 }
 
@@ -162,7 +173,7 @@ type ResourceServiceInterfaceMock_CreateResource_Call struct {
 //   - ctx context.Context
 //   - resourceServerID string
 //   - res providers.Resource
-func (_e *ResourceServiceInterfaceMock_Expecter) CreateResource(ctx interface{}, resourceServerID interface{}, res interface{}) *ResourceServiceInterfaceMock_CreateResource_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) CreateResource(ctx any, resourceServerID any, res any) *ResourceServiceInterfaceMock_CreateResource_Call {
 	return &ResourceServiceInterfaceMock_CreateResource_Call{Call: _e.mock.On("CreateResource", ctx, resourceServerID, res)}
 }
 
@@ -237,7 +248,7 @@ type ResourceServiceInterfaceMock_CreateResourceServer_Call struct {
 // CreateResourceServer is a helper method to define mock.On call
 //   - ctx context.Context
 //   - rs providers.ResourceServer
-func (_e *ResourceServiceInterfaceMock_Expecter) CreateResourceServer(ctx interface{}, rs interface{}) *ResourceServiceInterfaceMock_CreateResourceServer_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) CreateResourceServer(ctx any, rs any) *ResourceServiceInterfaceMock_CreateResourceServer_Call {
 	return &ResourceServiceInterfaceMock_CreateResourceServer_Call{Call: _e.mock.On("CreateResourceServer", ctx, rs)}
 }
 
@@ -265,6 +276,80 @@ func (_c *ResourceServiceInterfaceMock_CreateResourceServer_Call) Return(resourc
 }
 
 func (_c *ResourceServiceInterfaceMock_CreateResourceServer_Call) RunAndReturn(run func(ctx context.Context, rs providers.ResourceServer) (*providers.ResourceServer, *common.ServiceError)) *ResourceServiceInterfaceMock_CreateResourceServer_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// CreateSharingPolicy provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) CreateSharingPolicy(ctx context.Context, resourceServerID string, req sharing.PolicyRequest) (sharing.Policy, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, req)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreateSharingPolicy")
+	}
+
+	var r0 sharing.Policy
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, sharing.PolicyRequest) (sharing.Policy, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, req)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, sharing.PolicyRequest) sharing.Policy); ok {
+		r0 = returnFunc(ctx, resourceServerID, req)
+	} else {
+		r0 = ret.Get(0).(sharing.Policy)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, sharing.PolicyRequest) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, req)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_CreateSharingPolicy_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreateSharingPolicy'
+type ResourceServiceInterfaceMock_CreateSharingPolicy_Call struct {
+	*mock.Call
+}
+
+// CreateSharingPolicy is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - req sharing.PolicyRequest
+func (_e *ResourceServiceInterfaceMock_Expecter) CreateSharingPolicy(ctx any, resourceServerID any, req any) *ResourceServiceInterfaceMock_CreateSharingPolicy_Call {
+	return &ResourceServiceInterfaceMock_CreateSharingPolicy_Call{Call: _e.mock.On("CreateSharingPolicy", ctx, resourceServerID, req)}
+}
+
+func (_c *ResourceServiceInterfaceMock_CreateSharingPolicy_Call) Run(run func(ctx context.Context, resourceServerID string, req sharing.PolicyRequest)) *ResourceServiceInterfaceMock_CreateSharingPolicy_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 sharing.PolicyRequest
+		if args[2] != nil {
+			arg2 = args[2].(sharing.PolicyRequest)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_CreateSharingPolicy_Call) Return(policy sharing.Policy, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_CreateSharingPolicy_Call {
+	_c.Call.Return(policy, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_CreateSharingPolicy_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, req sharing.PolicyRequest) (sharing.Policy, *common.ServiceError)) *ResourceServiceInterfaceMock_CreateSharingPolicy_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -298,7 +383,7 @@ type ResourceServiceInterfaceMock_DeleteAction_Call struct {
 //   - resourceServerID string
 //   - resourceID *string
 //   - id string
-func (_e *ResourceServiceInterfaceMock_Expecter) DeleteAction(ctx interface{}, resourceServerID interface{}, resourceID interface{}, id interface{}) *ResourceServiceInterfaceMock_DeleteAction_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) DeleteAction(ctx any, resourceServerID any, resourceID any, id any) *ResourceServiceInterfaceMock_DeleteAction_Call {
 	return &ResourceServiceInterfaceMock_DeleteAction_Call{Call: _e.mock.On("DeleteAction", ctx, resourceServerID, resourceID, id)}
 }
 
@@ -368,7 +453,7 @@ type ResourceServiceInterfaceMock_DeleteResource_Call struct {
 //   - ctx context.Context
 //   - resourceServerID string
 //   - id string
-func (_e *ResourceServiceInterfaceMock_Expecter) DeleteResource(ctx interface{}, resourceServerID interface{}, id interface{}) *ResourceServiceInterfaceMock_DeleteResource_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) DeleteResource(ctx any, resourceServerID any, id any) *ResourceServiceInterfaceMock_DeleteResource_Call {
 	return &ResourceServiceInterfaceMock_DeleteResource_Call{Call: _e.mock.On("DeleteResource", ctx, resourceServerID, id)}
 }
 
@@ -432,7 +517,7 @@ type ResourceServiceInterfaceMock_DeleteResourceServer_Call struct {
 // DeleteResourceServer is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
-func (_e *ResourceServiceInterfaceMock_Expecter) DeleteResourceServer(ctx interface{}, id interface{}) *ResourceServiceInterfaceMock_DeleteResourceServer_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) DeleteResourceServer(ctx any, id any) *ResourceServiceInterfaceMock_DeleteResourceServer_Call {
 	return &ResourceServiceInterfaceMock_DeleteResourceServer_Call{Call: _e.mock.On("DeleteResourceServer", ctx, id)}
 }
 
@@ -460,6 +545,71 @@ func (_c *ResourceServiceInterfaceMock_DeleteResourceServer_Call) Return(service
 }
 
 func (_c *ResourceServiceInterfaceMock_DeleteResourceServer_Call) RunAndReturn(run func(ctx context.Context, id string) *common.ServiceError) *ResourceServiceInterfaceMock_DeleteResourceServer_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeleteSharingPolicy provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) DeleteSharingPolicy(ctx context.Context, resourceServerID string, policyID string) *common.ServiceError {
+	ret := _mock.Called(ctx, resourceServerID, policyID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteSharingPolicy")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, resourceServerID, policyID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// ResourceServiceInterfaceMock_DeleteSharingPolicy_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteSharingPolicy'
+type ResourceServiceInterfaceMock_DeleteSharingPolicy_Call struct {
+	*mock.Call
+}
+
+// DeleteSharingPolicy is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - policyID string
+func (_e *ResourceServiceInterfaceMock_Expecter) DeleteSharingPolicy(ctx any, resourceServerID any, policyID any) *ResourceServiceInterfaceMock_DeleteSharingPolicy_Call {
+	return &ResourceServiceInterfaceMock_DeleteSharingPolicy_Call{Call: _e.mock.On("DeleteSharingPolicy", ctx, resourceServerID, policyID)}
+}
+
+func (_c *ResourceServiceInterfaceMock_DeleteSharingPolicy_Call) Run(run func(ctx context.Context, resourceServerID string, policyID string)) *ResourceServiceInterfaceMock_DeleteSharingPolicy_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_DeleteSharingPolicy_Call) Return(serviceError *common.ServiceError) *ResourceServiceInterfaceMock_DeleteSharingPolicy_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_DeleteSharingPolicy_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, policyID string) *common.ServiceError) *ResourceServiceInterfaceMock_DeleteSharingPolicy_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -504,7 +654,7 @@ type ResourceServiceInterfaceMock_GetAction_Call struct {
 //   - resourceServerID string
 //   - resourceID *string
 //   - id string
-func (_e *ResourceServiceInterfaceMock_Expecter) GetAction(ctx interface{}, resourceServerID interface{}, resourceID interface{}, id interface{}) *ResourceServiceInterfaceMock_GetAction_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetAction(ctx any, resourceServerID any, resourceID any, id any) *ResourceServiceInterfaceMock_GetAction_Call {
 	return &ResourceServiceInterfaceMock_GetAction_Call{Call: _e.mock.On("GetAction", ctx, resourceServerID, resourceID, id)}
 }
 
@@ -588,7 +738,7 @@ type ResourceServiceInterfaceMock_GetActionList_Call struct {
 //   - kind providers.ActionKind
 //   - limit int
 //   - offset int
-func (_e *ResourceServiceInterfaceMock_Expecter) GetActionList(ctx interface{}, resourceServerID interface{}, resourceID interface{}, kind interface{}, limit interface{}, offset interface{}) *ResourceServiceInterfaceMock_GetActionList_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetActionList(ctx any, resourceServerID any, resourceID any, kind any, limit any, offset any) *ResourceServiceInterfaceMock_GetActionList_Call {
 	return &ResourceServiceInterfaceMock_GetActionList_Call{Call: _e.mock.On("GetActionList", ctx, resourceServerID, resourceID, kind, limit, offset)}
 }
 
@@ -678,7 +828,7 @@ type ResourceServiceInterfaceMock_GetAllResourceList_Call struct {
 // GetAllResourceList is a helper method to define mock.On call
 //   - ctx context.Context
 //   - resourceServerID string
-func (_e *ResourceServiceInterfaceMock_Expecter) GetAllResourceList(ctx interface{}, resourceServerID interface{}) *ResourceServiceInterfaceMock_GetAllResourceList_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetAllResourceList(ctx any, resourceServerID any) *ResourceServiceInterfaceMock_GetAllResourceList_Call {
 	return &ResourceServiceInterfaceMock_GetAllResourceList_Call{Call: _e.mock.On("GetAllResourceList", ctx, resourceServerID)}
 }
 
@@ -706,6 +856,164 @@ func (_c *ResourceServiceInterfaceMock_GetAllResourceList_Call) Return(resources
 }
 
 func (_c *ResourceServiceInterfaceMock_GetAllResourceList_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string) ([]providers.Resource, *common.ServiceError)) *ResourceServiceInterfaceMock_GetAllResourceList_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetDeclaredPermissions provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) GetDeclaredPermissions(ctx context.Context, resourceServerID string, roots []string) ([]string, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, roots)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetDeclaredPermissions")
+	}
+
+	var r0 []string
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []string) ([]string, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, roots)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, []string) []string); ok {
+		r0 = returnFunc(ctx, resourceServerID, roots)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, []string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, roots)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_GetDeclaredPermissions_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetDeclaredPermissions'
+type ResourceServiceInterfaceMock_GetDeclaredPermissions_Call struct {
+	*mock.Call
+}
+
+// GetDeclaredPermissions is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - roots []string
+func (_e *ResourceServiceInterfaceMock_Expecter) GetDeclaredPermissions(ctx any, resourceServerID any, roots any) *ResourceServiceInterfaceMock_GetDeclaredPermissions_Call {
+	return &ResourceServiceInterfaceMock_GetDeclaredPermissions_Call{Call: _e.mock.On("GetDeclaredPermissions", ctx, resourceServerID, roots)}
+}
+
+func (_c *ResourceServiceInterfaceMock_GetDeclaredPermissions_Call) Run(run func(ctx context.Context, resourceServerID string, roots []string)) *ResourceServiceInterfaceMock_GetDeclaredPermissions_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 []string
+		if args[2] != nil {
+			arg2 = args[2].([]string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetDeclaredPermissions_Call) Return(strings []string, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_GetDeclaredPermissions_Call {
+	_c.Call.Return(strings, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetDeclaredPermissions_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, roots []string) ([]string, *common.ServiceError)) *ResourceServiceInterfaceMock_GetDeclaredPermissions_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetOrganizationResourceServerList provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) GetOrganizationResourceServerList(ctx context.Context, limit int, offset int, includeAll bool) (*resource.ResourceServerList, *common.ServiceError) {
+	ret := _mock.Called(ctx, limit, offset, includeAll)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetOrganizationResourceServerList")
+	}
+
+	var r0 *resource.ResourceServerList
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, int, int, bool) (*resource.ResourceServerList, *common.ServiceError)); ok {
+		return returnFunc(ctx, limit, offset, includeAll)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, int, int, bool) *resource.ResourceServerList); ok {
+		r0 = returnFunc(ctx, limit, offset, includeAll)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*resource.ResourceServerList)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, int, int, bool) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, limit, offset, includeAll)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetOrganizationResourceServerList'
+type ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call struct {
+	*mock.Call
+}
+
+// GetOrganizationResourceServerList is a helper method to define mock.On call
+//   - ctx context.Context
+//   - limit int
+//   - offset int
+//   - includeAll bool
+func (_e *ResourceServiceInterfaceMock_Expecter) GetOrganizationResourceServerList(ctx any, limit any, offset any, includeAll any) *ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call {
+	return &ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call{Call: _e.mock.On("GetOrganizationResourceServerList", ctx, limit, offset, includeAll)}
+}
+
+func (_c *ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call) Run(run func(ctx context.Context, limit int, offset int, includeAll bool)) *ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 int
+		if args[1] != nil {
+			arg1 = args[1].(int)
+		}
+		var arg2 int
+		if args[2] != nil {
+			arg2 = args[2].(int)
+		}
+		var arg3 bool
+		if args[3] != nil {
+			arg3 = args[3].(bool)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call) Return(resourceServerList *resource.ResourceServerList, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call {
+	_c.Call.Return(resourceServerList, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call) RunAndReturn(run func(ctx context.Context, limit int, offset int, includeAll bool) (*resource.ResourceServerList, *common.ServiceError)) *ResourceServiceInterfaceMock_GetOrganizationResourceServerList_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -749,7 +1057,7 @@ type ResourceServiceInterfaceMock_GetResource_Call struct {
 //   - ctx context.Context
 //   - resourceServerID string
 //   - id string
-func (_e *ResourceServiceInterfaceMock_Expecter) GetResource(ctx interface{}, resourceServerID interface{}, id interface{}) *ResourceServiceInterfaceMock_GetResource_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetResource(ctx any, resourceServerID any, id any) *ResourceServiceInterfaceMock_GetResource_Call {
 	return &ResourceServiceInterfaceMock_GetResource_Call{Call: _e.mock.On("GetResource", ctx, resourceServerID, id)}
 }
 
@@ -823,7 +1131,7 @@ type ResourceServiceInterfaceMock_GetResourceDependencies_Call struct {
 //   - ctx context.Context
 //   - resourceType string
 //   - id string
-func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceDependencies(ctx interface{}, resourceType interface{}, id interface{}) *ResourceServiceInterfaceMock_GetResourceDependencies_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceDependencies(ctx any, resourceType any, id any) *ResourceServiceInterfaceMock_GetResourceDependencies_Call {
 	return &ResourceServiceInterfaceMock_GetResourceDependencies_Call{Call: _e.mock.On("GetResourceDependencies", ctx, resourceType, id)}
 }
 
@@ -901,7 +1209,7 @@ type ResourceServiceInterfaceMock_GetResourceList_Call struct {
 //   - parentID *string
 //   - limit int
 //   - offset int
-func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceList(ctx interface{}, resourceServerID interface{}, parentID interface{}, limit interface{}, offset interface{}) *ResourceServiceInterfaceMock_GetResourceList_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceList(ctx any, resourceServerID any, parentID any, limit any, offset any) *ResourceServiceInterfaceMock_GetResourceList_Call {
 	return &ResourceServiceInterfaceMock_GetResourceList_Call{Call: _e.mock.On("GetResourceList", ctx, resourceServerID, parentID, limit, offset)}
 }
 
@@ -986,7 +1294,7 @@ type ResourceServiceInterfaceMock_GetResourceServer_Call struct {
 // GetResourceServer is a helper method to define mock.On call
 //   - ctx context.Context
 //   - id string
-func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceServer(ctx interface{}, id interface{}) *ResourceServiceInterfaceMock_GetResourceServer_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceServer(ctx any, id any) *ResourceServiceInterfaceMock_GetResourceServer_Call {
 	return &ResourceServiceInterfaceMock_GetResourceServer_Call{Call: _e.mock.On("GetResourceServer", ctx, id)}
 }
 
@@ -1056,7 +1364,7 @@ type ResourceServiceInterfaceMock_GetResourceServerByIdentifier_Call struct {
 // GetResourceServerByIdentifier is a helper method to define mock.On call
 //   - ctx context.Context
 //   - identifier string
-func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceServerByIdentifier(ctx interface{}, identifier interface{}) *ResourceServiceInterfaceMock_GetResourceServerByIdentifier_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceServerByIdentifier(ctx any, identifier any) *ResourceServiceInterfaceMock_GetResourceServerByIdentifier_Call {
 	return &ResourceServiceInterfaceMock_GetResourceServerByIdentifier_Call{Call: _e.mock.On("GetResourceServerByIdentifier", ctx, identifier)}
 }
 
@@ -1127,7 +1435,7 @@ type ResourceServiceInterfaceMock_GetResourceServerList_Call struct {
 //   - ctx context.Context
 //   - limit int
 //   - offset int
-func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceServerList(ctx interface{}, limit interface{}, offset interface{}) *ResourceServiceInterfaceMock_GetResourceServerList_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceServerList(ctx any, limit any, offset any) *ResourceServiceInterfaceMock_GetResourceServerList_Call {
 	return &ResourceServiceInterfaceMock_GetResourceServerList_Call{Call: _e.mock.On("GetResourceServerList", ctx, limit, offset)}
 }
 
@@ -1164,6 +1472,324 @@ func (_c *ResourceServiceInterfaceMock_GetResourceServerList_Call) RunAndReturn(
 	return _c
 }
 
+// GetResourceServerListByOUID provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) GetResourceServerListByOUID(ctx context.Context, ouID string, limit int, offset int) (*resource.ResourceServerList, *common.ServiceError) {
+	ret := _mock.Called(ctx, ouID, limit, offset)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetResourceServerListByOUID")
+	}
+
+	var r0 *resource.ResourceServerList
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int) (*resource.ResourceServerList, *common.ServiceError)); ok {
+		return returnFunc(ctx, ouID, limit, offset)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int) *resource.ResourceServerList); ok {
+		r0 = returnFunc(ctx, ouID, limit, offset)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*resource.ResourceServerList)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, int, int) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, ouID, limit, offset)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetResourceServerListByOUID'
+type ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call struct {
+	*mock.Call
+}
+
+// GetResourceServerListByOUID is a helper method to define mock.On call
+//   - ctx context.Context
+//   - ouID string
+//   - limit int
+//   - offset int
+func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceServerListByOUID(ctx any, ouID any, limit any, offset any) *ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call {
+	return &ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call{Call: _e.mock.On("GetResourceServerListByOUID", ctx, ouID, limit, offset)}
+}
+
+func (_c *ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call) Run(run func(ctx context.Context, ouID string, limit int, offset int)) *ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 int
+		if args[2] != nil {
+			arg2 = args[2].(int)
+		}
+		var arg3 int
+		if args[3] != nil {
+			arg3 = args[3].(int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call) Return(resourceServerList *resource.ResourceServerList, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call {
+	_c.Call.Return(resourceServerList, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call) RunAndReturn(run func(ctx context.Context, ouID string, limit int, offset int) (*resource.ResourceServerList, *common.ServiceError)) *ResourceServiceInterfaceMock_GetResourceServerListByOUID_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetResourceServerListByProject provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) GetResourceServerListByProject(ctx context.Context, projectID string, ouID string, limit int, offset int) (*resource.ResourceServerList, *common.ServiceError) {
+	ret := _mock.Called(ctx, projectID, ouID, limit, offset)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetResourceServerListByProject")
+	}
+
+	var r0 *resource.ResourceServerList
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int, int) (*resource.ResourceServerList, *common.ServiceError)); ok {
+		return returnFunc(ctx, projectID, ouID, limit, offset)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, int, int) *resource.ResourceServerList); ok {
+		r0 = returnFunc(ctx, projectID, ouID, limit, offset)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*resource.ResourceServerList)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, int, int) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, projectID, ouID, limit, offset)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_GetResourceServerListByProject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetResourceServerListByProject'
+type ResourceServiceInterfaceMock_GetResourceServerListByProject_Call struct {
+	*mock.Call
+}
+
+// GetResourceServerListByProject is a helper method to define mock.On call
+//   - ctx context.Context
+//   - projectID string
+//   - ouID string
+//   - limit int
+//   - offset int
+func (_e *ResourceServiceInterfaceMock_Expecter) GetResourceServerListByProject(ctx any, projectID any, ouID any, limit any, offset any) *ResourceServiceInterfaceMock_GetResourceServerListByProject_Call {
+	return &ResourceServiceInterfaceMock_GetResourceServerListByProject_Call{Call: _e.mock.On("GetResourceServerListByProject", ctx, projectID, ouID, limit, offset)}
+}
+
+func (_c *ResourceServiceInterfaceMock_GetResourceServerListByProject_Call) Run(run func(ctx context.Context, projectID string, ouID string, limit int, offset int)) *ResourceServiceInterfaceMock_GetResourceServerListByProject_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 int
+		if args[3] != nil {
+			arg3 = args[3].(int)
+		}
+		var arg4 int
+		if args[4] != nil {
+			arg4 = args[4].(int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetResourceServerListByProject_Call) Return(resourceServerList *resource.ResourceServerList, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_GetResourceServerListByProject_Call {
+	_c.Call.Return(resourceServerList, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetResourceServerListByProject_Call) RunAndReturn(run func(ctx context.Context, projectID string, ouID string, limit int, offset int) (*resource.ResourceServerList, *common.ServiceError)) *ResourceServiceInterfaceMock_GetResourceServerListByProject_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetSharingPolicy provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) GetSharingPolicy(ctx context.Context, resourceServerID string, policyID string) (sharing.Policy, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, policyID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetSharingPolicy")
+	}
+
+	var r0 sharing.Policy
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (sharing.Policy, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, policyID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) sharing.Policy); ok {
+		r0 = returnFunc(ctx, resourceServerID, policyID)
+	} else {
+		r0 = ret.Get(0).(sharing.Policy)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, policyID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_GetSharingPolicy_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetSharingPolicy'
+type ResourceServiceInterfaceMock_GetSharingPolicy_Call struct {
+	*mock.Call
+}
+
+// GetSharingPolicy is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - policyID string
+func (_e *ResourceServiceInterfaceMock_Expecter) GetSharingPolicy(ctx any, resourceServerID any, policyID any) *ResourceServiceInterfaceMock_GetSharingPolicy_Call {
+	return &ResourceServiceInterfaceMock_GetSharingPolicy_Call{Call: _e.mock.On("GetSharingPolicy", ctx, resourceServerID, policyID)}
+}
+
+func (_c *ResourceServiceInterfaceMock_GetSharingPolicy_Call) Run(run func(ctx context.Context, resourceServerID string, policyID string)) *ResourceServiceInterfaceMock_GetSharingPolicy_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetSharingPolicy_Call) Return(policy sharing.Policy, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_GetSharingPolicy_Call {
+	_c.Call.Return(policy, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_GetSharingPolicy_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, policyID string) (sharing.Policy, *common.ServiceError)) *ResourceServiceInterfaceMock_GetSharingPolicy_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// IsResourceServerAvailableInOU provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) IsResourceServerAvailableInOU(ctx context.Context, resourceServerID string, ouID string) (bool, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, ouID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsResourceServerAvailableInOU")
+	}
+
+	var r0 bool
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (bool, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, ouID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) bool); ok {
+		r0 = returnFunc(ctx, resourceServerID, ouID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, ouID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsResourceServerAvailableInOU'
+type ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call struct {
+	*mock.Call
+}
+
+// IsResourceServerAvailableInOU is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - ouID string
+func (_e *ResourceServiceInterfaceMock_Expecter) IsResourceServerAvailableInOU(ctx any, resourceServerID any, ouID any) *ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call {
+	return &ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call{Call: _e.mock.On("IsResourceServerAvailableInOU", ctx, resourceServerID, ouID)}
+}
+
+func (_c *ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call) Run(run func(ctx context.Context, resourceServerID string, ouID string)) *ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call) Return(b bool, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call {
+	_c.Call.Return(b, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, ouID string) (bool, *common.ServiceError)) *ResourceServiceInterfaceMock_IsResourceServerAvailableInOU_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // IsResourceServerDeclarative provides a mock function for the type ResourceServiceInterfaceMock
 func (_mock *ResourceServiceInterfaceMock) IsResourceServerDeclarative(id string) bool {
 	ret := _mock.Called(id)
@@ -1188,7 +1814,7 @@ type ResourceServiceInterfaceMock_IsResourceServerDeclarative_Call struct {
 
 // IsResourceServerDeclarative is a helper method to define mock.On call
 //   - id string
-func (_e *ResourceServiceInterfaceMock_Expecter) IsResourceServerDeclarative(id interface{}) *ResourceServiceInterfaceMock_IsResourceServerDeclarative_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) IsResourceServerDeclarative(id any) *ResourceServiceInterfaceMock_IsResourceServerDeclarative_Call {
 	return &ResourceServiceInterfaceMock_IsResourceServerDeclarative_Call{Call: _e.mock.On("IsResourceServerDeclarative", id)}
 }
 
@@ -1211,6 +1837,154 @@ func (_c *ResourceServiceInterfaceMock_IsResourceServerDeclarative_Call) Return(
 }
 
 func (_c *ResourceServiceInterfaceMock_IsResourceServerDeclarative_Call) RunAndReturn(run func(id string) bool) *ResourceServiceInterfaceMock_IsResourceServerDeclarative_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListSharingPolicies provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) ListSharingPolicies(ctx context.Context, resourceServerID string, limit int, offset int) (sharing.PolicyList, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, limit, offset)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListSharingPolicies")
+	}
+
+	var r0 sharing.PolicyList
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int) (sharing.PolicyList, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, limit, offset)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, int, int) sharing.PolicyList); ok {
+		r0 = returnFunc(ctx, resourceServerID, limit, offset)
+	} else {
+		r0 = ret.Get(0).(sharing.PolicyList)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, int, int) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, limit, offset)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_ListSharingPolicies_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListSharingPolicies'
+type ResourceServiceInterfaceMock_ListSharingPolicies_Call struct {
+	*mock.Call
+}
+
+// ListSharingPolicies is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - limit int
+//   - offset int
+func (_e *ResourceServiceInterfaceMock_Expecter) ListSharingPolicies(ctx any, resourceServerID any, limit any, offset any) *ResourceServiceInterfaceMock_ListSharingPolicies_Call {
+	return &ResourceServiceInterfaceMock_ListSharingPolicies_Call{Call: _e.mock.On("ListSharingPolicies", ctx, resourceServerID, limit, offset)}
+}
+
+func (_c *ResourceServiceInterfaceMock_ListSharingPolicies_Call) Run(run func(ctx context.Context, resourceServerID string, limit int, offset int)) *ResourceServiceInterfaceMock_ListSharingPolicies_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 int
+		if args[2] != nil {
+			arg2 = args[2].(int)
+		}
+		var arg3 int
+		if args[3] != nil {
+			arg3 = args[3].(int)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ListSharingPolicies_Call) Return(policyList sharing.PolicyList, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_ListSharingPolicies_Call {
+	_c.Call.Return(policyList, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ListSharingPolicies_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, limit int, offset int) (sharing.PolicyList, *common.ServiceError)) *ResourceServiceInterfaceMock_ListSharingPolicies_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ProjectHasResourceServers provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) ProjectHasResourceServers(ctx context.Context, projectID string) (bool, *common.ServiceError) {
+	ret := _mock.Called(ctx, projectID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ProjectHasResourceServers")
+	}
+
+	var r0 bool
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (bool, *common.ServiceError)); ok {
+		return returnFunc(ctx, projectID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) bool); ok {
+		r0 = returnFunc(ctx, projectID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, projectID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_ProjectHasResourceServers_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ProjectHasResourceServers'
+type ResourceServiceInterfaceMock_ProjectHasResourceServers_Call struct {
+	*mock.Call
+}
+
+// ProjectHasResourceServers is a helper method to define mock.On call
+//   - ctx context.Context
+//   - projectID string
+func (_e *ResourceServiceInterfaceMock_Expecter) ProjectHasResourceServers(ctx any, projectID any) *ResourceServiceInterfaceMock_ProjectHasResourceServers_Call {
+	return &ResourceServiceInterfaceMock_ProjectHasResourceServers_Call{Call: _e.mock.On("ProjectHasResourceServers", ctx, projectID)}
+}
+
+func (_c *ResourceServiceInterfaceMock_ProjectHasResourceServers_Call) Run(run func(ctx context.Context, projectID string)) *ResourceServiceInterfaceMock_ProjectHasResourceServers_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ProjectHasResourceServers_Call) Return(b bool, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_ProjectHasResourceServers_Call {
+	_c.Call.Return(b, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ProjectHasResourceServers_Call) RunAndReturn(run func(ctx context.Context, projectID string) (bool, *common.ServiceError)) *ResourceServiceInterfaceMock_ProjectHasResourceServers_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1242,7 +2016,7 @@ type ResourceServiceInterfaceMock_ResolveResourceServerOUHandle_Call struct {
 // ResolveResourceServerOUHandle is a helper method to define mock.On call
 //   - ctx context.Context
 //   - rs *providers.ResourceServer
-func (_e *ResourceServiceInterfaceMock_Expecter) ResolveResourceServerOUHandle(ctx interface{}, rs interface{}) *ResourceServiceInterfaceMock_ResolveResourceServerOUHandle_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) ResolveResourceServerOUHandle(ctx any, rs any) *ResourceServiceInterfaceMock_ResolveResourceServerOUHandle_Call {
 	return &ResourceServiceInterfaceMock_ResolveResourceServerOUHandle_Call{Call: _e.mock.On("ResolveResourceServerOUHandle", ctx, rs)}
 }
 
@@ -1274,6 +2048,80 @@ func (_c *ResourceServiceInterfaceMock_ResolveResourceServerOUHandle_Call) RunAn
 	return _c
 }
 
+// ResolveSharingOverlay provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) ResolveSharingOverlay(ctx context.Context, resourceServerID string, ouID string) (sharing.ResolvedOverlay, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, ouID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ResolveSharingOverlay")
+	}
+
+	var r0 sharing.ResolvedOverlay
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) (sharing.ResolvedOverlay, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, ouID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string) sharing.ResolvedOverlay); ok {
+		r0 = returnFunc(ctx, resourceServerID, ouID)
+	} else {
+		r0 = ret.Get(0).(sharing.ResolvedOverlay)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, ouID)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_ResolveSharingOverlay_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ResolveSharingOverlay'
+type ResourceServiceInterfaceMock_ResolveSharingOverlay_Call struct {
+	*mock.Call
+}
+
+// ResolveSharingOverlay is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - ouID string
+func (_e *ResourceServiceInterfaceMock_Expecter) ResolveSharingOverlay(ctx any, resourceServerID any, ouID any) *ResourceServiceInterfaceMock_ResolveSharingOverlay_Call {
+	return &ResourceServiceInterfaceMock_ResolveSharingOverlay_Call{Call: _e.mock.On("ResolveSharingOverlay", ctx, resourceServerID, ouID)}
+}
+
+func (_c *ResourceServiceInterfaceMock_ResolveSharingOverlay_Call) Run(run func(ctx context.Context, resourceServerID string, ouID string)) *ResourceServiceInterfaceMock_ResolveSharingOverlay_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ResolveSharingOverlay_Call) Return(resolvedOverlay sharing.ResolvedOverlay, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_ResolveSharingOverlay_Call {
+	_c.Call.Return(resolvedOverlay, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ResolveSharingOverlay_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, ouID string) (sharing.ResolvedOverlay, *common.ServiceError)) *ResourceServiceInterfaceMock_ResolveSharingOverlay_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // SetDependencyRegistry provides a mock function for the type ResourceServiceInterfaceMock
 func (_mock *ResourceServiceInterfaceMock) SetDependencyRegistry(r resourcedependency.Registry) {
 	_mock.Called(r)
@@ -1287,7 +2135,7 @@ type ResourceServiceInterfaceMock_SetDependencyRegistry_Call struct {
 
 // SetDependencyRegistry is a helper method to define mock.On call
 //   - r resourcedependency.Registry
-func (_e *ResourceServiceInterfaceMock_Expecter) SetDependencyRegistry(r interface{}) *ResourceServiceInterfaceMock_SetDependencyRegistry_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) SetDependencyRegistry(r any) *ResourceServiceInterfaceMock_SetDependencyRegistry_Call {
 	return &ResourceServiceInterfaceMock_SetDependencyRegistry_Call{Call: _e.mock.On("SetDependencyRegistry", r)}
 }
 
@@ -1355,7 +2203,7 @@ type ResourceServiceInterfaceMock_UpdateAction_Call struct {
 //   - resourceID *string
 //   - id string
 //   - action providers.Action
-func (_e *ResourceServiceInterfaceMock_Expecter) UpdateAction(ctx interface{}, resourceServerID interface{}, resourceID interface{}, id interface{}, action interface{}) *ResourceServiceInterfaceMock_UpdateAction_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) UpdateAction(ctx any, resourceServerID any, resourceID any, id any, action any) *ResourceServiceInterfaceMock_UpdateAction_Call {
 	return &ResourceServiceInterfaceMock_UpdateAction_Call{Call: _e.mock.On("UpdateAction", ctx, resourceServerID, resourceID, id, action)}
 }
 
@@ -1442,7 +2290,7 @@ type ResourceServiceInterfaceMock_UpdateResource_Call struct {
 //   - resourceServerID string
 //   - id string
 //   - res providers.Resource
-func (_e *ResourceServiceInterfaceMock_Expecter) UpdateResource(ctx interface{}, resourceServerID interface{}, id interface{}, res interface{}) *ResourceServiceInterfaceMock_UpdateResource_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) UpdateResource(ctx any, resourceServerID any, id any, res any) *ResourceServiceInterfaceMock_UpdateResource_Call {
 	return &ResourceServiceInterfaceMock_UpdateResource_Call{Call: _e.mock.On("UpdateResource", ctx, resourceServerID, id, res)}
 }
 
@@ -1523,7 +2371,7 @@ type ResourceServiceInterfaceMock_UpdateResourceServer_Call struct {
 //   - ctx context.Context
 //   - id string
 //   - rs providers.ResourceServer
-func (_e *ResourceServiceInterfaceMock_Expecter) UpdateResourceServer(ctx interface{}, id interface{}, rs interface{}) *ResourceServiceInterfaceMock_UpdateResourceServer_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) UpdateResourceServer(ctx any, id any, rs any) *ResourceServiceInterfaceMock_UpdateResourceServer_Call {
 	return &ResourceServiceInterfaceMock_UpdateResourceServer_Call{Call: _e.mock.On("UpdateResourceServer", ctx, id, rs)}
 }
 
@@ -1556,6 +2404,168 @@ func (_c *ResourceServiceInterfaceMock_UpdateResourceServer_Call) Return(resourc
 }
 
 func (_c *ResourceServiceInterfaceMock_UpdateResourceServer_Call) RunAndReturn(run func(ctx context.Context, id string, rs providers.ResourceServer) (*providers.ResourceServer, *common.ServiceError)) *ResourceServiceInterfaceMock_UpdateResourceServer_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// UpdateSharingPolicy provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) UpdateSharingPolicy(ctx context.Context, resourceServerID string, policyID string, req sharing.PolicyRequest) (sharing.Policy, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, policyID, req)
+
+	if len(ret) == 0 {
+		panic("no return value specified for UpdateSharingPolicy")
+	}
+
+	var r0 sharing.Policy
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, sharing.PolicyRequest) (sharing.Policy, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, policyID, req)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, sharing.PolicyRequest) sharing.Policy); ok {
+		r0 = returnFunc(ctx, resourceServerID, policyID, req)
+	} else {
+		r0 = ret.Get(0).(sharing.Policy)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, sharing.PolicyRequest) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, policyID, req)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_UpdateSharingPolicy_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateSharingPolicy'
+type ResourceServiceInterfaceMock_UpdateSharingPolicy_Call struct {
+	*mock.Call
+}
+
+// UpdateSharingPolicy is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - policyID string
+//   - req sharing.PolicyRequest
+func (_e *ResourceServiceInterfaceMock_Expecter) UpdateSharingPolicy(ctx any, resourceServerID any, policyID any, req any) *ResourceServiceInterfaceMock_UpdateSharingPolicy_Call {
+	return &ResourceServiceInterfaceMock_UpdateSharingPolicy_Call{Call: _e.mock.On("UpdateSharingPolicy", ctx, resourceServerID, policyID, req)}
+}
+
+func (_c *ResourceServiceInterfaceMock_UpdateSharingPolicy_Call) Run(run func(ctx context.Context, resourceServerID string, policyID string, req sharing.PolicyRequest)) *ResourceServiceInterfaceMock_UpdateSharingPolicy_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 sharing.PolicyRequest
+		if args[3] != nil {
+			arg3 = args[3].(sharing.PolicyRequest)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_UpdateSharingPolicy_Call) Return(policy sharing.Policy, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_UpdateSharingPolicy_Call {
+	_c.Call.Return(policy, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_UpdateSharingPolicy_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, policyID string, req sharing.PolicyRequest) (sharing.Policy, *common.ServiceError)) *ResourceServiceInterfaceMock_UpdateSharingPolicy_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ValidateDeleteAction provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) ValidateDeleteAction(ctx context.Context, resourceServerID string, resourceID *string, id string) (*revocation.AccessRevocationTarget, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, resourceID, id)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ValidateDeleteAction")
+	}
+
+	var r0 *revocation.AccessRevocationTarget
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *string, string) (*revocation.AccessRevocationTarget, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, resourceID, id)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, *string, string) *revocation.AccessRevocationTarget); ok {
+		r0 = returnFunc(ctx, resourceServerID, resourceID, id)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*revocation.AccessRevocationTarget)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, *string, string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, resourceID, id)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_ValidateDeleteAction_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ValidateDeleteAction'
+type ResourceServiceInterfaceMock_ValidateDeleteAction_Call struct {
+	*mock.Call
+}
+
+// ValidateDeleteAction is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - resourceID *string
+//   - id string
+func (_e *ResourceServiceInterfaceMock_Expecter) ValidateDeleteAction(ctx any, resourceServerID any, resourceID any, id any) *ResourceServiceInterfaceMock_ValidateDeleteAction_Call {
+	return &ResourceServiceInterfaceMock_ValidateDeleteAction_Call{Call: _e.mock.On("ValidateDeleteAction", ctx, resourceServerID, resourceID, id)}
+}
+
+func (_c *ResourceServiceInterfaceMock_ValidateDeleteAction_Call) Run(run func(ctx context.Context, resourceServerID string, resourceID *string, id string)) *ResourceServiceInterfaceMock_ValidateDeleteAction_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 *string
+		if args[2] != nil {
+			arg2 = args[2].(*string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ValidateDeleteAction_Call) Return(accessRevocationTarget *revocation.AccessRevocationTarget, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_ValidateDeleteAction_Call {
+	_c.Call.Return(accessRevocationTarget, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ValidateDeleteAction_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, resourceID *string, id string) (*revocation.AccessRevocationTarget, *common.ServiceError)) *ResourceServiceInterfaceMock_ValidateDeleteAction_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1599,7 +2609,7 @@ type ResourceServiceInterfaceMock_ValidatePermissions_Call struct {
 //   - ctx context.Context
 //   - resourceServerID string
 //   - permissions []string
-func (_e *ResourceServiceInterfaceMock_Expecter) ValidatePermissions(ctx interface{}, resourceServerID interface{}, permissions interface{}) *ResourceServiceInterfaceMock_ValidatePermissions_Call {
+func (_e *ResourceServiceInterfaceMock_Expecter) ValidatePermissions(ctx any, resourceServerID any, permissions any) *ResourceServiceInterfaceMock_ValidatePermissions_Call {
 	return &ResourceServiceInterfaceMock_ValidatePermissions_Call{Call: _e.mock.On("ValidatePermissions", ctx, resourceServerID, permissions)}
 }
 
@@ -1632,6 +2642,88 @@ func (_c *ResourceServiceInterfaceMock_ValidatePermissions_Call) Return(strings 
 }
 
 func (_c *ResourceServiceInterfaceMock_ValidatePermissions_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, permissions []string) ([]string, *common.ServiceError)) *ResourceServiceInterfaceMock_ValidatePermissions_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ValidatePermissionsInOU provides a mock function for the type ResourceServiceInterfaceMock
+func (_mock *ResourceServiceInterfaceMock) ValidatePermissionsInOU(ctx context.Context, resourceServerID string, ouID string, permissions []string) ([]string, *common.ServiceError) {
+	ret := _mock.Called(ctx, resourceServerID, ouID, permissions)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ValidatePermissionsInOU")
+	}
+
+	var r0 []string
+	var r1 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, []string) ([]string, *common.ServiceError)); ok {
+		return returnFunc(ctx, resourceServerID, ouID, permissions)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, []string) []string); ok {
+		r0 = returnFunc(ctx, resourceServerID, ouID, permissions)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, []string) *common.ServiceError); ok {
+		r1 = returnFunc(ctx, resourceServerID, ouID, permissions)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).(*common.ServiceError)
+		}
+	}
+	return r0, r1
+}
+
+// ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ValidatePermissionsInOU'
+type ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call struct {
+	*mock.Call
+}
+
+// ValidatePermissionsInOU is a helper method to define mock.On call
+//   - ctx context.Context
+//   - resourceServerID string
+//   - ouID string
+//   - permissions []string
+func (_e *ResourceServiceInterfaceMock_Expecter) ValidatePermissionsInOU(ctx any, resourceServerID any, ouID any, permissions any) *ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call {
+	return &ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call{Call: _e.mock.On("ValidatePermissionsInOU", ctx, resourceServerID, ouID, permissions)}
+}
+
+func (_c *ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call) Run(run func(ctx context.Context, resourceServerID string, ouID string, permissions []string)) *ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 []string
+		if args[3] != nil {
+			arg3 = args[3].([]string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call) Return(strings []string, serviceError *common.ServiceError) *ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call {
+	_c.Call.Return(strings, serviceError)
+	return _c
+}
+
+func (_c *ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call) RunAndReturn(run func(ctx context.Context, resourceServerID string, ouID string, permissions []string) ([]string, *common.ServiceError)) *ResourceServiceInterfaceMock_ValidatePermissionsInOU_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -29,25 +14,40 @@ import (
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
+	"github.com/thunder-id/thunderid/internal/system/projectscope"
+	"github.com/thunder-id/thunderid/internal/system/security"
 	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 )
 
 // Initialize initializes the organization unit service and registers its routes.
 // It returns the service, a hierarchy resolver (for injection into the authz service to
-// avoid an import cycle), and the declarative resource exporter.
+// avoid an import cycle), and the declarative resource exporter. servesProjects is set on a deployment that
+// serves projects, which injects the project check with SetProjectChecker once the project service is
+// initialized. There, every organization unit but the system one belongs to a project. bus is required: the
+// service publishes the audit event of every organization unit it creates, updates or deletes on it.
 func Initialize(
 	mux *http.ServeMux,
 	mcpServer *mcp.Server,
 	cacheManager cache.CacheManagerInterface,
 	authzService sysauthz.SystemAuthorizationServiceInterface,
-) (ConfigurableOUService, sysauthz.OUHierarchyResolver, declarativeresource.ResourceExporter, error) {
-	ouStore, transactioner, err := initializeStore(cacheManager)
+	servesProjects bool,
+	bus eventbus.EventBusInterface,
+) (ConfigurableOUService, sysauthz.OUHierarchyResolver, HierarchyEnumeratorInterface,
+	declarativeresource.ResourceExporter, error) {
+	if bus == nil {
+		return nil, nil, nil, nil, errNilEventBus
+	}
+	projectRequired := servesProjects && projectscope.ProjectRequired(security.ResourceTypeOU)
+	ouStore, transactioner, err := initializeStore(cacheManager, projectRequired)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	ouService := newOrganizationUnitService(authzService, ouStore, transactioner)
+	ouService := newOrganizationUnitService(authzService, ouStore, transactioner, projectRequired, bus)
+	ouService.(*organizationUnitService).managed = managedresource.GetStore()
 
 	ouHandler := newOrganizationUnitHandler(ouService)
 	registerRoutes(mux, ouHandler)
@@ -60,9 +60,13 @@ func Initialize(
 	// the authz service can traverse the OU tree without recursive authorization calls.
 	hierarchyResolver := newOUHierarchyAdapter(ouStore)
 
+	// Downward traversal is a separate capability: it answers which units a change reaches, which
+	// is not an access decision and so does not belong on the resolver above.
+	hierarchyEnumerator := newOUHierarchyEnumerator(ouStore)
+
 	// Create and return exporter
 	exporter := newOUExporter(ouService)
-	return ouService, hierarchyResolver, exporter, nil
+	return ouService, hierarchyResolver, hierarchyEnumerator, exporter, nil
 }
 
 // Store Selection (based on organization_unit.store configuration):
@@ -93,7 +97,7 @@ func Initialize(
 //   - If immutable_resources.enabled = true: behaves as IMMUTABLE mode
 //   - If immutable_resources.enabled = false: behaves as MUTABLE mode
 func initializeStore(
-	cacheManager cache.CacheManagerInterface,
+	cacheManager cache.CacheManagerInterface, projectRequired bool,
 ) (organizationUnitStoreInterface, providers.Transactioner, error) {
 	storeMode := getOrganizationUnitStoreMode()
 
@@ -106,14 +110,14 @@ func initializeStore(
 		}
 		cachedDBStore := wrapWithCache(dbStore, cacheManager)
 		ouStore := newCompositeOUStore(fileStore, cachedDBStore)
-		if err := loadDeclarativeResources(fileStore, cachedDBStore); err != nil {
+		if err := loadDeclarativeResources(fileStore, cachedDBStore, projectRequired); err != nil {
 			return nil, nil, err
 		}
 		return ouStore, transactioner, nil
 
 	case serverconst.StoreModeDeclarative:
 		fileStore, transactioner := newFileBasedStore()
-		if err := loadDeclarativeResources(fileStore, nil); err != nil {
+		if err := loadDeclarativeResources(fileStore, nil, projectRequired); err != nil {
 			return nil, nil, err
 		}
 		return fileStore, transactioner, nil
@@ -134,8 +138,8 @@ func wrapWithCache(
 	if cacheManager == nil {
 		return store
 	}
-	ouByIDCache := cache.GetCache[*providers.OrganizationUnit](cacheManager, "OUByIDCache")
-	ouByHandleParentCache := cache.GetCache[*providers.OrganizationUnit](cacheManager, "OUByHandleParentCache")
+	ouByIDCache := cache.GetCache[*OrganizationUnit](cacheManager, "OUByIDCache")
+	ouByHandleParentCache := cache.GetCache[*OrganizationUnit](cacheManager, "OUByHandleParentCache")
 	return newCacheBackedOUStore(store, ouByIDCache, ouByHandleParentCache)
 }
 

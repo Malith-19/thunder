@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package utils
 
@@ -169,6 +154,16 @@ func TrimPrefixFold(s, prefix string) string {
 	return s
 }
 
+// ContainsFold reports whether list holds v, ignoring case.
+func ContainsFold(list []string, v string) bool {
+	for _, e := range list {
+		if strings.EqualFold(e, v) {
+			return true
+		}
+	}
+	return false
+}
+
 // ConvertToStringSlice converts a slice of custom string types to a slice of strings.
 func ConvertToStringSlice[T ~string](items []T) []string {
 	result := make([]string, len(items))
@@ -176,4 +171,21 @@ func ConvertToStringSlice[T ~string](items []T) []string {
 		result[i] = string(item)
 	}
 	return result
+}
+
+// TruncateRunes returns the first limit characters of s, cut on a rune boundary, without allocating:
+// a header may be a megabyte long. An invalid UTF-8 byte counts as one character.
+func TruncateRunes(s string, limit int) string {
+	// A string of at most limit bytes has at most limit characters.
+	if len(s) <= limit {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == limit {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }

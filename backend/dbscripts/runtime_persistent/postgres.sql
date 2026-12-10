@@ -1,19 +1,5 @@
--- ----------------------------------------------------------------------------
--- Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
---
--- WSO2 LLC. licenses this file to you under the Apache License,
--- Version 2.0 (the "License"); you may not use this file except
--- in compliance with the License. You may obtain a copy of the License at
---
--- http://www.apache.org/licenses/LICENSE-2.0
---
--- Unless required by applicable law or agreed to in writing,
--- software distributed under the License is distributed on an
--- "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
--- KIND, either express or implied. See the License for the
--- specific language governing permissions and limitations
--- under the License.
--- ----------------------------------------------------------------------------
+-- Copyright 2026 The ThunderID Authors
+-- SPDX-License-Identifier: Apache-2.0
 
 -- Table to store revoked token JTIs (single-token revocation deny list).
 -- Part of the database.runtime_persistent classification: authoritative authorization
@@ -42,7 +28,7 @@ CREATE TABLE "REVOCATION_CRITERIA" (
     DEPLOYMENT_ID VARCHAR(255) NOT NULL,
     ID VARCHAR(36) NOT NULL PRIMARY KEY,
     CRITERION_TYPE VARCHAR(30) NOT NULL,
-    CRITERION_VALUE VARCHAR(255) NOT NULL,
+    CRITERION_VALUE VARCHAR(2048) NOT NULL,
     REASON VARCHAR(30) NOT NULL,
     REVOKED_AT TIMESTAMP NOT NULL,
     EXPIRY_TIME TIMESTAMP NOT NULL
@@ -55,37 +41,47 @@ CREATE UNIQUE INDEX idx_revocation_criteria_lookup
 -- Index for expiry time on REVOCATION_CRITERIA (supports cleanup and expiry checks).
 CREATE INDEX idx_revocation_criteria_expiry_time ON "REVOCATION_CRITERIA" (EXPIRY_TIME);
 
--- Table to store SSO sessions, grouped by flow (FLOW_ID) and resolved by an opaque handle.
+-- Table to store login sessions. TYPE is SSO for a session that later logins can reuse, grouped by
+-- flow (FLOW_ID) and resolved by an opaque handle, or DIRECT for a session tied to a single login. A
+-- direct session has no handle, so no later login can resume it, and records no flow execution, since one
+-- execution can sign in more than one subject. HANDLE_ID and FLOW_EXECUTION_ID are required for SSO
+-- sessions only.
 -- Part of the database.runtime_persistent classification: persistent session state that must survive a
 -- runtime database flush.
-CREATE TABLE "SSO_SESSION" (
+CREATE TABLE "SESSION" (
     SESSION_ID VARCHAR(36) NOT NULL,
     DEPLOYMENT_ID VARCHAR(255) NOT NULL,
+    TYPE VARCHAR(10) NOT NULL CHECK (TYPE IN ('SSO', 'DIRECT')),
     SUBJECT_ID VARCHAR(36) NOT NULL,
     FLOW_ID VARCHAR(36) NOT NULL,
     FLOW_VERSION INTEGER NOT NULL,
-    FLOW_EXECUTION_ID VARCHAR(255) NOT NULL,
-    HANDLE_ID VARCHAR(255) NOT NULL,
+    FLOW_EXECUTION_ID VARCHAR(255),
+    HANDLE_ID VARCHAR(255),
     AUTHENTICATED_AT TIMESTAMP NOT NULL,
     CREATED_AT TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     LAST_ACTIVE_AT TIMESTAMP NOT NULL,
-    IDLE_EXPIRES_AT TIMESTAMP,
-    ABSOLUTE_EXPIRES_AT TIMESTAMP,
+    IDLE_EXPIRES_AT TIMESTAMP NOT NULL,
+    ABSOLUTE_EXPIRES_AT TIMESTAMP NOT NULL,
+    PROPERTIES JSONB,
     STATE VARCHAR(50) NOT NULL,
     VERSION INTEGER NOT NULL,
     UPDATED_AT TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (SESSION_ID, DEPLOYMENT_ID)
+    PRIMARY KEY (SESSION_ID, DEPLOYMENT_ID),
+    CHECK (TYPE <> 'SSO' OR (FLOW_EXECUTION_ID IS NOT NULL AND HANDLE_ID IS NOT NULL))
 );
 
--- Unique index for handle lookup on SSO_SESSION (one session per handle, per deployment)
-CREATE UNIQUE INDEX idx_sso_session_handle_id ON "SSO_SESSION" (HANDLE_ID, DEPLOYMENT_ID);
+-- Unique index for handle lookup on SESSION (one session per handle, per deployment)
+CREATE UNIQUE INDEX idx_session_handle_id ON "SESSION" (HANDLE_ID, DEPLOYMENT_ID);
 
 -- Unique index enforcing one session per establishing flow execution (per deployment). Lets
 -- concurrent joins in a single flow execution converge on one session instead of duplicating it.
-CREATE UNIQUE INDEX idx_sso_session_flow_execution ON "SSO_SESSION" (FLOW_EXECUTION_ID, DEPLOYMENT_ID);
+CREATE UNIQUE INDEX idx_session_flow_execution ON "SESSION" (FLOW_EXECUTION_ID, DEPLOYMENT_ID);
 
--- Index for absolute expiry on SSO_SESSION (supports cleanup)
-CREATE INDEX idx_sso_session_absolute_expires_at ON "SSO_SESSION" (ABSOLUTE_EXPIRES_AT);
+-- Index for absolute expiry on SESSION (supports cleanup)
+CREATE INDEX idx_session_absolute_expires_at ON "SESSION" (ABSOLUTE_EXPIRES_AT);
+
+-- Index for subject lookups on SESSION, used to list a subject's sessions and to end them all.
+CREATE INDEX idx_session_subject ON "SESSION" (DEPLOYMENT_ID, SUBJECT_ID);
 
 -- Table to store the durable session context for an SSO session, one row per checkpoint.
 CREATE TABLE "SSO_SESSION_CONTEXT" (
@@ -98,16 +94,27 @@ CREATE TABLE "SSO_SESSION_CONTEXT" (
     PRIMARY KEY (SESSION_ID, DEPLOYMENT_ID, CHECKPOINT_ID)
 );
 
--- Table to record the applications participating in an SSO session (1:many by SESSION_ID).
-CREATE TABLE "SSO_SESSION_PARTICIPANT" (
+-- Table to record the applications participating in a session (1:many by SESSION_ID), one row per
+-- application and the organization unit it signed in under ('' when the sign-in had none). TFID is the
+-- token family the participant's grants carry, which logout revokes, so every participant holds one.
+CREATE TABLE "SESSION_PARTICIPANT" (
     SESSION_ID VARCHAR(36) NOT NULL,
     DEPLOYMENT_ID VARCHAR(255) NOT NULL,
     APP_ID VARCHAR(36) NOT NULL,
-    TFID VARCHAR(36),
+    OU_ID VARCHAR(36) NOT NULL DEFAULT '',
+    TFID VARCHAR(36) NOT NULL,
     FIRST_JOINED_AT TIMESTAMP NOT NULL,
     LAST_ACTIVE_AT TIMESTAMP NOT NULL,
-    PRIMARY KEY (SESSION_ID, DEPLOYMENT_ID, APP_ID)
+    PRIMARY KEY (SESSION_ID, DEPLOYMENT_ID, APP_ID, OU_ID)
 );
+
+-- Index for participation lookups by application, used when an application is deleted and its
+-- participation must be detached from every session it joined.
+CREATE INDEX idx_session_participant_app ON "SESSION_PARTICIPANT" (DEPLOYMENT_ID, APP_ID);
+
+-- Index for participant lookups by token family, used when a client revokes a grant through RFC 7009 and the
+-- participant holding its family leaves the session.
+CREATE INDEX idx_session_participant_tfid ON "SESSION_PARTICIPANT" (DEPLOYMENT_ID, TFID);
 
 -- Table to store consent records.
 CREATE TABLE "CONSENT" (
@@ -117,6 +124,7 @@ CREATE TABLE "CONSENT" (
     STATUS VARCHAR(20) NOT NULL,
     VALIDITY_TIME TIMESTAMPTZ,
     PURPOSES JSONB,
+    PROPERTIES JSONB,
     CREATED_AT TIMESTAMPTZ DEFAULT NOW(),
     UPDATED_AT TIMESTAMPTZ DEFAULT NOW()
 );
@@ -142,3 +150,18 @@ CREATE INDEX idx_consent_authz_user ON "CONSENT_AUTHORIZATION" (DEPLOYMENT_ID, U
 
 -- Index for loading a consent's authorization records.
 CREATE INDEX idx_consent_authz_consent ON "CONSENT_AUTHORIZATION" (CONSENT_ID, DEPLOYMENT_ID);
+
+-- Table to store ThunderID-owned runtime data per entity: state, runtime attributes and revision.
+-- Part of the database.runtime_persistent classification: authoritative account-access state that
+-- must survive a runtime database flush.
+CREATE TABLE "ENTITY_RUNTIME_DATA" (
+    DEPLOYMENT_ID       VARCHAR(255) NOT NULL,
+    ENTITY_ID           VARCHAR(36) NOT NULL,
+    STATE               VARCHAR(50) NOT NULL,
+    RUNTIME_ATTRIBUTES  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    REVISION            BIGINT NOT NULL DEFAULT 0,
+    CREATED_AT          TIMESTAMPTZ NOT NULL,
+    UPDATED_AT          TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (DEPLOYMENT_ID, ENTITY_ID),
+    CHECK (jsonb_typeof(RUNTIME_ATTRIBUTES) = 'object')
+);

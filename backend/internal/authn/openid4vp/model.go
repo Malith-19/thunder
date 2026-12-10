@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package openid4vp implements an OpenID4VP verifier and the authentication service for authentication via OpenID4VP.
 package openid4vp
@@ -36,10 +21,6 @@ type policy struct {
 	Leeway          time.Duration
 	// KeyBindingMaxAge rejects KB-JWTs older than this (replay protection). 0 = disabled.
 	KeyBindingMaxAge time.Duration
-	// EnforceTrustedIssuer requires the issuer to be in the trust store.
-	EnforceTrustedIssuer bool
-	// TrustedAuthorities restricts acceptable trust anchors by name; empty means any.
-	TrustedAuthorities []string
 	// EnforceKeyBinding requires a Key Binding JWT proving holder possession.
 	EnforceKeyBinding bool
 	// ClaimValues constrains specific claims to an allowed set of values.
@@ -48,18 +29,44 @@ type policy struct {
 
 // verifiedCredential is the raw output of an SD-JWT VC verification, before policy enforcement.
 type verifiedCredential struct {
-	Issuer               string
-	VCT                  string
-	Claims               map[string]interface{}
-	DisclosedPaths       []string
-	KeyBindingThumbprint string
+	Issuer         string
+	IssuerBound    bool
+	VCT            string
+	Claims         map[string]interface{}
+	DisclosedPaths []string
 }
 
 // VerifiedPresentation is the result of a successful presentation verification.
 type VerifiedPresentation struct {
-	Subject              string
-	Claims               map[string]interface{}
-	KeyBindingThumbprint string
+	// DefinitionID is the stable uuid of the presentation definition that was verified.
+	DefinitionID string
+	// Issuer is the issuer the definition's trust anchors authenticated: the credential's iss when its
+	// signing certificate names it, otherwise the issuer the certificate names. Empty when it names none.
+	Issuer string
+	// IssuerTrusted reports whether Issuer can key the holder's link at sign-in: the credential's iss is
+	// absent or names Issuer, and the link's connection id fits.
+	IssuerTrusted bool
+	// SubjectClaim names the claim whose value is Subject. It is empty when the definition cannot sign users in.
+	SubjectClaim string
+	Subject      string
+	Claims       map[string]interface{}
+}
+
+// maxLinkedConnectionIDLength bounds the connection id a link is recorded for, so the indexed name
+// "linkedIds.<connection id>" fits the entity identifier name column.
+const maxLinkedConnectionIDLength = 245
+
+// LinkedConnectionID returns the connection id that links a holder's subject to a local user. A subject
+// is unique only within the issuer that asserted it, and an issuer is trusted only by the definition whose
+// authorities verified it, so links are scoped per definition and issuer.
+func LinkedConnectionID(definitionID, issuer string) string {
+	return "openid4vp:" + definitionID + ":" + issuer
+}
+
+// LinkedSubject returns the subject a link records for a holder. The claim name keeps the values of one
+// subject claim from matching links recorded under another when a definition's subject claim changes.
+func LinkedSubject(claim, value string) string {
+	return claim + ":" + value
 }
 
 // subjectDeriver produces the authenticated subject for a verified presentation.
@@ -68,45 +75,56 @@ type subjectDeriver func(*VerifiedPresentation) string
 // presentationDefinition describes a single, named presentation request the verifier can serve.
 // Optional fields fall back to the engine defaults supplied by the Service.
 type presentationDefinition struct {
-	ID            string
+	handle string
+	id     string
+	// subjectClaim names the claim that identifies the holder at sign-in; empty when the definition cannot
+	// sign users in.
+	subjectClaim  string
 	DCQL          dcqlConfig
 	policy        policy
 	DeriveSubject subjectDeriver
+	// trust holds the definition's trusted issuer certificates; nil when it has none.
+	trust *trustAnchorStore
 }
 
 // dtoToDefinition converts a managed presentation definition DTO into the verifier engine's representation.
 func dtoToDefinition(
 	dto presentation.PresentationDefinitionDTO, clientID string, enforceKB bool,
-) *presentationDefinition {
+) (*presentationDefinition, error) {
+	trust, err := buildTrustStore(dto.TrustedAuthorities)
+	if err != nil {
+		return nil, err
+	}
 	allClaims := dto.RequestedClaims
 	if len(allClaims) == 0 {
 		allClaims = slices.Concat(dto.MandatoryClaims, dto.OptionalClaims)
 	}
-	enforceTrustedIssuer := false
-	if dto.EnforceTrustedIssuer != nil {
-		enforceTrustedIssuer = *dto.EnforceTrustedIssuer
+	var keyIDs []string
+	if trust != nil {
+		keyIDs = trust.keyIDs()
 	}
 	return &presentationDefinition{
-		ID: dto.Handle,
+		handle:       dto.Handle,
+		id:           dto.ID,
+		subjectClaim: dto.SubjectClaim,
 		DCQL: dcqlConfig{
-			CredentialID:       dto.Handle,
-			VCT:                dto.VCT,
-			Claims:             allClaims,
-			ClaimValues:        dto.ClaimValues,
-			TrustedAuthorities: dto.TrustedAuthorities,
+			CredentialID:           dto.Handle,
+			VCT:                    dto.VCT,
+			Claims:                 allClaims,
+			ClaimValues:            dto.ClaimValues,
+			TrustedAuthorityKeyIDs: keyIDs,
 		},
 		policy: policy{
-			ExpectedVCT:          dto.VCT,
-			Audience:             clientID,
-			RequestedClaims:      allClaims,
-			MandatoryClaims:      dto.MandatoryClaims,
-			EnforceTrustedIssuer: enforceTrustedIssuer,
-			TrustedAuthorities:   dto.TrustedAuthorities,
-			EnforceKeyBinding:    enforceKB,
-			ClaimValues:          dto.ClaimValues,
+			ExpectedVCT:       dto.VCT,
+			Audience:          clientID,
+			RequestedClaims:   allClaims,
+			MandatoryClaims:   dto.MandatoryClaims,
+			EnforceKeyBinding: enforceKB,
+			ClaimValues:       dto.ClaimValues,
 		},
-		DeriveSubject: defaultSubjectDeriver(),
-	}
+		DeriveSubject: subjectDeriverFor(dto.SubjectClaim),
+		trust:         trust,
+	}, nil
 }
 
 // dcqlConfig describes the credential query to build.
@@ -116,9 +134,7 @@ type dcqlConfig struct {
 	Claims       []string
 	// ClaimValues maps a claim path to its allowed values (DCQL "values").
 	ClaimValues map[string][]string
-	// TrustedAuthorities names the trust anchors this definition restricts to.
-	TrustedAuthorities []string
-	// TrustedAuthorityKeyIDs holds the resolved base64url SubjectKeyIds, emitted as DCQL trusted_authorities.
+	// TrustedAuthorityKeyIDs holds the trust anchors' base64url SubjectKeyIds, emitted as DCQL trusted_authorities.
 	TrustedAuthorityKeyIDs []string
 }
 
@@ -209,14 +225,6 @@ type Initiation struct {
 	WalletURI string
 	// ExpiresAt is when the request state expires.
 	ExpiresAt time.Time
-}
-
-// TrustAnchorInfo is the public view of a configured trust anchor.
-type TrustAnchorInfo struct {
-	Name     string    `json:"name"`
-	Subject  string    `json:"subject"`
-	SKI      string    `json:"ski"`
-	NotAfter time.Time `json:"not_after"`
 }
 
 // Status is the lifecycle status of an OpenID4VP request.

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -24,7 +9,9 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
+	appmodel "github.com/thunder-id/thunderid/internal/application/model"
 	"github.com/thunder-id/thunderid/internal/attributecache"
 	"github.com/thunder-id/thunderid/internal/authn/assert"
 	"github.com/thunder-id/thunderid/internal/authn/github"
@@ -34,21 +21,33 @@ import (
 	"github.com/thunder-id/thunderid/internal/authn/oidc"
 	"github.com/thunder-id/thunderid/internal/authn/openid4vp"
 	"github.com/thunder-id/thunderid/internal/authn/otp"
+	"github.com/thunder-id/thunderid/internal/connection/httpconnection"
 	"github.com/thunder-id/thunderid/internal/entityprovider"
 	"github.com/thunder-id/thunderid/internal/entitytype"
 	"github.com/thunder-id/thunderid/internal/flow/core"
 	"github.com/thunder-id/thunderid/internal/flow/session"
 	"github.com/thunder-id/thunderid/internal/group"
-	"github.com/thunder-id/thunderid/internal/idp"
 	"github.com/thunder-id/thunderid/internal/notification"
-	"github.com/thunder-id/thunderid/internal/ou"
+	"github.com/thunder-id/thunderid/internal/notificationtemplate"
+	"github.com/thunder-id/thunderid/internal/resource"
+	"github.com/thunder-id/thunderid/internal/revocation"
 	"github.com/thunder-id/thunderid/internal/role"
-	"github.com/thunder-id/thunderid/internal/system/email"
+	"github.com/thunder-id/thunderid/internal/sharing"
+	httpservice "github.com/thunder-id/thunderid/internal/system/http"
 	"github.com/thunder-id/thunderid/internal/system/jose/jwt"
 	"github.com/thunder-id/thunderid/internal/system/log"
-	"github.com/thunder-id/thunderid/internal/system/template"
+	"github.com/thunder-id/thunderid/internal/system/security"
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
+
+// notificationTemplateRenderer is the narrow renderer surface the email and SMS executors consume.
+type notificationTemplateRenderer interface {
+	Resolve(
+		ctx context.Context, channel notificationtemplate.ChannelType, handle string,
+		in notificationtemplate.RenderInput,
+	) (*notificationtemplate.ResolvedContent, *tidcommon.ServiceError)
+}
 
 // ExecutorRegistryInterface defines registry operations for executors.
 type ExecutorRegistryInterface interface {
@@ -71,6 +70,95 @@ func newExecutorRegistry() ExecutorRegistryInterface {
 	}
 }
 
+// appProviderConsumerInterface is implemented by the executors that act on applications. They are
+// built before the application service exists, so it reaches them in a second phase.
+type appProviderConsumerInterface interface {
+	setApplicationProvider(provider applicationAdminProvider)
+}
+
+// SetApplicationProvider injects the application service into every registered executor that acts on
+// applications. The service is constructed after the executors and sits behind them in the import graph
+// (executor -> application -> inboundclient -> flowmgt -> executor), so it cannot be passed to their
+// constructors. Called once during startup, before the server serves.
+//
+// It is a package function rather than a method on ExecutorRegistryInterface so the provider contract
+// stays internal to this package. A registry that cannot accept the injection is reported rather than
+// skipped, so a wiring mistake cannot leave the executors without a provider.
+func SetApplicationProvider(reg ExecutorRegistryInterface, provider applicationAdminProvider) error {
+	registry, ok := reg.(*executorRegistry)
+	if !ok {
+		return fmt.Errorf("executor registry does not support application provider injection")
+	}
+	registry.setApplicationProvider(provider)
+	return nil
+}
+
+func (r *executorRegistry) setApplicationProvider(provider applicationAdminProvider) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, ex := range r.executors {
+		if consumer, ok := ex.(appProviderConsumerInterface); ok {
+			consumer.setApplicationProvider(provider)
+		}
+	}
+}
+
+// actorProviderConsumerInterface is implemented by the executors that resolve the OAuth client an actor
+// acts through. The server builds the actor provider after the executors, so it reaches them in a
+// second phase.
+type actorProviderConsumerInterface interface {
+	setActorProvider(provider providers.ActorProvider)
+}
+
+// SetActorProvider injects the actor provider into every registered executor that resolves an actor's
+// OAuth client. Called once during startup, before the server serves. A registry that cannot accept the
+// injection is reported, as in SetApplicationProvider.
+func SetActorProvider(reg ExecutorRegistryInterface, provider providers.ActorProvider) error {
+	registry, ok := reg.(*executorRegistry)
+	if !ok {
+		return fmt.Errorf("executor registry does not support actor provider injection")
+	}
+	registry.setActorProvider(provider)
+	return nil
+}
+
+func (r *executorRegistry) setActorProvider(provider providers.ActorProvider) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, ex := range r.executors {
+		if consumer, ok := ex.(actorProviderConsumerInterface); ok {
+			consumer.setActorProvider(provider)
+		}
+	}
+}
+
+// agentMgtProviderConsumerInterface is implemented by the executors that provision agents.
+type agentMgtProviderConsumerInterface interface {
+	setAgentMgtProvider(provider providers.AgentMgtProvider)
+}
+
+// SetAgentMgtProvider injects the agent provider into every registered executor that provisions
+// agents. The agent service behind it is built after the executors (agent -> inboundclient ->
+// flowmgt -> executor), so it cannot be passed to their constructors.
+func SetAgentMgtProvider(reg ExecutorRegistryInterface, provider providers.AgentMgtProvider) error {
+	registry, ok := reg.(*executorRegistry)
+	if !ok {
+		return fmt.Errorf("executor registry does not support agent provider injection")
+	}
+	registry.setAgentMgtProvider(provider)
+	return nil
+}
+
+func (r *executorRegistry) setAgentMgtProvider(provider providers.AgentMgtProvider) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, ex := range r.executors {
+		if consumer, ok := ex.(agentMgtProviderConsumerInterface); ok {
+			consumer.setAgentMgtProvider(provider)
+		}
+	}
+}
+
 // RegisterExecutor registers an executor instance.
 func (r *executorRegistry) RegisterExecutor(name string, exec providers.Executor) {
 	// Executors are registered at server startup, outside any request,
@@ -87,12 +175,12 @@ func (r *executorRegistry) RegisterExecutor(name string, exec providers.Executor
 		return
 	}
 
-	logger.Debug(ctx, "Registering executor", log.String("executorName", name))
+	logger.Debug(ctx, "Registering executor", log.String(log.LoggerKeyExecutorName, name))
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.executors[name]; ok {
-		logger.Warn(ctx, "Executor already registered", log.String("executorName", name))
+		logger.Warn(ctx, "Executor already registered", log.String(log.LoggerKeyExecutorName, name))
 		return
 	}
 	r.executors[name] = exec
@@ -126,34 +214,56 @@ func (r *executorRegistry) GetExecutorMeta(name string) (*providers.ExecutorMeta
 	return exec.GetMeta(), nil
 }
 
+// artifactLifetimeResolver reports how long an artifact issued to the given OAuth client can remain valid.
+type artifactLifetimeResolver func(client *providers.OAuthClient) time.Duration
+
 // ExecutorDependencies holds service dependencies required to construct built-in executors.
 type ExecutorDependencies struct {
-	FlowFactory           core.FlowFactoryInterface
-	OUService             ou.OrganizationUnitServiceInterface
-	IDPService            idp.IDPServiceInterface
-	NotifSenderSvc        notification.NotificationSenderServiceInterface
-	JWTService            jwt.JWTServiceInterface
-	AuthAssertGen         assert.AuthAssertGeneratorInterface
-	ConsentEnforcer       providers.ConsentProvider
-	AuthnProvider         providers.AuthnProviderManager
-	OTPService            otp.OTPAuthnServiceInterface
-	MagicLinkService      magiclink.MagicLinkAuthnServiceInterface
-	AuthZService          providers.AuthorizationProvider
-	EntityTypeService     entitytype.EntityTypeServiceInterface
-	GroupService          group.GroupServiceInterface
-	RoleService           role.RoleServiceInterface
-	RoleAssignmentService role.RoleAssignmentServiceInterface
-	EntityProvider        entityprovider.EntityProviderInterface
-	AttributeCacheSvc     attributecache.AttributeCacheServiceInterface
-	EmailClient           email.EmailClientInterface
-	TemplateService       template.TemplateServiceInterface
-	OAuthSvc              oauth.OAuthAuthnServiceInterface
-	OIDCSvc               oidc.OIDCAuthnServiceInterface
-	GithubSvc             github.GithubOAuthAuthnServiceInterface
-	GoogleSvc             google.GoogleOIDCAuthnServiceInterface
-	OpenID4VPVerifierSvc  openid4vp.OpenID4VPServiceInterface
-	SessionService        session.Service
-	ResourceService       providers.ResourceServerProvider
+	FlowFactory            core.FlowFactoryInterface
+	OUService              providers.OrganizationUnitProvider
+	IDPService             providers.IDPProvider
+	NotifSenderSvc         notification.NotificationSenderServiceInterface
+	JWTService             jwt.JWTServiceInterface
+	AuthAssertGen          assert.AuthAssertGeneratorInterface
+	ConsentEnforcer        providers.ConsentProvider
+	AuthnProvider          providers.AuthnProviderManager
+	OTPService             otp.OTPAuthnServiceInterface
+	MagicLinkService       magiclink.MagicLinkAuthnServiceInterface
+	AuthZService           providers.AuthorizationProvider
+	EntityTypeService      entitytype.EntityTypeServiceInterface
+	GroupService           group.GroupServiceInterface
+	RoleService            role.RoleServiceInterface
+	RoleAssignmentService  role.RoleAssignmentServiceInterface
+	EntityProvider         entityprovider.EntityProviderInterface
+	UserMgtProvider        providers.UserMgtProvider
+	AgentMgtProvider       providers.AgentMgtProvider
+	AttributeCacheSvc      attributecache.AttributeCacheServiceInterface
+	TemplateRenderer       notificationtemplate.TemplateRendererInterface
+	OAuthSvc               oauth.OAuthAuthnServiceInterface
+	OIDCSvc                oidc.OIDCAuthnServiceInterface
+	GithubSvc              github.GithubOAuthAuthnServiceInterface
+	GoogleSvc              google.GoogleOIDCAuthnServiceInterface
+	OpenID4VPVerifierSvc   openid4vp.OpenID4VPServiceInterface
+	SessionService         session.Service
+	ResourceService        providers.ResourceServerProvider
+	CriteriaRevoker        revocation.CriteriaRevoker
+	ResourceMgtService     resource.ResourceServiceInterface
+	HTTPConnectionProvider httpconnection.HTTPConnectionProvider
+	ObservabilitySvc       providers.ObservabilityProvider
+	IdentityGovernance     providers.IdentityGovernanceProvider
+	AttributeVerification  providers.AttributeVerificationProvider
+	ArtifactLifetime       artifactLifetimeResolver
+	AuthzDetailProvider    providers.AuthorizationDetailProvider
+	SharingService         sharing.SharingServiceInterface
+	PermissionResolver     entityPermissionResolver
+	tokenLeeway            time.Duration
+	gateHostname           string
+	sessionTracking        bool
+	DeviceCodeVerifier     providers.DeviceCodeVerifier
+
+	// OutboundClients builds the clients HTTP request and extension steps reach their configured
+	// endpoints with. Neither executor is registered without it.
+	OutboundClients httpservice.OutboundClientFactoryInterface
 }
 
 type builtInExecutorRegistrar func(ExecutorRegistryInterface, ExecutorDependencies)
@@ -161,17 +271,22 @@ type builtInExecutorRegistrar func(ExecutorRegistryInterface, ExecutorDependenci
 // newBuiltInExecutorRegistrars creates a new map of built-in executor registrars.
 func newBuiltInExecutorRegistrars() map[string]builtInExecutorRegistrar {
 	return map[string]builtInExecutorRegistrar{
+		ExecutorNameDeviceCode: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameDeviceCode,
+				newDeviceCodeExecutor(deps.FlowFactory, deps.DeviceCodeVerifier))
+		},
 		ExecutorNameCredentialsAuth: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameCredentialsAuth, newCredentialsAuthExecutor(
 				deps.FlowFactory, deps.EntityProvider, deps.AuthnProvider))
 		},
 		ExecutorNamePasskeyAuth: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNamePasskeyAuth, newPasskeyAuthExecutor(
-				deps.FlowFactory, deps.AuthnProvider))
+				deps.FlowFactory, deps.AuthnProvider, newAccessGuard(deps.IdentityGovernance), deps.gateHostname))
 		},
 		ExecutorNameMagicLink: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameMagicLink, newMagicLinkExecutor(
-				deps.FlowFactory, deps.MagicLinkService, deps.AuthnProvider, deps.EntityProvider))
+				deps.FlowFactory, deps.MagicLinkService, deps.AuthnProvider, deps.EntityProvider,
+				newAccessGuard(deps.IdentityGovernance)))
 		},
 		ExecutorNameOAuth: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameOAuth, newOAuthExecutor(
@@ -194,7 +309,8 @@ func newBuiltInExecutorRegistrars() map[string]builtInExecutorRegistrar {
 		ExecutorNameProvisioning: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameProvisioning, newProvisioningExecutor(
 				deps.FlowFactory, deps.GroupService, deps.RoleService, deps.RoleAssignmentService,
-				deps.EntityProvider, deps.EntityTypeService, deps.AuthnProvider))
+				deps.EntityProvider, deps.UserMgtProvider, deps.AgentMgtProvider, deps.EntityTypeService,
+				deps.AuthnProvider))
 		},
 		ExecutorNameOUCreation: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameOUCreation, newOUExecutor(deps.FlowFactory, deps.OUService,
@@ -207,16 +323,27 @@ func newBuiltInExecutorRegistrars() map[string]builtInExecutorRegistrar {
 		ExecutorNameAuthAssert: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameAuthAssert, newAuthAssertExecutor(deps.FlowFactory, deps.JWTService,
 				deps.OUService, deps.AuthAssertGen, deps.AuthnProvider, deps.EntityProvider,
-				deps.AttributeCacheSvc, deps.RoleService))
+				deps.AttributeCacheSvc, deps.RoleService, deps.GroupService, deps.EntityTypeService,
+				deps.ResourceService, newAccessGuard(deps.IdentityGovernance), deps.SessionService,
+				deps.sessionTracking))
 		},
 		ExecutorNameAuthorization: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameAuthorization, newAuthorizationExecutor(
 				deps.FlowFactory, deps.AuthZService, deps.EntityProvider, deps.AuthnProvider,
-				deps.ResourceService))
+				deps.ResourceService, deps.RoleAssignmentService))
+		},
+		ExecutorNameAuthorizationDetail: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameAuthorizationDetail, newAuthorizationDetailExecutor(
+				deps.FlowFactory, deps.AuthzDetailProvider, deps.AuthnProvider))
 		},
 		ExecutorNameHTTPRequest: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			// Without outbound clients a step could not send its request, so the executor is left
+			// unregistered and registration fails rather than the first HTTP step.
+			if deps.OutboundClients == nil {
+				return
+			}
 			reg.RegisterExecutor(ExecutorNameHTTPRequest, newHTTPRequestExecutor(deps.FlowFactory, deps.OUService,
-				deps.AuthnProvider))
+				deps.AuthnProvider, deps.OutboundClients))
 		},
 		ExecutorNameUserTypeResolver: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameUserTypeResolver, newUserTypeResolver(
@@ -227,11 +354,13 @@ func newBuiltInExecutorRegistrars() map[string]builtInExecutorRegistrar {
 		},
 		ExecutorNameEmailExecutor: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameEmailExecutor, newEmailExecutor(
-				deps.FlowFactory, deps.EmailClient, deps.TemplateService, deps.EntityProvider))
+				deps.FlowFactory, deps.NotifSenderSvc, deps.TemplateRenderer, deps.EntityProvider,
+				deps.AuthnProvider))
 		},
 		ExecutorNameCredentialSetter: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameCredentialSetter, newCredentialSetter(
-				deps.FlowFactory, deps.EntityProvider, deps.AuthnProvider))
+				deps.FlowFactory, deps.EntityProvider, deps.UserMgtProvider, deps.AuthnProvider,
+				newAccessGuard(deps.IdentityGovernance), deps.EntityTypeService))
 		},
 		ExecutorNamePermissionValidator: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNamePermissionValidator, newPermissionValidator(deps.FlowFactory))
@@ -241,11 +370,12 @@ func newBuiltInExecutorRegistrars() map[string]builtInExecutorRegistrar {
 				{Identifier: userAttributeUsername, Type: "string", Required: true},
 			}
 			reg.RegisterExecutor(ExecutorNameIdentifying, newIdentifyingExecutor(
-				"", identifyingInputs, []providers.Input{}, deps.FlowFactory, deps.EntityProvider))
+				"", identifyingInputs, []providers.Input{}, deps.FlowFactory, deps.EntityProvider,
+				deps.AuthnProvider, newAccessGuard(deps.IdentityGovernance)))
 		},
 		ExecutorNameConsent: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameConsent, newConsentExecutor(
-				deps.FlowFactory, deps.ConsentEnforcer, deps.AuthnProvider))
+				deps.FlowFactory, deps.ConsentEnforcer, deps.AuthnProvider, deps.EntityTypeService))
 		},
 		ExecutorNameOUResolver: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameOUResolver, newOUResolverExecutor(deps.FlowFactory, deps.OUService))
@@ -256,10 +386,7 @@ func newBuiltInExecutorRegistrars() map[string]builtInExecutorRegistrar {
 		},
 		ExecutorNameSMSExecutor: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameSMSExecutor, newSMSExecutor(
-				deps.FlowFactory, deps.NotifSenderSvc, deps.TemplateService, deps.EntityProvider))
-		},
-		ExecutorNameFederatedAuthResolver: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
-			reg.RegisterExecutor(ExecutorNameFederatedAuthResolver, newFederatedAuthResolverExecutor(deps.FlowFactory,
+				deps.FlowFactory, deps.NotifSenderSvc, deps.TemplateRenderer, deps.EntityProvider,
 				deps.AuthnProvider))
 		},
 		ExecutorNameOpenID4VPVerify: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
@@ -271,7 +398,8 @@ func newBuiltInExecutorRegistrars() map[string]builtInExecutorRegistrar {
 		},
 		ExecutorNameSession: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameSession, newSessionExecutor(
-				deps.FlowFactory, deps.SessionService, deps.AuthnProvider))
+				deps.FlowFactory, deps.SessionService, deps.AuthnProvider,
+				newAccessGuard(deps.IdentityGovernance)))
 		},
 		ExecutorNameSessionSignOut: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameSessionSignOut, newSessionSignOutExecutor(
@@ -279,7 +407,74 @@ func newBuiltInExecutorRegistrars() map[string]builtInExecutorRegistrar {
 		},
 		ExecutorNameOTPExecutor: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
 			reg.RegisterExecutor(ExecutorNameOTPExecutor, newOTPExecutor(
-				deps.FlowFactory, deps.OTPService, deps.AuthnProvider, deps.EntityProvider))
+				deps.FlowFactory, deps.OTPService, deps.AuthnProvider, deps.EntityProvider,
+				newAccessGuard(deps.IdentityGovernance)))
+		},
+		ExecutorNamePreRevocation: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNamePreRevocation,
+				newPreRevocationExecutor(deps.FlowFactory, deps.ArtifactLifetime, deps.EntityProvider))
+		},
+		ExecutorNameCriteriaRevocation: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameCriteriaRevocation,
+				newCriteriaRevocationExecutor(deps.FlowFactory, deps.CriteriaRevoker))
+		},
+		ExecutorNameAccessChangeValidator: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameAccessChangeValidator,
+				newAccessChangeValidator(deps.FlowFactory, deps.RoleService, deps.RoleAssignmentService,
+					deps.ResourceMgtService))
+		},
+		ExecutorNameRole: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameRole,
+				newRoleExecutor(deps.FlowFactory, deps.RoleAssignmentService,
+					deps.PermissionResolver))
+		},
+		ExecutorNameSessionRevocation: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameSessionRevocation,
+				newSessionRevocationExecutor(deps.FlowFactory, deps.SessionService))
+		},
+		ExecutorNameAgentTypeResolver: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameAgentTypeResolver, newAgentTypeResolver(
+				deps.FlowFactory, deps.EntityTypeService, deps.OUService))
+		},
+		ExecutorNameOwnerResolver: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameOwnerResolver, newOwnerResolver(
+				deps.FlowFactory, deps.EntityProvider))
+		},
+		ExecutorNameAttributeVerification: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameAttributeVerification, newAttributeVerificationExecutor(
+				deps.FlowFactory, deps.AttributeVerification, deps.AuthnProvider,
+				newAccessGuard(deps.IdentityGovernance)))
+		},
+		ExecutorNameIdentityGovernance: func(reg ExecutorRegistryInterface,
+			deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameIdentityGovernance,
+				newIdentityGovernanceExecutor(deps.FlowFactory, deps.IdentityGovernance))
+		},
+		ExecutorNamePreSuspend: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNamePreSuspend,
+				newPreSuspendExecutor(deps.FlowFactory, deps.IdentityGovernance, deps.tokenLeeway,
+					deps.ArtifactLifetime))
+		},
+		ExecutorNameApplicationActionValidator: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameApplicationActionValidator,
+				newApplicationActionValidator(deps.FlowFactory))
+		},
+		ExecutorNameExtension: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			if deps.OutboundClients == nil {
+				return
+			}
+			// The request carries the connection's credentials, so a redirect is not followed: it could
+			// resend them to another host. The connection's own timeout bounds each call.
+			reg.RegisterExecutor(ExecutorNameExtension,
+				newExtensionExecutor(deps.FlowFactory, deps.HTTPConnectionProvider,
+					deps.OutboundClients.NewHTTPClientWithoutRedirects(0), deps.ObservabilitySvc))
+		},
+		ExecutorNameSharing: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameSharing, newSharingExecutor(deps.FlowFactory, deps.SharingService))
+		},
+		ExecutorNameAccountLinking: func(reg ExecutorRegistryInterface, deps ExecutorDependencies) {
+			reg.RegisterExecutor(ExecutorNameAccountLinking,
+				newAccountLinkingExecutor(deps.FlowFactory, deps.AuthnProvider, deps.EntityTypeService))
 		},
 	}
 }
@@ -360,4 +555,54 @@ func registerBuiltInExecutor(
 		return fmt.Errorf("failed to register built-in executor: %q", name)
 	}
 	return nil
+}
+
+// applicationAdminProvider is the application seam the administration executors consume. It is declared
+// here rather than in pkg so it stays internal: the application service satisfies it structurally.
+type applicationAdminProvider interface {
+	ValidateDeleteApplication(ctx context.Context, appID string) (
+		*appmodel.ApplicationArtifactProfile, *tidcommon.ServiceError)
+}
+
+// roleAdminProvider is the role seam the access change validator and the role executor consume.
+type roleAdminProvider interface {
+	ValidateDeleteRole(ctx context.Context, id string) (*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
+	ValidateUpdateRolePermissions(ctx context.Context, id string, permissions []role.ResourcePermissions) (
+		*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
+	ValidateGroupDeletion(ctx context.Context, groupID string) (
+		*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
+	ValidateGroupMembershipRemoval(ctx context.Context, groupID, memberID string) (
+		*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
+	GetUnshareRevocationTarget(ctx context.Context, id, ouID string) (
+		*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
+}
+
+// entityPermissionResolver resolves the permissions an entity holds now, directly and through its groups.
+type entityPermissionResolver interface {
+	ResolveForEntity(ctx context.Context, entityID string) (security.PermissionSet, error)
+}
+
+// roleAssignmentAdminProvider is the assignment seam the access change validator and role executor consume.
+type roleAssignmentAdminProvider interface {
+	ValidateRemoveAssignment(ctx context.Context, id, ouID, assigneeID string) (
+		*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
+	GetMandateRemovalRevocationTarget(ctx context.Context, id, ouID, assigneeID string) (
+		*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
+	ListAssignableRoles(ctx context.Context, ouID string) ([]role.Role, *tidcommon.ServiceError)
+	AddAssigneesToRoles(ctx context.Context, assignments []role.RoleAssignment,
+		roleIDs []string) *tidcommon.ServiceError
+}
+
+// sharingAdminProvider is the sharing seam the sharing executor consumes.
+type sharingAdminProvider interface {
+	ValidateShareIntoChildOU(ctx context.Context, rt sharing.ResourceType,
+		resourceID, owningOUID, targetOUID string) *tidcommon.ServiceError
+	ShareIntoChildOU(ctx context.Context, rt sharing.ResourceType,
+		resourceID, targetOUID string) *tidcommon.ServiceError
+}
+
+// resourceAdminProvider is the resource seam the action deletion validator consumes.
+type resourceAdminProvider interface {
+	ValidateDeleteAction(ctx context.Context, resourceServerID string, resourceID *string, id string) (
+		*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
 }

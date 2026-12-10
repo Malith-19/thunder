@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package inboundclient
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -33,25 +19,38 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/internal/cert"
+	"github.com/thunder-id/thunderid/internal/cimd"
 	"github.com/thunder-id/thunderid/internal/entityprovider"
 	entitytypepkg "github.com/thunder-id/thunderid/internal/entitytype"
+	entitytypemodel "github.com/thunder-id/thunderid/internal/entitytype/model"
+	flowcommon "github.com/thunder-id/thunderid/internal/flow/common"
 	flowmgt "github.com/thunder-id/thunderid/internal/flow/mgt"
 	inboundmodel "github.com/thunder-id/thunderid/internal/inboundclient/model"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	sysconfig "github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
+	syscontext "github.com/thunder-id/thunderid/internal/system/context"
+	joseconfig "github.com/thunder-id/thunderid/internal/system/jose/config"
+	"github.com/thunder-id/thunderid/internal/system/jose/jwe"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
+	"github.com/thunder-id/thunderid/internal/system/security"
 	"github.com/thunder-id/thunderid/internal/system/transaction"
 	"github.com/thunder-id/thunderid/tests/mocks/certmock"
+	"github.com/thunder-id/thunderid/tests/mocks/cimdmock"
+	"github.com/thunder-id/thunderid/tests/mocks/crypto/cryptomock"
 	"github.com/thunder-id/thunderid/tests/mocks/design/layoutmock"
 	"github.com/thunder-id/thunderid/tests/mocks/design/thememock"
 	"github.com/thunder-id/thunderid/tests/mocks/entityprovidermock"
 	"github.com/thunder-id/thunderid/tests/mocks/entitytypemock"
 	"github.com/thunder-id/thunderid/tests/mocks/flow/flowmgtmock"
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
 )
 
 type InboundClientServiceTestSuite struct {
 	suite.Suite
+	cryptoMock *cryptomock.RuntimeCryptoProviderMock
+	jweService jwe.JWEServiceInterface
 }
 
 func TestInboundClientServiceTestSuite(t *testing.T) {
@@ -61,24 +60,50 @@ func TestInboundClientServiceTestSuite(t *testing.T) {
 func (suite *InboundClientServiceTestSuite) SetupTest() {
 	sysconfig.ResetServerRuntime()
 	suite.Require().NoError(sysconfig.InitializeServerRuntime("/tmp/test", &sysconfig.Config{}))
+
+	suite.cryptoMock = cryptomock.NewRuntimeCryptoProviderMock(suite.T())
+	suite.cryptoMock.EXPECT().GetSupportedSigningAlgorithms().Return([]string{
+		"RS256", "RS512", "PS256", "ES256", "ES384", "ES512", "EdDSA", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87",
+	}).Maybe()
+	// Mirrors the default two-key deployment: signing algorithms derive from the configured keys,
+	// which is narrower than what the crypto provider can compute.
+	suite.cryptoMock.EXPECT().GetPublicKeys(mock.Anything, providers.PublicKeyFilter{}).Return(
+		[]providers.PublicKeyInfo{
+			{KeyID: "default-key", Algorithm: "RS256"},
+			{KeyID: "ecdsa-key", Algorithm: "ES256"},
+		}, nil).Maybe()
+	suite.cryptoMock.EXPECT().GetSupportedEncryptionAlgorithms().Return([]string{
+		"RSA-OAEP", "RSA-OAEP-256", "ECDH-ES", "ECDH-ES+A128KW", "ECDH-ES+A192KW", "ECDH-ES+A256KW",
+	}).Maybe()
+	suite.jweService, _ = jwe.Initialize(suite.cryptoMock, joseconfig.Config{})
+}
+
+// noopCIMDService accepts every OAuth profile, for tests that don't exercise the CIMD rules.
+type noopCIMDService struct{ cimd.CIMDServiceInterface }
+
+func (noopCIMDService) ValidateOAuthProfile(string, *providers.OAuthProfile, bool, string,
+	*providers.OAuthProfile) *tidcommon.ServiceError {
+	return nil
 }
 
 func newServiceForTest(store inboundClientStoreInterface) InboundClientServiceInterface {
-	return newInboundClientService(store, transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, nil)
+	return newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, nil, nil, nil, noopCIMDService{}, nil, nil)
 }
 
 func newServiceWithCert(certService cert.CertificateServiceInterface) *inboundClientService {
 	svc := newInboundClientService(
-		nil, transaction.NewNoOpTransactioner(), certService, nil, nil, nil, nil, nil,
+		nil, transaction.NewNoOpTransactioner(), certService, nil, nil, nil, nil, nil, nil, nil,
+		noopCIMDService{}, nil, nil,
 	)
-	return svc.(*inboundClientService)
+	return svc
 }
 
 func newServiceWithEntityType(et entitytypepkg.EntityTypeServiceInterface) *inboundClientService {
 	svc := newInboundClientService(
-		nil, transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, et,
+		nil, transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, et, nil, nil, noopCIMDService{}, nil, nil,
 	)
-	return svc.(*inboundClientService)
+	return svc
 }
 
 // userAttrProfile builds an OAuth profile with the three user attribute allow-lists populated.
@@ -154,6 +179,135 @@ func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_PersistsBoth
 	assert.NoError(suite.T(), err)
 }
 
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_SeedsDefaultsWhenNoScopeClaimsSent() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	svc := newServiceForTest(store)
+	p := validOAuthProfile()
+
+	err := svc.CreateInboundClient(context.Background(), ptrInboundClient(), p, true)
+
+	assert.NoError(suite.T(), err)
+	// The client declares no allowed user types, so there is no schema to draw attributes from:
+	// the standard scopes are seeded, but each is pruned to nothing it cannot honor.
+	assert.Contains(suite.T(), p.ScopeClaims, "email")
+	assert.Empty(suite.T(), p.ScopeClaims["email"])
+	assert.Contains(suite.T(), p.ScopeClaims, "profile")
+	assert.Empty(suite.T(), p.ScopeClaims["profile"])
+	// roles is computed at runtime rather than declared in a schema, so it survives the prune.
+	assert.Equal(suite.T(), []string{"roles"}, p.ScopeClaims["roles"])
+	assert.NotContains(suite.T(), p.ScopeClaims, "openid", "openid is granted without a mapping entry")
+}
+
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_PrunesSeededDefaultsToSchema() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	et := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	et.EXPECT().
+		GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryUser, mock.Anything, mock.Anything, false).
+		Return(&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "users"}},
+		}, nil)
+	et.EXPECT().
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
+		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}, {Attribute: "given_name"}}, nil)
+
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, et, nil, nil, noopCIMDService{}, nil, nil)
+
+	client := ptrInboundClient()
+	client.AllowedUserTypes = []string{"users"}
+	p := validOAuthProfile()
+
+	err := svc.CreateInboundClient(context.Background(), client, p, true)
+
+	assert.NoError(suite.T(), err)
+	// The seeded defaults are intersected with the schema: email_verified and the rest of the
+	// standard profile set are dropped because the user type does not declare them.
+	assert.Equal(suite.T(), []string{"email"}, p.ScopeClaims["email"])
+	assert.Equal(suite.T(), []string{"given_name"}, p.ScopeClaims["profile"])
+	assert.Empty(suite.T(), p.ScopeClaims["phone"])
+	// The ID token allow-list is derived from the pruned mapping.
+	assert.ElementsMatch(suite.T(), []string{"email", "given_name", "roles"},
+		p.Token.IDToken.UserAttributes)
+}
+
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_SeededDefaultsKeepContactVerificationClaim() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	et := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	et.EXPECT().
+		GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryUser, mock.Anything, mock.Anything, false).
+		Return(&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "users"}},
+		}, nil)
+	et.EXPECT().
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
+		Return([]entitytypepkg.AttributeInfo{{Attribute: "email", Type: "email"}}, nil)
+
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, et, nil, nil, noopCIMDService{}, nil, nil)
+
+	client := ptrInboundClient()
+	client.AllowedUserTypes = []string{"users"}
+	p := validOAuthProfile()
+
+	err := svc.CreateInboundClient(context.Background(), client, p, true)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), []string{"email", "email_verified"}, p.ScopeClaims["email"])
+	assert.ElementsMatch(suite.T(), []string{"email", "email_verified", "roles"},
+		p.Token.IDToken.UserAttributes)
+}
+
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_KeepsSuppliedScopeClaimsAsSent() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	svc := newServiceForTest(store)
+	p := validOAuthProfile()
+	p.ScopeClaims = map[string][]string{"profile": {"name"}, "ou": {"ouId"}}
+
+	err := svc.CreateInboundClient(context.Background(), ptrInboundClient(), p, true)
+
+	assert.NoError(suite.T(), err)
+	// A supplied mapping is the whole mapping: no standard scopes are merged in alongside it.
+	assert.Equal(suite.T(), map[string][]string{"profile": {"name"}, "ou": {"ouId"}}, p.ScopeClaims)
+}
+
+func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_KeepsScopeClaimsAsStored() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().UpdateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(nil, ErrInboundClientNotFound)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	svc := newServiceForTest(store)
+	p := validOAuthProfile()
+	p.ScopeClaims = map[string][]string{"profile": {"name"}}
+
+	err := svc.UpdateInboundClient(context.Background(), ptrInboundClient(), p, true, "")
+
+	assert.NoError(suite.T(), err)
+	// The mapping is authoritative after creation: removed scopes must not be seeded back.
+	assert.Equal(suite.T(), map[string][]string{"profile": {"name"}}, p.ScopeClaims)
+}
+
 func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_PersistsClientOnlyWhenOAuthNil() {
 	store := newInboundClientStoreInterfaceMock(suite.T())
 	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
@@ -203,6 +357,7 @@ func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_RefusesDecla
 func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_CertificateRequiresClientID() {
 	store := newInboundClientStoreInterfaceMock(suite.T())
 	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(nil, ErrInboundClientNotFound)
 	svc := newServiceForTest(store)
 
 	p := &providers.OAuthProfile{
@@ -318,7 +473,7 @@ func (suite *InboundClientServiceTestSuite) TestValidateCertificateInput_Invalid
 func (suite *InboundClientServiceTestSuite) TestCreateCertificate_Nil() {
 	svc := newServiceWithCert(certmock.NewCertificateServiceInterfaceMock(suite.T()))
 
-	out, vErr, opErr := svc.createCertificate(context.Background(), "ref-1", nil)
+	out, opErr, vErr := svc.createCertificate(context.Background(), "ref-1", nil)
 
 	suite.Nil(out)
 	suite.Nil(vErr)
@@ -332,7 +487,7 @@ func (suite *InboundClientServiceTestSuite) TestCreateCertificate_Success() {
 	svc := newServiceWithCert(mockCert)
 
 	in := &inboundmodel.Certificate{Type: cert.CertificateTypeJWKS, Value: `{}`}
-	out, vErr, opErr := svc.createCertificate(context.Background(), "ref-1", in)
+	out, opErr, vErr := svc.createCertificate(context.Background(), "ref-1", in)
 
 	suite.Nil(vErr)
 	suite.Nil(opErr)
@@ -344,7 +499,7 @@ func (suite *InboundClientServiceTestSuite) TestCreateCertificate_InvalidInput()
 	svc := newServiceWithCert(certmock.NewCertificateServiceInterfaceMock(suite.T()))
 
 	in := &inboundmodel.Certificate{Type: cert.CertificateTypeJWKSURI, Value: "not-a-uri"}
-	out, vErr, opErr := svc.createCertificate(context.Background(), "ref-1", in)
+	out, opErr, vErr := svc.createCertificate(context.Background(), "ref-1", in)
 
 	suite.Nil(out)
 	suite.Nil(opErr)
@@ -358,7 +513,7 @@ func (suite *InboundClientServiceTestSuite) TestCreateCertificate_ServiceError()
 	svc := newServiceWithCert(mockCert)
 
 	in := &inboundmodel.Certificate{Type: cert.CertificateTypeJWKS, Value: `{}`}
-	out, vErr, opErr := svc.createCertificate(context.Background(), "ref-1", in)
+	out, opErr, vErr := svc.createCertificate(context.Background(), "ref-1", in)
 
 	suite.Nil(out)
 	suite.Nil(vErr)
@@ -448,7 +603,7 @@ func (suite *InboundClientServiceTestSuite) TestSyncCertificate_NoOp_NoExistingN
 		Return(nil, &cert.ErrorCertificateNotFound)
 	svc := newServiceWithCert(mockCert)
 
-	out, vErr, opErr := svc.syncCertificate(context.Background(), "ref-1", nil)
+	out, opErr, vErr := svc.syncCertificate(context.Background(), "ref-1", nil)
 
 	suite.Nil(out)
 	suite.Nil(vErr)
@@ -464,7 +619,7 @@ func (suite *InboundClientServiceTestSuite) TestSyncCertificate_CreateWhenAbsent
 		Return(&cert.Certificate{}, nil)
 	svc := newServiceWithCert(mockCert)
 
-	out, vErr, opErr := svc.syncCertificate(context.Background(), "ref-1",
+	out, opErr, vErr := svc.syncCertificate(context.Background(), "ref-1",
 		&inboundmodel.Certificate{Type: cert.CertificateTypeJWKS, Value: `{}`})
 
 	suite.Nil(vErr)
@@ -481,7 +636,7 @@ func (suite *InboundClientServiceTestSuite) TestSyncCertificate_UpdateWhenPresen
 		Return(&cert.Certificate{}, nil)
 	svc := newServiceWithCert(mockCert)
 
-	out, vErr, opErr := svc.syncCertificate(context.Background(), "ref-1",
+	out, opErr, vErr := svc.syncCertificate(context.Background(), "ref-1",
 		&inboundmodel.Certificate{Type: cert.CertificateTypeJWKS, Value: `{}`})
 
 	suite.Nil(vErr)
@@ -499,7 +654,7 @@ func (suite *InboundClientServiceTestSuite) TestSyncCertificate_DeleteWhenInputE
 		Return(nil)
 	svc := newServiceWithCert(mockCert)
 
-	out, vErr, opErr := svc.syncCertificate(context.Background(), "ref-1", nil)
+	out, opErr, vErr := svc.syncCertificate(context.Background(), "ref-1", nil)
 
 	suite.Nil(out)
 	suite.Nil(vErr)
@@ -513,7 +668,7 @@ func (suite *InboundClientServiceTestSuite) TestSyncCertificate_ValidationError(
 		Return(nil, &cert.ErrorCertificateNotFound)
 	svc := newServiceWithCert(mockCert)
 
-	out, vErr, opErr := svc.syncCertificate(context.Background(), "ref-1",
+	out, opErr, vErr := svc.syncCertificate(context.Background(), "ref-1",
 		&inboundmodel.Certificate{Type: "bogus", Value: "x"})
 
 	suite.Nil(out)
@@ -548,6 +703,7 @@ func (suite *InboundClientServiceTestSuite) TestGetOAuthProfileByEntityID_Delega
 func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_ValidationFails() {
 	store := newInboundClientStoreInterfaceMock(suite.T())
 	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(nil, ErrInboundClientNotFound)
 	svc := newServiceForTest(store)
 
 	p := validOAuthProfile()
@@ -555,6 +711,19 @@ func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_ValidationFa
 
 	err := svc.UpdateInboundClient(context.Background(), ptrInboundClient(), p, false, "")
 	assert.ErrorIs(suite.T(), err, ErrOAuthInvalidGrantType)
+}
+
+func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_IDJAGWithoutTokenExchangeFails() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(nil, ErrInboundClientNotFound)
+	svc := newServiceForTest(store)
+
+	p := validOAuthProfile()
+	p.Token = &providers.OAuthTokenConfig{IDJAG: &providers.IDJAGConfig{Enabled: true}}
+
+	err := svc.UpdateInboundClient(context.Background(), ptrInboundClient(), p, true, "")
+	assert.ErrorIs(suite.T(), err, ErrOAuthClientIDJAGRequiresTokenExchange)
 }
 
 func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_Succeeds() {
@@ -565,7 +734,8 @@ func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_Succeeds() {
 	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(nil, ErrInboundClientNotFound)
 	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
 
-	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, nil)
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, nil, nil, nil, noopCIMDService{}, nil, nil)
 	err := svc.UpdateInboundClient(context.Background(), ptrInboundClient(), validOAuthProfile(), true, "")
 	assert.NoError(suite.T(), err)
 }
@@ -573,7 +743,8 @@ func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_Succeeds() {
 func (suite *InboundClientServiceTestSuite) TestStripUndeclaredUserAttributes_StripsFromAllLists() {
 	et := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
 	et.EXPECT().
-		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users", false, true, false).
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 	svc := newServiceWithEntityType(et)
 
@@ -616,7 +787,8 @@ func (suite *InboundClientServiceTestSuite) TestStripUndeclaredUserAttributes_No
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_RejectsUndeclared() {
 	et := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
 	et.EXPECT().
-		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users", false, true, false).
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 	svc := newServiceWithEntityType(et)
 
@@ -649,15 +821,17 @@ func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_StripsUndecl
 		GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryUser, mock.Anything, mock.Anything, false).
 		Return(&entitytypepkg.EntityTypeListResponse{
 			TotalResults: 1,
-			Types:        []entitytypepkg.EntityTypeListItem{{Name: "users"}},
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "users"}},
 		}, nil)
 	// Exactly one schema lookup per allowed user type on the update path.
 	et.EXPECT().
-		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users", false, true, false).
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil).
 		Once()
 
-	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, et)
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, et, nil, nil, noopCIMDService{}, nil, nil)
 
 	client := ptrInboundClient()
 	client.AllowedUserTypes = []string{"users"}
@@ -682,12 +856,251 @@ func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_StripsUndecl
 	}
 }
 
+func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_PrunesScopeClaimsToSchema() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().UpdateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(nil, ErrInboundClientNotFound)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	et := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	et.EXPECT().
+		GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryUser, mock.Anything, mock.Anything, false).
+		Return(&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "users"}},
+		}, nil)
+	et.EXPECT().
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
+		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
+
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, et, nil, nil, noopCIMDService{}, nil, nil)
+
+	client := ptrInboundClient()
+	client.AllowedUserTypes = []string{"users"}
+	profile := validOAuthProfile()
+	profile.ScopeClaims = map[string][]string{
+		"email":   {"email", "email_verified"},
+		"profile": {"middle_name"},
+		"roles":   {"roles"},
+	}
+
+	err := svc.UpdateInboundClient(context.Background(), client, profile, true, "")
+	assert.NoError(suite.T(), err)
+
+	// Undeclared attributes are pruned, computed ones are kept, and a scope emptied by the prune
+	// keeps its key so it stays grantable.
+	assert.Equal(suite.T(), []string{"email"}, profile.ScopeClaims["email"])
+	assert.Equal(suite.T(), []string{"roles"}, profile.ScopeClaims["roles"])
+	assert.Contains(suite.T(), profile.ScopeClaims, "profile")
+	assert.Empty(suite.T(), profile.ScopeClaims["profile"])
+}
+
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_SeedsAttributeListsFromScopeClaims() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	et := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	et.EXPECT().
+		GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryUser, mock.Anything, mock.Anything, false).
+		Return(&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "users"}},
+		}, nil)
+	et.EXPECT().
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
+		Return([]entitytypepkg.AttributeInfo{
+			{Attribute: "email"}, {Attribute: "given_name"}, {Attribute: "family_name"},
+		}, nil)
+
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, et, nil, nil, noopCIMDService{}, nil, nil)
+
+	client := ptrInboundClient()
+	client.AllowedUserTypes = []string{"users"}
+	profile := validOAuthProfile()
+
+	err := svc.CreateInboundClient(context.Background(), client, profile, true)
+	assert.NoError(suite.T(), err)
+
+	// The seeded mapping is pruned to the schema, and the OIDC attribute lists are derived from it.
+	// "roles" survives the prune without being schema-declared because it is computed at runtime.
+	expected := []string{"email", "family_name", "given_name", "roles"}
+	assert.Equal(suite.T(), expected, profile.Token.IDToken.UserAttributes)
+	assert.Equal(suite.T(), expected, profile.UserInfo.UserAttributes)
+	assert.Equal(suite.T(), []string{"email"}, profile.ScopeClaims["email"])
+
+	// The access token and the assertion are not scope-driven, so neither is seeded from the mapping.
+	assert.Empty(suite.T(), profile.Token.AccessToken.UserConfig.Attributes)
+	assert.Empty(suite.T(), client.Assertion.UserAttributes)
+}
+
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_NoAttributesForClientWithoutOAuthProfile() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.Anything).Return(nil)
+
+	et := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	et.EXPECT().
+		GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryUser, mock.Anything, mock.Anything, false).
+		Return(&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "users"}},
+		}, nil)
+	et.EXPECT().
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
+		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}, {Attribute: "given_name"}}, nil)
+
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, et, nil, nil, noopCIMDService{}, nil, nil)
+
+	client := ptrInboundClient()
+	client.AllowedUserTypes = []string{"users"}
+
+	// App-native clients have no scope-to-claims mapping, so nothing is derived for them: they
+	// carry only the attributes they were explicitly configured with.
+	err := svc.CreateInboundClient(context.Background(), client, nil, false)
+	assert.NoError(suite.T(), err)
+
+	assert.Empty(suite.T(), client.Assertion.UserAttributes)
+}
+
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_KeepsSuppliedAttributeLists() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	et := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	et.EXPECT().
+		GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryUser, mock.Anything, mock.Anything, false).
+		Return(&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "users"}},
+		}, nil)
+	et.EXPECT().
+		GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "users",
+			entitytypepkg.AttributeFilter{AllowNonCredential: true}).
+		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}, {Attribute: "given_name"}}, nil)
+
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, et, nil, nil, noopCIMDService{}, nil, nil)
+
+	client := ptrInboundClient()
+	client.AllowedUserTypes = []string{"users"}
+	profile := validOAuthProfile()
+	profile.Token = &providers.OAuthTokenConfig{
+		IDToken: &providers.IDTokenConfig{UserAttributes: []string{"email"}},
+	}
+
+	err := svc.CreateInboundClient(context.Background(), client, profile, true)
+	assert.NoError(suite.T(), err)
+
+	assert.Equal(suite.T(), []string{"email"}, profile.Token.IDToken.UserAttributes)
+}
+
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_NoAllowedUserTypesLeavesAttributesEmpty() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.Anything).Return(nil)
+	store.EXPECT().CreateOAuthProfile(mock.Anything, "p1", mock.Anything).Return(nil)
+
+	svc := newServiceForTest(store)
+
+	client := ptrInboundClient()
+	client.AllowedUserTypes = nil
+	profile := validOAuthProfile()
+
+	err := svc.CreateInboundClient(context.Background(), client, profile, true)
+	assert.NoError(suite.T(), err)
+
+	// With no allowed user types there is no schema to derive from, so the seeded scopes are kept
+	// but carry no attributes, and nothing is added to the token allow-lists.
+	assert.Empty(suite.T(), client.Assertion.UserAttributes)
+	assert.Empty(suite.T(), profile.Token.IDToken.UserAttributes)
+	assert.Contains(suite.T(), profile.ScopeClaims, "profile")
+	assert.Empty(suite.T(), profile.ScopeClaims["profile"])
+}
+
 func (suite *InboundClientServiceTestSuite) TestValidate_ValidProfile() {
 	store := newInboundClientStoreInterfaceMock(suite.T())
 	svc := newServiceForTest(store)
 
-	err := svc.Validate(context.Background(), ptrInboundClient(), validOAuthProfile(), true)
+	err := svc.Validate(context.Background(), ptrInboundClient(), validOAuthProfile(), true, "")
 	assert.NoError(suite.T(), err)
+}
+
+const testCIMDClientID = "https://client.example.com/oauth/client.json"
+
+// cimdEntityProvider resolves the entity "p1" to the given OAuth client ID.
+func (suite *InboundClientServiceTestSuite) cimdEntityProvider(
+	clientID string) *entityprovidermock.EntityProviderInterfaceMock {
+	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
+	ep.EXPECT().GetEntityProfile(mock.Anything, "p1").Return(&providers.Entity{
+		ID: "p1", SystemAttributes: json.RawMessage(`{"clientId":"` + clientID + `"}`),
+	}, nil)
+	return ep
+}
+
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_CIMDRuleViolation() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	p := validOAuthProfile()
+	p.ClientIDMetadataDocument = true
+	cimdService := cimdmock.NewCIMDServiceInterfaceMock(suite.T())
+	cimdService.EXPECT().ValidateOAuthProfile(testCIMDClientID, p, false, "", (*providers.OAuthProfile)(nil)).
+		Return(&cimd.ErrorInvalidRedirectURI)
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(), nil,
+		suite.cimdEntityProvider(testCIMDClientID), nil, nil, nil, nil, nil, nil, cimdService, nil, nil)
+
+	err := svc.CreateInboundClient(context.Background(), ptrInboundClient(), p, false)
+
+	var cimdErr *CIMDValidationError
+	suite.Require().ErrorAs(err, &cimdErr)
+	assert.Equal(suite.T(), &cimd.ErrorInvalidRedirectURI, cimdErr.Underlying)
+}
+
+func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_CIMDChecksStoredProfile() {
+	const newClientID = "https://client.example.com/oauth/other.json"
+	stored := &providers.OAuthProfile{ClientIDMetadataDocument: true}
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(stored, nil)
+	p := validOAuthProfile()
+	p.ClientIDMetadataDocument = true
+	cimdService := cimdmock.NewCIMDServiceInterfaceMock(suite.T())
+	cimdService.EXPECT().ValidateOAuthProfile(newClientID, p, false, testCIMDClientID, stored).
+		Return(&cimd.ErrorImmutable)
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(), nil,
+		suite.cimdEntityProvider(testCIMDClientID), nil, nil, nil, nil, nil, nil, cimdService, nil, nil)
+
+	err := svc.UpdateInboundClient(context.Background(), ptrInboundClient(), p, false, newClientID)
+
+	var cimdErr *CIMDValidationError
+	suite.Require().ErrorAs(err, &cimdErr)
+	assert.Equal(suite.T(), &cimd.ErrorImmutable, cimdErr.Underlying)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidate_CIMDRuleViolation() {
+	p := validOAuthProfile()
+	p.ClientIDMetadataDocument = true
+	cimdService := cimdmock.NewCIMDServiceInterfaceMock(suite.T())
+	cimdService.EXPECT().ValidateOAuthProfile(testCIMDClientID, p, false, "", (*providers.OAuthProfile)(nil)).
+		Return(&cimd.ErrorInvalidRedirectURI)
+	svc := newInboundClientService(newInboundClientStoreInterfaceMock(suite.T()),
+		transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, nil, nil, nil, cimdService, nil, nil)
+
+	err := svc.Validate(context.Background(), ptrInboundClient(), p, false, testCIMDClientID)
+
+	var cimdErr *CIMDValidationError
+	suite.Require().ErrorAs(err, &cimdErr)
+	assert.Equal(suite.T(), &cimd.ErrorInvalidRedirectURI, cimdErr.Underlying)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidate_DefaultAudienceTooLong() {
@@ -701,7 +1114,7 @@ func (suite *InboundClientServiceTestSuite) TestValidate_DefaultAudienceTooLong(
 		},
 	}
 
-	err := svc.Validate(context.Background(), ptrInboundClient(), p, false)
+	err := svc.Validate(context.Background(), ptrInboundClient(), p, false, "")
 	assert.ErrorIs(suite.T(), err, ErrOAuthDefaultAudienceTooLong)
 }
 
@@ -712,7 +1125,7 @@ func (suite *InboundClientServiceTestSuite) TestValidate_InvalidGrantType() {
 	p := validOAuthProfile()
 	p.GrantTypes = []string{"bogus_grant"}
 
-	err := svc.Validate(context.Background(), ptrInboundClient(), p, false)
+	err := svc.Validate(context.Background(), ptrInboundClient(), p, false, "")
 	assert.ErrorIs(suite.T(), err, ErrOAuthInvalidGrantType)
 }
 
@@ -761,13 +1174,14 @@ func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpoint_CertAllowe
 	assert.NoError(suite.T(), validateTokenEndpointAuthMethod(p, true))
 }
 
-func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpoint_CertRejectedWhenUserInfoDoesNotNeedIt() {
+func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpoint_CertAllowedUnderClientSecret() {
+	// A certificate is allowed under client_secret auth even without encryption configured: it may
+	// be staged before enabling an encrypted token format, and an unused certificate is harmless.
 	p := &providers.OAuthProfile{
 		TokenEndpointAuthMethod: "client_secret_basic",
 		Certificate:             &inboundmodel.Certificate{Type: cert.CertificateTypeJWKS, Value: "{}"},
 	}
-	err := validateTokenEndpointAuthMethod(p, true)
-	assert.ErrorIs(suite.T(), err, ErrOAuthClientSecretCannotHaveCertificate)
+	assert.NoError(suite.T(), validateTokenEndpointAuthMethod(p, true))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpointAuthMethod_PrivateKeyJWTHappy() {
@@ -799,14 +1213,24 @@ func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpointAuthMethod_
 	assert.ErrorIs(suite.T(), err, ErrOAuthNoneAuthRequiresPublicClient)
 }
 
-func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpointAuthMethod_NoneRejectsCertOrSecret() {
+func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpointAuthMethod_NoneAllowsCert() {
+	// A certificate is allowed under none auth (e.g. to encrypt tokens to a public client's key);
+	// only a client secret is rejected.
 	p := &providers.OAuthProfile{
 		TokenEndpointAuthMethod: "none",
 		PublicClient:            true,
 		Certificate:             &inboundmodel.Certificate{Type: cert.CertificateTypeJWKS, Value: "{}"},
 	}
-	err := validateTokenEndpointAuthMethod(p, false)
-	assert.ErrorIs(suite.T(), err, ErrOAuthNoneAuthCannotHaveCertOrSecret)
+	assert.NoError(suite.T(), validateTokenEndpointAuthMethod(p, false))
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpointAuthMethod_NoneRejectsSecret() {
+	p := &providers.OAuthProfile{
+		TokenEndpointAuthMethod: "none",
+		PublicClient:            true,
+	}
+	err := validateTokenEndpointAuthMethod(p, true)
+	assert.ErrorIs(suite.T(), err, ErrOAuthNoneAuthCannotHaveSecret)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpointAuthMethod_NoneClientCredentialsRejected() {
@@ -844,14 +1268,15 @@ func (suite *InboundClientServiceTestSuite) TestValidateTokenEndpointAuthMethod_
 // validateUserInfoConfig — happy paths
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_NilUserInfo() {
-	assert.NoError(suite.T(), validateUserInfoConfig(&providers.OAuthProfile{}))
+	assert.NoError(suite.T(),
+		validateUserInfoConfig(context.Background(), &providers.OAuthProfile{}, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_PlainJSON() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{ResponseType: providers.UserInfoResponseTypeJSON},
 	}
-	assert.NoError(suite.T(), validateUserInfoConfig(p))
+	assert.NoError(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWSHappy() {
@@ -861,7 +1286,7 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWSHappy(
 			SigningAlg:   "RS256",
 		},
 	}
-	assert.NoError(suite.T(), validateUserInfoConfig(p))
+	assert.NoError(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWEHappy() {
@@ -873,7 +1298,7 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWEHappy(
 			EncryptionEnc: "A256GCM",
 		},
 	}
-	assert.NoError(suite.T(), validateUserInfoConfig(p))
+	assert.NoError(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_NestedJWTHappy() {
@@ -886,7 +1311,19 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_NestedJWT
 			EncryptionEnc: "A256GCM",
 		},
 	}
-	assert.NoError(suite.T(), validateUserInfoConfig(p))
+	assert.NoError(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_NestedJWTWithoutSigningAlg() {
+	p := &providers.OAuthProfile{
+		Certificate: &inboundmodel.Certificate{Type: cert.CertificateTypeJWKS, Value: "{}"},
+		UserInfo: &providers.UserInfoConfig{
+			ResponseType:  providers.UserInfoResponseTypeNESTEDJWT,
+			EncryptionAlg: "RSA-OAEP-256",
+			EncryptionEnc: "A256GCM",
+		},
+	}
+	assert.NoError(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 // validateUserInfoConfig — error paths
@@ -895,42 +1332,146 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_Unsupport
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{SigningAlg: "BOGUS"},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoUnsupportedSigningAlg)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoUnsupportedSigningAlg)
+}
+
+// TestConfiguredSigningAlgorithms covers the algorithms derived from the deployment's configured
+// keys, including deduplication across keys sharing an algorithm and the failure path when the
+// keys cannot be read, where no algorithm can be treated as usable.
+func (suite *InboundClientServiceTestSuite) TestConfiguredSigningAlgorithms() {
+	suite.Run("DerivesAndDeduplicates", func() {
+		cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
+		cryptoMock.EXPECT().GetPublicKeys(mock.Anything, providers.PublicKeyFilter{}).Return(
+			[]providers.PublicKeyInfo{
+				{KeyID: "rsa-1", Algorithm: "RS256"},
+				{KeyID: "ec-1", Algorithm: "ES256"},
+				{KeyID: "rsa-2", Algorithm: "RS256"},
+				{KeyID: "no-alg", Algorithm: ""},
+			}, nil).Once()
+
+		algs, err := configuredSigningAlgorithms(context.Background(), cryptoMock)
+		assert.NoError(suite.T(), err)
+		assert.Equal(suite.T(), []string{"RS256", "ES256"}, algs)
+	})
+
+	suite.Run("ReturnsErrorWhenKeysUnavailable", func() {
+		cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
+		cryptoMock.EXPECT().GetPublicKeys(mock.Anything, providers.PublicKeyFilter{}).
+			Return(nil, errors.New("keystore unavailable")).Once()
+
+		algs, err := configuredSigningAlgorithms(context.Background(), cryptoMock)
+		assert.Nil(suite.T(), algs)
+		assert.ErrorContains(suite.T(), err, "keystore unavailable")
+	})
+}
+
+// TestValidateSigningAlgWhenKeysUnavailable verifies that a keystore failure surfaces as the
+// lookup error rather than an unsupported-algorithm verdict, so the caller reports an operational
+// fault instead of rejecting the client's metadata as invalid.
+func (suite *InboundClientServiceTestSuite) TestValidateSigningAlgWhenKeysUnavailable() {
+	cryptoMock := cryptomock.NewRuntimeCryptoProviderMock(suite.T())
+	cryptoMock.EXPECT().GetPublicKeys(mock.Anything, providers.PublicKeyFilter{}).
+		Return(nil, errors.New("keystore unavailable")).Twice()
+
+	idTokenProfile := &providers.OAuthProfile{
+		Token: &providers.OAuthTokenConfig{
+			IDToken: &providers.IDTokenConfig{SigningAlg: "RS256"},
+		},
+	}
+	idTokenErr := validateIDTokenConfig(context.Background(), idTokenProfile, cryptoMock, suite.jweService)
+	assert.ErrorContains(suite.T(), idTokenErr, "keystore unavailable")
+	assert.NotErrorIs(suite.T(), idTokenErr, ErrOAuthIDTokenUnsupportedSigningAlg)
+
+	userInfoProfile := &providers.OAuthProfile{
+		UserInfo: &providers.UserInfoConfig{SigningAlg: "RS256"},
+	}
+	userInfoErr := validateUserInfoConfig(context.Background(), userInfoProfile, cryptoMock, suite.jweService)
+	assert.ErrorContains(suite.T(), userInfoErr, "keystore unavailable")
+	assert.NotErrorIs(suite.T(), userInfoErr, ErrOAuthUserInfoUnsupportedSigningAlg)
+}
+
+// TestValidateUserInfoConfig_AlgWithoutConfiguredKey covers an algorithm the crypto provider can
+// compute but the deployment has no key for. Validating against the configured keys instead of the
+// provider's capability list is what stops a client registering an algorithm nothing can sign.
+func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_AlgWithoutConfiguredKey() {
+	p := &providers.OAuthProfile{
+		UserInfo: &providers.UserInfoConfig{SigningAlg: "PS256"},
+	}
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoUnsupportedSigningAlg)
+}
+
+// TestValidateIDTokenConfig_SigningAlg covers ID token signing algorithm validation on the shared
+// inbound client path, so the management, agent and DCR routes all reject unusable algorithms.
+func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_SigningAlg() {
+	testCases := []struct {
+		name      string
+		alg       string
+		expectErr bool
+	}{
+		{name: "ConfiguredAlgAccepted", alg: "ES256"},
+		{name: "PreferredAlgAccepted", alg: "RS256"},
+		{name: "EmptyAlgAccepted", alg: ""},
+		{name: "AlgWithoutConfiguredKeyRejected", alg: "PS256", expectErr: true},
+		{name: "NotAnAlgorithmRejected", alg: "bogus-alg", expectErr: true},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			p := &providers.OAuthProfile{
+				Token: &providers.OAuthTokenConfig{
+					IDToken: &providers.IDTokenConfig{SigningAlg: tc.alg},
+				},
+			}
+			err := validateIDTokenConfig(context.Background(), p, suite.cryptoMock, suite.jweService)
+			if tc.expectErr {
+				assert.ErrorIs(suite.T(), err, ErrOAuthIDTokenUnsupportedSigningAlg)
+			} else {
+				assert.NoError(suite.T(), err)
+			}
+		})
+	}
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_EncryptionEncWithoutAlg() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{EncryptionEnc: "A256GCM"},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoEncryptionEncRequiresAlg)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoEncryptionEncRequiresAlg)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_UnsupportedEncryptionAlg() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{EncryptionAlg: "BOGUS", EncryptionEnc: "A256GCM"},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoUnsupportedEncryptionAlg)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoUnsupportedEncryptionAlg)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_EncryptionAlgWithoutEnc() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{EncryptionAlg: "RSA-OAEP-256"},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoEncryptionAlgRequiresEnc)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoEncryptionAlgRequiresEnc)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_UnsupportedEncryptionEnc() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{EncryptionAlg: "RSA-OAEP-256", EncryptionEnc: "BOGUS"},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoUnsupportedEncryptionEnc)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoUnsupportedEncryptionEnc)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_EncryptionRequiresCertificate() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{EncryptionAlg: "RSA-OAEP-256", EncryptionEnc: "A256GCM"},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoEncryptionRequiresCertificate)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoEncryptionRequiresCertificate)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWKSURISSRFRejection() {
@@ -940,42 +1481,47 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWKSURISS
 			EncryptionAlg: "RSA-OAEP-256", EncryptionEnc: "A256GCM",
 		},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoJWKSURINotSSRFSafe)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoJWKSURINotSSRFSafe)
 }
 
-func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWSMissingSigningAlg() {
+func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWSWithoutSigningAlg() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{ResponseType: providers.UserInfoResponseTypeJWS},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoJWSRequiresSigningAlg)
+	assert.NoError(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_JWEMissingEncryption() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{ResponseType: providers.UserInfoResponseTypeJWE},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoJWERequiresEncryption)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoJWERequiresEncryption)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_NestedJWTMissingFields() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{ResponseType: providers.UserInfoResponseTypeNESTEDJWT},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoNestedJWTRequiresAll)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoNestedJWTRequiresAll)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_UnsupportedResponseType() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{ResponseType: "BOGUS"},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoUnsupportedResponseType)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoUnsupportedResponseType)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_SigningAlgRequiresResponseType() {
 	p := &providers.OAuthProfile{
 		UserInfo: &providers.UserInfoConfig{SigningAlg: "RS256"},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoAlgRequiresResponseType)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoAlgRequiresResponseType)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_EncryptionAlgRequiresResponseType() {
@@ -985,7 +1531,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_Encryptio
 			EncryptionAlg: "RSA-OAEP-256", EncryptionEnc: "A256GCM",
 		},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoAlgRequiresResponseType)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoAlgRequiresResponseType)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_AllAlgsRequireResponseType() {
@@ -995,27 +1542,29 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserInfoConfig_AllAlgsRe
 			SigningAlg: "RS256", EncryptionAlg: "RSA-OAEP-256", EncryptionEnc: "A256GCM",
 		},
 	}
-	assert.ErrorIs(suite.T(), validateUserInfoConfig(p), ErrOAuthUserInfoAlgRequiresResponseType)
+	assert.ErrorIs(suite.T(), validateUserInfoConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthUserInfoAlgRequiresResponseType)
 }
 
 // validateIDTokenConfig — happy paths
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_NilToken() {
-	assert.NoError(suite.T(), validateIDTokenConfig(&providers.OAuthProfile{}))
+	assert.NoError(suite.T(),
+		validateIDTokenConfig(context.Background(), &providers.OAuthProfile{}, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_NilIDToken() {
 	p := &providers.OAuthProfile{
 		Token: &providers.OAuthTokenConfig{},
 	}
-	assert.NoError(suite.T(), validateIDTokenConfig(p))
+	assert.NoError(suite.T(), validateIDTokenConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_NoEncryption() {
 	p := &providers.OAuthProfile{
 		Token: &providers.OAuthTokenConfig{IDToken: &providers.IDTokenConfig{ValidityPeriod: 3600}},
 	}
-	assert.NoError(suite.T(), validateIDTokenConfig(p))
+	assert.NoError(suite.T(), validateIDTokenConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_ValidAlgEncWithCert() {
@@ -1027,7 +1576,7 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_ValidAlgEn
 			EncryptionEnc: "A256GCM",
 		}},
 	}
-	assert.NoError(suite.T(), validateIDTokenConfig(p))
+	assert.NoError(suite.T(), validateIDTokenConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 // validateIDTokenConfig — error paths
@@ -1039,7 +1588,9 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_Encryption
 			EncryptionEnc: "A256GCM",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenEncryptionAlgRequiresEnc)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(),
+			p, suite.cryptoMock, suite.jweService), ErrOAuthIDTokenEncryptionEncRequiresAlg)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_EncryptionAlgWithoutEnc() {
@@ -1050,7 +1601,9 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_Encryption
 			EncryptionAlg: "RSA-OAEP-256",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenEncryptionAlgRequiresEnc)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(),
+			p, suite.cryptoMock, suite.jweService), ErrOAuthIDTokenEncryptionAlgRequiresEnc)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_UnsupportedEncryptionAlg() {
@@ -1062,7 +1615,9 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_Unsupporte
 			EncryptionEnc: "A256GCM",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenUnsupportedEncryptionAlg)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(),
+			p, suite.cryptoMock, suite.jweService), ErrOAuthIDTokenUnsupportedEncryptionAlg)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_UnsupportedEncryptionEnc() {
@@ -1074,7 +1629,9 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_Unsupporte
 			EncryptionEnc: "BOGUS",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenUnsupportedEncryptionEnc)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(),
+			p, suite.cryptoMock, suite.jweService), ErrOAuthIDTokenUnsupportedEncryptionEnc)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_EncryptionRequiresCertificate() {
@@ -1085,7 +1642,9 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_Encryption
 			EncryptionEnc: "A256GCM",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenEncryptionRequiresCertificate)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(),
+			p, suite.cryptoMock, suite.jweService), ErrOAuthIDTokenEncryptionRequiresCertificate)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_JWKSURISSRFRejection() {
@@ -1097,14 +1656,16 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_JWKSURISSR
 			EncryptionEnc: "A256GCM",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenJWKSURINotSSRFSafe)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(), p, suite.cryptoMock, suite.jweService),
+		ErrOAuthIDTokenJWKSURINotSSRFSafe)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_EmptyResponseType_DefaultsToJWT() {
 	p := &providers.OAuthProfile{
 		Token: &providers.OAuthTokenConfig{IDToken: &providers.IDTokenConfig{ValidityPeriod: 3600}},
 	}
-	assert.NoError(suite.T(), validateIDTokenConfig(p))
+	assert.NoError(suite.T(), validateIDTokenConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_JWTResponseType_NoEncryption() {
@@ -1113,7 +1674,7 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_JWTRespons
 			ResponseType: providers.IDTokenResponseTypeJWT,
 		}},
 	}
-	assert.NoError(suite.T(), validateIDTokenConfig(p))
+	assert.NoError(suite.T(), validateIDTokenConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_JWTResponseType_WithEncryptionAlg() {
@@ -1123,7 +1684,9 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_JWTRespons
 			EncryptionAlg: "RSA-OAEP-256",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenEncryptionFieldsNotAllowed)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(),
+			p, suite.cryptoMock, suite.jweService), ErrOAuthIDTokenEncryptionFieldsNotAllowed)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_NESTEDJWTResponseType_ValidFullConfig() {
@@ -1135,7 +1698,7 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_NESTEDJWTR
 			EncryptionEnc: "A256GCM",
 		}},
 	}
-	assert.NoError(suite.T(), validateIDTokenConfig(p))
+	assert.NoError(suite.T(), validateIDTokenConfig(context.Background(), p, suite.cryptoMock, suite.jweService))
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_NESTEDJWTResponseType_MissingAlg() {
@@ -1146,7 +1709,9 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_NESTEDJWTR
 			EncryptionEnc: "A256GCM",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenEncryptionAlgRequiresEnc)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(),
+			p, suite.cryptoMock, suite.jweService), ErrOAuthIDTokenEncryptionEncRequiresAlg)
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_UnsupportedResponseType() {
@@ -1155,7 +1720,9 @@ func (suite *InboundClientServiceTestSuite) TestValidateIDTokenConfig_Unsupporte
 			ResponseType: "INVALID",
 		}},
 	}
-	assert.ErrorIs(suite.T(), validateIDTokenConfig(p), ErrOAuthIDTokenUnsupportedResponseType)
+	assert.ErrorIs(suite.T(),
+		validateIDTokenConfig(context.Background(),
+			p, suite.cryptoMock, suite.jweService), ErrOAuthIDTokenUnsupportedResponseType)
 }
 
 func (suite *InboundClientServiceTestSuite) TestResolveUserInfo_DefaultsResponseTypeToJSON() {
@@ -1197,11 +1764,107 @@ func (suite *InboundClientServiceTestSuite) TestValidateOAuthProfile_PropagatesU
 		TokenEndpointAuthMethod: "client_secret_basic",
 		UserInfo:                &providers.UserInfoConfig{SigningAlg: "BOGUS"},
 	}
-	assert.ErrorIs(suite.T(), validateOAuthProfile(p, true), ErrOAuthUserInfoUnsupportedSigningAlg)
+	assert.ErrorIs(suite.T(),
+		validateOAuthProfile(context.Background(), p, true, suite.cryptoMock, suite.jweService, false),
+		ErrOAuthUserInfoUnsupportedSigningAlg)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateOAuthProfile_IDJAGRequiresTokenExchange() {
+	p := &providers.OAuthProfile{
+		RedirectURIs:            []string{"https://app.example.com/cb"},
+		GrantTypes:              []string{"authorization_code"},
+		ResponseTypes:           []string{"code"},
+		TokenEndpointAuthMethod: "client_secret_basic",
+		Token: &providers.OAuthTokenConfig{
+			IDJAG: &providers.IDJAGConfig{Enabled: true},
+		},
+	}
+	assert.ErrorIs(suite.T(),
+		validateOAuthProfile(context.Background(), p, true, suite.cryptoMock, suite.jweService, false),
+		ErrOAuthClientIDJAGRequiresTokenExchange)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateIDJAGConfig() {
+	tokenExchange := string(providers.GrantTypeTokenExchange)
+	audiences := []string{"https://target-rs.example.com"}
+	cases := []struct {
+		name       string
+		grantTypes []string
+		token      *providers.OAuthTokenConfig
+		wantErr    error
+	}{
+		{name: "no token config", grantTypes: []string{"client_credentials"}},
+		{
+			name: "no ID-JAG config", grantTypes: []string{"client_credentials"},
+			token: &providers.OAuthTokenConfig{},
+		},
+		{
+			name: "ID-JAG disabled without token exchange or audiences", grantTypes: []string{"client_credentials"},
+			token: &providers.OAuthTokenConfig{IDJAG: &providers.IDJAGConfig{Enabled: false}},
+		},
+		{
+			name:       "ID-JAG enabled with token exchange and audiences",
+			grantTypes: []string{"client_credentials", tokenExchange},
+			token: &providers.OAuthTokenConfig{
+				IDJAG: &providers.IDJAGConfig{Enabled: true, AllowedAudiences: audiences},
+			},
+		},
+		{
+			name:       "ID-JAG enabled with token exchange and no audiences",
+			grantTypes: []string{"client_credentials", tokenExchange},
+			token:      &providers.OAuthTokenConfig{IDJAG: &providers.IDJAGConfig{Enabled: true}},
+			wantErr:    ErrOAuthClientIDJAGRequiresAllowedAudience,
+		},
+		{
+			name:       "ID-JAG enabled with token exchange and empty audiences",
+			grantTypes: []string{"client_credentials", tokenExchange},
+			token: &providers.OAuthTokenConfig{
+				IDJAG: &providers.IDJAGConfig{Enabled: true, AllowedAudiences: []string{}},
+			},
+			wantErr: ErrOAuthClientIDJAGRequiresAllowedAudience,
+		},
+		{
+			name:       "ID-JAG enabled with a blank audience",
+			grantTypes: []string{"client_credentials", tokenExchange},
+			token: &providers.OAuthTokenConfig{
+				IDJAG: &providers.IDJAGConfig{Enabled: true, AllowedAudiences: []string{audiences[0], "  "}},
+			},
+			wantErr: ErrOAuthClientIDJAGRequiresAllowedAudience,
+		},
+		{
+			name:       "ID-JAG enabled with only an empty audience",
+			grantTypes: []string{"client_credentials", tokenExchange},
+			token: &providers.OAuthTokenConfig{
+				IDJAG: &providers.IDJAGConfig{Enabled: true, AllowedAudiences: []string{""}},
+			},
+			wantErr: ErrOAuthClientIDJAGRequiresAllowedAudience,
+		},
+		{
+			name: "ID-JAG enabled without token exchange", grantTypes: []string{"client_credentials"},
+			token:   &providers.OAuthTokenConfig{IDJAG: &providers.IDJAGConfig{Enabled: true}},
+			wantErr: ErrOAuthClientIDJAGRequiresTokenExchange,
+		},
+		{
+			name: "ID-JAG enabled with jwt-bearer only", grantTypes: []string{string(providers.GrantTypeJWTBearer)},
+			token:   &providers.OAuthTokenConfig{IDJAG: &providers.IDJAGConfig{Enabled: true}},
+			wantErr: ErrOAuthClientIDJAGRequiresTokenExchange,
+		},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			err := validateIDJAGConfig(&providers.OAuthProfile{GrantTypes: tc.grantTypes, Token: tc.token})
+			if tc.wantErr != nil {
+				assert.ErrorIs(suite.T(), err, tc.wantErr)
+				return
+			}
+			assert.NoError(suite.T(), err)
+		})
+	}
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateOAuthProfile_NilProfile() {
-	assert.NoError(suite.T(), validateOAuthProfile(nil, false))
+	assert.NoError(suite.T(),
+		validateOAuthProfile(context.Background(), nil, false, suite.cryptoMock, suite.jweService, false))
 }
 
 // ----- BuildOAuthClient -----
@@ -1342,6 +2005,26 @@ func (suite *InboundClientServiceTestSuite) TestResolveOAuthTokens_InputOverride
 	assert.Equal(suite.T(), int64(1800), rt.ValidityPeriod)
 }
 
+// TestResolveOAuthTokens_PreservesIDTokenAlgFields guards the field-by-field copy: an omitted
+// field here is silently dropped between the API and the token builder, so the client's
+// configured algorithm would never reach signing.
+func (suite *InboundClientServiceTestSuite) TestResolveOAuthTokens_PreservesIDTokenAlgFields() {
+	in := &providers.OAuthTokenConfig{
+		IDToken: &providers.IDTokenConfig{
+			ResponseType:  providers.IDTokenResponseTypeNESTEDJWT,
+			SigningAlg:    "ES256",
+			EncryptionAlg: "RSA-OAEP",
+			EncryptionEnc: "A256GCM",
+		},
+	}
+	_, idt, _ := resolveOAuthTokens(in, &inboundmodel.AssertionConfig{ValidityPeriod: 900})
+
+	assert.Equal(suite.T(), providers.IDTokenResponseTypeNESTEDJWT, idt.ResponseType)
+	assert.Equal(suite.T(), "ES256", idt.SigningAlg)
+	assert.Equal(suite.T(), "RSA-OAEP", idt.EncryptionAlg)
+	assert.Equal(suite.T(), "A256GCM", idt.EncryptionEnc)
+}
+
 func (suite *InboundClientServiceTestSuite) TestResolveOAuthTokens_NilAssertionDoesNotPanic() {
 	at, idt, rt := resolveOAuthTokens(nil, nil)
 	assert.NotNil(suite.T(), at)
@@ -1375,12 +2058,59 @@ func (suite *InboundClientServiceTestSuite) TestResolveOAuthTokens_CarriesDefaul
 
 // ----- validateRedirectURIs error branches -----
 
+// A redirect URI that is wholly a variable reference is no address, so a deployment that resolves
+// references refuses one typed in.
+func (suite *InboundClientServiceTestSuite) TestValidateRedirectURIs_VariableReferenceRefused() {
+	p := &providers.OAuthProfile{
+		RedirectURIs: []string{"var:APPLICATION_ORDERS_REDIRECT_URIS"},
+		GrantTypes:   []string{"authorization_code"},
+	}
+	service := &inboundClientService{}
+	assert.ErrorIs(suite.T(), validateRedirectURIs(service.profileToValidate(p)), ErrOAuthInvalidRedirectURI)
+}
+
+// A control plane keeps a reference to the redirect URIs each deployment holds, so it checks the
+// reference as a valid address and leaves the profile it stores as it was. A secret reference, or one
+// inside a longer value, is still checked as an address.
+func (suite *InboundClientServiceTestSuite) TestValidateRedirectURIs_ControlPlaneKeepsAVariableReference() {
+	service := &inboundClientService{}
+	KeepingValueReferences()(service)
+	p := &providers.OAuthProfile{
+		RedirectURIs: []string{"var:APPLICATION_ORDERS_REDIRECT_URIS", "https://app/cb"},
+		GrantTypes:   []string{"authorization_code"},
+	}
+
+	assert.NoError(suite.T(), validateRedirectURIs(service.profileToValidate(p)))
+	assert.Equal(suite.T(), "var:APPLICATION_ORDERS_REDIRECT_URIS", p.RedirectURIs[0], "the stored profile changed")
+
+	for _, uri := range []string{"sec:APPLICATION_ORDERS_REDIRECT_URIS", "var:NOT A NAME"} {
+		p.RedirectURIs = []string{uri}
+		assert.ErrorIs(suite.T(), validateRedirectURIs(service.profileToValidate(p)), ErrOAuthInvalidRedirectURI, uri)
+	}
+	assert.Nil(suite.T(), service.profileToValidate(nil))
+}
+
 func (suite *InboundClientServiceTestSuite) TestValidateRedirectURIs_SchemeWildcardRejected() {
 	p := &providers.OAuthProfile{
 		RedirectURIs: []string{"htt*://app/cb"},
 		GrantTypes:   []string{"authorization_code"},
 	}
 	assert.ErrorIs(suite.T(), validateRedirectURIs(p), ErrOAuthInvalidRedirectURI)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateRedirectURIs_DisallowedSchemeRejected() {
+	for _, uri := range []string{
+		"javascript:/alert(1)",
+		"JavaScript://example.com/%0aalert(1)",
+		"data:/text/html,hello",
+		"vbscript:/msgbox(1)",
+	} {
+		p := &providers.OAuthProfile{
+			RedirectURIs: []string{uri},
+			GrantTypes:   []string{"authorization_code"},
+		}
+		assert.ErrorIs(suite.T(), validateRedirectURIs(p), ErrOAuthInvalidRedirectURI, uri)
+	}
 }
 
 func (suite *InboundClientServiceTestSuite) TestValidateRedirectURIs_FragmentRejected() {
@@ -1619,7 +2349,7 @@ func (suite *InboundClientServiceTestSuite) TestValidateAllowedUserTypes_AllExis
 	us.EXPECT().GetEntityTypeList(mock.Anything, mock.Anything, mock.Anything, 0, false).Return(
 		&entitytypepkg.EntityTypeListResponse{
 			TotalResults: 1,
-			Types:        []entitytypepkg.EntityTypeListItem{{Name: "person"}},
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "person"}},
 		}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 	assert.NoError(suite.T(), svc.validateAllowedUserTypes(context.Background(), []string{"person"}))
@@ -1630,7 +2360,7 @@ func (suite *InboundClientServiceTestSuite) TestValidateAllowedUserTypes_Missing
 	us.EXPECT().GetEntityTypeList(mock.Anything, mock.Anything, mock.Anything, 0, false).Return(
 		&entitytypepkg.EntityTypeListResponse{
 			TotalResults: 1,
-			Types:        []entitytypepkg.EntityTypeListItem{{Name: "person"}},
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "person"}},
 		}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 	err := svc.validateAllowedUserTypes(context.Background(), []string{"ghost"})
@@ -1654,16 +2384,110 @@ func (suite *InboundClientServiceTestSuite) TestValidateAllowedUserTypes_Service
 	assert.ErrorIs(suite.T(), err, ErrUserSchemaLookupFailed)
 }
 
+func (suite *InboundClientServiceTestSuite) TestValidateAllowedAgentTypes_NoOpWhenEmpty() {
+	svc := &inboundClientService{}
+	assert.NoError(suite.T(), svc.validateAllowedAgentTypes(context.Background(), nil))
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateAllowedAgentTypes_AllExist() {
+	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	us.EXPECT().GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryAgent, mock.Anything, 0, false).Return(
+		&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "default"}},
+		}, nil)
+	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+	assert.NoError(suite.T(), svc.validateAllowedAgentTypes(context.Background(), []string{"default"}))
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateAllowedAgentTypes_MissingType() {
+	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	us.EXPECT().GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryAgent, mock.Anything, 0, false).Return(
+		&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "default"}},
+		}, nil)
+	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+	err := svc.validateAllowedAgentTypes(context.Background(), []string{"ghost"})
+	assert.ErrorIs(suite.T(), err, ErrFKInvalidAgentType)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateAllowedAgentTypes_ServiceErrorPropagated() {
+	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	us.EXPECT().GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryAgent, mock.Anything, 0, false).
+		Return(nil, &tidcommon.ServiceError{Code: "ERR"})
+	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+	err := svc.validateAllowedAgentTypes(context.Background(), []string{"default"})
+	assert.ErrorIs(suite.T(), err, ErrAgentSchemaLookupFailed)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateAllowedAgentTypes_AnyAgentTypeAccepted() {
+	// No entity type lookup is expected: the wildcard names no handle.
+	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+	assert.NoError(suite.T(), svc.validateAllowedAgentTypes(context.Background(), []string{"*"}))
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateAllowedAgentTypes_AnyAgentTypeWithOtherEntriesRejected() {
+	for _, allowed := range [][]string{{"*", "default"}, {"default", "*"}, {"*", "*"}} {
+		us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+		svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+		err := svc.validateAllowedAgentTypes(context.Background(), allowed)
+		assert.ErrorIs(suite.T(), err, ErrFKAnyAgentTypeNotAlone, "allowedAgentTypes %v", allowed)
+	}
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateAllowedUserTypes_AnyAgentTypeIsNotAUserType() {
+	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	us.EXPECT().GetEntityTypeList(mock.Anything, entitytypepkg.TypeCategoryUser, mock.Anything, 0, false).Return(
+		&entitytypepkg.EntityTypeListResponse{
+			TotalResults: 1,
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "customer"}},
+		}, nil)
+	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+	err := svc.validateAllowedUserTypes(context.Background(), []string{"*"})
+	assert.ErrorIs(suite.T(), err, ErrFKInvalidUserType)
+}
+
 // ----- resolveFlowDefaults -----
 
 func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_NilOrNoMgtIsNoOp() {
 	svc := &inboundClientService{}
 	c := validInboundClient()
-	assert.NoError(suite.T(), svc.resolveFlowDefaults(context.Background(), &c))
+	assert.NoError(suite.T(), svc.resolveFlowDefaults(context.Background(), &c, nil))
 
 	svc2 := &inboundClientService{flowMgt: nil}
 	c2 := validInboundClient()
-	assert.NoError(suite.T(), svc2.resolveFlowDefaults(context.Background(), &c2))
+	assert.NoError(suite.T(), svc2.resolveFlowDefaults(context.Background(), &c2, nil))
+}
+
+func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_RequiresDeviceGrantFlowWhenGrantEnabled() {
+	svc := &inboundClientService{}
+	client := &inboundmodel.InboundClient{ID: "app-1"}
+	oauthProfile := &providers.OAuthProfile{
+		GrantTypes: []string{string(providers.GrantTypeDeviceCode)},
+	}
+
+	err := svc.resolveFlowDefaults(context.Background(), client, oauthProfile)
+	assert.ErrorIs(suite.T(), err, ErrFKDeviceGrantFlowRequired)
+}
+
+func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_UsesExplicitDeviceGrantFlow() {
+	flowMgt := flowmgtmock.NewFlowMgtServiceInterfaceMock(suite.T())
+	flowMgt.EXPECT().ResolveEffectiveFlowID(
+		mock.Anything, "", "", providers.FlowTypeAuthentication).Return("", nil).Once()
+	flowMgt.EXPECT().ResolveEffectiveFlowID(
+		mock.Anything, "", "", providers.FlowTypeSignOut).Return("", nil).Once()
+	svc := &inboundClientService{flowMgt: flowMgt}
+	client := &inboundmodel.InboundClient{ID: "app-1", DeviceGrantFlowID: "device-flow-1"}
+	oauthProfile := &providers.OAuthProfile{
+		GrantTypes: []string{string(providers.GrantTypeDeviceCode)},
+	}
+
+	err := svc.resolveFlowDefaults(context.Background(), client, oauthProfile)
+
+	suite.NoError(err)
+	suite.Equal("device-flow-1", client.DeviceGrantFlowID)
 }
 
 func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_RecoveryFlowDisabledWhenEmpty() {
@@ -1673,7 +2497,7 @@ func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_RecoveryFlow
 		RecoveryFlowID: "",
 	}
 	svc := &inboundClientService{}
-	err := svc.resolveFlowDefaults(context.Background(), c)
+	err := svc.resolveFlowDefaults(context.Background(), c, nil)
 	assert.NoError(suite.T(), err)
 	assert.False(suite.T(), c.IsRecoveryFlowEnabled)
 }
@@ -1686,7 +2510,7 @@ func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_RecoveryFlow
 		IsRecoveryFlowEnabled: true,
 	}
 	svc := &inboundClientService{}
-	err := svc.resolveFlowDefaults(context.Background(), c)
+	err := svc.resolveFlowDefaults(context.Background(), c, nil)
 	assert.NoError(suite.T(), err)
 	assert.True(suite.T(), c.IsRecoveryFlowEnabled)
 	assert.Equal(suite.T(), "recovery-1", c.RecoveryFlowID)
@@ -1713,7 +2537,7 @@ func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_ResolvesAllF
 		IsRecoveryFlowEnabled:     true,
 		SignOutFlowID:             "so-1",
 	}
-	err := svc.resolveFlowDefaults(context.Background(), c)
+	err := svc.resolveFlowDefaults(context.Background(), c, nil)
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), "auth-1", c.AuthFlowID)
 	assert.Equal(suite.T(), "reg-1", c.RegistrationFlowID)
@@ -1723,27 +2547,49 @@ func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_ResolvesAllF
 	assert.Equal(suite.T(), "so-1", c.SignOutFlowID)
 }
 
-// Registration/recovery/signout resolve to empty when no explicit or OU override exists
-// (their server-default handles are intentionally unconfigured).
+// SignOut resolves to empty when no explicit or OU override exists (its server-default handle
+// is intentionally unconfigured). Registration/recovery are skipped entirely because their
+// enable flags are false — the caller has not asked for those bindings.
 func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_NonAuthFlowsEmptyWhenNoOverride() {
 	flowMgt := flowmgtmock.NewFlowMgtServiceInterfaceMock(suite.T())
 	flowMgt.EXPECT().ResolveEffectiveFlowID(
 		mock.Anything, "auth-1", "", providers.FlowTypeAuthentication).Return("auth-1", nil).Once()
 	flowMgt.EXPECT().ResolveEffectiveFlowID(
-		mock.Anything, "", "", providers.FlowTypeRegistration).Return("", nil).Once()
-	flowMgt.EXPECT().ResolveEffectiveFlowID(
-		mock.Anything, "", "", providers.FlowTypeRecovery).Return("", nil).Once()
-	flowMgt.EXPECT().ResolveEffectiveFlowID(
 		mock.Anything, "", "", providers.FlowTypeSignOut).Return("", nil).Once()
 	svc := &inboundClientService{flowMgt: flowMgt}
 	c := &inboundmodel.InboundClient{ID: "p1", AuthFlowID: "auth-1"}
-	err := svc.resolveFlowDefaults(context.Background(), c)
+	err := svc.resolveFlowDefaults(context.Background(), c, nil)
 	assert.NoError(suite.T(), err)
 	assert.Empty(suite.T(), c.RegistrationFlowID)
 	assert.False(suite.T(), c.IsRegistrationFlowEnabled)
 	assert.Empty(suite.T(), c.RecoveryFlowID)
 	assert.False(suite.T(), c.IsRecoveryFlowEnabled)
 	assert.Empty(suite.T(), c.SignOutFlowID)
+}
+
+// When the enable flag is false, an incoming registration/recovery flow ID is cleared and no
+// default resolution runs.
+func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_DisabledFlagClearsFlowIDs() {
+	flowMgt := flowmgtmock.NewFlowMgtServiceInterfaceMock(suite.T())
+	flowMgt.EXPECT().ResolveEffectiveFlowID(
+		mock.Anything, "auth-1", "", providers.FlowTypeAuthentication).Return("auth-1", nil).Once()
+	flowMgt.EXPECT().ResolveEffectiveFlowID(
+		mock.Anything, "", "", providers.FlowTypeSignOut).Return("", nil).Once()
+	svc := &inboundClientService{flowMgt: flowMgt}
+	c := &inboundmodel.InboundClient{
+		ID:                        "p1",
+		AuthFlowID:                "auth-1",
+		RegistrationFlowID:        "reg-1",
+		IsRegistrationFlowEnabled: false,
+		RecoveryFlowID:            "rec-1",
+		IsRecoveryFlowEnabled:     false,
+	}
+	err := svc.resolveFlowDefaults(context.Background(), c, nil)
+	assert.NoError(suite.T(), err)
+	assert.Empty(suite.T(), c.RegistrationFlowID)
+	assert.False(suite.T(), c.IsRegistrationFlowEnabled)
+	assert.Empty(suite.T(), c.RecoveryFlowID)
+	assert.False(suite.T(), c.IsRecoveryFlowEnabled)
 }
 
 // ResolveEffectiveFlowID errors are mapped to the correct sentinel errors for each flow type.
@@ -1773,19 +2619,28 @@ func (suite *InboundClientServiceTestSuite) TestResolveFlowDefaults_ResolveError
 				flowMgt.EXPECT().ResolveEffectiveFlowID(
 					mock.Anything, mock.Anything, "", providers.FlowTypeAuthentication).Return("auth-1", nil).Once()
 			}
-			if tt.flowType == providers.FlowTypeRecovery || tt.flowType == providers.FlowTypeSignOut {
+			if tt.flowType == providers.FlowTypeSignOut {
+				// The IsRegistrationFlowEnabled / IsRecoveryFlowEnabled flags are true in the
+				// test client below, so both reg and recovery resolves precede the sign-out call.
 				flowMgt.EXPECT().ResolveEffectiveFlowID(
 					mock.Anything, mock.Anything, "", providers.FlowTypeRegistration).Return("", nil).Once()
-			}
-			if tt.flowType == providers.FlowTypeSignOut {
 				flowMgt.EXPECT().ResolveEffectiveFlowID(
 					mock.Anything, mock.Anything, "", providers.FlowTypeRecovery).Return("", nil).Once()
+			}
+			if tt.flowType == providers.FlowTypeRecovery {
+				flowMgt.EXPECT().ResolveEffectiveFlowID(
+					mock.Anything, mock.Anything, "", providers.FlowTypeRegistration).Return("", nil).Once()
 			}
 			flowMgt.EXPECT().ResolveEffectiveFlowID(
 				mock.Anything, mock.Anything, "", tt.flowType).Return("", tt.resolveErr).Once()
 			svc := &inboundClientService{flowMgt: flowMgt}
-			c := &inboundmodel.InboundClient{ID: "p1", AuthFlowID: "auth-1"}
-			err := svc.resolveFlowDefaults(context.Background(), c)
+			c := &inboundmodel.InboundClient{
+				ID:                        "p1",
+				AuthFlowID:                "auth-1",
+				IsRegistrationFlowEnabled: true,
+				IsRecoveryFlowEnabled:     true,
+			}
+			err := svc.resolveFlowDefaults(context.Background(), c, nil)
 			assert.ErrorIs(suite.T(), err, tt.expectedErr)
 		})
 	}
@@ -1877,6 +2732,40 @@ func (suite *InboundClientServiceTestSuite) TestResolveInboundAuthProfileHandles
 	flowMgt.AssertNotCalled(suite.T(), "GetFlowByHandle", mock.Anything, mock.Anything, mock.Anything)
 }
 
+func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_DisabledRegistrationClearsID() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().CreateInboundClient(mock.Anything, mock.MatchedBy(func(c inboundmodel.InboundClient) bool {
+		return c.RegistrationFlowID == "" && !c.IsRegistrationFlowEnabled
+	})).Return(nil)
+
+	svc := newServiceForTest(store)
+	client := ptrInboundClient()
+	client.RegistrationFlowID = "reg-stale"
+	client.IsRegistrationFlowEnabled = false
+	err := svc.CreateInboundClient(context.Background(), client, nil, false)
+
+	assert.NoError(suite.T(), err)
+}
+
+func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_DisabledRecoveryClearsID() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().UpdateInboundClient(mock.Anything, mock.MatchedBy(func(c inboundmodel.InboundClient) bool {
+		return c.RecoveryFlowID == "" && !c.IsRecoveryFlowEnabled
+	})).Return(nil)
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(nil, ErrInboundClientNotFound)
+
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, nil, nil, nil, noopCIMDService{}, nil, nil)
+	client := ptrInboundClient()
+	client.RecoveryFlowID = "rec-stale"
+	client.IsRecoveryFlowEnabled = false
+	err := svc.UpdateInboundClient(context.Background(), client, nil, false, "")
+
+	assert.NoError(suite.T(), err)
+}
+
 func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_WithoutRecoveryFlow() {
 	store := newInboundClientStoreInterfaceMock(suite.T())
 	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
@@ -1903,7 +2792,8 @@ func (suite *InboundClientServiceTestSuite) TestUpdateInboundClient_WithRecovery
 	})).Return(nil)
 	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, "p1").Return(nil, ErrInboundClientNotFound)
 
-	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, nil)
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, nil, nil, nil, noopCIMDService{}, nil, nil)
 	client := ptrInboundClient()
 	client.RecoveryFlowID = "recovery-1"
 	client.IsRecoveryFlowEnabled = true
@@ -1932,6 +2822,31 @@ func TestCertOperationError_ErrorAndIsClientError(t *testing.T) {
 	empty := &CertOperationError{}
 	assert.Equal(t, "certificate operation failed", empty.Error())
 	assert.False(t, empty.IsClientError())
+}
+
+func TestUsesClientSecret(t *testing.T) {
+	tests := []struct {
+		name   string
+		config providers.OAuthConfigWithSecret
+		want   bool
+	}{
+		{"client_secret_basic", providers.OAuthConfigWithSecret{
+			TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodClientSecretBasic}, true},
+		{"client_secret_post", providers.OAuthConfigWithSecret{
+			TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodClientSecretPost}, true},
+		{"private_key_jwt", providers.OAuthConfigWithSecret{
+			TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodPrivateKeyJWT}, false},
+		{"none", providers.OAuthConfigWithSecret{
+			TokenEndpointAuthMethod: providers.TokenEndpointAuthMethodNone}, false},
+		{"public client", providers.OAuthConfigWithSecret{PublicClient: true}, false},
+		{"unset method", providers.OAuthConfigWithSecret{}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, UsesClientSecret(&tt.config))
+		})
+	}
+	assert.False(t, UsesClientSecret(nil))
 }
 
 // ----- validateGrantAndResponseTypes branch coverage -----
@@ -2168,6 +3083,14 @@ func (suite *InboundClientServiceTestSuite) TestValidateFKs_RecoveryFlowErrorPro
 	assert.ErrorIs(suite.T(), svc.validateFKs(context.Background(), c), ErrFKInvalidRecoveryFlow)
 }
 
+func (suite *InboundClientServiceTestSuite) TestValidateFKs_DeviceGrantFlowErrorPropagated() {
+	flowMgt := flowmgtmock.NewFlowMgtServiceInterfaceMock(suite.T())
+	flowMgt.EXPECT().IsValidFlow(mock.Anything, "bad", providers.FlowTypeDeviceGrant).Return(false, nil)
+	svc := &inboundClientService{flowMgt: flowMgt}
+	c := &inboundmodel.InboundClient{DeviceGrantFlowID: "bad"}
+	assert.ErrorIs(suite.T(), svc.validateFKs(context.Background(), c), ErrFKInvalidDeviceGrantFlow)
+}
+
 func (suite *InboundClientServiceTestSuite) TestValidateFKs_AllPassWithEmptyOptionals() {
 	svc := &inboundClientService{}
 	c := &inboundmodel.InboundClient{}
@@ -2206,7 +3129,7 @@ func (suite *InboundClientServiceTestSuite) TestRevalidateFKs_FlowMismatchSurfac
 	flowMgt.EXPECT().GetReachableCallTargets(mock.Anything, "auth").Return(
 		[]flowmgt.CallTarget{{FlowID: "reg-b", FlowType: providers.FlowTypeRegistration}}, nil)
 	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
-		nil, nil, nil, nil, flowMgt, nil).(*inboundClientService)
+		nil, nil, nil, nil, flowMgt, nil, nil, nil, noopCIMDService{}, nil, nil)
 
 	err := svc.RevalidateFKs(context.Background(), "app-1")
 	var fm *FlowMismatchError
@@ -2262,7 +3185,7 @@ func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_EmptyCl
 
 func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_EntityNotFound() {
 	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
-	ep.EXPECT().IdentifyEntity(mock.Anything).Return(nil, &entityprovider.EntityProviderError{
+	ep.EXPECT().IdentifyEntity(mock.Anything, mock.Anything).Return(nil, &entityprovider.EntityProviderError{
 		Code: entityprovider.ErrorCodeEntityNotFound,
 	})
 	svc := &inboundClientService{entityProvider: ep, store: newInboundClientStoreInterfaceMock(suite.T())}
@@ -2273,7 +3196,7 @@ func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_EntityN
 
 func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_IdentifyErrorPropagated() {
 	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
-	ep.EXPECT().IdentifyEntity(mock.Anything).Return(nil, &entityprovider.EntityProviderError{
+	ep.EXPECT().IdentifyEntity(mock.Anything, mock.Anything).Return(nil, &entityprovider.EntityProviderError{
 		Code: entityprovider.ErrorCodeSystemError, Message: "boom",
 	})
 	svc := &inboundClientService{entityProvider: ep, store: newInboundClientStoreInterfaceMock(suite.T())}
@@ -2284,7 +3207,7 @@ func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_Identif
 
 func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_NilEntityID() {
 	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
-	ep.EXPECT().IdentifyEntity(mock.Anything).Return(nil, nil)
+	ep.EXPECT().IdentifyEntity(mock.Anything, mock.Anything).Return(nil, nil)
 	svc := &inboundClientService{entityProvider: ep, store: newInboundClientStoreInterfaceMock(suite.T())}
 	got, err := svc.GetOAuthClientByClientID(context.Background(), "x")
 	assert.NoError(suite.T(), err)
@@ -2296,8 +3219,8 @@ const testServiceEntityID = "ent-1"
 func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_GetEntityNotFound() {
 	id := testServiceEntityID
 	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
-	ep.EXPECT().IdentifyEntity(mock.Anything).Return(&id, nil)
-	ep.EXPECT().GetEntity(id).Return(nil, &entityprovider.EntityProviderError{
+	ep.EXPECT().IdentifyEntity(mock.Anything, mock.Anything).Return(&id, nil)
+	ep.EXPECT().GetEntityProfile(mock.Anything, id).Return(nil, &entityprovider.EntityProviderError{
 		Code: entityprovider.ErrorCodeEntityNotFound,
 	})
 	svc := &inboundClientService{entityProvider: ep, store: newInboundClientStoreInterfaceMock(suite.T())}
@@ -2309,8 +3232,8 @@ func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_GetEnti
 func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_OAuthProfileNotFoundReturnsNil() {
 	id := testServiceEntityID
 	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
-	ep.EXPECT().IdentifyEntity(mock.Anything).Return(&id, nil)
-	ep.EXPECT().GetEntity(id).Return(&providers.Entity{ID: id, OUID: "ou-1"}, nil)
+	ep.EXPECT().IdentifyEntity(mock.Anything, mock.Anything).Return(&id, nil)
+	ep.EXPECT().GetEntityProfile(mock.Anything, id).Return(&providers.Entity{ID: id, OUID: "ou-1"}, nil)
 
 	store := newInboundClientStoreInterfaceMock(suite.T())
 	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, id).Return(nil, ErrInboundClientNotFound)
@@ -2321,11 +3244,36 @@ func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_OAuthPr
 	assert.Nil(suite.T(), got)
 }
 
+// A registered CIMD client resolves like any application.
+func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_CIMDClient() {
+	clientID := "https://client.example.com/client.json"
+	id := testServiceEntityID
+	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
+	ep.EXPECT().IdentifyEntity(mock.Anything, mock.Anything).Return(&id, nil)
+	ep.EXPECT().GetEntityProfile(mock.Anything, id).Return(&providers.Entity{ID: id, OUID: "ou-1"}, nil)
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, id).Return(&providers.OAuthProfile{
+		ClientIDMetadataDocument: true,
+		TokenEndpointAuthMethod:  string(providers.TokenEndpointAuthMethodNone),
+		PublicClient:             true,
+	}, nil)
+	certSvc := certmock.NewCertificateServiceInterfaceMock(suite.T())
+	certSvc.EXPECT().GetCertificateByReference(mock.Anything, cert.CertificateReferenceTypeOAuthApp,
+		clientID).Return(nil, &cert.ErrorCertificateNotFound)
+	svc := &inboundClientService{entityProvider: ep, store: store, certService: certSvc}
+
+	got, err := svc.GetOAuthClientByClientID(context.Background(), clientID)
+
+	suite.NoError(err)
+	suite.Require().NotNil(got)
+	suite.True(got.ClientIDMetadataDocument)
+}
+
 func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_StoreErrorPropagated() {
 	id := testServiceEntityID
 	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
-	ep.EXPECT().IdentifyEntity(mock.Anything).Return(&id, nil)
-	ep.EXPECT().GetEntity(id).Return(&providers.Entity{ID: id, OUID: "ou-1"}, nil)
+	ep.EXPECT().IdentifyEntity(mock.Anything, mock.Anything).Return(&id, nil)
+	ep.EXPECT().GetEntityProfile(mock.Anything, id).Return(&providers.Entity{ID: id, OUID: "ou-1"}, nil)
 
 	storeErr := errors.New("db down")
 	store := newInboundClientStoreInterfaceMock(suite.T())
@@ -2335,6 +3283,72 @@ func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByClientID_StoreEr
 	got, err := svc.GetOAuthClientByClientID(context.Background(), "x")
 	assert.ErrorIs(suite.T(), err, storeErr)
 	assert.Nil(suite.T(), got)
+}
+
+// ----- GetOAuthClientByEntityID -----
+
+func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByEntityID_NoEntityProvider() {
+	svc := newServiceForTest(newInboundClientStoreInterfaceMock(suite.T())).(*inboundClientService)
+	got, err := svc.GetOAuthClientByEntityID(context.Background(), testServiceEntityID)
+	assert.ErrorContains(suite.T(), err, "entity provider not configured")
+	assert.Nil(suite.T(), got)
+}
+
+func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByEntityID_EmptyEntityID() {
+	svc := &inboundClientService{
+		entityProvider: entityprovidermock.NewEntityProviderInterfaceMock(suite.T()),
+		store:          newInboundClientStoreInterfaceMock(suite.T()),
+	}
+	got, err := svc.GetOAuthClientByEntityID(context.Background(), "")
+	assert.NoError(suite.T(), err)
+	assert.Nil(suite.T(), got)
+}
+
+func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByEntityID_EntityNotFound() {
+	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
+	ep.EXPECT().GetEntityProfile(mock.Anything, testServiceEntityID).Return(nil, &entityprovider.EntityProviderError{
+		Code: entityprovider.ErrorCodeEntityNotFound,
+	})
+	svc := &inboundClientService{entityProvider: ep, store: newInboundClientStoreInterfaceMock(suite.T())}
+	got, err := svc.GetOAuthClientByEntityID(context.Background(), testServiceEntityID)
+	assert.NoError(suite.T(), err)
+	assert.Nil(suite.T(), got)
+}
+
+func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByEntityID_NoClientIDReturnsNil() {
+	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
+	ep.EXPECT().GetEntityProfile(mock.Anything, testServiceEntityID).
+		Return(&providers.Entity{ID: testServiceEntityID}, nil)
+	svc := &inboundClientService{entityProvider: ep, store: newInboundClientStoreInterfaceMock(suite.T())}
+	got, err := svc.GetOAuthClientByEntityID(context.Background(), testServiceEntityID)
+	assert.NoError(suite.T(), err)
+	assert.Nil(suite.T(), got)
+}
+
+func (suite *InboundClientServiceTestSuite) TestGetOAuthClientByEntityID_BuildsClient() {
+	ep := entityprovidermock.NewEntityProviderInterfaceMock(suite.T())
+	ep.EXPECT().GetEntityProfile(mock.Anything, testServiceEntityID).Return(&providers.Entity{
+		ID:               testServiceEntityID,
+		OUID:             "ou-1",
+		SystemAttributes: json.RawMessage(`{"clientId":"client-1"}`),
+	}, nil)
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().GetOAuthProfileByEntityID(mock.Anything, testServiceEntityID).Return(
+		&providers.OAuthProfile{BackchannelLogoutURI: "https://rp.example.com/bcl"}, nil)
+	mockCert := certmock.NewCertificateServiceInterfaceMock(suite.T())
+	mockCert.EXPECT().
+		GetCertificateByReference(mock.Anything, cert.CertificateReferenceTypeOAuthApp, "client-1").
+		Return(nil, &cert.ErrorCertificateNotFound)
+	svc := &inboundClientService{entityProvider: ep, store: store, certService: mockCert}
+
+	got, err := svc.GetOAuthClientByEntityID(context.Background(), testServiceEntityID)
+
+	assert.NoError(suite.T(), err)
+	suite.Require().NotNil(got)
+	assert.Equal(suite.T(), testServiceEntityID, got.ID)
+	assert.Equal(suite.T(), "client-1", got.ClientID)
+	assert.Equal(suite.T(), "ou-1", got.OUID)
+	assert.Equal(suite.T(), "https://rp.example.com/bcl", got.BackchannelLogoutURI)
 }
 
 func (suite *InboundClientServiceTestSuite) TestCollectConfiguredUserAttributes_AllNil() {
@@ -2436,7 +3450,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_NoOpWhenN
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ValidAssertionAttribute() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}, {Attribute: "name"}}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2447,7 +3462,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ValidAsse
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_InvalidAssertionAttribute() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2456,9 +3472,41 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_InvalidAs
 		context.Background(), []string{"employee"}, assertion, nil), ErrInvalidUserAttribute)
 }
 
+func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_VerificationClaims() {
+	tests := []struct {
+		name      string
+		attribute string
+		wantErr   error
+	}{
+		{name: "email contact", attribute: "email_verified"},
+		{name: "mobile contact", attribute: "mobile_verified"},
+		{name: "not a contact", attribute: "name_verified", wantErr: ErrInvalidUserAttribute},
+	}
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+			us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+				entitytypepkg.AttributeFilter{AllowNonCredential: true}).
+				Return([]entitytypepkg.AttributeInfo{{Attribute: "email", Type: "email"},
+					{Attribute: "mobile", Type: "mobile"}, {Attribute: "name", Type: "string"}}, nil)
+			svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+
+			assertion := &inboundmodel.AssertionConfig{UserAttributes: []string{tc.attribute}}
+			err := svc.validateUserAttributesAgainstAllowedTypes(
+				context.Background(), []string{"employee"}, assertion, nil)
+			if tc.wantErr != nil {
+				assert.ErrorIs(suite.T(), err, tc.wantErr)
+				return
+			}
+			assert.NoError(suite.T(), err)
+		})
+	}
+}
+
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ValidAccessTokenAttribute() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2475,7 +3523,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ValidAcce
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_InvalidAccessTokenAttribute() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2492,7 +3541,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_InvalidAc
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_InvalidIDTokenAttribute() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2507,7 +3557,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_InvalidID
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_InvalidUserInfoAttribute() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2520,7 +3571,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_InvalidUs
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ClientErrorMapsToFKError() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return(nil, &tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: "ERR"})
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2531,7 +3583,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ClientErr
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ServerErrorMapsToLookupFailed() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return(nil, &tidcommon.ServiceError{Type: tidcommon.ServerErrorType, Code: "SRV"})
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2542,9 +3595,11 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ServerErr
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_UnionAcrossMultipleTypes() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "contractor", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "contractor",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "agency_name"}}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2556,7 +3611,8 @@ func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_UnionAcro
 
 func (suite *InboundClientServiceTestSuite) TestValidateUserAttributes_ComputedAttributesSkipSchemaCheck() {
 	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
 
@@ -2592,12 +3648,14 @@ func (suite *InboundClientServiceTestSuite) TestCreateInboundClient_RejectsInval
 	us.EXPECT().GetEntityTypeList(mock.Anything, mock.Anything, mock.Anything, 0, false).Return(
 		&entitytypepkg.EntityTypeListResponse{
 			TotalResults: 1,
-			Types:        []entitytypepkg.EntityTypeListItem{{Name: "employee"}},
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "employee"}},
 		}, nil)
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 
-	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, us)
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, us, nil, nil, noopCIMDService{}, nil, nil)
 
 	c := validInboundClient()
 	c.AllowedUserTypes = []string{"employee"}
@@ -2615,12 +3673,14 @@ func (suite *InboundClientServiceTestSuite) TestValidate_RejectsInvalidUserAttri
 	us.EXPECT().GetEntityTypeList(mock.Anything, mock.Anything, mock.Anything, 0, false).Return(
 		&entitytypepkg.EntityTypeListResponse{
 			TotalResults: 1,
-			Types:        []entitytypepkg.EntityTypeListItem{{Name: "employee"}},
+			Types:        []entitytypepkg.EntityTypeListItem{{Handle: "employee"}},
 		}, nil)
-	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", false, true, false).
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee",
+		entitytypepkg.AttributeFilter{AllowNonCredential: true}).
 		Return([]entitytypepkg.AttributeInfo{{Attribute: "email"}}, nil)
 
-	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(), nil, nil, nil, nil, nil, us)
+	svc := newInboundClientService(store, transaction.NewNoOpTransactioner(),
+		nil, nil, nil, nil, nil, us, nil, nil, noopCIMDService{}, nil, nil)
 
 	c := validInboundClient()
 	c.AllowedUserTypes = []string{"employee"}
@@ -2631,7 +3691,7 @@ func (suite *InboundClientServiceTestSuite) TestValidate_RejectsInvalidUserAttri
 		},
 	}
 
-	err := svc.Validate(context.Background(), &c, p, true)
+	err := svc.Validate(context.Background(), &c, p, true, "")
 	assert.ErrorIs(suite.T(), err, ErrInvalidUserAttribute)
 }
 
@@ -2786,29 +3846,25 @@ func (suite *InboundClientServiceTestSuite) TestReconcileReferencedFlows_NilFlow
 	assert.NoError(suite.T(), svc.reconcileReferencedFlows(context.Background(), c))
 }
 
-func (suite *InboundClientServiceTestSuite) TestReconcileReferencedFlows_AutoFillsMissingRegistration() {
+func (suite *InboundClientServiceTestSuite) TestReconcileReferencedFlows_DoesNotAutoFillMissingRegistration() {
 	flowMgt := flowmgtmock.NewFlowMgtServiceInterfaceMock(suite.T())
 	flowMgt.EXPECT().GetReachableCallTargets(mock.Anything, "auth").Return(
 		[]flowmgt.CallTarget{{FlowID: "reg-b", FlowType: providers.FlowTypeRegistration}}, nil)
 	svc := &inboundClientService{flowMgt: flowMgt}
-	c := &inboundmodel.InboundClient{
-		AuthFlowID:                "auth",
-		IsRegistrationFlowEnabled: true,
-	}
+	c := &inboundmodel.InboundClient{AuthFlowID: "auth"}
 	suite.Require().NoError(svc.reconcileReferencedFlows(context.Background(), c))
-	assert.Equal(suite.T(), "reg-b", c.RegistrationFlowID)
-	assert.False(suite.T(), c.IsRegistrationFlowEnabled,
-		"auto-fill must force the enable flag to false regardless of its previous value")
+	assert.Empty(suite.T(), c.RegistrationFlowID, "reconcile must not auto-fill RegistrationFlowID")
+	assert.False(suite.T(), c.IsRegistrationFlowEnabled)
 }
 
-func (suite *InboundClientServiceTestSuite) TestReconcileReferencedFlows_AutoFillsMissingRecovery() {
+func (suite *InboundClientServiceTestSuite) TestReconcileReferencedFlows_DoesNotAutoFillMissingRecovery() {
 	flowMgt := flowmgtmock.NewFlowMgtServiceInterfaceMock(suite.T())
 	flowMgt.EXPECT().GetReachableCallTargets(mock.Anything, "auth").Return(
 		[]flowmgt.CallTarget{{FlowID: "rec-b", FlowType: providers.FlowTypeRecovery}}, nil)
 	svc := &inboundClientService{flowMgt: flowMgt}
-	c := &inboundmodel.InboundClient{AuthFlowID: "auth", IsRecoveryFlowEnabled: true}
+	c := &inboundmodel.InboundClient{AuthFlowID: "auth"}
 	suite.Require().NoError(svc.reconcileReferencedFlows(context.Background(), c))
-	assert.Equal(suite.T(), "rec-b", c.RecoveryFlowID)
+	assert.Empty(suite.T(), c.RecoveryFlowID, "reconcile must not auto-fill RecoveryFlowID")
 	assert.False(suite.T(), c.IsRecoveryFlowEnabled)
 }
 
@@ -3074,4 +4130,513 @@ func (suite *InboundClientServiceTestSuite) TestValidateReferencedFlows_WalkerSe
 	assert.ErrorIs(suite.T(),
 		svc.validateReferencedFlows(context.Background(), c),
 		ErrFKFlowServerError)
+}
+
+func subjectAttrFilter() entitytypepkg.AttributeFilter {
+	return entitytypepkg.AttributeFilter{
+		AllowNonCredential: true, RequiredOnly: true, UniqueOnly: true,
+	}
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateSubjectAttributeMapping_NoOpWhenNilMapping() {
+	svc := &inboundClientService{entityType: entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())}
+	assert.NoError(suite.T(), svc.validateSubjectAttributeMapping(
+		context.Background(), nil, []string{"employee"}))
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateSubjectAttributeMapping_NoOpWhenEmptyMapping() {
+	svc := &inboundClientService{entityType: entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())}
+	assert.NoError(suite.T(), svc.validateSubjectAttributeMapping(
+		context.Background(), map[string]string{}, []string{"employee"}))
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateSubjectAttributeMapping_RejectsEmptyAttribute() {
+	svc := &inboundClientService{
+		entityType: entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T()), logger: log.GetLogger()}
+	assert.ErrorIs(suite.T(), svc.validateSubjectAttributeMapping(
+		context.Background(), map[string]string{"employee": ""}, []string{"employee"}),
+		ErrFKInvalidSubjectAttributeMapping)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateSubjectAttributeMapping_RejectsUserTypeNotAllowed() {
+	svc := &inboundClientService{
+		entityType: entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T()), logger: log.GetLogger()}
+	assert.ErrorIs(suite.T(), svc.validateSubjectAttributeMapping(
+		context.Background(), map[string]string{"contractor": "email"}, []string{"employee"}),
+		ErrFKInvalidSubjectAttributeMapping)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateSubjectAttributeMapping_RejectsNonQualifyingAttribute() {
+	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", subjectAttrFilter()).
+		Return([]entitytypepkg.AttributeInfo{{Attribute: "empNo"}}, nil)
+	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+	assert.ErrorIs(suite.T(), svc.validateSubjectAttributeMapping(
+		context.Background(), map[string]string{"employee": "email"}, []string{"employee"}),
+		ErrFKInvalidSubjectAttributeMapping)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateSubjectAttributeMapping_Valid() {
+	for _, kind := range []string{entitytypemodel.TypeString, entitytypemodel.TypeEmail, entitytypemodel.TypeMobile} {
+		suite.Run(kind, func() {
+			schema, err := entitytypemodel.CompileSchema(
+				json.RawMessage(`{"contact":{"type":"` + kind + `","required":true,"unique":true}}`))
+			suite.Require().NoError(err)
+			us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+			us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", subjectAttrFilter()).
+				Return(schema.GetAttributes(subjectAttrFilter()), nil)
+			svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+			assert.NoError(suite.T(), svc.validateSubjectAttributeMapping(
+				context.Background(), map[string]string{"employee": "contact"}, []string{"employee"}))
+		})
+	}
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateSubjectAttributeMapping_RejectsIneligibleTypesAndConstraints() {
+	for _, definition := range []string{
+		`{"type":"number","required":true,"unique":true}`,
+		`{"type":"email","required":false,"unique":true}`,
+		`{"type":"mobile","required":true,"unique":false}`,
+		`{"type":"string","required":true,"unique":true,"credential":true}`,
+	} {
+		suite.Run(definition, func() {
+			schema, err := entitytypemodel.CompileSchema(json.RawMessage(`{"contact":` + definition + `}`))
+			suite.Require().NoError(err)
+			us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+			us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", subjectAttrFilter()).
+				Return(schema.GetAttributes(subjectAttrFilter()), nil)
+			svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+			assert.ErrorIs(suite.T(), svc.validateSubjectAttributeMapping(
+				context.Background(), map[string]string{"employee": "contact"}, []string{"employee"}),
+				ErrFKInvalidSubjectAttributeMapping)
+		})
+	}
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateSubjectAttributeMapping_SchemaLookupError() {
+	us := entitytypemock.NewEntityTypeServiceInterfaceMock(suite.T())
+	us.EXPECT().GetAttributes(mock.Anything, entitytypepkg.TypeCategoryUser, "employee", subjectAttrFilter()).
+		Return(nil, &tidcommon.ServiceError{Code: "ERR"})
+	svc := &inboundClientService{entityType: us, logger: log.GetLogger()}
+	assert.ErrorIs(suite.T(), svc.validateSubjectAttributeMapping(
+		context.Background(), map[string]string{"employee": "email"}, []string{"employee"}),
+		ErrUniqueAttributeLookupFailed)
+}
+
+func (suite *InboundClientServiceTestSuite) TestValidateBackchannelLogoutURI() {
+	cases := []struct {
+		name   string
+		uri    string
+		public bool
+		want   error
+	}{
+		{"empty is allowed", "", false, nil},
+		{"https", "https://rp.example.com/backchannel-logout", false, nil},
+		{"https for a public client", "https://spa.example.com/bcl", true, nil},
+		{"http for a confidential client", "http://rp.internal:8080/bcl", false, nil},
+		{"loopback rejected by default", "https://127.0.0.1/bcl", false, ErrOAuthBackchannelLogoutURIPrivateHost},
+		{"http for a public client", "http://spa.example.com/bcl", true, ErrOAuthBackchannelLogoutURIRequiresHTTPS},
+		{"custom scheme", "myapp://logout", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"no host", "https:///bcl", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"port without host", "https://:443/bcl", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"relative", "/bcl", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"fragment", "https://rp.example.com/bcl#x", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"empty fragment", "https://rp.example.com/bcl#", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"userinfo", "https://user:secret@rp.example.com/bcl", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"port, path and query are allowed", "https://rp.example.com:8443/bcl?tenant=a", false, nil},
+		{"wildcard in host", "https://*.example.com/bcl", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"wildcard in path", "https://rp.example.com/*", false, ErrOAuthInvalidBackchannelLogoutURI},
+		{"unparsable", "https://rp.example.com/%zz", false, ErrOAuthInvalidBackchannelLogoutURI},
+	}
+	for _, tc := range cases {
+		suite.Run(tc.name, func() {
+			p := &providers.OAuthProfile{BackchannelLogoutURI: tc.uri, PublicClient: tc.public}
+			assert.ErrorIs(suite.T(), validateBackchannelLogoutURI(p, false), tc.want)
+		})
+	}
+}
+
+// With private addresses not allowed, as default.json ships server.allow_private_addresses, the guard is on.
+func (suite *InboundClientServiceTestSuite) TestValidateBackchannelLogoutURI_RejectPrivateAddresses() {
+	rejected := []string{
+		"https://localhost/bcl", "https://app.localhost/bcl", "http://127.0.0.1:8080/bcl", "https://[::1]/bcl",
+		"https://169.254.169.254/latest", "https://10.0.0.5/bcl", "https://172.16.1.1/bcl",
+		"https://192.168.1.10/bcl", "https://[fd00::1]/bcl", "https://0.0.0.0/bcl",
+	}
+	for _, uri := range rejected {
+		p := &providers.OAuthProfile{BackchannelLogoutURI: uri}
+		assert.ErrorIs(suite.T(), validateBackchannelLogoutURI(p, false), ErrOAuthBackchannelLogoutURIPrivateHost, uri)
+	}
+	allowed := []string{"https://rp.example.com/bcl", "https://8.8.8.8/bcl", "https://rp.internal/bcl"}
+	for _, uri := range allowed {
+		p := &providers.OAuthProfile{BackchannelLogoutURI: uri}
+		assert.NoError(suite.T(), validateBackchannelLogoutURI(p, false), uri)
+	}
+}
+
+// An operator with relying parties on internal networks can turn the guard off with
+// server.allow_private_addresses.
+func (suite *InboundClientServiceTestSuite) TestValidateBackchannelLogoutURI_GuardOffAcceptsPrivateHosts() {
+	for _, uri := range []string{"https://localhost/bcl", "http://127.0.0.1:8080/bcl", "https://10.0.0.5/bcl"} {
+		p := &providers.OAuthProfile{BackchannelLogoutURI: uri}
+		assert.NoError(suite.T(), validateBackchannelLogoutURI(p, true), uri)
+	}
+}
+
+const (
+	admittedClientID = "m2m-client"
+	admittedAppID    = "m2m-app"
+	ownerOUID        = "m2m-root"
+	otherOUID        = "m2m-child-a"
+	appSharingType   = sharing.ResourceType("application")
+)
+
+// AccessingOUTestSuite covers the rule that decides which organization units a client may be used
+// on behalf of. The caller asks it explicitly; resolution itself stays global.
+type AccessingOUTestSuite struct {
+	suite.Suite
+	sharingSvc *sharingmock.SharingServiceInterfaceMock
+}
+
+func TestAccessingOUTestSuite(t *testing.T) {
+	suite.Run(t, new(AccessingOUTestSuite))
+}
+
+func (s *AccessingOUTestSuite) SetupTest() {
+	s.sharingSvc = sharingmock.NewSharingServiceInterfaceMock(s.T())
+}
+
+// check asks the rule about a client owned by ownerOUID, for the unit named on ctx.
+func (s *AccessingOUTestSuite) check(
+	ctx context.Context, sharingSvc sharing.SharingServiceInterface, category providers.EntityCategory,
+) (bool, *tidcommon.ServiceError) {
+	// Applications are the only shareable category.
+	sharedTypes := NewSharedTypeResolverMock(s.T())
+	sharedTypes.EXPECT().GetSharedResourceType(mock.Anything).RunAndReturn(
+		func(category providers.EntityCategory) (sharing.ResourceType, bool) {
+			return appSharingType, category == providers.EntityCategoryApp
+		}).Maybe()
+	svc := &inboundClientService{
+		sharingService: sharingSvc,
+		sharedTypes:    sharedTypes,
+		logger:         log.GetLogger(),
+	}
+	return svc.IsClientAccessibleFromOU(ctx, &providers.OAuthClient{
+		ID: admittedAppID, ClientID: admittedClientID, OUID: ownerOUID, EntityCategory: category,
+	}, syscontext.GetAccessingOUID(ctx))
+}
+
+// admits asserts the rule answered yes without failing.
+func (s *AccessingOUTestSuite) admits(accessible bool, svcErr *tidcommon.ServiceError) {
+	s.Require().Nil(svcErr)
+	s.True(accessible)
+}
+
+// refuses asserts the rule answered no, which is a decision rather than a failure.
+func (s *AccessingOUTestSuite) refuses(accessible bool, svcErr *tidcommon.ServiceError) {
+	s.Require().Nil(svcErr, "a refusal is an answer, not an error")
+	s.False(accessible)
+}
+
+// A request naming no organization unit is the ordinary one, and the rule stays out of its way
+// entirely: nothing is asked of the sharing framework.
+func (s *AccessingOUTestSuite) TestNoAccessingOULeavesResolutionUntouched() {
+	s.admits(s.check(context.Background(), s.sharingSvc, providers.EntityCategoryApp))
+	s.sharingSvc.AssertNotCalled(s.T(), "IsVisible", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+// A client's own organization unit needs no policy. The framework would answer the same, but only
+// after resolving ownership, and this is the common case on the token path.
+func (s *AccessingOUTestSuite) TestOwnOrganizationUnitNeedsNoPolicy() {
+	ctx := syscontext.WithAccessingOUID(context.Background(), ownerOUID)
+
+	s.admits(s.check(ctx, s.sharingSvc, providers.EntityCategoryApp))
+	s.sharingSvc.AssertNotCalled(s.T(), "IsVisible", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+// A runtime context must NOT skip the check. The token endpoint is a public path, and the security
+// layer marks every public request as an internal runtime caller so the authorization layer lets it
+// through; treating that as "trusted, skip" would disable admission on exactly the requests it
+// exists for, admitting every organization unit that merely exists.
+func (s *AccessingOUTestSuite) TestARuntimeContextStillGetsAccessChecked() {
+	ctx := security.WithRuntimeContext(syscontext.WithAccessingOUID(context.Background(), otherOUID))
+	s.sharingSvc.EXPECT().IsVisible(mock.Anything, appSharingType, admittedAppID, otherOUID).
+		Return(false, nil).Once()
+
+	s.refuses(s.check(ctx, s.sharingSvc, providers.EntityCategoryApp))
+}
+
+// Another organization unit resolves exactly when a sharing policy reached it.
+func (s *AccessingOUTestSuite) TestReachedOrganizationUnitResolves() {
+	ctx := syscontext.WithAccessingOUID(context.Background(), otherOUID)
+	s.sharingSvc.EXPECT().IsVisible(mock.Anything, appSharingType, admittedAppID, otherOUID).
+		Return(true, nil).Once()
+
+	s.admits(s.check(ctx, s.sharingSvc, providers.EntityCategoryApp))
+}
+
+// An organization unit no policy reached does not resolve the client at all. Refusing in resolution
+// rather than at a grant handler is what keeps one registration usable everywhere it is allowed and
+// nowhere else.
+func (s *AccessingOUTestSuite) TestUnreachedOrganizationUnitIsRefused() {
+	ctx := syscontext.WithAccessingOUID(context.Background(), otherOUID)
+	s.sharingSvc.EXPECT().IsVisible(mock.Anything, appSharingType, admittedAppID, otherOUID).
+		Return(false, nil).Once()
+
+	s.refuses(s.check(ctx, s.sharingSvc, providers.EntityCategoryApp))
+}
+
+// Outside the server there is no sharing framework, so nothing can say a client was shared. That
+// refuses every organization unit but the client's own, rather than admitting on the strength of a
+// check that cannot run.
+func (s *AccessingOUTestSuite) TestMissingFrameworkRefusesEveryOtherOrganizationUnit() {
+	ctx := syscontext.WithAccessingOUID(context.Background(), otherOUID)
+
+	s.refuses(s.check(ctx, nil, providers.EntityCategoryApp))
+}
+
+// A kind of client no resource type is registered for cannot be shared, so it is usable in its own
+// organization unit alone. Agents become shareable by gaining an entry, not by changing this.
+func (s *AccessingOUTestSuite) TestAnUnshareableKindIsRefusedElsewhere() {
+	ctx := syscontext.WithAccessingOUID(context.Background(), otherOUID)
+
+	s.refuses(s.check(ctx, s.sharingSvc, providers.EntityCategoryAgent))
+	s.sharingSvc.AssertNotCalled(s.T(), "IsVisible", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+// A failed lookup is not an answer. Reporting it as "not shared" would turn a broken dependency
+// into a refusal the caller would spend time trying to fix in its own configuration.
+func (s *AccessingOUTestSuite) TestLookupFailureIsNotARefusal() {
+	ctx := syscontext.WithAccessingOUID(context.Background(), otherOUID)
+	s.sharingSvc.EXPECT().IsVisible(mock.Anything, appSharingType, admittedAppID, otherOUID).
+		Return(false, &tidcommon.InternalServerError).Once()
+
+	accessible, svcErr := s.check(ctx, s.sharingSvc, providers.EntityCategoryApp)
+
+	s.Require().NotNil(svcErr, "a broken dependency must not read as a policy decision")
+	s.False(accessible)
+}
+
+// An organization unit that does not exist comes back as the client error it is, for the caller to refuse.
+func (s *AccessingOUTestSuite) TestUnknownUnitIsReturnedAsAClientError() {
+	ctx := syscontext.WithAccessingOUID(context.Background(), "no-such-ou")
+	notFound := &tidcommon.ServiceError{Type: tidcommon.ClientErrorType, Code: "OU-1003"}
+	s.sharingSvc.EXPECT().IsVisible(mock.Anything, appSharingType, admittedAppID, "no-such-ou").
+		Return(false, notFound).Once()
+
+	accessible, svcErr := s.check(ctx, s.sharingSvc, providers.EntityCategoryApp)
+
+	s.Equal(notFound, svcErr)
+	s.False(accessible)
+}
+
+// serviceForEntity returns a service whose entity provider finds admittedAppID, owned by ownerOUID, of
+// the given category, or answers with entityErr.
+func (s *AccessingOUTestSuite) serviceForEntity(
+	category providers.EntityCategory, entityErr *entityprovider.EntityProviderError,
+) *inboundClientService {
+	sharedTypes := NewSharedTypeResolverMock(s.T())
+	sharedTypes.EXPECT().GetSharedResourceType(mock.Anything).RunAndReturn(
+		func(category providers.EntityCategory) (sharing.ResourceType, bool) {
+			return appSharingType, category == providers.EntityCategoryApp
+		}).Maybe()
+	ep := entityprovidermock.NewEntityProviderInterfaceMock(s.T())
+	if entityErr != nil {
+		ep.EXPECT().GetEntityProfile(mock.Anything, admittedAppID).Return(nil, entityErr).Maybe()
+	} else {
+		ep.EXPECT().GetEntityProfile(mock.Anything, admittedAppID).Return(
+			&providers.Entity{ID: admittedAppID, OUID: ownerOUID, Category: category}, nil).Maybe()
+	}
+	return &inboundClientService{
+		entityProvider: ep,
+		sharingService: s.sharingSvc,
+		sharedTypes:    sharedTypes,
+		logger:         log.GetLogger(),
+	}
+}
+
+// The entity-addressed check answers the same rule from the client's entity, so it serves clients
+// with no OAuth configuration.
+func (s *AccessingOUTestSuite) TestAccessByEntityIDFollowsTheSameRule() {
+	s.Run("no unit named", func() {
+		s.admits(s.serviceForEntity(providers.EntityCategoryApp, nil).
+			IsClientAccessibleFromOUByEntityID(context.Background(), admittedAppID, ""))
+	})
+	s.Run("its own unit", func() {
+		s.admits(s.serviceForEntity(providers.EntityCategoryApp, nil).
+			IsClientAccessibleFromOUByEntityID(context.Background(), admittedAppID, ownerOUID))
+	})
+	s.Run("a unit a policy reached", func() {
+		s.sharingSvc.EXPECT().IsVisible(mock.Anything, appSharingType, admittedAppID, otherOUID).
+			Return(true, nil).Once()
+		s.admits(s.serviceForEntity(providers.EntityCategoryApp, nil).
+			IsClientAccessibleFromOUByEntityID(context.Background(), admittedAppID, otherOUID))
+	})
+	s.Run("a unit no policy reached", func() {
+		s.sharingSvc.EXPECT().IsVisible(mock.Anything, appSharingType, admittedAppID, otherOUID).
+			Return(false, nil).Once()
+		s.refuses(s.serviceForEntity(providers.EntityCategoryApp, nil).
+			IsClientAccessibleFromOUByEntityID(context.Background(), admittedAppID, otherOUID))
+	})
+	s.Run("an unshareable kind", func() {
+		s.refuses(s.serviceForEntity(providers.EntityCategoryAgent, nil).
+			IsClientAccessibleFromOUByEntityID(context.Background(), admittedAppID, otherOUID))
+	})
+}
+
+// An entity that does not exist is accessible from no unit; one that cannot be read is a failure.
+func (s *AccessingOUTestSuite) TestAccessByEntityIDOfAMissingOrUnreadableEntity() {
+	s.refuses(s.serviceForEntity(providers.EntityCategoryApp, &entityprovider.EntityProviderError{
+		Code: entityprovider.ErrorCodeEntityNotFound,
+	}).IsClientAccessibleFromOUByEntityID(context.Background(), admittedAppID, otherOUID))
+
+	accessible, svcErr := s.serviceForEntity(providers.EntityCategoryApp, &entityprovider.EntityProviderError{
+		Code: entityprovider.ErrorCodeSystemError,
+	}).IsClientAccessibleFromOUByEntityID(context.Background(), admittedAppID, otherOUID)
+	s.False(accessible)
+	s.Equal(&tidcommon.InternalServerError, svcErr)
+	s.sharingSvc.AssertNotCalled(s.T(), "IsVisible", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+// A client is shared exactly when its resource type holds a policy for it.
+func (s *AccessingOUTestSuite) TestClientIsSharedWhenAPolicyExists() {
+	s.Run("a policy exists", func() {
+		s.sharingSvc.EXPECT().ListPolicies(mock.Anything, appSharingType, admittedAppID).
+			Return([]sharing.Policy{{ID: "policy-1"}}, nil).Once()
+		shared, svcErr := s.serviceForEntity(providers.EntityCategoryApp, nil).
+			IsClientShared(context.Background(), admittedAppID)
+		s.Require().Nil(svcErr)
+		s.True(shared)
+	})
+	s.Run("no policy exists", func() {
+		s.sharingSvc.EXPECT().ListPolicies(mock.Anything, appSharingType, admittedAppID).
+			Return([]sharing.Policy{}, nil).Once()
+		shared, svcErr := s.serviceForEntity(providers.EntityCategoryApp, nil).
+			IsClientShared(context.Background(), admittedAppID)
+		s.Require().Nil(svcErr)
+		s.False(shared)
+	})
+}
+
+// A client that cannot hold a policy is not shared, and nothing is asked of the sharing framework.
+func (s *AccessingOUTestSuite) TestClientThatCannotHoldAPolicyIsNotShared() {
+	cases := map[string]*inboundClientService{
+		"an unshareable kind": s.serviceForEntity(providers.EntityCategoryAgent, nil),
+		"an entity that does not exist": s.serviceForEntity(providers.EntityCategoryApp,
+			&entityprovider.EntityProviderError{Code: entityprovider.ErrorCodeEntityNotFound}),
+		"no sharing framework": {logger: log.GetLogger()},
+	}
+	for name, svc := range cases {
+		s.Run(name, func() {
+			shared, svcErr := svc.IsClientShared(context.Background(), admittedAppID)
+			s.Require().Nil(svcErr)
+			s.False(shared)
+		})
+	}
+	s.sharingSvc.AssertNotCalled(s.T(), "ListPolicies", mock.Anything, mock.Anything, mock.Anything)
+}
+
+// A failed lookup is a failure, not an answer that the client is unshared.
+func (s *AccessingOUTestSuite) TestSharedLookupFailureIsNotAnAnswer() {
+	s.sharingSvc.EXPECT().ListPolicies(mock.Anything, appSharingType, admittedAppID).
+		Return(nil, &tidcommon.InternalServerError).Once()
+
+	shared, svcErr := s.serviceForEntity(providers.EntityCategoryApp, nil).
+		IsClientShared(context.Background(), admittedAppID)
+
+	s.False(shared)
+	s.Equal(&tidcommon.InternalServerError, svcErr)
+}
+
+// deletionFlows records the system flows run around a client's deletion and the deletion between them,
+// failing the run of the handle named failing, and the deletion with deleteErr.
+func (suite *InboundClientServiceTestSuite) deletionFlows(failing string, deleteErr error) (
+	InboundClientServiceInterface,
+	*inboundClientStoreInterfaceMock, *[]string, *[]*flowcommon.SystemFlowContext) {
+	order := []string{}
+	runs := []*flowcommon.SystemFlowContext{}
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(false)
+	store.EXPECT().DeleteInboundClient(mock.Anything, "p1").
+		Run(func(context.Context, string) { order = append(order, "deleted") }).Return(deleteErr).Maybe()
+	flows := newSystemFlowProviderMock(suite.T())
+	flows.EXPECT().ExecuteSystemFlow(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, sysCtx *flowcommon.SystemFlowContext) (*flowcommon.SystemFlowResult,
+			*tidcommon.ServiceError) {
+			runs = append(runs, sysCtx)
+			order = append(order, sysCtx.Handle)
+			if sysCtx.Handle == failing {
+				return nil, &tidcommon.InternalServerError
+			}
+			return &flowcommon.SystemFlowResult{RuntimeData: map[string]string{"plan": sysCtx.Handle}}, nil
+		})
+	svc := newServiceForTest(store)
+	suite.Require().NoError(SetSystemFlowProvider(svc, flows))
+	return svc, store, &order, &runs
+}
+
+// Deleting a client revokes what it issued before it goes, and moves the cutoff past the deletion with what
+// the first flow shared.
+func (suite *InboundClientServiceTestSuite) TestDeleteInboundClient_RevokesAroundTheDeletion() {
+	svc, _, order, runs := suite.deletionFlows("", nil)
+
+	suite.Require().NoError(svc.DeleteInboundClient(context.Background(), "p1"))
+
+	inputs := map[string]string{systemFlowInputEntity: "p1"}
+	assert.Equal(suite.T(), []*flowcommon.SystemFlowContext{
+		{Handle: systemFlowInboundClientDeletePre, Inputs: inputs},
+		{Handle: systemFlowRevocationPost, Inputs: inputs,
+			RuntimeData: map[string]string{"plan": systemFlowInboundClientDeletePre}},
+	}, *runs)
+	assert.Equal(suite.T(), []string{systemFlowInboundClientDeletePre, "deleted",
+		systemFlowRevocationPost}, *order)
+}
+
+// A revocation that fails before the deletion deletes nothing.
+func (suite *InboundClientServiceTestSuite) TestDeleteInboundClient_RevocationFailureDeletesNothing() {
+	svc, store, order, _ := suite.deletionFlows(systemFlowInboundClientDeletePre, nil)
+
+	assert.ErrorIs(suite.T(), svc.DeleteInboundClient(context.Background(), "p1"), errRevocationFailed)
+	assert.Equal(suite.T(), []string{systemFlowInboundClientDeletePre}, *order)
+	store.AssertNotCalled(suite.T(), "DeleteInboundClient", mock.Anything, mock.Anything)
+}
+
+// A revocation that fails after the deletion is logged, and the deletion reported as done, since the client
+// is gone and deleting again could not revoke anything more.
+func (suite *InboundClientServiceTestSuite) TestDeleteInboundClient_FailedPostFlowStillDeletes() {
+	svc, _, order, _ := suite.deletionFlows(systemFlowRevocationPost, nil)
+
+	assert.NoError(suite.T(), svc.DeleteInboundClient(context.Background(), "p1"))
+	assert.Equal(suite.T(), []string{systemFlowInboundClientDeletePre, "deleted",
+		systemFlowRevocationPost}, *order)
+}
+
+// A deletion that fails after the pre flow is returned, and the post flow does not run.
+func (suite *InboundClientServiceTestSuite) TestDeleteInboundClient_FailedDeletionRunsOnlyThePreFlow() {
+	storeErr := errors.New("store down")
+	svc, _, order, _ := suite.deletionFlows("", storeErr)
+
+	assert.ErrorIs(suite.T(), svc.DeleteInboundClient(context.Background(), "p1"), storeErr)
+	assert.Equal(suite.T(), []string{systemFlowInboundClientDeletePre, "deleted"}, *order)
+}
+
+// A declarative client is refused before anything is revoked.
+func (suite *InboundClientServiceTestSuite) TestDeleteInboundClient_DeclarativeRunsNoFlow() {
+	store := newInboundClientStoreInterfaceMock(suite.T())
+	store.EXPECT().IsDeclarative(mock.Anything, "p1").Return(true)
+	svc := newServiceForTest(store)
+	suite.Require().NoError(SetSystemFlowProvider(svc, newSystemFlowProviderMock(suite.T())))
+
+	assert.ErrorIs(suite.T(), svc.DeleteInboundClient(context.Background(), "p1"), ErrCannotModifyDeclarative)
+}
+
+// The server injects the flow engine once it exists; a service that cannot take it is reported.
+func (suite *InboundClientServiceTestSuite) TestSetSystemFlowProvider() {
+	service := &inboundClientService{}
+	provider := newSystemFlowProviderMock(suite.T())
+
+	suite.NoError(SetSystemFlowProvider(service, provider))
+	suite.Same(provider, service.systemFlows)
+	suite.Error(SetSystemFlowProvider(NewInboundClientServiceInterfaceMock(suite.T()), provider))
+	suite.Error(SetSystemFlowProvider(nil, provider))
 }

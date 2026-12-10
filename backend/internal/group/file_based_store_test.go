@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package group
 
@@ -151,6 +136,54 @@ func (suite *GroupFileBasedStoreTestSuite) TestGetGroupMemberCount_NonExistentGr
 	suite.Equal(0, count)
 }
 
+func (suite *GroupFileBasedStoreTestSuite) TestGetGroupMember() {
+	suite.seedGroup(groupDeclarativeResource{
+		ID:   "grp1",
+		Name: "Admins",
+		OUID: "ou1",
+		Members: []Member{
+			{ID: "user1", Type: memberTypeEntity},
+			{ID: "group2", Type: MemberTypeGroup},
+		},
+	})
+
+	member, err := suite.store.GetGroupMember(context.Background(), "grp1", "group2")
+	suite.NoError(err)
+	suite.Equal(&Member{ID: "group2", Type: MemberTypeGroup}, member)
+
+	member, err = suite.store.GetGroupMember(context.Background(), "grp1", "user3")
+	suite.NoError(err)
+	suite.Nil(member)
+}
+
+func (suite *GroupFileBasedStoreTestSuite) TestGetGroupMember_NonExistentGroup() {
+	member, err := suite.store.GetGroupMember(context.Background(), "nonexistent", "user1")
+
+	suite.NoError(err)
+	suite.Nil(member)
+}
+
+func (suite *GroupFileBasedStoreTestSuite) TestIsGroupMemberDeclarative() {
+	suite.seedGroup(groupDeclarativeResource{
+		ID:      "grp1",
+		Name:    "Admins",
+		OUID:    "ou1",
+		Members: []Member{{ID: "user1", Type: memberTypeEntity}},
+	})
+
+	declared, err := suite.store.IsGroupMemberDeclarative(context.Background(), "grp1", "user1")
+	suite.NoError(err)
+	suite.True(declared)
+
+	declared, err = suite.store.IsGroupMemberDeclarative(context.Background(), "grp1", "user2")
+	suite.NoError(err)
+	suite.False(declared)
+
+	declared, err = suite.store.IsGroupMemberDeclarative(context.Background(), "nonexistent", "user1")
+	suite.NoError(err)
+	suite.False(declared)
+}
+
 func (suite *GroupFileBasedStoreTestSuite) TestCheckGroupNameConflictForCreate() {
 	suite.seedGroup(groupDeclarativeResource{ID: "grp1", Name: "Admins", OUID: "ou1"})
 	suite.seedGroup(groupDeclarativeResource{ID: "grp2", Name: "Admins", OUID: "ou2"})
@@ -282,6 +315,20 @@ func (suite *GroupFileBasedStoreTestSuite) TestImmutability() {
 		{ID: "user1", Type: MemberTypeUser},
 	})
 	suite.Error(err)
+}
+
+// Declared memberships are not writable, so the writable membership lookup leaves them out.
+func (suite *GroupFileBasedStoreTestSuite) TestGetMemberGroupIDs_IgnoresDeclaredMembers() {
+	suite.seedGroup(groupDeclarativeResource{ID: "declared-grp", Name: "Declared", OUID: "ou1",
+		Members: []Member{{ID: "user1", Type: MemberTypeUser}}})
+	declared, err := suite.store.GetTransitiveGroupsForEntity(context.Background(), "user1")
+	suite.Require().NoError(err)
+	suite.Len(declared, 1)
+
+	groupIDs, err := suite.store.GetMemberGroupIDs(context.Background(), string(memberTypeEntity), "user1")
+
+	suite.NoError(err)
+	suite.Empty(groupIDs)
 }
 
 func (suite *GroupFileBasedStoreTestSuite) TestCreate_ImplementsStorer() {
@@ -511,3 +558,103 @@ func (suite *GroupFileBasedStoreTestSuite) TestGetTransitiveGroupsForEntity_NoCy
 
 // Ensure the return type satisfies entity.GroupMembershipProvider.
 var _ entitypkg.GroupMembershipProvider = (*fileBasedGroupStore)(nil)
+
+// A malformed declarative entry must fail the ancestor lookup rather than being skipped. A skipped
+// entry could be a parent, and a short ancestor list understates what membership in a group confers.
+func (suite *GroupFileBasedStoreTestSuite) TestGetDirectGroupParents_MalformedEntryFailsClosed() {
+	parent := groupDeclarativeResource{
+		ID:      "parent-grp",
+		Name:    "Parent",
+		OUID:    "ou1",
+		Members: []Member{{ID: "child-grp", Type: MemberTypeGroup}},
+	}
+	suite.Require().NoError(suite.store.GenericFileBasedStore.Create(parent.ID, &parent))
+	// Bypass the typed Create so a malformed entry lands in the store.
+	suite.Require().NoError(suite.store.GenericFileBasedStore.Create("broken-grp", "not a group"))
+
+	parents, err := suite.store.GetDirectGroupParents(context.Background(), []string{"child-grp"})
+
+	suite.Error(err, "a malformed declarative group must not be silently skipped")
+	suite.Nil(parents)
+}
+
+// The happy path must still resolve parents when every entry parses.
+func (suite *GroupFileBasedStoreTestSuite) TestGetDirectGroupParents_ResolvesWhenAllEntriesParse() {
+	parent := groupDeclarativeResource{
+		ID:      "ok-parent",
+		Name:    "Parent",
+		OUID:    "ou1",
+		Members: []Member{{ID: "ok-child", Type: MemberTypeGroup}},
+	}
+	suite.Require().NoError(suite.store.GenericFileBasedStore.Create(parent.ID, &parent))
+
+	parents, err := suite.store.GetDirectGroupParents(context.Background(), []string{"ok-child"})
+
+	suite.NoError(err)
+	suite.Contains(parents, "ok-parent")
+}
+
+func (suite *GroupFileBasedStoreTestSuite) TestGetGroupListByProject() {
+	suite.seedGroup(groupDeclarativeResource{ID: "grp1", Name: "Admins", OUID: "ou1", ProjectID: "project-1"})
+	suite.seedGroup(groupDeclarativeResource{ID: "grp2", Name: "Engineers", OUID: "ou2", ProjectID: "project-1"})
+	suite.seedGroup(groupDeclarativeResource{ID: "grp3", Name: "Finance", OUID: "ou1", ProjectID: "project-2"})
+	suite.seedGroup(groupDeclarativeResource{ID: "grp4", Name: "Support", OUID: "ou1"})
+
+	count, err := suite.store.GetGroupListCountByProject(context.Background(), "project-1", nil)
+	suite.NoError(err)
+	suite.Equal(2, count)
+
+	count, err = suite.store.GetGroupListCountByProject(context.Background(), "project-1", []string{"ou1"})
+	suite.NoError(err)
+	suite.Equal(1, count)
+
+	groups, err := suite.store.GetGroupListByProject(context.Background(), "project-1", nil, 1, 1)
+	suite.NoError(err)
+	suite.Len(groups, 1)
+	suite.Equal("project-1", groups[0].ProjectID)
+	suite.True(groups[0].IsReadOnly)
+
+	groups, err = suite.store.GetGroupListByProject(context.Background(), "project-1", nil, 10, 5)
+	suite.NoError(err)
+	suite.Empty(groups)
+}
+
+func (suite *GroupFileBasedStoreTestSuite) TestGetGroupCarriesTheProject() {
+	suite.seedGroup(groupDeclarativeResource{ID: "grp1", Name: "Admins", OUID: "ou1", ProjectID: "project-1"})
+
+	group, err := suite.store.GetGroup(context.Background(), "grp1")
+
+	suite.NoError(err)
+	suite.Equal("project-1", group.ProjectID)
+}
+
+func (suite *GroupFileBasedStoreTestSuite) TestGetGroupListOutsideProjects() {
+	suite.seedGroup(groupDeclarativeResource{ID: "grp1", Name: "Admins", OUID: "ou1"})
+	suite.seedGroup(groupDeclarativeResource{ID: "grp2", Name: "Engineers", OUID: "ou1", ProjectID: "proj1"})
+	suite.seedGroup(groupDeclarativeResource{ID: "grp3", Name: "Viewers", OUID: "ou2"})
+
+	count, err := suite.store.GetGroupListCountOutsideProjects(context.Background())
+
+	suite.NoError(err)
+	suite.Equal(2, count)
+
+	groups, err := suite.store.GetGroupListOutsideProjects(context.Background(), 10, 0)
+
+	suite.NoError(err)
+	suite.Len(groups, 2)
+	for _, g := range groups {
+		suite.NotEqual("grp2", g.ID)
+		suite.Empty(g.ProjectID)
+		suite.True(g.IsReadOnly)
+	}
+
+	paged, err := suite.store.GetGroupListOutsideProjects(context.Background(), 1, 1)
+
+	suite.NoError(err)
+	suite.Len(paged, 1)
+
+	beyond, err := suite.store.GetGroupListOutsideProjects(context.Background(), 10, 5)
+
+	suite.NoError(err)
+	suite.Empty(beyond)
+}

@@ -1,25 +1,12 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package utils
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
@@ -537,6 +524,28 @@ func (suite *StringUtilTestSuite) TestHasPrefixFold() {
 	}
 }
 
+func (suite *StringUtilTestSuite) TestContainsFold() {
+	list := []string{"google", "github"}
+	tests := []struct {
+		name     string
+		list     []string
+		v        string
+		expected bool
+	}{
+		{name: "Exact match", list: list, v: "google", expected: true},
+		{name: "Different case", list: list, v: "GitHub", expected: true},
+		{name: "No match", list: list, v: "oidc", expected: false},
+		{name: "Empty list", list: nil, v: "google", expected: false},
+		{name: "Empty value", list: list, v: "", expected: false},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.name, func() {
+			assert.Equal(suite.T(), tt.expected, ContainsFold(tt.list, tt.v))
+		})
+	}
+}
+
 func (suite *StringUtilTestSuite) TestTrimPrefixFold() {
 	tests := []struct {
 		name     string
@@ -574,4 +583,41 @@ func (suite *StringUtilTestSuite) TestIsScalar() {
 	suite.False(IsScalar(map[string]interface{}{"key": "val"}))
 	suite.False(IsScalar([]string{"a", "b"}))
 	suite.False(IsScalar(struct{}{}))
+}
+
+func (suite *StringUtilTestSuite) TestTruncateRunesCountsCharactersNotBytes() {
+	const limit = 8
+	for name, tc := range map[string]struct {
+		s    string
+		want string
+	}{
+		"empty":                        {"", ""},
+		"short":                        {"user-1", "user-1"},
+		"exactly at the limit":         {strings.Repeat("a", limit), strings.Repeat("a", limit)},
+		"multibyte at the limit":       {strings.Repeat("ü", limit), strings.Repeat("ü", limit)},
+		"multibyte over the limit":     {strings.Repeat("ü", limit+1), strings.Repeat("ü", limit)},
+		"four byte runes over a limit": {strings.Repeat("😀", limit+3), strings.Repeat("😀", limit)},
+		"ascii over the limit":         {strings.Repeat("a", limit+1), strings.Repeat("a", limit)},
+		"invalid UTF-8 over the limit": {strings.Repeat("\xff", limit+5), strings.Repeat("\xff", limit)},
+		"a rune after invalid bytes": {
+			strings.Repeat("\xff", limit-1) + "üü", strings.Repeat("\xff", limit-1) + "ü",
+		},
+	} {
+		suite.Run(name, func() {
+			got := TruncateRunes(tc.s, limit)
+			suite.Equal(tc.want, got)
+			suite.Equal(utf8.ValidString(tc.s), utf8.ValidString(got), "a rune is never split")
+		})
+	}
+}
+
+// A user agent header can be a megabyte long, and cutting it must not copy it.
+func (suite *StringUtilTestSuite) TestTruncateRunesDoesNotAllocate() {
+	const limit = 256
+	header := strings.Repeat("ü", 1<<19)
+	short := strings.Repeat("a", limit)
+
+	suite.Equal(strings.Repeat("ü", limit), TruncateRunes(header, limit))
+	suite.Zero(testing.AllocsPerRun(100, func() { _ = TruncateRunes(short, limit) }))
+	suite.Zero(testing.AllocsPerRun(100, func() { _ = TruncateRunes(header, limit) }))
 }

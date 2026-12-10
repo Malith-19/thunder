@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package security
 
@@ -25,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 
@@ -35,8 +21,13 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/internal/system/config"
+	"github.com/thunder-id/thunderid/internal/system/jose/jwt"
 	"github.com/thunder-id/thunderid/tests/mocks/jose/jwtmock"
 )
+
+// testResourceIdentifier stands in for a resource server identifier an operator would configure as
+// server.security.rest.audience.
+const testResourceIdentifier = "https://localhost:8090/mcp"
 
 // JWTAuthenticatorTestSuite defines the test suite for JWTAuthenticator
 type JWTAuthenticatorTestSuite struct {
@@ -47,7 +38,7 @@ type JWTAuthenticatorTestSuite struct {
 
 func (suite *JWTAuthenticatorTestSuite) SetupTest() {
 	suite.mockJWT = jwtmock.NewJWTServiceInterfaceMock(suite.T())
-	suite.authenticator = newJWTAuthenticator(suite.mockJWT)
+	suite.authenticator = newJWTAuthenticator(suite.mockJWT, "")
 	// Initialize an empty runtime so verifyFederatedToken sees an unconfigured trusted issuer
 	// and returns false cleanly. Tests that need a specific trusted issuer config override this.
 	config.ResetServerRuntime()
@@ -111,10 +102,21 @@ func (suite *JWTAuthenticatorTestSuite) TestCanHandle() {
 }
 
 func (suite *JWTAuthenticatorTestSuite) TestAuthenticate() {
-	// Valid JWT token with attributes (simplified representation)
-	// Payload: {"sub":"user123","scope":"system users:read","ouId":"ou1","app_id":"app1"}
-	//nolint:gosec,lll // Test data, not a real credential
-	validToken := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMTIzIiwic2NvcGUiOiJzeXN0ZW0gdXNlcnM6cmVhZCIsIm91SWQiOiJvdTEiLCJhcHBfaWQiOiJhcHAxIn0.signature"
+	// A self-issued token only authenticates as an access token, so every fixture that is meant to
+	// reach signature verification carries the RFC 9068 typ header.
+	validToken := buildFakeJWT(
+		accessTokenHeader(),
+		map[string]interface{}{
+			"sub": "user123", "scope": "system users:read", "ouId": "ou1", "app_id": "app1",
+		},
+	)
+	badSignatureToken := buildFakeJWT(accessTokenHeader(), map[string]interface{}{"sub": "user123"})
+	expiredToken := buildFakeJWT(accessTokenHeader(), map[string]interface{}{"sub": "expired-user"})
+	pastExpToken := buildFakeJWT(accessTokenHeader(), map[string]interface{}{
+		"sub": "user123", "exp": float64(time.Now().Add(-10 * time.Second).Unix()),
+	})
+	malformedBase64PayloadToken := accessTokenHeaderB64() + ".invalid!base64!payload.signature"
+	malformedJSONPayloadToken := accessTokenHeaderB64() + ".bm90X3ZhbGlkX2pzb24.signature"
 
 	tests := []struct {
 		name           string
@@ -156,9 +158,9 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate() {
 		},
 		{
 			name:       "Invalid JWT signature",
-			authHeader: "Bearer invalid.jwt.token",
+			authHeader: "Bearer " + badSignatureToken,
 			setupMock: func(m *jwtmock.JWTServiceInterfaceMock) {
-				m.On("VerifyJWT", mock.Anything, "invalid.jwt.token", "", "").Return(&tidcommon.ServiceError{
+				m.On("VerifyJWT", mock.Anything, badSignatureToken, "", "").Return(&tidcommon.ServiceError{
 					Type:             tidcommon.ServerErrorType,
 					Code:             "INVALID_SIGNATURE",
 					Error:            tidcommon.I18nMessage{DefaultValue: "Invalid signature"},
@@ -169,9 +171,9 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate() {
 		},
 		{
 			name:       "Expired JWT token",
-			authHeader: "Bearer expired.jwt.token",
+			authHeader: "Bearer " + expiredToken,
 			setupMock: func(m *jwtmock.JWTServiceInterfaceMock) {
-				m.On("VerifyJWT", mock.Anything, "expired.jwt.token", "", "").Return(&tidcommon.ServiceError{
+				m.On("VerifyJWT", mock.Anything, expiredToken, "", "").Return(&tidcommon.ServiceError{
 					Type:             tidcommon.ClientErrorType,
 					Code:             "JWT-60005",
 					Error:            tidcommon.I18nMessage{DefaultValue: "Token has expired"},
@@ -181,28 +183,35 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate() {
 			expectedError: errInvalidToken,
 		},
 		{
-			name:       "Invalid JWT format - decoding error",
-			authHeader: "Bearer invalidjwtformat", // Not 3 parts separated by dots
+			// VerifyJWT accepts it within the clock-skew leeway, but a self-issued token expires at its exp.
+			name:       "Self-issued token past exp within leeway",
+			authHeader: "Bearer " + pastExpToken,
 			setupMock: func(m *jwtmock.JWTServiceInterfaceMock) {
-				m.On("VerifyJWT", mock.Anything, "invalidjwtformat", "", "").Return(nil)
+				m.On("VerifyJWT", mock.Anything, pastExpToken, "", "").Return(nil)
 			},
+			expectedError: errInvalidToken,
+		},
+		{
+			// Not 3 parts separated by dots, so the header cannot be decoded and the token is
+			// rejected as not an access token, before any verifier is consulted.
+			name:          "Invalid JWT format - decoding error",
+			authHeader:    "Bearer invalidjwtformat",
+			setupMock:     func(m *jwtmock.JWTServiceInterfaceMock) {},
 			expectedError: errInvalidToken,
 		},
 		{
 			name:       "Invalid JWT payload - malformed base64",
-			authHeader: "Bearer eyJhbGciOiJIUzI1NiJ9.invalid!base64!payload.signature",
+			authHeader: "Bearer " + malformedBase64PayloadToken,
 			setupMock: func(m *jwtmock.JWTServiceInterfaceMock) {
-				const tok = "eyJhbGciOiJIUzI1NiJ9.invalid!base64!payload.signature"
-				m.On("VerifyJWT", mock.Anything, tok, "", "").Return(nil)
+				m.On("VerifyJWT", mock.Anything, malformedBase64PayloadToken, "", "").Return(nil)
 			},
 			expectedError: errInvalidToken,
 		},
 		{
-			name:       "Invalid JWT payload - malformed JSON",
-			authHeader: "Bearer eyJhbGciOiJIUzI1NiJ9.bm90X3ZhbGlkX2pzb24.signature", // "not_valid_json" base64 encoded
+			name:       "Invalid JWT payload - malformed JSON", // "not_valid_json" base64 encoded
+			authHeader: "Bearer " + malformedJSONPayloadToken,
 			setupMock: func(m *jwtmock.JWTServiceInterfaceMock) {
-				const tok = "eyJhbGciOiJIUzI1NiJ9.bm90X3ZhbGlkX2pzb24.signature"
-				m.On("VerifyJWT", mock.Anything, tok, "", "").Return(nil)
+				m.On("VerifyJWT", mock.Anything, malformedJSONPayloadToken, "", "").Return(nil)
 			},
 			expectedError: errInvalidToken,
 		},
@@ -215,7 +224,7 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate() {
 			if tt.setupMock != nil {
 				tt.setupMock(suite.mockJWT)
 			}
-			suite.authenticator = newJWTAuthenticator(suite.mockJWT)
+			suite.authenticator = newJWTAuthenticator(suite.mockJWT, "")
 
 			req := httptest.NewRequest(http.MethodGet, "/users", nil)
 			if tt.authHeader != "" {
@@ -238,6 +247,54 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate() {
 			suite.mockJWT.AssertExpectations(suite.T())
 		})
 	}
+}
+
+// TestAuthenticate_UnconfiguredAudienceIsNotValidated locks in that a REST gate with no configured
+// audience accepts a self-issued token whatever "aud" claim it carries — authorization is by scope
+// (apiPermissionEntries), not audience. This is the REST default;
+// TestAuthenticate_EnforcesConfiguredAudience covers the configured case.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_UnconfiguredAudienceIsNotValidated() {
+	token := buildFakeJWT(
+		accessTokenHeader(),
+		map[string]interface{}{"sub": "user123", "aud": "https://some-other-resource/mcp"},
+	)
+
+	// Registering the expectation with expectedAud "" only (not the token's own "aud" claim, and
+	// not any other value) means the mock call itself fails this test if an unconfigured gate ever
+	// starts passing a real expected audience.
+	suite.mockJWT.On("VerifyJWT", mock.Anything, token, "", "").Return(nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/users", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	authCtx, err := suite.authenticator.Authenticate(req)
+
+	assert.NoError(suite.T(), err)
+	assert.NotNil(suite.T(), authCtx)
+	suite.mockJWT.AssertExpectations(suite.T())
+}
+
+// TestAuthenticate_EnforcesConfiguredAudience locks in that a REST gate configured with an
+// audience binds self-issued tokens to it (RFC 8707 resource indicator). Registering the mock
+// expectation with that exact audience fails the test if the configured value is not the one
+// reaching verification.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_EnforcesConfiguredAudience() {
+	authenticator := newJWTAuthenticator(suite.mockJWT, testResourceIdentifier)
+
+	token := buildFakeJWT(
+		accessTokenHeader(),
+		map[string]interface{}{"sub": "user123", "aud": testResourceIdentifier},
+	)
+	suite.mockJWT.On("VerifyJWT", mock.Anything, token, testResourceIdentifier, "").Return(nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/users", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	authCtx, err := authenticator.Authenticate(req)
+
+	assert.NoError(suite.T(), err)
+	assert.NotNil(suite.T(), authCtx)
+	suite.mockJWT.AssertExpectations(suite.T())
 }
 
 func (suite *JWTAuthenticatorTestSuite) TestExtractPermissionsFromJWTClaims() {
@@ -287,11 +344,13 @@ func (suite *JWTAuthenticatorTestSuite) TestExtractPermissionsFromJWTClaims() {
 			expectedPermissions: []string{"users:read"},
 		},
 		{
-			name: "ThunderID assertion authorized_permissions attribute",
+			// An assertion's authorized_permissions never becomes a caller's permissions. Only an
+			// access token authenticates, and its scopes are carried in scope.
+			name: "Assertion authorized_permissions attribute is ignored",
 			attributes: map[string]interface{}{
 				"authorized_permissions": "perm1 perm2 perm3",
 			},
-			expectedPermissions: []string{"perm1", "perm2", "perm3"},
+			expectedPermissions: []string{},
 		},
 	}
 
@@ -399,7 +458,7 @@ func (suite *JWTAuthenticatorTestSuite) TestExtractPermissionsFromJWTClaims_Edge
 func (suite *JWTAuthenticatorTestSuite) TestNewJWTAuthenticator() {
 	mockJWTService := jwtmock.NewJWTServiceInterfaceMock(suite.T())
 
-	authenticator := newJWTAuthenticator(mockJWTService)
+	authenticator := newJWTAuthenticator(mockJWTService, "")
 
 	assert.NotNil(suite.T(), authenticator)
 	assert.Equal(suite.T(), mockJWTService, authenticator.jwtService)
@@ -468,6 +527,19 @@ const (
 )
 
 // buildFakeJWT creates a fake JWT string with the given header and payload claims.
+// accessTokenHeader returns the header of a self-issued access token, the only self-issued token the
+// gate authenticates.
+func accessTokenHeader() map[string]interface{} {
+	return map[string]interface{}{"alg": "RS256", "kid": "test-kid", "typ": jwt.TokenTypeAccessToken}
+}
+
+// accessTokenHeaderB64 returns that header already encoded, for building tokens whose payload is
+// deliberately malformed and so cannot go through buildFakeJWT.
+func accessTokenHeaderB64() string {
+	headerJSON, _ := json.Marshal(accessTokenHeader())
+	return base64.RawURLEncoding.EncodeToString(headerJSON)
+}
+
 func buildFakeJWT(header, payload map[string]interface{}) string {
 	headerJSON, _ := json.Marshal(header)
 	payloadJSON, _ := json.Marshal(payload)
@@ -488,7 +560,7 @@ func (suite *JWTAuthenticatorTestSuite) TestVerifyFederatedToken_Disabled() {
 		map[string]interface{}{"sub": "user1", "iss": testFederatedIssuer},
 	)
 
-	result := suite.authenticator.verifyFederatedToken(context.Background(), token)
+	result := suite.authenticator.verifyFederatedToken(context.Background(), token, "")
 	assert.False(suite.T(), result)
 }
 
@@ -514,7 +586,7 @@ func (suite *JWTAuthenticatorTestSuite) TestVerifyFederatedToken_IssuerMismatch(
 		map[string]interface{}{"sub": "user1", "iss": "https://wrong-auth:8090"},
 	)
 
-	result := suite.authenticator.verifyFederatedToken(context.Background(), token)
+	result := suite.authenticator.verifyFederatedToken(context.Background(), token, "")
 	assert.False(suite.T(), result)
 }
 
@@ -545,10 +617,10 @@ func (suite *JWTAuthenticatorTestSuite) TestVerifyFederatedToken_JWKSVerificatio
 	)
 
 	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
-	mockJWT.On("VerifyJWTWithJWKS", mock.Anything, token, jwksURL, audience, issuer).Return(nil)
-	auth := newJWTAuthenticator(mockJWT)
+	mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, jwksURL, audience, issuer).Return(nil)
+	auth := newJWTAuthenticator(mockJWT, "")
 
-	result := auth.verifyFederatedToken(context.Background(), token)
+	result := auth.verifyFederatedToken(context.Background(), token, "")
 	assert.True(suite.T(), result)
 	mockJWT.AssertExpectations(suite.T())
 }
@@ -580,14 +652,15 @@ func (suite *JWTAuthenticatorTestSuite) TestVerifyFederatedToken_JWKSVerificatio
 	)
 
 	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
-	mockJWT.On("VerifyJWTWithJWKS", mock.Anything, token, jwksURL, audience, issuer).Return(&tidcommon.ServiceError{
-		Type:  tidcommon.ServerErrorType,
-		Code:  "JWKS_ERROR",
-		Error: tidcommon.I18nMessage{DefaultValue: "JWKS verification failed"},
-	})
-	auth := newJWTAuthenticator(mockJWT)
+	mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, jwksURL, audience, issuer).
+		Return(&tidcommon.ServiceError{
+			Type:  tidcommon.ServerErrorType,
+			Code:  "JWKS_ERROR",
+			Error: tidcommon.I18nMessage{DefaultValue: "JWKS verification failed"},
+		})
+	auth := newJWTAuthenticator(mockJWT, "")
 
-	result := auth.verifyFederatedToken(context.Background(), token)
+	result := auth.verifyFederatedToken(context.Background(), token, "")
 	assert.False(suite.T(), result)
 	mockJWT.AssertExpectations(suite.T())
 }
@@ -676,10 +749,10 @@ func (suite *JWTAuthenticatorTestSuite) TestVerifyFederatedToken_RequiredClaims(
 			)
 
 			mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
-			mockJWT.On("VerifyJWTWithJWKS", mock.Anything, token, jwksURL, audience, issuer).Return(nil)
-			auth := newJWTAuthenticator(mockJWT)
+			mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, jwksURL, audience, issuer).Return(nil)
+			auth := newJWTAuthenticator(mockJWT, "")
 
-			result := auth.verifyFederatedToken(context.Background(), token)
+			result := auth.verifyFederatedToken(context.Background(), token, "")
 			assert.Equal(suite.T(), tc.expectedResult, result)
 			mockJWT.AssertExpectations(suite.T())
 		})
@@ -742,11 +815,11 @@ func (suite *JWTAuthenticatorTestSuite) TestVerifyFederatedToken_InvalidPayload(
 			_ = config.InitializeServerRuntime("", cfg)
 
 			mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
-			auth := newJWTAuthenticator(mockJWT)
+			auth := newJWTAuthenticator(mockJWT, "")
 
-			result := auth.verifyFederatedToken(context.Background(), tc.token)
+			result := auth.verifyFederatedToken(context.Background(), tc.token, "")
 			assert.False(suite.T(), result, "malformed token must not verify")
-			mockJWT.AssertNotCalled(suite.T(), "VerifyJWTWithJWKS")
+			mockJWT.AssertNotCalled(suite.T(), "VerifyJWTWithTrustedJWKS")
 		})
 	}
 }
@@ -786,12 +859,13 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_FederatedTokenFailure()
 	)
 
 	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
-	mockJWT.On("VerifyJWTWithJWKS", mock.Anything, token, jwksURL, audience, issuer).Return(&tidcommon.ServiceError{
-		Type:  tidcommon.ServerErrorType,
-		Code:  "JWKS_ERROR",
-		Error: tidcommon.I18nMessage{DefaultValue: "JWKS verification failed"},
-	})
-	auth := newJWTAuthenticator(mockJWT)
+	mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, jwksURL, audience, issuer).
+		Return(&tidcommon.ServiceError{
+			Type:  tidcommon.ServerErrorType,
+			Code:  "JWKS_ERROR",
+			Error: tidcommon.I18nMessage{DefaultValue: "JWKS verification failed"},
+		})
+	auth := newJWTAuthenticator(mockJWT, "")
 
 	req := httptest.NewRequest(http.MethodGet, "/users", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -836,8 +910,8 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_FederatedTokenSuccess()
 
 	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
 	// When trusted issuer is configured, the local-key path is skipped entirely.
-	mockJWT.On("VerifyJWTWithJWKS", mock.Anything, token, jwksURL, audience, issuer).Return(nil)
-	auth := newJWTAuthenticator(mockJWT)
+	mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, jwksURL, audience, issuer).Return(nil)
+	auth := newJWTAuthenticator(mockJWT, "")
 
 	req := httptest.NewRequest(http.MethodGet, "/users", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -848,8 +922,38 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_FederatedTokenSuccess()
 
 	baseCtx := withSecurityContext(context.Background(), authCtx)
 	assert.Equal(suite.T(), "federated-user", GetSubject(baseCtx))
+	assert.False(suite.T(), IsSelfIssued(baseCtx), "a trusted issuer's token is not self-issued")
 	mockJWT.AssertExpectations(suite.T())
 	mockJWT.AssertNotCalled(suite.T(), "VerifyJWTSignature")
+}
+
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_TrustedIssuerSharingLocalIssuerIsNotSelfIssued() {
+	// A token verified through the trusted issuer's JWKS is not self-issued, even when that issuer
+	// names this server's own JWT issuer.
+	config.ResetServerRuntime()
+	defer config.ResetServerRuntime()
+	cfg := federatedConfigWithLocalIssuer()
+	cfg.Server.SecurityConfig.TrustedIssuer.Issuer = testLocalIssuer
+	_ = config.InitializeServerRuntime("", cfg)
+
+	token := buildFakeJWT(
+		map[string]interface{}{"alg": "RS256", "kid": "test-kid"},
+		map[string]interface{}{"sub": "federated-user", "iss": testLocalIssuer, "scope": "system"},
+	)
+
+	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+	mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, testFederatedJWKSURL, testFederatedAudience,
+		testLocalIssuer).Return(nil)
+	auth := newJWTAuthenticator(mockJWT, "")
+
+	req := httptest.NewRequest(http.MethodGet, "/users", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	authCtx, err := auth.Authenticate(req)
+	assert.NoError(suite.T(), err)
+	assert.NotNil(suite.T(), authCtx)
+	assert.False(suite.T(), IsSelfIssued(withSecurityContext(context.Background(), authCtx)))
+	mockJWT.AssertNotCalled(suite.T(), "VerifyJWT")
 }
 
 // federatedConfigWithLocalIssuer returns a config where a trusted issuer is
@@ -880,17 +984,19 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_SelfIssuedTokenUnderFed
 	_ = config.InitializeServerRuntime("", federatedConfigWithLocalIssuer())
 
 	token := buildFakeJWT(
-		map[string]interface{}{"alg": "RS256", "kid": "local-kid"},
+		map[string]interface{}{"alg": "RS256", "kid": "local-kid", "typ": jwt.TokenTypeAccessToken},
 		map[string]interface{}{
-			"sub":   "service-app",
-			"iss":   testLocalIssuer,
-			"scope": "system",
+			"sub":              "service-app",
+			"access_token_sub": "user-123",
+			"iat":              float64(1_700_000_000),
+			"iss":              testLocalIssuer,
+			"scope":            "system",
 		},
 	)
 
 	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
 	mockJWT.On("VerifyJWT", mock.Anything, token, "", "").Return(nil)
-	auth := newJWTAuthenticator(mockJWT)
+	auth := newJWTAuthenticator(mockJWT, "")
 
 	req := httptest.NewRequest(http.MethodGet, "/users", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -901,8 +1007,11 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_SelfIssuedTokenUnderFed
 
 	baseCtx := withSecurityContext(context.Background(), authCtx)
 	assert.Equal(suite.T(), "service-app", GetSubject(baseCtx))
+	assert.True(suite.T(), IsSelfIssued(baseCtx))
+	assert.Equal(suite.T(), "user-123", authCtx.revocationSubject)
+	assert.Equal(suite.T(), time.Unix(1_700_000_000, 0).UTC(), authCtx.establishedAt)
 	mockJWT.AssertExpectations(suite.T())
-	mockJWT.AssertNotCalled(suite.T(), "VerifyJWTWithJWKS")
+	mockJWT.AssertNotCalled(suite.T(), "VerifyJWTWithTrustedJWKS")
 }
 
 func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_SelfIssuedTokenInvalidUnderFederation() {
@@ -913,7 +1022,7 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_SelfIssuedTokenInvalidU
 	_ = config.InitializeServerRuntime("", federatedConfigWithLocalIssuer())
 
 	token := buildFakeJWT(
-		map[string]interface{}{"alg": "RS256", "kid": "local-kid"},
+		map[string]interface{}{"alg": "RS256", "kid": "local-kid", "typ": jwt.TokenTypeAccessToken},
 		map[string]interface{}{"sub": "service-app", "iss": testLocalIssuer},
 	)
 
@@ -923,7 +1032,7 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_SelfIssuedTokenInvalidU
 		Code:  "INVALID_SIGNATURE",
 		Error: tidcommon.I18nMessage{DefaultValue: "Invalid signature"},
 	})
-	auth := newJWTAuthenticator(mockJWT)
+	auth := newJWTAuthenticator(mockJWT, "")
 
 	req := httptest.NewRequest(http.MethodGet, "/users", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -932,7 +1041,7 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_SelfIssuedTokenInvalidU
 	assert.ErrorIs(suite.T(), err, errInvalidToken)
 	assert.Nil(suite.T(), authCtx)
 	mockJWT.AssertExpectations(suite.T())
-	mockJWT.AssertNotCalled(suite.T(), "VerifyJWTWithJWKS")
+	mockJWT.AssertNotCalled(suite.T(), "VerifyJWTWithTrustedJWKS")
 }
 
 func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_UnknownIssuerUnderFederation() {
@@ -949,7 +1058,7 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_UnknownIssuerUnderFeder
 	)
 
 	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
-	auth := newJWTAuthenticator(mockJWT)
+	auth := newJWTAuthenticator(mockJWT, "")
 
 	req := httptest.NewRequest(http.MethodGet, "/users", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -958,5 +1067,298 @@ func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_UnknownIssuerUnderFeder
 	assert.ErrorIs(suite.T(), err, errInvalidToken)
 	assert.Nil(suite.T(), authCtx)
 	mockJWT.AssertNotCalled(suite.T(), "VerifyJWT")
-	mockJWT.AssertNotCalled(suite.T(), "VerifyJWTWithJWKS")
+	mockJWT.AssertNotCalled(suite.T(), "VerifyJWTWithTrustedJWKS")
+}
+
+// TestAuthenticate_RequiresAccessTokenTypeForSelfIssuedToken asserts the gate accepts only an access
+// token (RFC 9068 typ) on the self-issued branch, so no other JWT this server signs with the same key
+// — an auth assertion, ID token, magic link, OTP, consent or flow token — passes as an API credential.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_RequiresAccessTokenTypeForSelfIssuedToken() {
+	tests := []struct {
+		name     string
+		typ      interface{}
+		accepted bool
+	}{
+		{name: "at+jwt is accepted", typ: jwt.TokenTypeAccessToken, accepted: true},
+		{name: "media type form is accepted", typ: jwt.TokenTypeAccessTokenWithPrefix, accepted: true},
+		{name: "typ is compared case insensitively", typ: "AT+JWT", accepted: true},
+		{name: "plain JWT is rejected", typ: jwt.TokenTypeJWT, accepted: false},
+		{name: "ID-JAG is rejected", typ: jwt.TokenTypeIDJAG, accepted: false},
+		{name: "missing typ is rejected", typ: nil, accepted: false},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.name, func() {
+			header := map[string]interface{}{"alg": "RS256", "kid": "test-kid"}
+			if tt.typ != nil {
+				header["typ"] = tt.typ
+			}
+			token := buildFakeJWT(header, map[string]interface{}{"sub": "user123"})
+
+			mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+			if tt.accepted {
+				mockJWT.On("VerifyJWT", mock.Anything, token, "", "").Return(nil)
+			}
+			auth := newJWTAuthenticator(mockJWT, "")
+
+			req := httptest.NewRequest(http.MethodGet, "/users", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+
+			authCtx, err := auth.Authenticate(req)
+
+			if tt.accepted {
+				assert.NoError(suite.T(), err)
+				assert.NotNil(suite.T(), authCtx)
+			} else {
+				assert.ErrorIs(suite.T(), err, errInvalidToken)
+				assert.Nil(suite.T(), authCtx)
+				// The type check must short-circuit before signature verification.
+				mockJWT.AssertNotCalled(suite.T(), "VerifyJWT")
+			}
+			mockJWT.AssertExpectations(suite.T())
+		})
+	}
+}
+
+// TestAuthenticate_RejectsFlowAuthAssertion covers the concrete confusion the type check closes. The
+// assertion the sign-in flow returns is self-issued and carries authorized_permissions, which the
+// gate read as the caller's permissions; it is meant only for exchange at the token endpoint.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_RejectsFlowAuthAssertion() {
+	assertion := buildFakeJWT(
+		map[string]interface{}{"alg": "RS256", "kid": "test-kid", "typ": jwt.TokenTypeJWT},
+		map[string]interface{}{
+			"sub":                    "user123",
+			"aud":                    "app1",
+			"assurance":              map[string]interface{}{"aal": "AAL1", "ial": "IAL1"},
+			"authorized_permissions": "users:read users:write",
+		},
+	)
+
+	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+	auth := newJWTAuthenticator(mockJWT, "")
+
+	req := httptest.NewRequest(http.MethodGet, "/users", nil)
+	req.Header.Set("Authorization", "Bearer "+assertion)
+
+	authCtx, err := auth.Authenticate(req)
+
+	assert.ErrorIs(suite.T(), err, errInvalidToken)
+	assert.Nil(suite.T(), authCtx)
+}
+
+// TestAuthenticate_FederatedTokenTypeNotRestricted pins the access-token type check to self-issued
+// tokens only. A trusted issuer may be a generic OIDC provider that stamps typ JWT on its access
+// tokens, and those must keep authenticating.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_FederatedTokenTypeNotRestricted() {
+	config.ResetServerRuntime()
+	defer config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", federatedConfigWithLocalIssuer())
+
+	token := buildFakeJWT(
+		map[string]interface{}{"alg": "RS256", "kid": "test-kid", "typ": jwt.TokenTypeJWT},
+		map[string]interface{}{"sub": "federated-user", "iss": testFederatedIssuer},
+	)
+
+	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+	mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token,
+		testFederatedJWKSURL, testFederatedAudience, testFederatedIssuer).Return(nil)
+	auth := newJWTAuthenticator(mockJWT, "")
+
+	req := httptest.NewRequest(http.MethodGet, "/users", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	authCtx, err := auth.Authenticate(req)
+
+	assert.NoError(suite.T(), err)
+	assert.NotNil(suite.T(), authCtx)
+	mockJWT.AssertExpectations(suite.T())
+}
+
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_RevocationAudiencesReadBothEncodings() {
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("",
+		&config.Config{JWT: engineconfig.JWTConfig{Issuer: testLocalIssuer}}))
+	const california, ohio = "https://api.dmv.ca.gov", "https://api.dmv.oh.gov"
+
+	testCases := []struct {
+		name     string
+		claims   map[string]interface{}
+		expected []string
+	}{
+		{"String", map[string]interface{}{"aud": california}, []string{california}},
+		{"Array", map[string]interface{}{"aud": []interface{}{california, ohio}}, []string{california, ohio}},
+		{"RefreshTokenUsesAccessTokenAudience", map[string]interface{}{
+			"access_token_sub": "user-1", "aud": testLocalIssuer, "access_token_aud": []interface{}{ohio},
+		}, []string{ohio}},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			claims := map[string]interface{}{"iss": testLocalIssuer, "sub": "user-1", "scope": "license"}
+			for key, value := range tc.claims {
+				claims[key] = value
+			}
+			token := buildFakeJWT(accessTokenHeader(), claims)
+			mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+			mockJWT.On("VerifyJWT", mock.Anything, token, "", "").Return(nil)
+
+			authCtx, err := newJWTAuthenticator(mockJWT, "").authenticateToken(context.Background(), token, audiences{})
+
+			suite.Require().NoError(err)
+			suite.Equal(tc.expected, authCtx.revocationIdentity().Audiences)
+		})
+	}
+}
+
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_RevocationOUIsTheUnitTheTokenWasIssuedIn() {
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("",
+		&config.Config{JWT: engineconfig.JWTConfig{Issuer: testLocalIssuer}}))
+
+	testCases := []struct {
+		name     string
+		claims   map[string]interface{}
+		expected string
+	}{
+		{"AccessToken", map[string]interface{}{"iss": testLocalIssuer, "ouId": "ou-a"}, "ou-a"},
+		{"RefreshToken", map[string]interface{}{"iss": testLocalIssuer, "access_token_sub": "user-1",
+			"access_token_ou_id": "ou-a"}, "ou-a"},
+		{"NoUnit", map[string]interface{}{"iss": testLocalIssuer}, ""},
+	}
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			claims := map[string]interface{}{"sub": "user-1"}
+			for key, value := range tc.claims {
+				claims[key] = value
+			}
+			token := buildFakeJWT(accessTokenHeader(), claims)
+			mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+			mockJWT.On("VerifyJWT", mock.Anything, token, "", "").Return(nil)
+
+			authCtx, err := newJWTAuthenticator(mockJWT, "").authenticateToken(context.Background(), token, audiences{})
+
+			suite.Require().NoError(err)
+			suite.Equal(tc.expected, authCtx.revocationIdentity().OUID)
+		})
+	}
+}
+
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_MalformedAudienceOnScopedTokenIsRejected() {
+	config.ResetServerRuntime()
+	suite.Require().NoError(config.InitializeServerRuntime("",
+		&config.Config{JWT: engineconfig.JWTConfig{Issuer: testLocalIssuer}}))
+	token := buildFakeJWT(accessTokenHeader(), map[string]interface{}{
+		"iss": testLocalIssuer, "sub": "user-1", "scope": "license",
+		"aud": []interface{}{"https://api.dmv.ca.gov", ""},
+	})
+	suite.mockJWT.On("VerifyJWT", mock.Anything, token, "", "").Return(nil)
+
+	authCtx, err := suite.authenticator.authenticateToken(context.Background(), token, audiences{})
+
+	suite.ErrorIs(err, errInvalidToken)
+	suite.Nil(authCtx)
+}
+
+// trustFederatedIssuer installs a server runtime that trusts the test federated issuer for the given
+// audience.
+func trustFederatedIssuer(t *testing.T, audience string) {
+	t.Helper()
+	config.ResetServerRuntime()
+	t.Cleanup(config.ResetServerRuntime)
+	cfg := &config.Config{Server: engineconfig.ServerConfig{SecurityConfig: engineconfig.SecurityConfig{
+		TrustedIssuer: engineconfig.TrustedIssuerConfig{
+			Issuer: testFederatedIssuer, JWKSURL: testFederatedJWKSURL, Audience: audience,
+		},
+	}}}
+	assert.NoError(t, config.InitializeServerRuntime("", cfg))
+}
+
+// A resource with its own identifier, such as the MCP server, accepts a trusted-issuer token only when
+// it was issued for that identifier, not for the audience the REST API accepts.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticateBearerToken_ChecksATrustedIssuerTokenAgainstTheResource() {
+	trustFederatedIssuer(suite.T(), testFederatedAudience)
+	const mcpResource = "https://b.example.com/mcp"
+	token := buildFakeJWT(
+		map[string]interface{}{"alg": "RS256", "kid": "test-kid"},
+		map[string]interface{}{"sub": "user1", "iss": testFederatedIssuer},
+	)
+
+	forTheResource := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+	forTheResource.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, testFederatedJWKSURL, mcpResource,
+		testFederatedIssuer).Return(nil)
+	_, err := AuthenticateBearerToken(context.Background(), forTheResource, token, mcpResource)
+	assert.NoError(suite.T(), err)
+	forTheResource.AssertNotCalled(suite.T(), "VerifyJWTWithTrustedJWKS", mock.Anything, token, testFederatedJWKSURL,
+		testFederatedAudience, testFederatedIssuer)
+}
+
+// The REST gate keeps checking a trusted-issuer token against the issuer's configured audience.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_ChecksATrustedIssuerTokenAgainstItsConfiguredAudience() {
+	trustFederatedIssuer(suite.T(), testFederatedAudience)
+	token := buildFakeJWT(
+		map[string]interface{}{"alg": "RS256", "kid": "test-kid"},
+		map[string]interface{}{"sub": "user1", "iss": testFederatedIssuer},
+	)
+	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+	mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, testFederatedJWKSURL, testFederatedAudience,
+		testFederatedIssuer).Return(nil)
+	req := httptest.NewRequest(http.MethodGet, "/applications", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	_, err := newJWTAuthenticator(mockJWT, "https://rest.example.com").Authenticate(req)
+
+	assert.NoError(suite.T(), err)
+	mockJWT.AssertExpectations(suite.T())
+}
+
+// A self-issued access token issued for a subject of an external identity provider carries the idp
+// claim. That subject is not an account of this deployment, so the token does not authenticate here.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_RejectsSelfIssuedTokenWithExternalSubject() {
+	config.ResetServerRuntime()
+	defer config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{JWT: engineconfig.JWTConfig{Issuer: testLocalIssuer}})
+
+	token := buildFakeJWT(accessTokenHeader(), map[string]interface{}{
+		"sub":   "user-123",
+		"iss":   testLocalIssuer,
+		"idp":   testFederatedIssuer,
+		"scope": "read:docs",
+	})
+
+	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+	mockJWT.On("VerifyJWT", mock.Anything, token, "", "").Return(nil).Maybe()
+	auth := newJWTAuthenticator(mockJWT, "")
+
+	req := httptest.NewRequest(http.MethodGet, "/users/me", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	authCtx, err := auth.Authenticate(req)
+
+	assert.ErrorIs(suite.T(), err, errInvalidToken)
+	assert.Nil(suite.T(), authCtx)
+}
+
+// The idp claim only marks an external subject on a token this deployment issued. A trusted issuer's
+// own claim vocabulary is not interpreted, so its token still authenticates.
+func (suite *JWTAuthenticatorTestSuite) TestAuthenticate_TrustedIssuerTokenWithIDPClaimAuthenticates() {
+	config.ResetServerRuntime()
+	defer config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", federatedConfigWithLocalIssuer())
+
+	token := buildFakeJWT(
+		map[string]interface{}{"alg": "RS256", "kid": "test-kid"},
+		map[string]interface{}{"sub": "federated-user", "iss": testFederatedIssuer, "idp": "upstream-idp"},
+	)
+
+	mockJWT := jwtmock.NewJWTServiceInterfaceMock(suite.T())
+	mockJWT.On("VerifyJWTWithTrustedJWKS", mock.Anything, token, testFederatedJWKSURL, testFederatedAudience,
+		testFederatedIssuer).Return(nil)
+	auth := newJWTAuthenticator(mockJWT, "")
+
+	req := httptest.NewRequest(http.MethodGet, "/users", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	authCtx, err := auth.Authenticate(req)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), "federated-user", GetSubject(withSecurityContext(context.Background(), authCtx)))
 }

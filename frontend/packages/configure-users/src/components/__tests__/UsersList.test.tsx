@@ -1,21 +1,7 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import {CapabilitiesProvider, ProjectScopeProvider} from '@thunderid/contexts';
 import {render, screen, waitFor, userEvent} from '@thunderid/test-utils';
 import type * as OxygenUI from '@wso2/oxygen-ui';
 import {DataGrid} from '@wso2/oxygen-ui';
@@ -102,6 +88,8 @@ vi.mock('@wso2/oxygen-ui', async () => {
                     field: column.field,
                     value,
                     id: rowId,
+                    // The real grid hands an unfocused cell tabIndex -1.
+                    tabIndex: -1,
                   };
 
                   const content = typeof column.renderCell === 'function' ? column.renderCell(params as never) : value;
@@ -137,6 +125,21 @@ vi.mock('@wso2/oxygen-ui', async () => {
       ),
       CellIcon: ({primary}: {primary: string}) => <span>{primary}</span>,
       RowActions: ({children}: {children: React.ReactNode}): React.ReactElement => children as React.ReactElement,
+      EmptyState: ({
+        title = '',
+        description = '',
+        action = null,
+      }: {
+        title?: string;
+        description?: string;
+        action?: React.ReactNode;
+      }) => (
+        <div>
+          {title && <div>{title}</div>}
+          {description && <div>{description}</div>}
+          {action}
+        </div>
+      ),
     },
   };
 });
@@ -166,10 +169,10 @@ interface UseGetUsersReturn {
   error: Error | null;
 }
 
-const mockUseGetUsers = vi.fn<() => UseGetUsersReturn>();
+const mockUseGetUsers = vi.fn<(params?: {projectId?: string}) => UseGetUsersReturn>();
 
 vi.mock('@/api/useGetUsers', () => ({
-  default: () => mockUseGetUsers(),
+  default: (params?: {projectId?: string}) => mockUseGetUsers(params),
 }));
 
 // The delete flow lives in UserDeleteDialog (covered by its own test). Stub it here so these
@@ -185,6 +188,11 @@ vi.mock('@/components/UserDeleteDialog', () => ({
       </div>
     ) : null,
 }));
+
+const viewOnly = {
+  can: (_resource: string, action = 'view') => action === 'view',
+  isLoading: false,
+};
 
 describe('UsersList', () => {
   const mockUsersData: UserListResponse = {
@@ -228,6 +236,22 @@ describe('UsersList', () => {
     });
   });
 
+  it('lists the users of the selected project', () => {
+    render(
+      <ProjectScopeProvider project={{id: 'project-1'}}>
+        <UsersList />
+      </ProjectScopeProvider>,
+    );
+
+    expect(mockUseGetUsers).toHaveBeenCalledWith(expect.objectContaining({projectId: 'project-1'}));
+  });
+
+  it('lists every user without a selected project', () => {
+    render(<UsersList />);
+
+    expect(mockUseGetUsers).toHaveBeenCalledWith(expect.objectContaining({projectId: undefined}));
+  });
+
   it('renders DataGrid with users', async () => {
     render(<UsersList />);
 
@@ -235,6 +259,32 @@ describe('UsersList', () => {
       expect(screen.getByTestId('row-user1')).toHaveTextContent('John Doe');
       expect(screen.getByTestId('row-user2')).toHaveTextContent('Jane Smith');
     });
+  });
+
+  it("shows each user's access status, treating an absent status as active", async () => {
+    mockUseGetUsers.mockReturnValue({
+      data: {
+        ...mockUsersData,
+        users: [{...mockUsersData.users[0], status: {value: 'LOCKED'}}, mockUsersData.users[1]],
+      },
+      isLoading: false,
+      error: null,
+    });
+
+    render(<UsersList />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Locked')).toBeInTheDocument();
+      expect(screen.getByText('Active')).toBeInTheDocument();
+    });
+  });
+
+  it("keeps the status indicators in the grid's roving focus rather than the page tab order", async () => {
+    render(<UsersList />);
+
+    const indicators = await screen.findAllByRole('img', {name: 'Active'});
+    expect(indicators.length).toBeGreaterThan(0);
+    indicators.forEach((indicator) => expect(indicator).toHaveAttribute('tabindex', '-1'));
   });
 
   it('displays user avatars with initials', async () => {
@@ -282,6 +332,40 @@ describe('UsersList', () => {
 
     const deleteButtons = screen.getAllByRole('button', {name: /delete/i});
     expect(deleteButtons.length).toBeGreaterThan(0);
+  });
+
+  it('marks a user shared into the organization unit as read only, with no edit or delete', async () => {
+    mockUseGetUsers.mockReturnValue({
+      data: {...mockUsersData, users: [{...mockUsersData.users[0], isOwnedByOU: false}]},
+      isLoading: false,
+      error: null,
+    });
+
+    render(<UsersList />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('row-user1')).toHaveTextContent('John Doe');
+    });
+
+    expect(screen.queryByRole('button', {name: /delete/i})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: /edit/i})).not.toBeInTheDocument();
+    expect(screen.getByRole('button', {name: /read only/i})).toBeInTheDocument();
+  });
+
+  it('offers View instead of edit, and no delete, when the admin may only view users', async () => {
+    render(
+      <CapabilitiesProvider capabilities={viewOnly}>
+        <UsersList />
+      </CapabilitiesProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('row-user1')).toHaveTextContent('John Doe');
+    });
+
+    expect(screen.queryByRole('button', {name: /delete/i})).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', {name: /edit/i})).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', {name: /^view$/i}).length).toBeGreaterThan(0);
   });
 
   it('navigates to view page when row is clicked', async () => {
@@ -342,9 +426,7 @@ describe('UsersList', () => {
     });
   });
 
-  it('closes snackbar when close button is clicked', async () => {
-    const user = userEvent.setup();
-
+  it('renders the error in place of the grid, not a dismissible snackbar', async () => {
     mockUseGetUsers.mockReturnValue({
       data: undefined,
       isLoading: false,
@@ -357,12 +439,7 @@ describe('UsersList', () => {
       expect(screen.getByText('Failed to load users')).toBeInTheDocument();
     });
 
-    const closeButton = screen.getByLabelText(/close/i);
-    await user.click(closeButton);
-
-    await waitFor(() => {
-      expect(screen.queryByText('Failed to load users')).not.toBeInTheDocument();
-    });
+    expect(screen.queryByTestId('data-grid')).not.toBeInTheDocument();
   });
 
   it('handles error when row click navigation fails', async () => {

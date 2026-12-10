@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package group
 
@@ -31,6 +16,9 @@ import (
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 type GroupStoreTestSuite struct {
@@ -94,7 +82,7 @@ func (suite *GroupStoreTestSuite) runGroupNameConflictTestCases(testCases []grou
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setupDB != nil {
 				tc.setupDB(dbClientMock)
@@ -185,7 +173,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupListCount() {
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -328,7 +316,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupList() {
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -502,7 +490,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroup() {
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -528,6 +516,13 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroup() {
 			dbClientMock.AssertExpectations(suite.T())
 		})
 	}
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_IsGroupMemberDeclarative() {
+	declared, err := (&groupStore{}).IsGroupMemberDeclarative(context.Background(), "grp-001", "usr-001")
+
+	suite.NoError(err)
+	suite.False(declared, "the database store never declares a member")
 }
 
 func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupMembers() {
@@ -610,7 +605,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupMembers() {
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -629,6 +624,56 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupMembers() {
 
 			providerMock.AssertExpectations(suite.T())
 			dbClientMock.AssertExpectations(suite.T())
+		})
+	}
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupMember() {
+	testCases := []struct {
+		name      string
+		rows      []map[string]interface{}
+		queryErr  error
+		clientErr error
+		expect    *Member
+		expectErr string
+	}{
+		{
+			name:   "found",
+			rows:   []map[string]interface{}{{"member_id": "grp-2", "member_type": "group"}},
+			expect: &Member{ID: "grp-2", Type: MemberTypeGroup},
+		},
+		{name: "not a member", rows: []map[string]interface{}{}},
+		{name: "invalid result format", rows: []map[string]interface{}{{"member_id": 1, "member_type": "group"}}},
+		{name: "query error", queryErr: errors.New("query fail"), expectErr: "failed to get group member"},
+		{name: "database client error", clientErr: errors.New("client fail"),
+			expectErr: "failed to get database client"},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+			if tc.clientErr != nil {
+				providerMock.On("GetEntityDBClient").Return(nil, tc.clientErr).Once()
+			} else {
+				providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+				dbClientMock.
+					On("QueryContext", mock.Anything, QueryGetGroupMember, "grp-001", "grp-2", testDeploymentID).
+					Return(tc.rows, tc.queryErr).
+					Once()
+			}
+			store := &groupStore{dbProvider: providerMock}
+
+			member, err := store.GetGroupMember(context.Background(), "grp-001", "grp-2")
+
+			if tc.expectErr != "" {
+				suite.Require().Error(err)
+				suite.Require().Contains(err.Error(), tc.expectErr)
+				suite.Require().Nil(member)
+				return
+			}
+			suite.Require().NoError(err)
+			suite.Require().Equal(tc.expect, member)
 		})
 	}
 }
@@ -740,7 +785,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupMemberCount() {
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -797,6 +842,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_UpdateGroup() {
 						QueryUpdateGroup,
 						groupDAO.ID,
 						groupDAO.OUID,
+						nil,
 						groupDAO.Name,
 						groupDAO.Description,
 						mock.Anything,
@@ -839,6 +885,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_UpdateGroup() {
 						QueryUpdateGroup,
 						groupMinimal.ID,
 						groupMinimal.OUID,
+						nil,
 						groupMinimal.Name,
 						groupMinimal.Description,
 						mock.Anything,
@@ -867,6 +914,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_UpdateGroup() {
 						QueryUpdateGroup,
 						groupDAO.ID,
 						groupDAO.OUID,
+						nil,
 						groupDAO.Name,
 						groupDAO.Description,
 						mock.Anything,
@@ -883,7 +931,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_UpdateGroup() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
 
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -1026,7 +1074,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_DeleteGroup() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
 
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -1197,7 +1245,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_ValidateGroupIDs() {
 				tc.setup(providerMock, dbClientMock)
 			}
 
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 			invalid, err := store.ValidateGroupIDs(context.Background(), tc.groupIDs)
 
 			if tc.wantErr != "" {
@@ -1300,7 +1348,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupsByOrganizationUnitCoun
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -1407,7 +1455,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupsByOrganizationUnit() {
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			if tc.setup != nil {
 				tc.setup(providerMock, dbClientMock)
@@ -1788,7 +1836,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupsByIDs() {
 				tc.setup(providerMock, dbClientMock)
 			}
 
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 			groups, err := store.GetGroupsByIDs(context.Background(), tc.groupIDs)
 
 			if tc.wantErr != "" {
@@ -1962,7 +2010,7 @@ func (suite *GroupStoreTestSuite) TestGroupStore_GetTransitiveGroupsForEntity() 
 		suite.Run(tc.name, func() {
 			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
 			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
-			store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+			store := &groupStore{dbProvider: providerMock}
 
 			tc.setup(providerMock, dbClientMock)
 
@@ -1989,7 +2037,7 @@ func (suite *GroupStoreTestSuite) TestDeleteMembershipsByMember() {
 		dbClientMock.On("ExecuteContext", mock.Anything, QueryDeleteGroupMembershipsByMember,
 			string(memberTypeEntity), "user-1", testDeploymentID).Return(int64(2), nil).Once()
 
-		store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+		store := &groupStore{dbProvider: providerMock}
 		deleted, err := store.DeleteMembershipsByMember(
 			context.Background(), string(memberTypeEntity), "user-1")
 
@@ -2004,11 +2052,299 @@ func (suite *GroupStoreTestSuite) TestDeleteMembershipsByMember() {
 		dbClientMock.On("ExecuteContext", mock.Anything, QueryDeleteGroupMembershipsByMember,
 			string(memberTypeEntity), "user-1", testDeploymentID).Return(int64(0), errors.New("db error")).Once()
 
-		store := &groupStore{dbProvider: providerMock, deploymentID: testDeploymentID}
+		store := &groupStore{dbProvider: providerMock}
 		deleted, err := store.DeleteMembershipsByMember(
 			context.Background(), string(memberTypeEntity), "user-1")
 
 		require.Error(suite.T(), err)
 		require.Equal(suite.T(), int64(0), deleted)
 	})
+}
+
+// SetupTest loads a server runtime naming the deployment these tests assert on. The store resolves
+// its deployment from the runtime rather than holding one, and other suites in this package reset
+// the runtime, so it is loaded per test rather than once for the package.
+func (suite *GroupStoreTestSuite) SetupTest() {
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: testDeploymentID},
+	})
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_CreateGroupWritesTheProject() {
+	providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+	dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+	providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+	dbClientMock.On("ExecuteContext", mock.Anything, QueryCreateGroup, "grp-001", "ou-1", "project-1",
+		"Engineering", "", testDeploymentID, mock.Anything, mock.Anything).Return(int64(1), nil).Once()
+	store := &groupStore{dbProvider: providerMock}
+
+	err := store.CreateGroup(context.Background(),
+		GroupDAO{ID: "grp-001", OUID: "ou-1", ProjectID: "project-1", Name: "Engineering"})
+
+	suite.Require().NoError(err)
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupReadsTheProject() {
+	providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+	dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+	providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+	dbClientMock.On("QueryContext", mock.Anything, QueryGetGroupByID, "grp-001", testDeploymentID).
+		Return([]map[string]interface{}{{"id": "grp-001", "name": "Engineering", "description": "",
+			"ou_id": "ou-1", "project_id": "project-1"}}, nil).Once()
+	store := &groupStore{dbProvider: providerMock}
+
+	group, err := store.GetGroup(context.Background(), "grp-001")
+
+	suite.Require().NoError(err)
+	suite.Require().Equal("project-1", group.ProjectID)
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupListByProject() {
+	providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+	dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+	providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Twice()
+	countQuery, countArgs := buildGetGroupsCountByProjectQuery("project-1", []string{"ou-1"}, testDeploymentID)
+	dbClientMock.On("QueryContext", append([]interface{}{mock.Anything, countQuery}, countArgs...)...).
+		Return([]map[string]interface{}{{"total": int64(1)}}, nil).Once()
+	listQuery, listArgs := buildGetGroupsByProjectQuery("project-1", []string{"ou-1"}, 10, 0, testDeploymentID)
+	dbClientMock.On("QueryContext", append([]interface{}{mock.Anything, listQuery}, listArgs...)...).
+		Return([]map[string]interface{}{{"id": "grp-001", "name": "Engineering", "description": "",
+			"ou_id": "ou-1", "project_id": "project-1"}}, nil).Once()
+	store := &groupStore{dbProvider: providerMock}
+
+	count, err := store.GetGroupListCountByProject(context.Background(), "project-1", []string{"ou-1"})
+	suite.Require().NoError(err)
+	suite.Require().Equal(1, count)
+
+	groups, err := store.GetGroupListByProject(context.Background(), "project-1", []string{"ou-1"}, 10, 0)
+	suite.Require().NoError(err)
+	suite.Require().Equal([]GroupBasicDAO{{ID: "grp-001", Name: "Engineering", OUID: "ou-1",
+		ProjectID: "project-1"}}, groups)
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupListByProjectErrors() {
+	for name, setup := range map[string]func(*providermock.DBProviderInterfaceMock,
+		*providermock.DBClientInterfaceMock){
+		"client": func(providerMock *providermock.DBProviderInterfaceMock, _ *providermock.DBClientInterfaceMock) {
+			providerMock.On("GetEntityDBClient").Return(nil, errors.New("client fail")).Twice()
+		},
+		"query": func(providerMock *providermock.DBProviderInterfaceMock,
+			dbClientMock *providermock.DBClientInterfaceMock) {
+			providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Twice()
+			dbClientMock.On("QueryContext", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(nil, errors.New("query fail")).Once()
+			dbClientMock.On("QueryContext", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+				mock.Anything, mock.Anything).Return(nil, errors.New("query fail")).Once()
+		},
+	} {
+		suite.Run(name, func() {
+			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+			setup(providerMock, dbClientMock)
+			store := &groupStore{dbProvider: providerMock}
+
+			_, err := store.GetGroupListCountByProject(context.Background(), "project-1", nil)
+			suite.Require().Error(err)
+			_, err = store.GetGroupListByProject(context.Background(), "project-1", nil, 10, 0)
+			suite.Require().Error(err)
+		})
+	}
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupListByProjectRefusesABadRow() {
+	providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+	dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+	providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+	dbClientMock.On("QueryContext", mock.Anything, mock.Anything, mock.Anything, mock.Anything,
+		mock.Anything, mock.Anything).Return([]map[string]interface{}{{"name": "group"}}, nil).Once()
+	store := &groupStore{dbProvider: providerMock}
+
+	_, err := store.GetGroupListByProject(context.Background(), "project-1", nil, 10, 0)
+
+	suite.Require().ErrorContains(err, "failed to build group from result row")
+}
+
+func (suite *GroupStoreTestSuite) TestGetMemberGroupIDs() {
+	suite.Run("returns group IDs", func() {
+		providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+		dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+		providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+		dbClientMock.On("QueryContext", mock.Anything, QueryGetMemberGroupIDs,
+			string(memberTypeEntity), "user-1", testDeploymentID).
+			Return([]map[string]interface{}{{"group_id": "grp-1"}, {"group_id": "grp-2"}}, nil).Once()
+
+		store := &groupStore{dbProvider: providerMock}
+		groupIDs, err := store.GetMemberGroupIDs(context.Background(), string(memberTypeEntity), "user-1")
+
+		require.NoError(suite.T(), err)
+		require.Equal(suite.T(), []string{"grp-1", "grp-2"}, groupIDs)
+	})
+
+	suite.Run("db error is propagated", func() {
+		providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+		dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+		providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+		dbClientMock.On("QueryContext", mock.Anything, QueryGetMemberGroupIDs,
+			string(memberTypeEntity), "user-1", testDeploymentID).Return(nil, errors.New("db error")).Once()
+
+		store := &groupStore{dbProvider: providerMock}
+		_, err := store.GetMemberGroupIDs(context.Background(), string(memberTypeEntity), "user-1")
+
+		require.Error(suite.T(), err)
+	})
+
+	suite.Run("invalid row is rejected", func() {
+		providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+		dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+		providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+		dbClientMock.On("QueryContext", mock.Anything, QueryGetMemberGroupIDs,
+			string(memberTypeEntity), "user-1", testDeploymentID).
+			Return([]map[string]interface{}{{"group_id": 1}}, nil).Once()
+
+		store := &groupStore{dbProvider: providerMock}
+		_, err := store.GetMemberGroupIDs(context.Background(), string(memberTypeEntity), "user-1")
+
+		require.Error(suite.T(), err)
+	})
+
+	suite.Run("db client error is propagated", func() {
+		providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+		providerMock.On("GetEntityDBClient").Return(nil, errors.New("no client")).Once()
+
+		store := &groupStore{dbProvider: providerMock}
+		_, err := store.GetMemberGroupIDs(context.Background(), string(memberTypeEntity), "user-1")
+
+		require.Error(suite.T(), err)
+	})
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupListCountOutsideProjects() {
+	testCases := []struct {
+		name      string
+		setup     func(*providermock.DBProviderInterfaceMock, *providermock.DBClientInterfaceMock)
+		wantCount int
+		wantErr   string
+	}{
+		{
+			name: "success",
+			setup: func(providerMock *providermock.DBProviderInterfaceMock,
+				dbClientMock *providermock.DBClientInterfaceMock) {
+				providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+				dbClientMock.On("QueryContext", mock.Anything, QueryGetGroupListCountOutsideProjects,
+					testDeploymentID).Return([]map[string]interface{}{{"total": int64(3)}}, nil).Once()
+			},
+			wantCount: 3,
+		},
+		{
+			name: "provider error",
+			setup: func(providerMock *providermock.DBProviderInterfaceMock,
+				_ *providermock.DBClientInterfaceMock) {
+				providerMock.On("GetEntityDBClient").Return(nil, errors.New("boom")).Once()
+			},
+			wantErr: "failed to get database client",
+		},
+		{
+			name: "query error",
+			setup: func(providerMock *providermock.DBProviderInterfaceMock,
+				dbClientMock *providermock.DBClientInterfaceMock) {
+				providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+				dbClientMock.On("QueryContext", mock.Anything, QueryGetGroupListCountOutsideProjects,
+					testDeploymentID).Return(nil, errors.New("query fail")).Once()
+			},
+			wantErr: "failed to execute group list count outside projects query",
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+			store := &groupStore{dbProvider: providerMock}
+			tc.setup(providerMock, dbClientMock)
+
+			count, err := store.GetGroupListCountOutsideProjects(context.Background())
+
+			if tc.wantErr != "" {
+				suite.Require().ErrorContains(err, tc.wantErr)
+				return
+			}
+			suite.Require().NoError(err)
+			suite.Require().Equal(tc.wantCount, count)
+		})
+	}
+}
+
+func (suite *GroupStoreTestSuite) TestGroupStore_GetGroupListOutsideProjects() {
+	testCases := []struct {
+		name    string
+		setup   func(*providermock.DBProviderInterfaceMock, *providermock.DBClientInterfaceMock)
+		wantIDs []string
+		wantErr string
+	}{
+		{
+			name: "success",
+			setup: func(providerMock *providermock.DBProviderInterfaceMock,
+				dbClientMock *providermock.DBClientInterfaceMock) {
+				providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+				dbClientMock.On("QueryContext", mock.Anything, QueryGetGroupListOutsideProjects, 5, 0,
+					testDeploymentID).Return([]map[string]interface{}{
+					{"id": "g1", "name": "Group 1", "description": "Desc 1", "ou_id": "ou-1"},
+					{"id": "g2", "name": "Group 2", "description": "Desc 2", "ou_id": "ou-2"},
+				}, nil).Once()
+			},
+			wantIDs: []string{"g1", "g2"},
+		},
+		{
+			name: "provider error",
+			setup: func(providerMock *providermock.DBProviderInterfaceMock,
+				_ *providermock.DBClientInterfaceMock) {
+				providerMock.On("GetEntityDBClient").Return(nil, errors.New("boom")).Once()
+			},
+			wantErr: "failed to get database client",
+		},
+		{
+			name: "query error",
+			setup: func(providerMock *providermock.DBProviderInterfaceMock,
+				dbClientMock *providermock.DBClientInterfaceMock) {
+				providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+				dbClientMock.On("QueryContext", mock.Anything, QueryGetGroupListOutsideProjects, 5, 0,
+					testDeploymentID).Return(nil, errors.New("query fail")).Once()
+			},
+			wantErr: "failed to execute group list outside projects query",
+		},
+		{
+			name: "invalid row",
+			setup: func(providerMock *providermock.DBProviderInterfaceMock,
+				dbClientMock *providermock.DBClientInterfaceMock) {
+				providerMock.On("GetEntityDBClient").Return(dbClientMock, nil).Once()
+				dbClientMock.On("QueryContext", mock.Anything, QueryGetGroupListOutsideProjects, 5, 0,
+					testDeploymentID).Return([]map[string]interface{}{{"id": "g1", "name": "Group 1"}}, nil).Once()
+			},
+			wantErr: "failed to build group from result row",
+		},
+	}
+
+	for _, tc := range testCases {
+		suite.Run(tc.name, func() {
+			providerMock := providermock.NewDBProviderInterfaceMock(suite.T())
+			dbClientMock := providermock.NewDBClientInterfaceMock(suite.T())
+			store := &groupStore{dbProvider: providerMock}
+			tc.setup(providerMock, dbClientMock)
+
+			groups, err := store.GetGroupListOutsideProjects(context.Background(), 5, 0)
+
+			if tc.wantErr != "" {
+				suite.Require().ErrorContains(err, tc.wantErr)
+				suite.Require().Nil(groups)
+				return
+			}
+			suite.Require().NoError(err)
+			ids := make([]string, 0, len(groups))
+			for _, g := range groups {
+				ids = append(ids, g.ID)
+			}
+			suite.Require().Equal(tc.wantIDs, ids)
+		})
+	}
 }

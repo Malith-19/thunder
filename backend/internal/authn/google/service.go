@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package google implements an authentication service for authenticating via Google OIDC.
 package google
@@ -104,7 +89,7 @@ func (g *googleOIDCAuthnService) ValidateTokenResponse(ctx context.Context, idpI
 // is called with validateResponse set to true.
 func (g *googleOIDCAuthnService) ValidateIDToken(
 	ctx context.Context, idpID, idToken string) *tidcommon.ServiceError {
-	logger := g.logger.With(log.String("idpId", idpID))
+	logger := g.logger.With(log.String(log.LoggerKeyIDPID, idpID))
 	logger.Debug(ctx, "Validating ID token")
 
 	if strings.TrimSpace(idToken) == "" {
@@ -152,7 +137,7 @@ func (g *googleOIDCAuthnService) ValidateIDToken(
 	aud, ok := claims["aud"].(string)
 	if !ok || aud != oAuthClientConfig.ClientID {
 		logger.Debug(ctx, "Invalid ID token audience", log.String("audience", aud),
-			log.MaskedString("clientId", oAuthClientConfig.ClientID))
+			log.MaskedString("clientID", oAuthClientConfig.ClientID))
 		return tidcommon.CustomServiceError(authnoidc.ErrorInvalidIDToken, tidcommon.I18nMessage{
 			Key:          "error.authnservice.google.invalid_id_token_audience_description",
 			DefaultValue: "The ID token audience does not match the expected client ID",
@@ -235,11 +220,11 @@ func (g *googleOIDCAuthnService) GetOAuthClientConfig(ctx context.Context, idpID
 }
 
 // Authenticate performs the full Google OIDC authentication flow: exchanges the code for a token,
-// extracts ID token claims, validates the nonce, and resolves the internal user.
-// A missing internal user is NOT an error — the caller decides how to handle it.
+// extracts ID token claims, validates the nonce, and builds the federated token. The entity is
+// resolved later through recorded links.
 func (g *googleOIDCAuthnService) Authenticate(ctx context.Context, idpID string,
 	authzData common.AuthorizationData) (*common.AuthnResult, *tidcommon.ServiceError) {
-	logger := g.logger.With(log.String("idpId", idpID))
+	logger := g.logger.With(log.String(log.LoggerKeyIDPID, idpID))
 	logger.Debug(ctx, "Performing federated Google OIDC authentication")
 
 	tokenResp, svcErr := g.ExchangeCodeForToken(ctx, idpID, authzData.Code, true)
@@ -273,7 +258,7 @@ func (g *googleOIDCAuthnService) Authenticate(ctx context.Context, idpID string,
 }
 
 // BuildFederatedAuthResult delegates to the underlying OIDC service, which applies attribute mapping
-// and account-linking resolution uniformly for all federated authenticators.
+// uniformly for all federated authenticators.
 func (g *googleOIDCAuthnService) BuildFederatedAuthResult(ctx context.Context, idpID, sub string,
 	claims map[string]interface{}) (*common.AuthnResult, *tidcommon.ServiceError) {
 	return g.internal.BuildFederatedAuthResult(ctx, idpID, sub, claims)

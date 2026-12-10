@@ -1,25 +1,13 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import {screen, cleanup, fireEvent} from '@testing-library/react';
-import type {EmbeddedFlowComponent} from '@thunderid/react';
+import {ThemeProvider, type EmbeddedFlowComponent} from '@thunderid/react';
+import i18next from 'i18next';
+import {I18nextProvider, initReactI18next} from 'react-i18next';
 import {describe, it, expect, afterEach, vi} from 'vitest';
+import type {RenderFlowField} from '../../../models/flow';
 import renderWithProviders from '../../../test/renderWithProviders';
 import FlowComponentRenderer from '../FlowComponentRenderer';
 
@@ -30,6 +18,31 @@ afterEach(() => {
 
 const noop = () => undefined;
 const identity = (s: string | undefined) => s;
+
+describe('FlowComponentRenderer KEY_VALUE_LIST routing', () => {
+  it('renders KeyValueListAdapter when component type is KEY_VALUE_LIST', () => {
+    const component = {
+      id: 'kv-1',
+      type: 'KEY_VALUE_LIST',
+      source: 'linkingPromptDetails',
+    } as unknown as EmbeddedFlowComponent;
+
+    renderWithProviders(
+      <FlowComponentRenderer
+        component={component}
+        index={0}
+        values={{}}
+        isLoading={false}
+        resolve={identity}
+        onInputChange={noop}
+        onSubmit={noop}
+        additionalData={{linkingPromptDetails: [{label: 'Email', value: 'jane@example.com'}]}}
+      />,
+    );
+
+    expect(screen.getByText('jane@example.com')).toBeTruthy();
+  });
+});
 
 describe('FlowComponentRenderer — COPYABLE_TEXT routing', () => {
   it('renders CopyableTextAdapter when component type is COPYABLE_TEXT', () => {
@@ -169,6 +182,49 @@ describe('FlowComponentRenderer — COPYABLE_TEXT routing', () => {
     );
 
     expect(container.firstChild).toBeNull();
+  });
+});
+
+describe('FlowComponentRenderer — space above submit buttons', () => {
+  const render = (components: object[]) =>
+    renderWithProviders(
+      <FlowComponentRenderer
+        component={{id: 'block_actions', type: 'BLOCK', components} as unknown as EmbeddedFlowComponent}
+        index={0}
+        values={{}}
+        isLoading={false}
+        resolve={identity}
+        onInputChange={noop}
+        onSubmit={noop}
+      />,
+    );
+  const marginTop = (name: string): string => getComputedStyle(screen.getByRole('button', {name})).marginTop;
+  const gapBetween = (upper: string, lower: string): number =>
+    screen.getByRole('button', {name: lower}).getBoundingClientRect().top -
+    screen.getByRole('button', {name: upper}).getBoundingClientRect().bottom;
+
+  const deny = {id: 'action_deny', type: 'ACTION', eventType: 'SUBMIT', variant: 'SECONDARY', label: 'Deny'};
+  const allow = {id: 'action_allow', type: 'ACTION', eventType: 'SUBMIT', variant: 'PRIMARY', label: 'Allow'};
+
+  it('keeps the space above a single submit button', () => {
+    render([allow]);
+
+    expect(marginTop('Allow')).toBe('16px');
+  });
+
+  it('adds no space of its own above a submit button that follows another, so the buttons sit one gap apart', () => {
+    render([deny, allow]);
+
+    expect(marginTop('Deny')).toBe('16px');
+    expect(marginTop('Allow')).toBe('0px');
+    expect(gapBetween('Deny', 'Allow')).toBe(16);
+  });
+
+  it('keeps the space above side by side buttons in a row', () => {
+    render([{id: 'stack_row', type: 'STACK', direction: 'row', components: [deny, allow]}]);
+
+    expect(marginTop('Deny')).toBe('16px');
+    expect(marginTop('Allow')).toBe('16px');
   });
 });
 
@@ -483,5 +539,309 @@ describe('FlowComponentRenderer — STACK grid layout (items)', () => {
     const stack = document.getElementById('stack_login_ids')!;
     expect(stack.className).toContain('Flow--stack');
     expect(stack.className).toContain('custom-stack');
+  });
+});
+
+describe('FlowComponentRenderer — standalone RESEND routing', () => {
+  const resendComponent = {
+    id: 'action_resend',
+    type: 'RESEND',
+    category: 'ACTION',
+    eventType: 'SUBMIT',
+    label: 'Resend',
+  } as unknown as EmbeddedFlowComponent;
+
+  const renderResend = (onSubmit: (...args: unknown[]) => void = noop) =>
+    renderWithProviders(
+      <FlowComponentRenderer
+        component={resendComponent}
+        index={0}
+        values={{otp: '123456'}}
+        isLoading={false}
+        resolve={identity}
+        onInputChange={noop}
+        onSubmit={onSubmit}
+      />,
+    );
+
+  it('renders a RESEND component that sits outside a block', () => {
+    renderResend();
+
+    expect(screen.getByText('Resend')).toBeTruthy();
+  });
+
+  it('dispatches its own action when clicked', () => {
+    const onSubmit = vi.fn();
+    renderResend(onSubmit);
+
+    fireEvent.click(screen.getByText('Resend'));
+
+    expect(onSubmit).toHaveBeenCalledWith(resendComponent, {otp: '123456'});
+  });
+
+  it('renders a RESEND component nested in a stack', () => {
+    const stack = {
+      id: 'stack_actions',
+      type: 'STACK',
+      direction: 'col',
+      components: [resendComponent],
+    } as unknown as EmbeddedFlowComponent;
+
+    renderWithProviders(
+      <FlowComponentRenderer
+        component={stack}
+        index={0}
+        values={{}}
+        isLoading={false}
+        resolve={identity}
+        onInputChange={noop}
+        onSubmit={noop}
+      />,
+    );
+
+    expect(screen.getByText('Resend')).toBeTruthy();
+  });
+
+  it('disables the button while the flow is loading', () => {
+    renderWithProviders(
+      <FlowComponentRenderer
+        component={resendComponent}
+        index={0}
+        values={{}}
+        isLoading
+        resolve={identity}
+        onInputChange={noop}
+        onSubmit={noop}
+      />,
+    );
+
+    expect((document.getElementById('action_resend') as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('FlowComponentRenderer — consent client hosts', () => {
+  const consentBlock = {
+    id: 'consent_block',
+    type: 'BLOCK',
+    components: [{id: 'action_allow', type: 'ACTION', eventType: 'SUBMIT', variant: 'PRIMARY', label: 'Allow'}],
+  } as unknown as EmbeddedFlowComponent;
+  const consentPrompt = JSON.stringify([
+    {
+      purposeName: 'permissions:app1',
+      purposeId: '',
+      type: 'permissions',
+      essential: null,
+      optional: [{name: 'system'}],
+    },
+  ]);
+  const deviceWarning =
+    'This app runs on your device. Other programs on your device can use the same address, so continue only if you started this app.';
+  // The consent strings as the Gate's locale bundle provides them.
+  const gateI18n = i18next.createInstance();
+  gateI18n
+    .use(initReactI18next)
+    .init({
+      lng: 'en',
+      resources: {
+        en: {
+          consent: {
+            'client.hosts': 'Published by {{clientIdHost}}. Returns to {{redirectUriHost}}.',
+            'client.deviceWarning': deviceWarning,
+            'validity.label': 'Ask me again',
+            'validity.remember': 'Remember my decision',
+          },
+        },
+      },
+      interpolation: {escapeValue: false},
+    })
+    .catch(() => undefined);
+
+  // The SDK's consent components read the SDK theme, which the Gate's ThunderIDProvider supplies.
+  const renderConsentBlock = (additionalData: Record<string, unknown>) =>
+    renderWithProviders(
+      <I18nextProvider i18n={gateI18n}>
+        <ThemeProvider>
+          <FlowComponentRenderer
+            component={consentBlock}
+            index={0}
+            values={{}}
+            isLoading={false}
+            resolve={identity}
+            onInputChange={noop}
+            onSubmit={noop}
+            additionalData={additionalData}
+          />
+        </ThemeProvider>
+      </I18nextProvider>,
+    );
+
+  it('passes the hosts and the loopback flag from the flow data to the consent prompt', () => {
+    renderConsentBlock({
+      consentPrompt,
+      clientIdHost: 'vscode.dev',
+      redirectUriHost: '127.0.0.1',
+      redirectUriLoopback: 'true',
+    });
+
+    expect(screen.getByText('Published by vscode.dev. Returns to 127.0.0.1.')).toBeTruthy();
+    expect(screen.getByText(deviceWarning)).toBeTruthy();
+  });
+
+  it('shows no device warning when the flow data reports a redirect off the device', () => {
+    renderConsentBlock({
+      consentPrompt,
+      clientIdHost: 'claude.ai',
+      redirectUriHost: 'claude.ai',
+      redirectUriLoopback: 'false',
+    });
+
+    expect(screen.getByText('Published by claude.ai. Returns to claude.ai.')).toBeTruthy();
+    expect(screen.queryByText(deviceWarning)).toBeNull();
+  });
+
+  it('shows the validity input starting at the shortest period when the flow data asks for it', () => {
+    renderConsentBlock({consentPrompt, promptConsentValidity: 'true', maxConsentValidity: '86400'});
+
+    expect(screen.getByRole('checkbox', {name: 'Remember my decision'})).toBeChecked();
+    expect(screen.getByRole<HTMLInputElement>('combobox', {name: /Ask me again/}).value).toBe('1 minute');
+  });
+
+  it('shows the validity input when the flow data has no maximum', () => {
+    renderConsentBlock({consentPrompt, promptConsentValidity: 'true'});
+
+    expect(screen.getByRole<HTMLInputElement>('combobox', {name: /Ask me again/}).value).toBe('1 minute');
+  });
+
+  it('shows no validity input when the flow data does not ask for it', () => {
+    renderConsentBlock({consentPrompt, maxConsentValidity: '3600'});
+
+    expect(screen.queryByRole('checkbox', {name: 'Remember my decision'})).toBeNull();
+    expect(screen.queryByRole('combobox')).toBeNull();
+  });
+
+  it('shows no hosts when the flow data has none', () => {
+    renderConsentBlock({consentPrompt});
+
+    expect(screen.queryByText(/Published by/)).toBeNull();
+    expect(screen.queryByText(deviceWarning)).toBeNull();
+    expect(screen.getByRole('button', {name: 'Allow'})).toBeTruthy();
+  });
+});
+
+describe('FlowComponentRenderer: extension points', () => {
+  const pickerBlock = {
+    id: 'block_1',
+    type: 'BLOCK',
+    components: [
+      {id: 'input_picker', type: 'CUSTOM_PICKER', ref: 'picker', label: 'Picker'},
+      {id: 'action_1', type: 'ACTION', eventType: 'SUBMIT', variant: 'PRIMARY', label: 'Continue'},
+    ],
+  } as unknown as EmbeddedFlowComponent;
+
+  const renderField: RenderFlowField = (component) =>
+    (component as {type: string}).type === 'CUSTOM_PICKER' ? <p>custom picker</p> : undefined;
+
+  const renderRoot = (component: EmbeddedFlowComponent, extra: {isSubmitDisabled?: boolean} = {}) =>
+    renderWithProviders(
+      <FlowComponentRenderer
+        component={component}
+        index={0}
+        values={{}}
+        isLoading={false}
+        resolve={identity}
+        onInputChange={noop}
+        onSubmit={noop}
+        renderField={renderField}
+        {...extra}
+      />,
+    );
+
+  it('passes renderField to the fields of a block', () => {
+    renderRoot(pickerBlock);
+
+    expect(screen.getByText('custom picker')).toBeTruthy();
+  });
+
+  it('passes renderField through a stack to a block inside it', () => {
+    renderRoot({id: 'stack_1', type: 'STACK', components: [pickerBlock]} as unknown as EmbeddedFlowComponent);
+
+    expect(screen.getByText('custom picker')).toBeTruthy();
+  });
+
+  it('passes renderField to a block that carries a consent prompt', () => {
+    renderWithProviders(
+      <FlowComponentRenderer
+        component={pickerBlock}
+        index={0}
+        values={{}}
+        isLoading={false}
+        resolve={identity}
+        onInputChange={noop}
+        onSubmit={noop}
+        renderField={renderField}
+        additionalData={{consentPrompt: {purposes: []}}}
+      />,
+    );
+
+    expect(screen.getByText('custom picker')).toBeTruthy();
+  });
+
+  it('disables the submit buttons of a block when isSubmitDisabled is set', () => {
+    renderRoot(pickerBlock, {isSubmitDisabled: true});
+
+    expect(screen.getByRole('button', {name: 'Continue'}).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('disables the submit buttons of a block inside a stack when isSubmitDisabled is set', () => {
+    renderRoot({id: 'stack_1', type: 'STACK', components: [pickerBlock]} as unknown as EmbeddedFlowComponent, {
+      isSubmitDisabled: true,
+    });
+
+    expect(screen.getByRole('button', {name: 'Continue'}).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('leaves the submit buttons enabled by default', () => {
+    renderRoot(pickerBlock);
+
+    expect(screen.getByRole('button', {name: 'Continue'}).hasAttribute('disabled')).toBe(false);
+  });
+});
+
+describe('FlowComponentRenderer — input autofocus', () => {
+  const signInBlock = {
+    id: 'block_sign_in',
+    type: 'BLOCK',
+    components: [
+      {
+        id: 'stack_fields',
+        type: 'STACK',
+        components: [{id: 'input_username', type: 'TEXT_INPUT', ref: 'username', label: 'Username'}],
+      },
+      {id: 'action_sign_in', type: 'ACTION', label: 'Sign In', variant: 'PRIMARY', eventType: 'SUBMIT'},
+    ],
+  } as unknown as EmbeddedFlowComponent;
+
+  const renderBlock = (isAutoFocusDisabled?: boolean) =>
+    renderWithProviders(
+      <FlowComponentRenderer
+        component={signInBlock}
+        index={0}
+        values={{}}
+        isLoading={false}
+        resolve={identity}
+        onInputChange={noop}
+        onSubmit={noop}
+        isAutoFocusDisabled={isAutoFocusDisabled}
+      />,
+    );
+
+  it('focuses the username input when it mounts', () => {
+    const {container} = renderBlock();
+    expect(document.activeElement).toBe(container.querySelector('input[name="username"]'));
+  });
+
+  it('leaves focus alone when autofocus is disabled', () => {
+    const {container} = renderBlock(true);
+    expect(document.activeElement).not.toBe(container.querySelector('input[name="username"]'));
   });
 });

@@ -1,34 +1,27 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package export
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
+	"github.com/thunder-id/thunderid/internal/sharing"
+	"github.com/thunder-id/thunderid/internal/system/cmodels"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	kmprovider "github.com/thunder-id/thunderid/internal/system/kmprovider/common"
+	"github.com/thunder-id/thunderid/internal/system/valueref"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -85,29 +78,34 @@ func TestToParameterizedYAML_WithOmitemptyFields(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		app, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		app, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 	require.NotEmpty(t, result)
 
 	// Verify that omitempty fields are included and parameterized
 	assert.Contains(t, result, "clientId:", "ClientID field should be present even though it's empty")
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_ID}}", "ClientID should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_ID")+"}}",
+		"ClientID should be parameterized")
 
 	assert.Contains(t, result, "redirectUri:", "RedirectURI field should be present even though it's empty")
-	assert.Contains(t, result, "{{.TEST_APP_REDIRECT_URI}}", "RedirectURI should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "REDIRECT_URI")+"}}",
+		"RedirectURI should be parameterized")
 
 	assert.Contains(t, result, "clientSecret:", "ClientSecret field should be present even though it's empty")
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_SECRET}}", "ClientSecret should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_SECRET")+"}}",
+		"ClientSecret should be parameterized")
 
 	// Verify array parameterization
 	assert.Contains(t, result, "grantTypes:", "GrantTypes field should be present")
-	assert.Contains(t, result, "{{- range .TEST_APP_GRANT_TYPES}}", "GrantTypes should have range template")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "GRANT_TYPES")+"}}",
+		"GrantTypes should have range template")
 
 	assert.Contains(t, result, "scopes:", "Scopes field should be present")
-	assert.Contains(t, result, "{{- range .TEST_APP_SCOPES}}", "Scopes should have range template")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "SCOPES")+"}}",
+		"Scopes should have range template")
 }
 
 func TestToParameterizedYAML_WithPopulatedFields(t *testing.T) {
@@ -137,28 +135,33 @@ func TestToParameterizedYAML_WithPopulatedFields(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		app, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		app, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 	require.NotEmpty(t, result)
 
 	// Verify parameterization replaced actual values
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_ID}}", "ClientID should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_ID")+"}}",
+		"ClientID should be parameterized")
 	assert.NotContains(t, result, "test-client-id", "Original ClientID value should be replaced")
 
-	assert.Contains(t, result, "{{.TEST_APP_REDIRECT_URI}}", "RedirectURI should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "REDIRECT_URI")+"}}",
+		"RedirectURI should be parameterized")
 	assert.NotContains(t, result, "https://example.com/callback", "Original RedirectURI should be replaced")
 
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_SECRET}}", "ClientSecret should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_SECRET")+"}}",
+		"ClientSecret should be parameterized")
 	assert.NotContains(t, result, "secret123", "Original ClientSecret should be replaced")
 
 	// Verify array parameterization
-	assert.Contains(t, result, "{{- range .TEST_APP_GRANT_TYPES}}", "GrantTypes should have range template")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "GRANT_TYPES")+"}}",
+		"GrantTypes should have range template")
 	assert.NotContains(t, result, "authorization_code", "Original grant type should be replaced")
 
-	assert.Contains(t, result, "{{- range .TEST_APP_SCOPES}}", "Scopes should have range template")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "SCOPES")+"}}",
+		"Scopes should have range template")
 	assert.NotContains(t, result, "openid", "Original scope should be replaced")
 }
 
@@ -189,28 +192,33 @@ func TestToParameterizedYAML_MixedEmptyAndPopulated(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		app, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		app, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 	require.NotEmpty(t, result)
 
 	// All fields should be parameterized regardless of whether they were empty
 	assert.Contains(t, result, "clientId:", "ClientID field should be present")
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_ID}}", "ClientID should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_ID")+"}}",
+		"ClientID should be parameterized")
 
 	assert.Contains(t, result, "redirectUri:", "RedirectURI field should be present even though empty")
-	assert.Contains(t, result, "{{.TEST_APP_REDIRECT_URI}}", "RedirectURI should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "REDIRECT_URI")+"}}",
+		"RedirectURI should be parameterized")
 
 	assert.Contains(t, result, "clientSecret:", "ClientSecret field should be present even though empty")
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_SECRET}}", "ClientSecret should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_SECRET")+"}}",
+		"ClientSecret should be parameterized")
 
 	assert.Contains(t, result, "grantTypes:", "GrantTypes should be present")
-	assert.Contains(t, result, "{{- range .TEST_APP_GRANT_TYPES}}", "GrantTypes should have range template")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "GRANT_TYPES")+"}}",
+		"GrantTypes should have range template")
 
 	assert.Contains(t, result, "scopes:", "Scopes should be present even though nil")
-	assert.Contains(t, result, "{{- range .TEST_APP_SCOPES}}", "Scopes should have range template")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "SCOPES")+"}}",
+		"Scopes should have range template")
 }
 
 func TestStructToMapIgnoringOmitempty(t *testing.T) {
@@ -225,7 +233,7 @@ func TestStructToMapIgnoringOmitempty(t *testing.T) {
 		Scopes: nil,
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
 	result, err := parameterizer.structToMapIgnoringOmitempty(app)
 
 	require.NoError(t, err)
@@ -254,7 +262,7 @@ func TestConvertFieldToInterface_NestedStructs(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
 	result, err := parameterizer.structToMapIgnoringOmitempty(app)
 
 	require.NoError(t, err)
@@ -273,30 +281,79 @@ func TestConvertFieldToInterface_NestedStructs(t *testing.T) {
 }
 
 func TestPathToVariableName(t *testing.T) {
-	parameterizer := newParameterizer(templatingRules{})
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		forResource("Application", testResourceID)
 
 	tests := []struct {
-		appName  string
 		path     string
 		expected string
 	}{
-		{"TestApp", "ClientID", "TEST_APP_CLIENT_ID"},
-		{"TestApp", "RedirectURI", "TEST_APP_REDIRECT_URI"},
-		{"TestApp", "OAuth.ClientSecret", "TEST_APP_CLIENT_SECRET"},
-		{"TestApp", "OAuth.GrantTypes", "TEST_APP_GRANT_TYPES"},
-		{"TestApp", "InboundAuthConfig.OAuth.ClientID", "TEST_APP_CLIENT_ID"},
-		{"TestApp", "simpleField", "TEST_APP_SIMPLE_FIELD"},
-		{"TestApp", "ALLCAPS", "TEST_APP_ALLCAPS"},
-		{"My App", "ClientID", "MY_APP_CLIENT_ID"},
-		{"My Test App", "RedirectURI", "MY_TEST_APP_REDIRECT_URI"},
+		{"ClientID", tv("APPLICATION", "CLIENT_ID")},
+		{"RedirectURI", tv("APPLICATION", "REDIRECT_URI")},
+		{"OAuth.ClientSecret", tv("APPLICATION", "CLIENT_SECRET")},
+		{"OAuth.GrantTypes", tv("APPLICATION", "GRANT_TYPES")},
+		{"InboundAuthConfig.OAuth.ClientID", tv("APPLICATION", "CLIENT_ID")},
+		{"simpleField", tv("APPLICATION", "SIMPLE_FIELD")},
+		{"ALLCAPS", tv("APPLICATION", "ALLCAPS")},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.appName+"_"+tt.path, func(t *testing.T) {
-			result := parameterizer.pathToVariableName(tt.appName, tt.path)
+		t.Run(tt.path, func(t *testing.T) {
+			result := parameterizer.pathToVariableName(tt.path)
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestGeneratePropertyVarName(t *testing.T) {
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		forResource("IdentityProvider", testResourceID)
+	expected := tv("IDENTITY_PROVIDER", "CLIENT_ID")
+
+	for _, propertyName := range []string{"client_id", "client-id", "ClientID"} {
+		t.Run(propertyName, func(t *testing.T) {
+			assert.Equal(t, expected, parameterizer.generatePropertyVarName(propertyName))
+		})
+	}
+}
+
+// A field named by a rule and a dynamic property are named by different code, and a value captured
+// for one must find the name the export wrote for it, so they must agree.
+func TestFieldAndPropertyNamesAgree(t *testing.T) {
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		forResource("Application", testResourceID)
+
+	assert.Equal(t, parameterizer.pathToVariableName("ClientID"),
+		parameterizer.generatePropertyVarName("client_id"))
+}
+
+// Two resources of one type must not share a variable for one field.
+func TestVariableNamesOfTwoResourcesDiffer(t *testing.T) {
+	base := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	victim := base.forResource("User", testResourceID).generatePropertyVarName("password")
+	attacker := base.forResource("User", "0198f3a1-7c2e-7b10-9a44-5d3e8f21c6b8").
+		generatePropertyVarName("password")
+
+	assert.NotEqual(t, victim, attacker)
+}
+
+func TestToParameterizedYAMLRefusesAResourceWithoutAnID(t *testing.T) {
+	app := &TestApp{Name: "TestApp", ClientID: "client"}
+	rules := &declarativeresource.ResourceRules{Variables: []string{"ClientID"}}
+
+	_, _, _, err := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		ToParameterizedYAML(context.Background(), app, "Application", "", rules)
+
+	assert.ErrorIs(t, err, errResourceHasNoID)
+}
+
+func TestToParameterizedYAMLWithoutRulesNeedsNoID(t *testing.T) {
+	app := &TestApp{Name: "TestApp"}
+
+	_, _, _, err := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		ToParameterizedYAML(context.Background(), app, "Application", "", nil)
+
+	assert.NoError(t, err)
 }
 
 // =============================================================================
@@ -318,8 +375,9 @@ func TestOmitempty_EmptyFieldsWithoutRules(t *testing.T) {
 	}
 
 	// No parameterization rules - omitempty should work normally
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 	require.NotEmpty(t, result)
@@ -345,8 +403,9 @@ func TestOmitempty_EmptyArraysOmitted(t *testing.T) {
 		Scopes: []string{}, // Empty array - should be omitted
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 	assert.NotContains(t, result, "grantTypes:", "Empty GrantTypes array should be omitted")
@@ -363,8 +422,9 @@ func TestOmitempty_NilSlicesOmitted(t *testing.T) {
 		Scopes: nil, // Nil slice
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 	assert.NotContains(t, result, "grantTypes:", "Nil GrantTypes should be omitted")
@@ -378,8 +438,9 @@ func TestOmitempty_NilPointersOmitted(t *testing.T) {
 		OAuth: nil, // Nil pointer - should be omitted
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 	assert.NotContains(t, result, "oauth:", "Nil OAuth pointer should be omitted")
@@ -408,18 +469,20 @@ func TestParameterization_OverridesOmitemptyForVariables(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		app, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		app, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 
 	// These fields should be present and parameterized despite being empty
 	assert.Contains(t, result, "clientId:", "ClientID should be present (in rules)")
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_ID}}", "ClientID should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_ID")+"}}",
+		"ClientID should be parameterized")
 
 	assert.Contains(t, result, "redirectUri:", "RedirectURI should be present (in rules)")
-	assert.Contains(t, result, "{{.TEST_APP_REDIRECT_URI}}", "RedirectURI should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "REDIRECT_URI")+"}}",
+		"RedirectURI should be parameterized")
 }
 
 // TestParameterization_OverridesOmitemptyForArrays verifies that empty array
@@ -438,15 +501,16 @@ func TestParameterization_OverridesOmitemptyForArrays(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		app, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		app, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 
 	// Scopes should be present and parameterized despite being nil
 	assert.Contains(t, result, "scopes:", "Scopes should be present (in rules)")
-	assert.Contains(t, result, "{{- range .TEST_APP_SCOPES}}", "Scopes should be parameterized")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "SCOPES")+"}}",
+		"Scopes should be parameterized")
 }
 
 // TestParameterization_NestedFieldsWithOmitempty verifies nested empty fields
@@ -471,18 +535,20 @@ func TestParameterization_NestedFieldsWithOmitempty(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		app, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		app, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 
 	// Nested fields should be present and parameterized
 	assert.Contains(t, result, "oauth:", "OAuth should be present")
 	assert.Contains(t, result, "clientSecret:", "ClientSecret should be present (in rules)")
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_SECRET}}", "ClientSecret should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_SECRET")+"}}",
+		"ClientSecret should be parameterized")
 	assert.Contains(t, result, "grantTypes:", "GrantTypes should be present (in rules)")
-	assert.Contains(t, result, "{{- range .TEST_APP_GRANT_TYPES}}", "GrantTypes should be parameterized")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "GRANT_TYPES")+"}}",
+		"GrantTypes should be parameterized")
 }
 
 // TestParameterization_MixedRulesAndOmitempty verifies correct behavior when
@@ -508,17 +574,19 @@ func TestParameterization_MixedRulesAndOmitempty(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		app, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		app, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 
 	// Fields in rules should be present
 	assert.Contains(t, result, "clientId:", "ClientID should be present (in rules)")
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_ID}}", "ClientID should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_ID")+"}}",
+		"ClientID should be parameterized")
 	assert.Contains(t, result, "clientSecret:", "ClientSecret should be present (in rules)")
-	assert.Contains(t, result, "{{.TEST_APP_CLIENT_SECRET}}", "ClientSecret should be parameterized")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "CLIENT_SECRET")+"}}",
+		"ClientSecret should be parameterized")
 
 	// Fields NOT in rules should be omitted
 	assert.NotContains(t, result, "redirectUri:", "RedirectURI should be omitted (not in rules)")
@@ -548,8 +616,9 @@ func TestFieldOrder_TopLevelFieldsPreserved(t *testing.T) {
 		FieldE: "valueE",
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -576,8 +645,9 @@ func TestFieldOrder_WithOmittedFields(t *testing.T) {
 		FieldE: "", // Empty with omitempty - will be omitted
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -592,6 +662,42 @@ func TestFieldOrder_WithOmittedFields(t *testing.T) {
 	// Verify omitted fields are not present
 	assert.NotContains(t, result, "fieldC:")
 	assert.NotContains(t, result, "fieldE:")
+}
+
+// TestFieldOrder_MapKeysSorted verifies map keys are emitted in sorted order, so a re-export of
+// unchanged data yields the same document. Go randomizes map iteration, so with this many keys
+// and repeated exports an unsorted emitter would fail almost every run.
+func TestFieldOrder_MapKeysSorted(t *testing.T) {
+	keys := []string{"kilo", "alpha", "juliet", "charlie", "india", "bravo", "hotel", "delta", "golf", "echo"}
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		values[key] = "value-" + key
+	}
+	obj := &MapTestStruct{StringMap: values}
+
+	sortedKeys := slices.Clone(keys)
+	slices.Sort(sortedKeys)
+
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	var firstResult string
+	for attempt := 0; attempt < 20; attempt++ {
+		result, _, _, err := parameterizer.ToParameterizedYAML(
+			context.Background(), obj, "Application", testResourceID, nil)
+		require.NoError(t, err)
+
+		for index := 1; index < len(sortedKeys); index++ {
+			previous := indexOf(result, sortedKeys[index-1]+":")
+			current := indexOf(result, sortedKeys[index]+":")
+			require.GreaterOrEqual(t, previous, 0, "key %s missing from export", sortedKeys[index-1])
+			require.Less(t, previous, current, "%s should come before %s", sortedKeys[index-1], sortedKeys[index])
+		}
+
+		if attempt == 0 {
+			firstResult = result
+			continue
+		}
+		require.Equal(t, firstResult, result, "re-export of unchanged data changed the document")
+	}
 }
 
 type NestedOrderStruct struct {
@@ -618,8 +724,9 @@ func TestFieldOrder_NestedFieldsPreserved(t *testing.T) {
 		Extra: "extra",
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -678,8 +785,9 @@ func TestEdgeCase_DeeplyNestedStructures(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 	assert.Contains(t, result, "level1:")
@@ -710,8 +818,9 @@ func TestEdgeCase_ArraysOfStructs(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 	assert.Contains(t, result, "items:")
@@ -733,8 +842,9 @@ func TestEdgeCase_EmptyStructWithOmitempty(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), app, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -800,8 +910,9 @@ func TestIsEmptyValue_IntegerTypes(t *testing.T) {
 		Int64Field: 0,
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -823,8 +934,9 @@ func TestIsEmptyValue_UnsignedIntegerTypes(t *testing.T) {
 		Uint64Field: 0,
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -843,8 +955,9 @@ func TestIsEmptyValue_FloatTypes(t *testing.T) {
 		Float64Field: 0.0,
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -859,8 +972,9 @@ func TestIsEmptyValue_BoolType(t *testing.T) {
 		BoolField: false,
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -878,8 +992,9 @@ func TestIsEmptyValue_NonZeroValues(t *testing.T) {
 		BoolField:    true,
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -913,7 +1028,7 @@ func TestConvertFieldToInterface_Maps(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
 	result, err := parameterizer.structToMapIgnoringOmitempty(obj)
 
 	require.NoError(t, err)
@@ -937,7 +1052,7 @@ func TestConvertFieldToInterface_EmptyMap(t *testing.T) {
 		IntMap:    nil,
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
 	result, err := parameterizer.structToMapIgnoringOmitempty(obj)
 
 	require.NoError(t, err)
@@ -947,6 +1062,29 @@ func TestConvertFieldToInterface_EmptyMap(t *testing.T) {
 	stringMap, ok := result["stringMap"].(map[string]interface{})
 	require.True(t, ok)
 	assert.Empty(t, stringMap)
+}
+
+// TestHandleMapNode_EmitsKeysInSortedOrder tests that map keys are emitted in a stable order
+func TestHandleMapNode_EmitsKeysInSortedOrder(t *testing.T) {
+	data := map[string]string{
+		"delta":   "4",
+		"alpha":   "1",
+		"echo":    "5",
+		"charlie": "3",
+		"bravo":   "2",
+	}
+
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	for i := 0; i < 10; i++ {
+		node, err := parameterizer.handleMapNode(reflect.ValueOf(data), &resourceRules{}, "")
+		require.NoError(t, err)
+
+		keys := make([]string, 0, len(node.Content)/2)
+		for j := 0; j < len(node.Content); j += 2 {
+			keys = append(keys, node.Content[j].Value)
+		}
+		assert.Equal(t, []string{"alpha", "bravo", "charlie", "delta", "echo"}, keys)
+	}
 }
 
 type PrimitiveArrayStruct struct {
@@ -963,7 +1101,7 @@ func TestConvertFieldToInterface_PrimitiveArrays(t *testing.T) {
 		Float64Array: []float64{1.1, 2.2, 3.3},
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
 	result, err := parameterizer.structToMapIgnoringOmitempty(obj)
 
 	require.NoError(t, err)
@@ -1030,16 +1168,16 @@ func TestRenderNode_ComplexTemplateStructures(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		obj, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		obj, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 
 	// Check template replacements
-	assert.Contains(t, result, "{{.TEST_APP_TEMPLATE_FIELD}}")
-	assert.Contains(t, result, "{{.TEST_APP_VALUE}}")
-	assert.Contains(t, result, "{{- range .TEST_APP_TEMPLATE_ARR}}")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "TEMPLATE_FIELD")+"}}")
+	assert.Contains(t, result, "{{."+tv("APPLICATION", "VALUE")+"}}")
+	assert.Contains(t, result, "{{- range ."+tv("APPLICATION", "TEMPLATE_ARR")+"}}")
 	assert.Contains(t, result, "{{- end}}")
 }
 
@@ -1053,8 +1191,9 @@ func TestRenderNode_ArrayOfMaps(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -1072,8 +1211,9 @@ func TestToParameterizedYAML_NilRules(t *testing.T) {
 		ClientID: "test-client-id",
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 	require.NotEmpty(t, result)
@@ -1095,9 +1235,9 @@ func TestToParameterizedYAML_NilRulesWithOmitempty(t *testing.T) {
 		Application: nil, // Nil rules
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		obj, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		obj, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 	require.NotEmpty(t, result)
@@ -1110,7 +1250,7 @@ func TestToParameterizedYAML_NilRulesWithOmitempty(t *testing.T) {
 
 // TestStructToMapIgnoringOmitempty_NonStructInput tests error handling for non-struct input
 func TestStructToMapIgnoringOmitempty_NonStructInput(t *testing.T) {
-	parameterizer := newParameterizer(templatingRules{})
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Test with string
 	_, err := parameterizer.structToMapIgnoringOmitempty("not a struct")
@@ -1145,8 +1285,9 @@ func TestRenderNode_NestedArraysInSequence(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -1165,8 +1306,9 @@ func TestFieldToNode_NilPointer(t *testing.T) {
 		OAuth: nil, // Nil pointer
 	}
 
-	parameterizer := newParameterizer(templatingRules{})
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", "TestApp", nil)
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID,
+		nil)
 
 	require.NoError(t, err)
 
@@ -1189,9 +1331,9 @@ func TestConvertPathToYAMLPath_NonStructType(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		obj, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		obj, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 	// Should still generate output, even though path doesn't fully resolve
@@ -1212,9 +1354,9 @@ func TestFindFieldByNameCaseInsensitive_NotFound(t *testing.T) {
 		},
 	}
 
-	parameterizer := newParameterizer(rules)
-	result, _, err := parameterizer.ToParameterizedYAML(context.Background(),
-		obj, "Application", "TestApp", toDeclarativeResourceRules(rules.Application))
+	parameterizer := newParameterizer(rules, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+		obj, "Application", testResourceID, toDeclarativeResourceRules(rules.Application))
 
 	require.NoError(t, err)
 	// Should generate output without the non-existent field
@@ -1227,12 +1369,12 @@ func TestToParameterizedYAML_InvalidStruct(t *testing.T) {
 		Application: &resourceRules{
 			Variables: []string{"Name"},
 		},
-	})
+	}, TemplatePlaceholders)
 
 	// Pass non-struct type
 	var notAStruct int = 42
 
-	_, _, err := p.ToParameterizedYAML(context.Background(), notAStruct, "Application", "Test", nil)
+	_, _, _, err := p.ToParameterizedYAML(context.Background(), notAStruct, "Application", testResourceID, nil)
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to convert object to node")
@@ -1241,7 +1383,7 @@ func TestToParameterizedYAML_InvalidStruct(t *testing.T) {
 
 // TestHandleInterfaceValue_WithComplexObject tests handleInterfaceValue with complex nested objects
 func TestHandleInterfaceValue_WithComplexObject(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Create a complex interface{} value
 	complexData := map[string]interface{}{
@@ -1303,7 +1445,7 @@ func TestHandleInterfaceValue_WithComplexObject(t *testing.T) {
 
 // TestHandleInterfaceValue_WithNilInterface tests handleInterfaceValue with nil interface
 func TestHandleInterfaceValue_WithNilInterface(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	var nilInterface interface{}
 	reflectValue := reflect.ValueOf(&nilInterface).Elem()
@@ -1318,7 +1460,7 @@ func TestHandleInterfaceValue_WithNilInterface(t *testing.T) {
 
 // TestHandleInterfaceValue_WithPrimitiveTypes tests handleInterfaceValue with various primitive types
 func TestHandleInterfaceValue_WithPrimitiveTypes(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	testCases := []struct {
 		name          string
@@ -1370,7 +1512,7 @@ func TestHandleInterfaceValue_WithPrimitiveTypes(t *testing.T) {
 
 // TestHandleInterfaceValue_WithArrays tests handleInterfaceValue with arrays
 func TestHandleInterfaceValue_WithArrays(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	testCases := []struct {
 		name  string
@@ -1417,7 +1559,7 @@ func TestHandleInterfaceValue_WithArrays(t *testing.T) {
 
 // TestHandleInterfaceValue_WithNestedStructures tests handleInterfaceValue with deeply nested structures
 func TestHandleInterfaceValue_WithNestedStructures(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	deeplyNested := map[string]interface{}{
 		"level1": map[string]interface{}{
@@ -1465,7 +1607,7 @@ func TestHandleInterfaceValue_WithNestedStructures(t *testing.T) {
 
 // TestHandleInterfaceValue_WithEmptyStructures tests handleInterfaceValue with empty containers
 func TestHandleInterfaceValue_WithEmptyStructures(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	testCases := []struct {
 		name  string
@@ -1507,7 +1649,7 @@ func TestHandleInterfaceValue_WithEmptyStructures(t *testing.T) {
 
 // TestHandleInterfaceValue_WithUnmarshallableType tests fallback to fmt.Sprintf when JSON marshaling fails
 func TestHandleInterfaceValue_WithUnmarshallableType(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Create a type that json.Marshal cannot handle but doesn't panic
 	// Use a map with non-string keys (json.Marshal will fail for this)
@@ -1541,13 +1683,13 @@ func TestHandleInterfaceValue_WithUnmarshallableType(t *testing.T) {
 
 // TestFieldToNode_JSONRawMessage tests that json.RawMessage fields are properly converted to JSON strings.
 func TestFieldToNode_JSONRawMessage(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Test with a JSON object - should be exported as a JSON string
 	jsonObj := json.RawMessage(
 		`{"username":{"type":"string","required":true},"email":{"type":"string","required":true}}`)
 	v := reflect.ValueOf(jsonObj)
-	node, err := p.fieldToNode(v, nil, "", "TestSchema")
+	node, err := p.fieldToNode(v, nil, "")
 
 	require.NoError(t, err)
 	require.NotNil(t, node)
@@ -1561,12 +1703,12 @@ func TestFieldToNode_JSONRawMessage(t *testing.T) {
 
 // TestFieldToNode_JSONRawMessageArray tests that json.RawMessage with JSON array is properly converted to JSON string.
 func TestFieldToNode_JSONRawMessageArray(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Test with a JSON array - should be exported as a JSON string
 	jsonArr := json.RawMessage(`["item1","item2","item3"]`)
 	v := reflect.ValueOf(jsonArr)
-	node, err := p.fieldToNode(v, nil, "", "TestSchema")
+	node, err := p.fieldToNode(v, nil, "")
 
 	require.NoError(t, err)
 	require.NotNil(t, node)
@@ -1579,12 +1721,12 @@ func TestFieldToNode_JSONRawMessageArray(t *testing.T) {
 
 // TestFieldToNode_JSONRawMessageEmpty tests that empty json.RawMessage is handled correctly.
 func TestFieldToNode_JSONRawMessageEmpty(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Test with empty JSON
 	jsonEmpty := json.RawMessage(``)
 	v := reflect.ValueOf(jsonEmpty)
-	node, err := p.fieldToNode(v, nil, "", "TestSchema")
+	node, err := p.fieldToNode(v, nil, "")
 
 	require.NoError(t, err)
 	require.NotNil(t, node)
@@ -1596,12 +1738,12 @@ func TestFieldToNode_JSONRawMessageEmpty(t *testing.T) {
 
 // TestFieldToNode_JSONRawMessageNil tests that nil json.RawMessage is handled correctly.
 func TestFieldToNode_JSONRawMessageNil(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Test with nil json.RawMessage (nil slice)
 	var jsonNil json.RawMessage // nil slice
 	v := reflect.ValueOf(jsonNil)
-	node, err := p.fieldToNode(v, nil, "", "TestSchema")
+	node, err := p.fieldToNode(v, nil, "")
 
 	require.NoError(t, err)
 	require.NotNil(t, node)
@@ -1613,12 +1755,12 @@ func TestFieldToNode_JSONRawMessageNil(t *testing.T) {
 
 // TestFieldToNode_JSONRawMessageInvalid tests that invalid JSON in RawMessage returns an error.
 func TestFieldToNode_JSONRawMessageInvalid(t *testing.T) {
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Test with invalid JSON
 	jsonInvalid := json.RawMessage(`{invalid json}`)
 	v := reflect.ValueOf(jsonInvalid)
-	node, err := p.fieldToNode(v, nil, "", "TestSchema")
+	node, err := p.fieldToNode(v, nil, "")
 
 	// Should return an error for invalid JSON
 	require.Error(t, err)
@@ -1635,7 +1777,7 @@ func TestToParameterizedYAML_JSONRawMessageInvalid(t *testing.T) {
 		Schema json.RawMessage `yaml:"schema"`
 	}
 
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Create a schema with invalid JSON
 	schema := TestSchema{
@@ -1645,7 +1787,8 @@ func TestToParameterizedYAML_JSONRawMessageInvalid(t *testing.T) {
 	}
 
 	// Should return an error
-	result, _, err := p.ToParameterizedYAML(context.Background(), schema, "EntityType", "TestSchema", nil)
+	result, _, _, err := p.ToParameterizedYAML(context.Background(), schema, "EntityType", testResourceID,
+		nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid JSON in RawMessage")
@@ -1665,7 +1808,7 @@ func TestToParameterizedYAML_NestedStructWithInvalidJSON(t *testing.T) {
 		Nested *NestedConfig `yaml:"nested"`
 	}
 
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 
 	// Create a struct with nested invalid JSON
 	obj := OuterStruct{
@@ -1677,7 +1820,7 @@ func TestToParameterizedYAML_NestedStructWithInvalidJSON(t *testing.T) {
 	}
 
 	// Should return an error from the nested structure
-	result, _, err := p.ToParameterizedYAML(context.Background(), obj, "Config", "TestConfig", nil)
+	result, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Config", testResourceID, nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid JSON in RawMessage")
@@ -1721,8 +1864,9 @@ func TestEntityTypeImportExportSymmetry(t *testing.T) {
 	}
 
 	// Export using the parameterizer
-	p := newParameterizer(templatingRules{})
-	yamlOutput, _, err := p.ToParameterizedYAML(context.Background(), originalSchema, "EntityType", "Person", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	yamlOutput, _, _, err := p.ToParameterizedYAML(context.Background(), originalSchema, "EntityType", testResourceID,
+		nil)
 	require.NoError(t, err)
 
 	t.Logf("Exported YAML:\n%s", yamlOutput)
@@ -1800,10 +1944,10 @@ func TestRenderNode_I18nRefsInSequenceItemAreQuoted(t *testing.T) {
 		},
 	}
 
-	p := newParameterizer(templatingRules{})
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
 	// Use empty (non-nil) rules to exercise the custom renderNode path (same as flows)
-	result, _, err := p.ToParameterizedYAML(context.Background(),
-		obj, "Flow", "User Onboarding Flow",
+	result, _, _, err := p.ToParameterizedYAML(context.Background(),
+		obj, "Flow", testResourceID,
 		toDeclarativeResourceRules(&resourceRules{}))
 	require.NoError(t, err)
 
@@ -1837,19 +1981,19 @@ func TestRenderMappingValue_I18nRefsAreQuoted(t *testing.T) {
 	obj := &Resource{
 		Name:     "Test",
 		Message:  "{{ t(signup:forms.credentials.title) }}",
-		Callback: "{{.TEST_CALLBACK_URL}}",
+		Callback: "{{." + tv("APPLICATION", "CALLBACK_URL") + "}}",
 	}
 
-	p := newParameterizer(templatingRules{})
-	result, _, err := p.ToParameterizedYAML(context.Background(),
-		obj, "Application", "Test",
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := p.ToParameterizedYAML(context.Background(),
+		obj, "Application", testResourceID,
 		toDeclarativeResourceRules(&resourceRules{Variables: []string{"Callback"}}))
 	require.NoError(t, err)
 
 	// i18n reference must be single-quoted.
 	assert.Contains(t, result, `message: '{{ t(signup:forms.credentials.title) }}'`)
 	// Real parameterization variable must remain unquoted (Go template syntax).
-	assert.Contains(t, result, `callbackUrl: {{.TEST_CALLBACK_URL}}`)
+	assert.Contains(t, result, `callbackUrl: {{.`+tv("APPLICATION", "CALLBACK_URL")+`}}`)
 }
 
 func TestEntityTypeExportFormat(t *testing.T) {
@@ -1869,8 +2013,8 @@ func TestEntityTypeExportFormat(t *testing.T) {
 		Schema:                json.RawMessage(`{"field1":"value1"}`),
 	}
 
-	p := newParameterizer(templatingRules{})
-	yamlOutput, _, err := p.ToParameterizedYAML(context.Background(), schema, "EntityType", "TestSchema", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	yamlOutput, _, _, err := p.ToParameterizedYAML(context.Background(), schema, "EntityType", testResourceID, nil)
 	require.NoError(t, err)
 
 	// Verify the schema field is a plain string in the YAML, not a structured object
@@ -1887,65 +2031,159 @@ func TestEntityTypeExportFormat(t *testing.T) {
 // Resource Server Export Scenario Tests
 // =============================================================================
 
-// TestResourceServerExport_IdentifierAndOUIDNotParameterized verifies that when
-// GetResourceRules() returns nil, the identifier and ou_id fields are emitted as
-// literal values and NOT replaced with Go template placeholders ({{.…}}).
-func TestResourceServerExport_IdentifierAndOUIDNotParameterized(t *testing.T) {
-	rs := &providers.ResourceServer{
-		ID:         "019ddcf3-c67c-7521-a3a1-6744abb241a7",
-		Name:       "System",
-		Identifier: "system",
-		OUID:       "019ddcf3-c5d8-7375-80e3-c5bf524257c8",
-		Delimiter:  ":",
+// resourceServerRules mirrors the resource server exporter's rules.
+var resourceServerRules = &declarativeresource.ResourceRules{Variables: []string{"Identifier"}}
+
+// exportableResourceServer returns a resource server whose delimiter and descriptions hold characters
+// plain YAML cannot read.
+func exportableResourceServer(delimiter string) *providers.ResourceServer {
+	return &providers.ResourceServer{
+		ID:          "019ddcf3-c67c-7521-a3a1-6744abb241a7",
+		Name:        "Orders API",
+		Description: "Orders: read and write",
+		Identifier:  "https://orders.example.com",
+		OUID:        "019ddcf3-c5d8-7375-80e3-c5bf524257c8",
+		Delimiter:   delimiter,
+		Resources: []providers.Resource{
+			{
+				Name: "Orders", Handle: "orders", Description: "all: every order",
+				Actions: []providers.Action{{Name: "Read", Handle: "read", Description: "read: one order"}},
+			},
+			{Name: "Lines", Handle: "lines", ParentHandle: "orders"},
+		},
 	}
+}
 
-	p := newParameterizer(templatingRules{})
-	// nil rules mirrors what GetResourceRules() returns for resource servers
-	result, vars, err := p.ToParameterizedYAML(context.Background(), rs, "ResourceServer", "System", nil)
+// The identifier is parameterized, in each style, and nothing else a resource server holds is.
+func TestResourceServerExport_IdentifierIsParameterized(t *testing.T) {
+	rs := exportableResourceServer(":")
+
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, vars, secrets, err := p.ToParameterizedYAML(context.Background(), rs, "ResourceServer", testResourceID,
+		resourceServerRules)
 	require.NoError(t, err)
+	assert.Contains(t, result, "identifier: {{."+tv("RESOURCE_SERVER", "IDENTIFIER")+"}}\n")
+	assert.Contains(t, result, "ouId: 019ddcf3-c5d8-7375-80e3-c5bf524257c8\n")
+	assert.Equal(t, map[string]string{tv("RESOURCE_SERVER", "IDENTIFIER"): "https://orders.example.com"},
+		vars)
+	assert.Empty(t, secrets)
 
-	// identifier must be the literal value, not a template variable
-	assert.Contains(t, result, "identifier: system",
-		"identifier should be emitted as a literal value")
-	assert.NotContains(t, result, "{{.SYSTEM_IDENTIFIER}}",
-		"identifier must not be parameterized")
+	p = newParameterizer(templatingRules{}, ValueReferences)
+	result, _, _, err = p.ToParameterizedYAML(context.Background(), rs, "ResourceServer", testResourceID,
+		resourceServerRules)
+	require.NoError(t, err)
+	assert.Contains(t, result, "identifier: var:"+tv("RESOURCE_SERVER", "IDENTIFIER")+"\n")
+}
 
-	// ou_id must be the literal value, not a template variable
-	assert.Contains(t, result, "ouId: 019ddcf3-c5d8-7375-80e3-c5bf524257c8",
-		"ouId should be emitted as a literal value")
-	assert.NotContains(t, result, "{{.SYSTEM_OU_ID}}",
-		"ouId must not be parameterized")
+// A stored reference is written out as it stands rather than named again, so a resource server
+// imported into a control plane exports the name it was imported with, even one an earlier naming scheme gave it.
+func TestResourceServerExport_KeepsAStoredIdentifierReference(t *testing.T) {
+	const stored = "RESOURCE_SERVER_OLD_API_IDENTIFIER"
+	rs := exportableResourceServer(":")
+	rs.Identifier = valueref.VariableReference(stored)
 
-	// no variables should be extracted since rules are nil
+	p := newParameterizer(templatingRules{}, ValueReferences)
+	result, _, secrets, err := p.ToParameterizedYAML(context.Background(), rs, "ResourceServer", testResourceID,
+		resourceServerRules)
+	require.NoError(t, err)
+	assert.Contains(t, result, "identifier: var:"+stored+"\n")
+	assert.NotContains(t, result, testResourceIDSegment)
+	assert.Empty(t, secrets)
+}
+
+// Every delimiter a resource server accepts stays quoted with the identifier parameterized
+// (yamlfmt:"quoted"), and the export reads back as the resource server it was made from, its
+// resources and actions untouched.
+func TestResourceServerExport_DelimiterIsQuoted(t *testing.T) {
+	for _, delimiter := range strings.Split("._:-/", "") {
+		t.Run(delimiter, func(t *testing.T) {
+			rs := exportableResourceServer(delimiter)
+			for _, style := range []PlaceholderStyle{TemplatePlaceholders, ValueReferences} {
+				p := newParameterizer(templatingRules{}, style)
+				result, _, _, err := p.ToParameterizedYAML(context.Background(), rs, "ResourceServer", testResourceID,
+					resourceServerRules)
+				require.NoError(t, err)
+				assert.Contains(t, result, "delimiter: "+strconv.Quote(delimiter)+"\n")
+
+				// A template placeholder is filled before the document is read.
+				result = strings.ReplaceAll(result, "{{."+tv("RESOURCE_SERVER", "IDENTIFIER")+"}}",
+					"https://orders.example.com")
+				var parsed providers.ResourceServer
+				require.NoError(t, yaml.Unmarshal([]byte(result), &parsed), result)
+				assert.Equal(t, delimiter, parsed.Delimiter)
+				assert.Equal(t, rs.Description, parsed.Description)
+				assert.Equal(t, rs.Resources, parsed.Resources)
+			}
+		})
+	}
+}
+
+// Without rules, the delimiter is quoted by the encoder as it always was.
+func TestResourceServerExport_DelimiterIsQuotedWithoutRules(t *testing.T) {
+	rs := exportableResourceServer(":")
+
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, vars, _, err := p.ToParameterizedYAML(context.Background(), rs, "ResourceServer", testResourceID,
+		nil)
+	require.NoError(t, err)
+	assert.Contains(t, result, `delimiter: ":"`)
+	assert.Contains(t, result, "identifier: https://orders.example.com")
 	assert.Empty(t, vars)
 }
 
-// TestResourceServerExport_DelimiterIsQuoted verifies that the delimiter field is
-// wrapped in double quotes in the exported YAML (yamlfmt:"quoted" tag).
-func TestResourceServerExport_DelimiterIsQuoted(t *testing.T) {
-	rs := &providers.ResourceServer{
-		ID:         "019ddcf3-c67c-7521-a3a1-6744abb241a7",
-		Name:       "System",
-		Identifier: "system",
-		OUID:       "019ddcf3-c5d8-7375-80e3-c5bf524257c8",
-		Delimiter:  ":",
+// A scalar is written as it is unless its field asks to be quoted or plain YAML cannot read it back
+// as the same value.
+func TestScalarText(t *testing.T) {
+	str := func(value string) *yaml.Node { return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value} }
+	cases := []struct {
+		node *yaml.Node
+		want string
+	}{
+		{str("plain"), "plain"},
+		{str("https://example.com/a"), "https://example.com/a"},
+		{str(""), ""},
+		{str("var:NAME"), "var:NAME"},
+		{str("{{.NAME}}"), "{{.NAME}}"},
+		{str(":"), `":"`},
+		{str("a: b"), `"a: b"`},
+		// A JSON string literal, as a user's attributes hold, reads back as the same string.
+		{str(`"json-string"`), `"json-string"`},
+		{str(`"a # b"`), `"a # b"`},
+		{str("true"), "true"},
+		{str("x\ny: z"), `"x\ny: z"`},
+		{str("line\nbreak"), `"line\nbreak"`},
+		// Read back as different text, part of it would be lost.
+		{str("Orders # archived"), `"Orders # archived"`},
+		{str("#tag"), `"#tag"`},
+		// Read back as something other than text, with the rest dropped as a comment.
+		{str("true # archived"), `"true # archived"`},
+		{str("42 # count"), `"42 # count"`},
+		{str("42"), "42"},
+		{str("null"), "null"},
+		// Read back as something other than text, which is written as YAML on purpose.
+		{str(`{"a": 1}`), `{"a": 1}`},
+		{str("[a, b]"), "[a, b]"},
+		// Read back as a list or a mapping, with the rest dropped as a comment.
+		{str("[draft] # pending"), `"[draft] # pending"`},
+		{str(`{"a": 1} # note`), `"{\"a\": 1} # note"`},
+		{&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "x", Style: yaml.DoubleQuotedStyle}, `"x"`},
+		{&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"}, "true"},
 	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, scalarText(c.node), c.node.Value)
+	}
+}
 
-	p := newParameterizer(templatingRules{})
-	result, _, err := p.ToParameterizedYAML(context.Background(), rs, "ResourceServer", "System", nil)
-	require.NoError(t, err)
+// A value whose tail YAML would drop as a comment reads back whole once written, whatever the rest
+// of it reads as.
+func TestScalarTextKeepsACommentTailOnRoundTrip(t *testing.T) {
+	for _, value := range []string{"Orders # archived", "true # archived", "[draft] # pending", `{"a": 1} # note`} {
+		written := scalarText(&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: value})
 
-	// delimiter must be quoted so bare ":" is not parsed as a YAML mapping indicator
-	assert.Contains(t, result, `delimiter: ":"`,
-		"delimiter should be wrapped in double quotes")
-	assert.NotContains(t, result, "delimiter: :",
-		"bare unquoted colon must not appear as the delimiter value")
-
-	// Verify the output round-trips: the parsed delimiter value must equal ":"
-	var parsed providers.ResourceServer
-	require.NoError(t, yaml.Unmarshal([]byte(result), &parsed))
-	assert.Equal(t, ":", parsed.Delimiter,
-		"round-tripped delimiter should equal \":\"")
+		var read map[string]string
+		require.NoError(t, yaml.Unmarshal([]byte("value: "+written), &read), value)
+		assert.Equal(t, value, read["value"], "written as %s", written)
+	}
 }
 
 // --- Tests for `yaml:",inline"` handling in the parameterizer ---
@@ -1972,8 +2210,8 @@ func TestInlineEmbed_TopLevelFlattensFields(t *testing.T) {
 		Tail:  "end",
 	}
 
-	p := newParameterizer(templatingRules{})
-	out, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", "MyApp", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID, nil)
 	require.NoError(t, err)
 
 	// Bug signature: a bare-colon line (empty key holding the embedded struct).
@@ -1996,8 +2234,8 @@ type inlinePtrParent struct {
 // without emitting anything for it.
 func TestInlineEmbed_NilPointerSkipped(t *testing.T) {
 	obj := &inlinePtrParent{Name: "App", Inner: nil}
-	p := newParameterizer(templatingRules{})
-	out, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", "App", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID, nil)
 	require.NoError(t, err)
 
 	assert.Contains(t, out, "name: App")
@@ -2010,8 +2248,8 @@ func TestInlineEmbed_NilPointerSkipped(t *testing.T) {
 // dereferenced and its fields flattened.
 func TestInlineEmbed_PointerDereferenced(t *testing.T) {
 	obj := &inlinePtrParent{Name: "App", Inner: &inlineInner{A: "alpha"}}
-	p := newParameterizer(templatingRules{})
-	out, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", "App", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID, nil)
 	require.NoError(t, err)
 
 	assert.NotContains(t, out, "\n:\n")
@@ -2037,8 +2275,8 @@ type recParent struct {
 // contains an inline embed is recursively flattened into the parent mapping.
 func TestInlineEmbed_RecursivelyFlattensNestedInline(t *testing.T) {
 	obj := &recParent{Name: "App", Mid: recMiddle{Inner: recInner{Deep: "value"}, Mid: "middle"}}
-	p := newParameterizer(templatingRules{})
-	out, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", "App", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID, nil)
 	require.NoError(t, err)
 
 	assert.NotContains(t, out, "\n:\n")
@@ -2054,12 +2292,11 @@ func TestInlineEmbed_RuleOverridesOmitemptyForInlineField(t *testing.T) {
 	obj := &inlineTopParent{Name: "App", Inner: inlineInner{A: "", B: "", C: nil}}
 	rules := &resourceRules{Variables: []string{"A"}}
 
-	p := newParameterizer(templatingRules{Application: rules})
-	out, _, err := p.ToParameterizedYAML(
+	p := newParameterizer(templatingRules{Application: rules}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(
 		context.Background(),
 		obj,
-		"Application",
-		"App",
+		"Application", testResourceID,
 		toDeclarativeResourceRules(rules))
 	require.NoError(t, err)
 
@@ -2082,8 +2319,8 @@ type inlineQuotedParent struct {
 // an inline embed is honored (the value is wrapped in double quotes in the output).
 func TestInlineEmbed_QuotedFieldHonored(t *testing.T) {
 	obj := &inlineQuotedParent{Name: "App", Inner: inlineQuotedInner{Delim: ":"}}
-	p := newParameterizer(templatingRules{})
-	out, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", "App", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID, nil)
 	require.NoError(t, err)
 
 	assert.Contains(t, out, `delim: ":"`)
@@ -2100,8 +2337,8 @@ type bogusInlineParent struct {
 // `yaml:",inline"` is skipped without panicking.
 func TestInlineEmbed_NonStructValueSkipped(t *testing.T) {
 	obj := &bogusInlineParent{Name: "App", Foo: 42}
-	p := newParameterizer(templatingRules{})
-	out, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", "App", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID, nil)
 	require.NoError(t, err)
 
 	assert.Contains(t, out, "name: App")
@@ -2126,8 +2363,8 @@ func TestInlineEmbed_HiddenAndUntaggedFieldsSkipped(t *testing.T) {
 		Name:  "App",
 		Inner: skipFieldInner{Visible: "yes", Skipped: "secret", NoTag: "untagged"},
 	}
-	p := newParameterizer(templatingRules{})
-	out, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", "App", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID, nil)
 	require.NoError(t, err)
 
 	assert.Contains(t, out, "visible: yes")
@@ -2153,8 +2390,8 @@ func TestInlineEmbed_InsideNestedStructFlattened(t *testing.T) {
 		Name:  "App",
 		Child: nestedInlineChild{Y: "outer", Inner: inlineInner{A: "alpha"}},
 	}
-	p := newParameterizer(templatingRules{})
-	out, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", "App", nil)
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	out, _, _, err := p.ToParameterizedYAML(context.Background(), obj, "Application", testResourceID, nil)
 	require.NoError(t, err)
 
 	// No empty-key nesting inside the child mapping.
@@ -2162,4 +2399,815 @@ func TestInlineEmbed_InsideNestedStructFlattened(t *testing.T) {
 	assert.Contains(t, out, "child:")
 	assert.Contains(t, out, "y: outer")
 	assert.Contains(t, out, "a: alpha")
+}
+
+// A field named under SecretVariables is parameterized exactly as an ordinary one, and additionally
+// reported as a credential. This is what lets a caller place it where a read cannot return it.
+func TestSecretVariablesAreReportedAsCredentials(t *testing.T) {
+	type oauth struct {
+		ClientID     string `yaml:"clientId"`
+		ClientSecret string `yaml:"clientSecret"`
+	}
+	type app struct {
+		Name  string `yaml:"name"`
+		OAuth *oauth `yaml:"oauth"`
+	}
+
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	doc, values, secrets, err := p.ToParameterizedYAML(context.Background(),
+		&app{Name: "My App", OAuth: &oauth{ClientID: "the-id", ClientSecret: "the-secret"}},
+		"Application", testResourceID,
+		&declarativeresource.ResourceRules{
+			Variables:       []string{"OAuth.ClientID"},
+			SecretVariables: []string{"OAuth.ClientSecret"},
+		})
+	if err != nil {
+		t.Fatalf("parameterizing failed: %v", err)
+	}
+
+	var idVar, secretVar = tv("APPLICATION", "CLIENT_ID"), tv("APPLICATION", "CLIENT_SECRET")
+
+	// Both are parameterized: the secret one is not treated differently in the document.
+	for _, name := range []string{idVar, secretVar} {
+		if !strings.Contains(doc, "{{."+name+"}}") {
+			t.Fatalf("%s was not parameterized:\n%s", name, doc)
+		}
+	}
+	if values[idVar] != "the-id" || values[secretVar] != "the-secret" {
+		t.Fatalf("values did not carry both originals: %v", values)
+	}
+
+	// Only the secret one is reported as a credential.
+	if !secrets[secretVar] {
+		t.Errorf("%s was not reported as a credential", secretVar)
+	}
+	if secrets[idVar] {
+		t.Errorf("%s was reported as a credential", idVar)
+	}
+}
+
+// Nothing is reported as a credential when no rule says so, so a resource with no secrets does not
+// send an ordinary value where a read cannot reach it.
+func TestNoSecretVariablesReportsNoCredentials(t *testing.T) {
+	type app struct {
+		Name string `yaml:"name"`
+		Home string `yaml:"home"`
+	}
+
+	p := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	_, _, secrets, err := p.ToParameterizedYAML(context.Background(),
+		&app{Name: "My App", Home: "https://app.test"},
+		"Application", testResourceID,
+		&declarativeresource.ResourceRules{Variables: []string{"Home"}})
+	if err != nil {
+		t.Fatalf("parameterizing failed: %v", err)
+	}
+	if len(secrets) != 0 {
+		t.Fatalf("expected no credentials, got %v", secrets)
+	}
+}
+
+// A control plane writes references rather than template placeholders, and says which collection
+// each value is held in. A data plane's export is unchanged by any of this.
+func TestTheTwoPlanesWriteDifferentPlaceholders(t *testing.T) {
+	type oauth struct {
+		ClientID     string `yaml:"clientId"`
+		ClientSecret string `yaml:"clientSecret"`
+	}
+	type app struct {
+		Name  string `yaml:"name"`
+		OAuth *oauth `yaml:"oauth"`
+	}
+	rules := &declarativeresource.ResourceRules{
+		Variables:       []string{"OAuth.ClientID"},
+		SecretVariables: []string{"OAuth.ClientSecret"},
+	}
+	resource := func() *app {
+		return &app{Name: "My App", OAuth: &oauth{ClientID: "the-id", ClientSecret: "the-secret"}}
+	}
+
+	dataPlane, _, _, err := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		ToParameterizedYAML(context.Background(), resource(), "Application", testResourceID, rules)
+	require.NoError(t, err)
+
+	controlPlane, _, _, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), resource(), "Application", testResourceID, rules)
+	require.NoError(t, err)
+
+	// The data plane exports exactly as it did.
+	assert.Contains(t, dataPlane, "{{."+tv("APPLICATION", "CLIENT_ID")+"}}")
+	assert.Contains(t, dataPlane, "{{."+tv("APPLICATION", "CLIENT_SECRET")+"}}")
+
+	// The control plane names where each value is held, and the prefix is what says which.
+	assert.Contains(t, controlPlane, "var:"+tv("APPLICATION", "CLIENT_ID"))
+	assert.Contains(t, controlPlane, "sec:"+tv("APPLICATION", "CLIENT_SECRET"))
+	assert.NotContains(t, controlPlane, "{{.", "a reference export carried a template placeholder")
+
+	// Neither carries the value it replaced.
+	for _, doc := range []string{dataPlane, controlPlane} {
+		assert.NotContains(t, doc, "the-secret")
+		assert.NotContains(t, doc, "the-id")
+	}
+}
+
+// An export that writes references reports no values beside it: the control plane does not hold
+// them, so a .env would be empty or, worse, wrong.
+func TestAReferenceExportReportsNoEnvFile(t *testing.T) {
+	svc := &exportService{parameterizer: newParameterizer(templatingRules{}, ValueReferences)}
+
+	envFile := svc.generateEnvFile([]ExportFile{{
+		Content: "clientId: var:" + tv("APPLICATION", "CLIENT_ID") + "\nclientSecret: sec:" +
+			tv("APPLICATION", "CLIENT_SECRET") + "\n",
+	}}, map[string]string{tv("APPLICATION", "CLIENT_ID"): "the-id"})
+
+	assert.Nil(t, envFile, "a reference export produced a .env")
+}
+
+// A value already held as a reference is written out as it stands, not derived again.
+//
+// The name in a reference is where the value actually went. Deriving a new one would rewrite a name an
+// earlier naming scheme gave it, and the document would then point at a value the data plane has never
+// held. So the reference here has an old-format name, which only a kept reference can still carry.
+func TestAStoredReferenceKeepsItsName(t *testing.T) {
+	type oauth struct {
+		ClientID     string `yaml:"clientId"`
+		ClientSecret string `yaml:"clientSecret"`
+	}
+	type app struct {
+		Name  string `yaml:"name"`
+		OAuth *oauth `yaml:"oauth"`
+	}
+
+	const storedClientID, storedClientSecret = "APPLICATION_OLD_NAME_CLIENT_ID", "APPLICATION_OLD_NAME_CLIENT_SECRET"
+	stored := &app{Name: "New Name", OAuth: &oauth{
+		ClientID:     "var:" + storedClientID,
+		ClientSecret: "sec:" + storedClientSecret,
+	}}
+	rules := &declarativeresource.ResourceRules{
+		Variables:       []string{"OAuth.ClientID"},
+		SecretVariables: []string{"OAuth.ClientSecret"},
+	}
+
+	doc, _, secrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), stored, "Application", testResourceID, rules)
+	require.NoError(t, err)
+
+	assert.Contains(t, doc, "var:"+storedClientID)
+	assert.Contains(t, doc, "sec:"+storedClientSecret)
+	assert.NotContains(t, doc, testResourceIDSegment, "a stored reference was derived again")
+
+	// The credential is still reported as one, under the name it is actually held by.
+	assert.True(t, secrets[storedClientSecret], "the stored credential was not reported as one")
+	assert.False(t, secrets[tv("APPLICATION", "CLIENT_SECRET")],
+		"the credential was also reported under a derived name")
+}
+
+// A value that is not yet a reference is still parameterized, so this only preserves what was
+// already placed rather than stopping anything from being placed.
+func TestAValueThatIsNotAReferenceIsStillParameterized(t *testing.T) {
+	type oauth struct {
+		ClientSecret string `yaml:"clientSecret"`
+	}
+	type app struct {
+		Name  string `yaml:"name"`
+		OAuth *oauth `yaml:"oauth"`
+	}
+
+	doc, _, _, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(),
+			&app{Name: "My App", OAuth: &oauth{ClientSecret: "a-literal-secret"}},
+			"Application", testResourceID,
+			&declarativeresource.ResourceRules{SecretVariables: []string{"OAuth.ClientSecret"}})
+	require.NoError(t, err)
+
+	assert.Contains(t, doc, "sec:"+tv("APPLICATION", "CLIENT_SECRET"))
+	assert.NotContains(t, doc, "a-literal-secret")
+}
+
+// connectionWithProperties mirrors the shape a resource carrying dynamic properties has: a named
+// slice of cmodels.Property whose entries are parameterized one by one.
+type connectionWithProperties struct {
+	Name       string             `yaml:"name"`
+	Properties []cmodels.Property `yaml:"properties"`
+}
+
+// propertySpec is one property to build, named so a test reads as what it declares.
+type propertySpec struct {
+	name     string
+	value    string
+	isSecret bool
+}
+
+// newProperties builds the property slice, failing the test rather than the export if a secret
+// cannot be encrypted.
+func newProperties(t *testing.T, specs ...propertySpec) []cmodels.Property {
+	t.Helper()
+
+	properties := make([]cmodels.Property, 0, len(specs))
+	for _, spec := range specs {
+		property, err := cmodels.NewProperty(spec.name, spec.value, spec.isSecret)
+		require.NoError(t, err, "building property %q", spec.name)
+		properties = append(properties, *property)
+	}
+	return properties
+}
+
+// A dynamic property is parameterized the same way a named field is: the control plane writes a
+// reference naming where the value is held, and the data plane writes a template placeholder.
+func TestADynamicPropertyIsParameterizedInBothStyles(t *testing.T) {
+	rules := &declarativeresource.ResourceRules{DynamicPropertyFields: []string{"Properties"}}
+	resource := func() *connectionWithProperties {
+		return &connectionWithProperties{
+			Name: "My Connection",
+			Properties: newProperties(t,
+				propertySpec{name: "host", value: "https://idp.test", isSecret: false},
+				propertySpec{name: "apiKey", value: "the-key", isSecret: true},
+			),
+		}
+	}
+
+	dataPlane, _, dataPlaneSecrets, err := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		ToParameterizedYAML(context.Background(), resource(), "Connection", testResourceID, rules)
+	require.NoError(t, err)
+
+	controlPlane, _, controlPlaneSecrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), resource(), "Connection", testResourceID, rules)
+	require.NoError(t, err)
+
+	assert.Contains(t, dataPlane, "{{."+tv("CONNECTION", "HOST")+"}}")
+	assert.Contains(t, dataPlane, "{{."+tv("CONNECTION", "API_KEY")+"}}")
+
+	assert.Contains(t, controlPlane, "var:"+tv("CONNECTION", "HOST"))
+	assert.Contains(t, controlPlane, "sec:"+tv("CONNECTION", "API_KEY"))
+	assert.NotContains(t, controlPlane, "{{.", "a reference export carried a template placeholder")
+
+	// The credential is reported as one either way, and neither document carries a value.
+	for _, secrets := range []map[string]bool{dataPlaneSecrets, controlPlaneSecrets} {
+		assert.True(t, secrets[tv("CONNECTION", "API_KEY")],
+			"the property marked secret was not reported as a credential")
+		assert.False(t, secrets[tv("CONNECTION", "HOST")],
+			"an ordinary property was reported as a credential")
+	}
+	for _, doc := range []string{dataPlane, controlPlane} {
+		assert.NotContains(t, doc, "https://idp.test")
+		assert.NotContains(t, doc, "the-key")
+	}
+}
+
+// A dynamic property already holding a reference keeps it, for the same reason a named field does:
+// the name in it is where the value actually went, and a name derived now could disagree with it,
+// as one stored under an earlier naming scheme does.
+func TestAStoredReferenceInADynamicPropertyKeepsItsName(t *testing.T) {
+	storedHost, storedKey := "CONNECTION_OLD_NAME_HOST", "CONNECTION_OLD_NAME_API_KEY"
+	stored := &connectionWithProperties{
+		Name: "New Name",
+		Properties: newProperties(t,
+			propertySpec{name: "host", value: valueref.VariableReference(storedHost)},
+			propertySpec{name: "apiKey", value: valueref.SecretReference(storedKey), isSecret: true},
+		),
+	}
+
+	doc, _, secrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), stored, "Connection", testResourceID,
+			&declarativeresource.ResourceRules{DynamicPropertyFields: []string{"Properties"}})
+	require.NoError(t, err)
+
+	assert.Contains(t, doc, "var:"+storedHost)
+	assert.Contains(t, doc, "sec:"+storedKey)
+	assert.NotContains(t, doc, testResourceIDSegment, "a stored reference was re-derived")
+
+	// The credential is reported under the name it is actually held by, not the derived one.
+	assert.True(t, secrets[storedKey], "the stored credential was not reported under its stored name")
+	assert.False(t, secrets[tv("CONNECTION", "API_KEY")],
+		"the credential was also reported under a name nothing holds")
+}
+
+// A data plane regenerates its placeholders every export, so a stored reference is not something it
+// preserves: the value travels in the .env beside the document and the name is derived afresh.
+func TestADataPlaneDoesNotPreserveAStoredReferenceInADynamicProperty(t *testing.T) {
+	stored := &connectionWithProperties{
+		Name: "New Name",
+		Properties: newProperties(t,
+			propertySpec{name: "host", value: valueref.VariableReference(tv("CONNECTION", "HOST"))}),
+	}
+
+	doc, _, _, err := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		ToParameterizedYAML(context.Background(), stored, "Connection", testResourceID,
+			&declarativeresource.ResourceRules{DynamicPropertyFields: []string{"Properties"}})
+	require.NoError(t, err)
+
+	assert.Contains(t, doc, "{{."+tv("CONNECTION", "HOST")+"}}")
+	assert.NotContains(t, doc, "var:", "a template export carried a reference")
+}
+
+// A property whose value cannot be read is parameterized under its derived name rather than left
+// carrying whatever the read returned. A secret is encrypted at rest, so without a crypto provider
+// the read fails, which is the case this covers.
+func TestADynamicPropertyWhoseValueCannotBeReadIsStillParameterized(t *testing.T) {
+	unreadable := &connectionWithProperties{
+		Name:       "My Connection",
+		Properties: []cmodels.Property{propertyThatCannotBeRead(t)},
+	}
+
+	doc, _, secrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), unreadable, "Connection", testResourceID,
+			&declarativeresource.ResourceRules{DynamicPropertyFields: []string{"Properties"}})
+	require.NoError(t, err)
+
+	assert.Contains(t, doc, "sec:"+tv("CONNECTION", "API_KEY"))
+	assert.True(t, secrets[tv("CONNECTION", "API_KEY")],
+		"an unreadable credential was not reported as one")
+}
+
+// propertyThatCannotBeRead builds a secret property holding ciphertext no provider can decrypt, so
+// GetValue fails when the export reads it.
+func propertyThatCannotBeRead(t *testing.T) cmodels.Property {
+	t.Helper()
+
+	dto := cmodels.PropertyDTO{Name: "apiKey", Value: "not-ciphertext", IsSecret: true}
+	property, err := dto.ToProperty()
+	require.NoError(t, err)
+	return *property
+}
+
+// inboundApp mirrors the shape that makes a path reach more than one value: a list of inbound
+// configurations, each carrying its own client credentials.
+type inboundOAuth struct {
+	ClientID     string `yaml:"clientId"`
+	ClientSecret string `yaml:"clientSecret"`
+}
+
+type inboundConfig struct {
+	OAuthConfig *inboundOAuth `yaml:"config"`
+}
+
+type inboundApp struct {
+	Name              string          `yaml:"name"`
+	InboundAuthConfig []inboundConfig `yaml:"inboundAuthConfig"`
+}
+
+var inboundRules = &declarativeresource.ResourceRules{
+	Variables:       []string{"InboundAuthConfig[].OAuthConfig.ClientID"},
+	SecretVariables: []string{"InboundAuthConfig[].OAuthConfig.ClientSecret"},
+}
+
+// A path through a list reaches one value per element, and each element keeps its own reference or
+// is replaced on its own. Deciding once for the whole path, from whichever element was read first,
+// would leave a literal credential in a later element in the clear because an earlier one was
+// already a reference.
+func TestEachElementOfAListIsJudgedOnItsOwn(t *testing.T) {
+	app := &inboundApp{Name: "My App", InboundAuthConfig: []inboundConfig{
+		{OAuthConfig: &inboundOAuth{
+			ClientID:     valueref.VariableReference(tv("APPLICATION", "PLACED_CLIENT_ID")),
+			ClientSecret: valueref.SecretReference(tv("APPLICATION", "PLACED_CLIENT_SECRET")),
+		}},
+		{OAuthConfig: &inboundOAuth{ClientID: "a-literal-id", ClientSecret: "a-literal-secret"}},
+	}}
+
+	doc, _, secrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), app, "Application", testResourceID, inboundRules)
+	require.NoError(t, err)
+
+	// The literals in the second element are replaced, not carried through.
+	assert.NotContains(t, doc, "a-literal-secret", "a literal credential was exported in the clear")
+	assert.NotContains(t, doc, "a-literal-id", "a literal value was exported rather than referenced")
+	assert.Contains(t, doc, "sec:"+tv("APPLICATION", "CLIENT_SECRET"))
+	assert.Contains(t, doc, "var:"+tv("APPLICATION", "CLIENT_ID"))
+
+	// And the references already placed in the first element are kept as they are.
+	assert.Contains(t, doc, "sec:"+tv("APPLICATION", "PLACED_CLIENT_SECRET"))
+	assert.Contains(t, doc, "var:"+tv("APPLICATION", "PLACED_CLIENT_ID"))
+
+	// Both credentials are reported, each under the name it is held by.
+	assert.True(t, secrets[tv("APPLICATION", "PLACED_CLIENT_SECRET")], "the kept credential was not reported")
+	assert.True(t, secrets[tv("APPLICATION", "CLIENT_SECRET")], "the replaced credential was not reported")
+}
+
+// The order of the elements must not matter: a literal ahead of a reference is replaced just the
+// same, and the reference behind it is still kept.
+func TestALiteralAheadOfAReferenceIsStillReplaced(t *testing.T) {
+	app := &inboundApp{Name: "My App", InboundAuthConfig: []inboundConfig{
+		{OAuthConfig: &inboundOAuth{ClientSecret: "a-literal-secret"}},
+		{OAuthConfig: &inboundOAuth{ClientSecret: valueref.SecretReference(tv("APPLICATION", "PLACED_CLIENT_SECRET"))}},
+	}}
+
+	doc, _, _, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), app, "Application", testResourceID, inboundRules)
+	require.NoError(t, err)
+
+	assert.NotContains(t, doc, "a-literal-secret")
+	assert.Contains(t, doc, "sec:"+tv("APPLICATION", "CLIENT_SECRET"))
+	assert.Contains(t, doc, "sec:"+tv("APPLICATION", "PLACED_CLIENT_SECRET"))
+}
+
+// A stored credential reference is reported under the name it is held by and no other. Reporting the
+// name derived from the resource as it is now as well would, after a rename, report a credential
+// under a name nothing holds.
+func TestARenamedCredentialIsReportedOnlyUnderItsStoredName(t *testing.T) {
+	type oauth struct {
+		ClientSecret string `yaml:"clientSecret"`
+	}
+	type app struct {
+		Name  string `yaml:"name"`
+		OAuth *oauth `yaml:"oauth"`
+	}
+
+	_, _, secrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(),
+			&app{Name: "New Name", OAuth: &oauth{
+				ClientSecret: valueref.SecretReference(tv("APPLICATION", "CLIENT_SECRET")),
+			}},
+			"Application", testResourceID,
+			&declarativeresource.ResourceRules{SecretVariables: []string{"OAuth.ClientSecret"}})
+	require.NoError(t, err)
+
+	assert.Equal(t, map[string]bool{tv("APPLICATION", "CLIENT_SECRET"): true}, secrets)
+}
+
+// A value designated a credential that refers to an ordinary variable is refused. A variable is
+// what a read returns, so exporting it would point the credential at a collection a read reaches,
+// and rewriting the prefix would name a secret that was never stored.
+func TestACredentialReferringToAVariableIsRefused(t *testing.T) {
+	type oauth struct {
+		ClientSecret string `yaml:"clientSecret"`
+	}
+	type app struct {
+		Name  string `yaml:"name"`
+		OAuth *oauth `yaml:"oauth"`
+	}
+
+	doc, _, _, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(),
+			&app{Name: "My App", OAuth: &oauth{
+				ClientSecret: valueref.VariableReference(tv("APPLICATION", "CLIENT_SECRET")),
+			}},
+			"Application", testResourceID,
+			&declarativeresource.ResourceRules{SecretVariables: []string{"OAuth.ClientSecret"}})
+
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, errCredentialHeldAsVariable), "unexpected error: %v", err)
+	assert.Empty(t, doc)
+}
+
+// The same holds for a dynamic property marked secret.
+func TestASecretPropertyReferringToAVariableIsRefused(t *testing.T) {
+	stored := &connectionWithProperties{
+		Name: "My Connection",
+		Properties: newProperties(t,
+			propertySpec{
+				name: "apiKey", value: valueref.VariableReference(tv("CONNECTION", "API_KEY")),
+				isSecret: true,
+			}),
+	}
+
+	_, _, _, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), stored, "Connection", testResourceID,
+			&declarativeresource.ResourceRules{DynamicPropertyFields: []string{"Properties"}})
+
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, errCredentialHeldAsVariable), "unexpected error: %v", err)
+}
+
+// A data plane writes placeholders and never keeps a stored value, so the refusal is a control-plane
+// concern only: the same resource exports as it always has.
+func TestADataPlaneExportsACredentialReferringToAVariable(t *testing.T) {
+	type oauth struct {
+		ClientSecret string `yaml:"clientSecret"`
+	}
+	type app struct {
+		Name  string `yaml:"name"`
+		OAuth *oauth `yaml:"oauth"`
+	}
+
+	doc, _, _, err := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		ToParameterizedYAML(context.Background(),
+			&app{Name: "My App", OAuth: &oauth{ClientSecret: valueref.VariableReference("SOMETHING")}},
+			"Application", testResourceID,
+			&declarativeresource.ResourceRules{SecretVariables: []string{"OAuth.ClientSecret"}})
+	require.NoError(t, err)
+	assert.Contains(t, doc, "{{."+tv("APPLICATION", "CLIENT_SECRET")+"}}")
+}
+
+// A variable field whose stored reference is into the secret collection names a credential, and is
+// reported as one whatever the field is designated.
+func TestAKeptSecretReferenceInAVariableIsReported(t *testing.T) {
+	type app struct {
+		Name string `yaml:"name"`
+		Home string `yaml:"home"`
+	}
+
+	_, _, secrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(),
+			&app{Name: "My App", Home: valueref.SecretReference(tv("APPLICATION", "HOME"))},
+			"Application", testResourceID,
+			&declarativeresource.ResourceRules{Variables: []string{"Home"}})
+	require.NoError(t, err)
+	assert.True(t, secrets[tv("APPLICATION", "HOME")])
+}
+
+// countingCrypto delegates to the real provider and counts decrypts, each a round trip to whatever
+// backs the provider in a deployment.
+type countingCrypto struct {
+	kmprovider.ConfigCryptoProvider
+	decrypts int
+}
+
+func (c *countingCrypto) Decrypt(ctx context.Context, content []byte) ([]byte, error) {
+	c.decrypts++
+	return c.ConfigCryptoProvider.Decrypt(ctx, content)
+}
+
+// An export decrypts each secret property once. A template export needs the value for its .env and a
+// reference export needs it to see whether a reference is already stored, but neither needs both.
+func TestAnExportDecryptsEachSecretPropertyOnce(t *testing.T) {
+	rules := &declarativeresource.ResourceRules{DynamicPropertyFields: []string{"Properties"}}
+	for name, style := range map[string]PlaceholderStyle{
+		"template": TemplatePlaceholders, "reference": ValueReferences,
+	} {
+		t.Run(name, func(t *testing.T) {
+			resource := &connectionWithProperties{
+				Name:       "My Connection",
+				Properties: newProperties(t, propertySpec{name: "apiKey", value: "the-key", isSecret: true}),
+			}
+			counter := &countingCrypto{ConfigCryptoProvider: testConfigCrypto}
+			cmodels.SetConfigCryptoProvider(counter)
+			t.Cleanup(func() { cmodels.SetConfigCryptoProvider(testConfigCrypto) })
+
+			_, _, _, err := newParameterizer(templatingRules{}, style).
+				ToParameterizedYAML(context.Background(), resource, "Connection", testResourceID,
+					rules)
+
+			require.NoError(t, err)
+			assert.Equal(t, 1, counter.decrypts, "the secret property was decrypted more than once")
+		})
+	}
+}
+
+// A credential is free-form, so one can begin with a reference prefix by coincidence. A reference
+// export must not take it for a reference and write it out: only a well-formed reference is kept.
+func TestACredentialThatLooksLikeAReferenceIsNotExported(t *testing.T) {
+	const credential = "sec:a1b2-c3d4e5" //nolint:gosec // a made-up credential, not a real one
+	resource := &connectionWithProperties{
+		Name:       "My Connection",
+		Properties: newProperties(t, propertySpec{name: "apiKey", value: credential, isSecret: true}),
+	}
+	rules := &declarativeresource.ResourceRules{DynamicPropertyFields: []string{"Properties"}}
+
+	doc, _, secrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), resource, "Connection", testResourceID, rules)
+
+	require.NoError(t, err)
+	assert.NotContains(t, doc, credential, "a credential was written into the document")
+	assert.Contains(t, doc, "sec:"+tv("CONNECTION", "API_KEY"))
+	assert.True(t, secrets[tv("CONNECTION", "API_KEY")])
+}
+
+// Go randomizes map iteration, so map keys must be emitted in sorted order for a re-export of
+// unchanged data to produce the same document. With 26 keys, an unsorted emission landing in
+// sorted order by chance is practically impossible, so reverting the sort fails this test.
+func TestToParameterizedYAML_SortsMapKeys(t *testing.T) {
+	type withMap struct {
+		Labels map[string]string `yaml:"labels"`
+	}
+	labels := make(map[string]string, 26)
+	for letter := 'a'; letter <= 'z'; letter++ {
+		labels[string(letter)+"-key"] = "value"
+	}
+
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	export := func() string {
+		result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(),
+			&withMap{Labels: labels}, "Application", testResourceID, &declarativeresource.ResourceRules{})
+		require.NoError(t, err)
+		return result
+	}
+
+	first := export()
+	var document yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(first), &document))
+	require.Len(t, document.Content, 1)
+	root := document.Content[0]
+	require.Len(t, root.Content, 2)
+	labelsNode := root.Content[1]
+
+	keys := make([]string, 0, len(labelsNode.Content)/2)
+	for i := 0; i < len(labelsNode.Content); i += 2 {
+		keys = append(keys, labelsNode.Content[i].Value)
+	}
+	require.Len(t, keys, 26)
+	assert.True(t, slices.IsSorted(keys), "map keys must be emitted in sorted order: %v", keys)
+
+	for range 5 {
+		assert.Equal(t, first, export(), "a re-export of unchanged data must be identical")
+	}
+}
+
+type listOAuth struct {
+	RedirectURIs []string `yaml:"redirectUris"`
+}
+
+type listConfig struct {
+	OAuthConfig *listOAuth `yaml:"config"`
+}
+
+// listApp carries an address list, the shape array variables parameterize.
+type listApp struct {
+	Name              string       `yaml:"name"`
+	InboundAuthConfig []listConfig `yaml:"inboundAuthConfig"`
+}
+
+var listRules = &declarativeresource.ResourceRules{
+	ArrayVariables: []string{"InboundAuthConfig[].OAuthConfig.RedirectURIs"},
+}
+
+// A control plane writes a list as a list of one reference, so each gateway supplies its own
+// addresses, however many it has. A data plane still writes a template that ranges over them.
+func TestAListBecomesAReferenceToTheVariableHoldingIt(t *testing.T) {
+	resource := func() *listApp {
+		return &listApp{Name: "My App", InboundAuthConfig: []listConfig{{OAuthConfig: &listOAuth{
+			RedirectURIs: []string{"https://one.test/cb", "https://two.test/cb"},
+		}}}}
+	}
+
+	controlPlane, _, secrets, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), resource(), "Application", testResourceID, listRules)
+	require.NoError(t, err)
+	dataPlane, _, _, err := newParameterizer(templatingRules{}, TemplatePlaceholders).
+		ToParameterizedYAML(context.Background(), resource(), "Application", testResourceID, listRules)
+	require.NoError(t, err)
+
+	var exported listApp
+	require.NoError(t, yaml.Unmarshal([]byte(controlPlane), &exported))
+	assert.Equal(t, []string{"var:" + tv("APPLICATION", "REDIRECT_URIS")},
+		exported.InboundAuthConfig[0].OAuthConfig.RedirectURIs)
+	assert.NotContains(t, controlPlane, "one.test", "an address was exported rather than referenced")
+	assert.Empty(t, secrets, "an address list was reported as a credential")
+
+	assert.Contains(t, dataPlane, "{{- range ."+tv("APPLICATION", "REDIRECT_URIS")+"}}")
+}
+
+// A list that already holds a reference keeps it, so a resource written from an import exports the
+// reference it was written with rather than one derived now.
+func TestAListHoldingAReferenceKeepsIt(t *testing.T) {
+	stored := "APPLICATION_OLD_NAME_REDIRECT_URIS"
+	app := &listApp{Name: "Renamed", InboundAuthConfig: []listConfig{{OAuthConfig: &listOAuth{
+		RedirectURIs: []string{valueref.VariableReference(stored)},
+	}}}}
+
+	doc, _, _, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), app, "Application", testResourceID, listRules)
+	require.NoError(t, err)
+
+	assert.Contains(t, doc, "var:"+stored)
+	assert.NotContains(t, doc, tv("APPLICATION", "REDIRECT_URIS"))
+}
+
+// A list holding a secret reference keeps it as a list holding a variable reference does: rewriting it
+// would lose the secret, and refer to a variable the capture never fills, since it leaves the list out.
+func TestAListHoldingASecretReferenceKeepsIt(t *testing.T) {
+	app := &listApp{Name: "Sealed", InboundAuthConfig: []listConfig{{OAuthConfig: &listOAuth{
+		RedirectURIs: []string{valueref.SecretReference(tv("APPLICATION", "REDIRECT_URI")),
+			"https://kept.test/cb"},
+	}}}}
+
+	doc, _, _, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), app, "Application", testResourceID, listRules)
+	require.NoError(t, err)
+
+	assert.Contains(t, doc, "sec:"+tv("APPLICATION", "REDIRECT_URI"))
+	assert.Contains(t, doc, "https://kept.test/cb")
+	assert.NotContains(t, doc, "var:"+tv("APPLICATION", "REDIRECT_URIS"))
+}
+
+// A list mixing a reference with literal items keeps both, so an import expands the reference beside
+// the literal items rather than losing them.
+func TestAListMixingAReferenceWithLiteralsKeepsThem(t *testing.T) {
+	app := &listApp{Name: "Mixed", InboundAuthConfig: []listConfig{{OAuthConfig: &listOAuth{
+		RedirectURIs: []string{valueref.VariableReference(tv("APPLICATION", "REDIRECT_URIS")),
+			"https://kept.test/cb"},
+	}}}}
+
+	doc, _, _, err := newParameterizer(templatingRules{}, ValueReferences).
+		ToParameterizedYAML(context.Background(), app, "Application", testResourceID, listRules)
+	require.NoError(t, err)
+
+	assert.Contains(t, doc, "var:"+tv("APPLICATION", "REDIRECT_URIS"))
+	assert.Contains(t, doc, "https://kept.test/cb")
+}
+
+// An inline JWKS is JSON, which plain YAML reads as a mapping, so the certificate value must be
+// exported quoted, or the import fails to decode the mapping into the string field.
+func TestInlineJWKSCertificateIsExportedAsString(t *testing.T) {
+	jwks := "{\n  \"keys\": [\n    {\n      \"kty\": \"EC\",\n" +
+		"      \"x\": \"5PkEQvr9kLEhxsuZ6JRIZ5am9IIIx5c8AOlqHixi90I\",\n" +
+		"      \"y\": \"wYwunkRd_IFq75vYP_xcmmXNaHi_AfeWQ1YlWmAk3tU\",\n" +
+		"      \"crv\": \"P-256\",\n      \"kid\": \"k1\",\n      \"alg\": \"ES256\",\n      \"use\": \"sig\"\n" +
+		"    }\n  ]\n}"
+	type app struct {
+		Name              string                                  `yaml:"name"`
+		InboundAuthConfig []providers.InboundAuthConfigWithSecret `yaml:"inboundAuthConfig"`
+	}
+	in := app{Name: "My App", InboundAuthConfig: []providers.InboundAuthConfigWithSecret{{
+		Type: providers.OAuthInboundAuthType,
+		OAuthConfig: &providers.OAuthConfigWithSecret{
+			ClientID:                "client-id",
+			TokenEndpointAuthMethod: "private_key_jwt",
+			Certificate:             &providers.Certificate{Type: providers.CertificateTypeJWKS, Value: jwks},
+		},
+	}}}
+	rules := &declarativeresource.ResourceRules{Variables: []string{"InboundAuthConfig[].OAuthConfig.ClientID"}}
+
+	for _, style := range []PlaceholderStyle{ValueReferences, TemplatePlaceholders} {
+		doc, _, _, err := newParameterizer(templatingRules{}, style).
+			ToParameterizedYAML(context.Background(), in, "Application", testResourceID, rules)
+		require.NoError(t, err)
+		doc = templateVariablePattern.ReplaceAllString(doc, "value")
+
+		var out app
+		require.NoError(t, yaml.Unmarshal([]byte(doc), &out), doc)
+		require.Len(t, out.InboundAuthConfig, 1)
+		require.NotNil(t, out.InboundAuthConfig[0].OAuthConfig.Certificate)
+		assert.Equal(t, jwks, out.InboundAuthConfig[0].OAuthConfig.Certificate.Value)
+	}
+}
+
+// testResourceID is the ID the parameterizer tests give the resource they export, and
+// testResourceIDSegment is how a variable name spells it.
+const (
+	testResourceID        = "0198f3a1-7c2e-7b10-9a44-5d3e8f21c6b7"
+	testResourceIDSegment = "0198F3A17C2E7B109A445D3E8F21C6B7"
+)
+
+// tv is the variable name an export gives a field of the resource these tests export: its type, the
+// test ID and the field.
+func tv(resourceType, field string) string {
+	return resourceType + "__" + testResourceIDSegment + "__" + field
+}
+
+type testSharedDocument struct {
+	ID              string                  `yaml:"id"`
+	Identifier      string                  `yaml:"identifier"`
+	Section         *testEmptySection       `yaml:"section,omitempty"`
+	SharingPolicies []sharing.PolicyRequest `yaml:"sharingPolicies,omitempty"`
+}
+
+type testEmptySection struct {
+	ExcludedIDs []string `yaml:"excludedIds,omitempty"`
+}
+
+// A policy stating allUnits and nothing else has to read back stating it: written as a bare key,
+// the importer reads it as a policy that states no section and refuses it.
+func TestToParameterizedYAML_KeepsAnEmptyAllUnits(t *testing.T) {
+	doc := testSharedDocument{
+		ID:              testResourceID,
+		Identifier:      "https://api.example.com",
+		SharingPolicies: []sharing.PolicyRequest{{ID: "policy-1", AllUnits: &sharing.AllUnitsRequest{}}},
+	}
+
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), doc, "ResourceServer",
+		testResourceID, &declarativeresource.ResourceRules{Variables: []string{"Identifier"}})
+	require.NoError(t, err)
+
+	assert.Contains(t, result, "    allUnits: {}\n")
+	var read testSharedDocument
+	require.NoError(t, yaml.Unmarshal([]byte(templateVariablePattern.ReplaceAllString(result, "value")), &read),
+		result)
+	require.Len(t, read.SharingPolicies, 1, result)
+	assert.Equal(t, "policy-1", read.SharingPolicies[0].ID)
+	assert.NotNil(t, read.SharingPolicies[0].AllUnits, result)
+}
+
+func TestToParameterizedYAML_KeepsAllUnitsExclusions(t *testing.T) {
+	doc := testSharedDocument{
+		ID:         testResourceID,
+		Identifier: "https://api.example.com",
+		SharingPolicies: []sharing.PolicyRequest{
+			{ID: "policy-1", AllUnits: &sharing.AllUnitsRequest{ExcludedOUIDs: []string{"ou-1"}}}},
+	}
+
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), doc, "ResourceServer",
+		testResourceID, &declarativeresource.ResourceRules{Variables: []string{"Identifier"}})
+	require.NoError(t, err)
+
+	var read testSharedDocument
+	require.NoError(t, yaml.Unmarshal([]byte(templateVariablePattern.ReplaceAllString(result, "value")), &read),
+		result)
+	require.Len(t, read.SharingPolicies, 1, result)
+	require.NotNil(t, read.SharingPolicies[0].AllUnits, result)
+	assert.Equal(t, []string{"ou-1"}, read.SharingPolicies[0].AllUnits.ExcludedOUIDs)
+}
+
+// Only a field tagged yamlfmt:"keepempty" writes an empty mapping as {}; any other is left as it was.
+func TestToParameterizedYAML_LeavesAnUntaggedEmptyMappingBare(t *testing.T) {
+	doc := testSharedDocument{ID: testResourceID, Identifier: "https://api.example.com", Section: &testEmptySection{}}
+
+	parameterizer := newParameterizer(templatingRules{}, TemplatePlaceholders)
+	result, _, _, err := parameterizer.ToParameterizedYAML(context.Background(), doc, "ResourceServer",
+		testResourceID, &declarativeresource.ResourceRules{Variables: []string{"Identifier"}})
+	require.NoError(t, err)
+
+	assert.Contains(t, result, "\nsection:\n")
+	assert.NotContains(t, result, "{}")
 }

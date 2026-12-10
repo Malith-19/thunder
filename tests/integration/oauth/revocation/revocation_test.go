@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package revocation
 
@@ -34,17 +19,20 @@ import (
 )
 
 const (
-	testServerURL = "https://localhost:8095"
-
 	clientIDOwner                             = "revoke_owner_client"
 	secretOwner                               = "revoke_owner_secret"
 	clientIDOther                             = "revoke_other_client"
 	secretOther                               = "revoke_other_secret"
 	revocationDefaultResourceServerIdentifier = "https://revocation-default.example.com"
-	revokeEndpoint                            = testServerURL + "/oauth2/revoke"
-	tokenEndpoint                             = testServerURL + "/oauth2/token"
-	introspectEndpoint                        = testServerURL + "/oauth2/introspect"
 )
+
+var introspectEndpoint = testServerURL + "/oauth2/introspect"
+
+var tokenEndpoint = testServerURL + "/oauth2/token"
+
+var revokeEndpoint = testServerURL + "/oauth2/revoke"
+
+var testServerURL = testutils.TestServerURL
 
 // RevocationTestSuite exercises the RFC 7009 POST /oauth2/revoke endpoint end-to-end:
 // real client authentication, real signed tokens, and the runtime persistent database.

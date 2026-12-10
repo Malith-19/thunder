@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package resource implements the resource management service.
 package resource
@@ -23,38 +8,52 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
+	"slices"
 	"strings"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
+	"github.com/thunder-id/thunderid/internal/connection/authzenpdp"
+	flowcommon "github.com/thunder-id/thunderid/internal/flow/common"
 	oupkg "github.com/thunder-id/thunderid/internal/ou"
+	"github.com/thunder-id/thunderid/internal/revocation"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
+	syscontext "github.com/thunder-id/thunderid/internal/system/context"
+	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
+	"github.com/thunder-id/thunderid/internal/system/filter"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/managedresource"
+	"github.com/thunder-id/thunderid/internal/system/projectscope"
 	"github.com/thunder-id/thunderid/internal/system/resourcedependency"
 	"github.com/thunder-id/thunderid/internal/system/security"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	"github.com/thunder-id/thunderid/internal/system/utils"
+	"github.com/thunder-id/thunderid/internal/system/valueref"
 )
 
 const (
 	loggerComponentName = "ResourceMgtService"
 
-	// ValidPermissionDelimiters defines the allowed delimiter characters in permission strings.
-	// Exported so callers parsing permission strings (e.g. consent enforcer rollup) can share the
-	// single source of truth.
-	ValidPermissionDelimiters = "._:-/"
-
 	// validPermissionCharacters defines the allowed characters for permission strings.
 	// Allowed: a-z A-Z 0-9 and delimiter characters (. _ : - /)
 	validPermissionCharacters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" +
-		ValidPermissionDelimiters
+		serverconst.ValidPermissionDelimiters
 )
 
+// projectIDQueryParam is the query parameter that lists the resource servers of one project.
+const projectIDQueryParam = "projectId"
+
 // IsPermissionDelimiter reports whether r is one of the allowed delimiter characters in a
-// permission string (see ValidPermissionDelimiters).
+// permission string (see serverconst.ValidPermissionDelimiters).
 func IsPermissionDelimiter(r rune) bool {
-	return strings.ContainsRune(ValidPermissionDelimiters, r)
+	return strings.ContainsRune(serverconst.ValidPermissionDelimiters, r)
 }
 
 // ResourceServiceInterface defines the interface for the resource service.
@@ -66,6 +65,20 @@ type ResourceServiceInterface interface {
 	) (*providers.ResourceServer, *tidcommon.ServiceError)
 	GetResourceServer(ctx context.Context, id string) (*providers.ResourceServer, *tidcommon.ServiceError)
 	GetResourceServerList(ctx context.Context, limit, offset int) (*ResourceServerList, *tidcommon.ServiceError)
+	// GetOrganizationResourceServerList is the organization-view listing. On a deployment that serves
+	// projects, it leaves out the resource servers of a project unless includeAll is set.
+	GetOrganizationResourceServerList(
+		ctx context.Context, limit, offset int, includeAll bool,
+	) (*ResourceServerList, *tidcommon.ServiceError)
+	GetResourceServerListByOUID(
+		ctx context.Context, ouID string, limit, offset int,
+	) (*ResourceServerList, *tidcommon.ServiceError)
+	GetResourceServerListByProject(
+		ctx context.Context, projectID, ouID string, limit, offset int,
+	) (*ResourceServerList, *tidcommon.ServiceError)
+	// ProjectHasResourceServers reports whether any resource server, runtime or declared, belongs to the
+	// project.
+	ProjectHasResourceServers(ctx context.Context, projectID string) (bool, *tidcommon.ServiceError)
 	UpdateResourceServer(
 		ctx context.Context, id string, rs providers.ResourceServer,
 	) (*providers.ResourceServer, *tidcommon.ServiceError)
@@ -85,6 +98,8 @@ type ResourceServiceInterface interface {
 	GetAllResourceList(
 		ctx context.Context, resourceServerID string,
 	) ([]providers.Resource, *tidcommon.ServiceError)
+	GetDeclaredPermissions(ctx context.Context, resourceServerID string, roots []string) (
+		[]string, *tidcommon.ServiceError)
 	UpdateResource(
 		ctx context.Context, resourceServerID, id string, res providers.Resource,
 	) (*providers.Resource, *tidcommon.ServiceError)
@@ -105,8 +120,21 @@ type ResourceServiceInterface interface {
 	) (*providers.Action, *tidcommon.ServiceError)
 	DeleteAction(ctx context.Context, resourceServerID string, resourceID *string,
 		id string) *tidcommon.ServiceError
+	// ValidateDeleteAction reports whether the action may be deleted and returns the scope it retires.
+	ValidateDeleteAction(ctx context.Context, resourceServerID string, resourceID *string,
+		id string) (*revocation.AccessRevocationTarget, *tidcommon.ServiceError)
 	ValidatePermissions(
 		ctx context.Context, resourceServerID string, permissions []string,
+	) ([]string, *tidcommon.ServiceError)
+	// IsResourceServerAvailableInOU reports whether the organization unit owns the resource server or a sharing
+	// policy of it reaches the unit.
+	IsResourceServerAvailableInOU(
+		ctx context.Context, resourceServerID, ouID string,
+	) (bool, *tidcommon.ServiceError)
+	// ValidatePermissionsInOU validates permissions the organization unit uses: it refuses a resource server the
+	// unit may not use, and otherwise returns the permissions the resource server does not define.
+	ValidatePermissionsInOU(
+		ctx context.Context, resourceServerID, ouID string, permissions []string,
 	) ([]string, *tidcommon.ServiceError)
 
 	// ResolveResourceServerOUHandle resolves ou_handle to an OU ID on the given resource server
@@ -115,6 +143,19 @@ type ResourceServiceInterface interface {
 	ResolveResourceServerOUHandle(
 		ctx context.Context, rs *providers.ResourceServer,
 	) *tidcommon.ServiceError
+
+	// Sharing policies decide which organization units a resource server is shared with.
+	CreateSharingPolicy(ctx context.Context, resourceServerID string, req sharing.PolicyRequest) (
+		sharing.Policy, *tidcommon.ServiceError)
+	GetSharingPolicy(ctx context.Context, resourceServerID, policyID string) (
+		sharing.Policy, *tidcommon.ServiceError)
+	ListSharingPolicies(ctx context.Context, resourceServerID string, limit, offset int) (
+		sharing.PolicyList, *tidcommon.ServiceError)
+	UpdateSharingPolicy(ctx context.Context, resourceServerID, policyID string, req sharing.PolicyRequest) (
+		sharing.Policy, *tidcommon.ServiceError)
+	DeleteSharingPolicy(ctx context.Context, resourceServerID, policyID string) *tidcommon.ServiceError
+	ResolveSharingOverlay(ctx context.Context, resourceServerID, ouID string) (
+		sharing.ResolvedOverlay, *tidcommon.ServiceError)
 
 	SetDependencyRegistry(r resourcedependency.Registry)
 	GetResourceDependencies(
@@ -126,9 +167,39 @@ type resourceService struct {
 	logger             log.Logger
 	resourceStore      resourceStoreInterface
 	ouService          oupkg.OrganizationUnitServiceInterface
+	authZENPDPService  authZENPDPConnectionLookup
 	defaultDelimiter   string
 	transactioner      providers.Transactioner
 	dependencyRegistry resourcedependency.Registry
+	valueCapturer      declarativeresource.ValueCapturer
+	// projectValidator is nil on a deployment that serves no projects.
+	projectValidator projectOUValidator
+	// keepsReferences is set on a control plane, which keeps a value reference where a value belongs.
+	keepsReferences bool
+	bus             eventbus.EventBusInterface
+	authzService    sysauthz.SystemAuthorizationServiceInterface
+	sharingService  sharing.SharingServiceInterface
+	// systemFlows is nil where system flows are off.
+	systemFlows systemFlowProvider
+	// managed says which resource servers a control plane deployed, which stay read only here with their
+	// resources and actions. Nil where nothing is deployed from one.
+	managed managedresource.StoreInterface
+}
+
+// projectOUValidator checks that the organization unit of a resource scoped to a project belongs to it.
+type projectOUValidator interface {
+	ValidateProjectOU(ctx context.Context, projectID, ouID string) *tidcommon.ServiceError
+}
+
+// systemFlowProvider runs a system flow to completion. The flow engine implements it.
+type systemFlowProvider interface {
+	ExecuteSystemFlow(ctx context.Context, sysCtx *flowcommon.SystemFlowContext) (*flowcommon.SystemFlowResult,
+		*tidcommon.ServiceError)
+}
+
+// authZENPDPConnectionLookup retrieves AuthZEN PDP connections for resource-server validation.
+type authZENPDPConnectionLookup interface {
+	GetAuthZENPDP(ctx context.Context, id string) (*authzenpdp.AuthZENPDPConnection, *tidcommon.ServiceError)
 }
 
 // SetDependencyRegistry injects the dependency registry. Called by servicemanager after the
@@ -169,16 +240,39 @@ func (rs *resourceService) ensureNoBlockingDependencies(
 	return &ErrorCannotDelete
 }
 
+// cascadeDeleteDependents removes the references that other resources (such as role permissions)
+// hold on the deleted target. It is called inside the delete transaction, after the target row is
+// gone, so that providers resolving references against this service no longer see the target and
+// roll back with the delete when cleanup fails.
+func (rs *resourceService) cascadeDeleteDependents(ctx context.Context, resourceType, id string) error {
+	if rs.dependencyRegistry == nil {
+		rs.logger.Error(ctx, "Dependency registry not set; cannot cascade-delete dependents",
+			log.String("resourceType", resourceType), log.String("id", id))
+		return errDependencyRegistryNotSet
+	}
+
+	if _, err := rs.dependencyRegistry.CascadeDelete(ctx, resourceType, id); err != nil {
+		rs.logger.Error(ctx, "Failed to cascade-delete dependents",
+			log.String("resourceType", resourceType), log.String("id", id), log.Error(err))
+		return err
+	}
+
+	return nil
+}
+
 // GetResourceDependencies implements resourcedependency.Provider. A resource server is blocked from
 // deletion while it still has resources or resource-server-level actions; a resource is blocked while
 // it still has sub-resources or actions. These dependents live in the same store, so their existence
 // is resolved directly and reported as a single restrict usage. Other resource types have no
-// dependencies here.
+// dependencies here, except an organization unit, which is blocked from deletion while it owns resource
+// servers.
 func (rs *resourceService) GetResourceDependencies(
 	ctx context.Context, resourceType, id string) ([]resourcedependency.ResourceDependency, error) {
 	var hasDeps bool
 	var err error
 	switch resourceType {
+	case resourcedependency.ResourceTypeOU:
+		return rs.organizationUnitUsages(ctx, id)
 	case resourcedependency.ResourceTypeResourceServer:
 		hasDeps, err = rs.resourceStore.CheckResourceServerHasDependencies(ctx, id)
 	case resourcedependency.ResourceTypeResource:
@@ -200,25 +294,105 @@ func (rs *resourceService) GetResourceDependencies(
 	}}, nil
 }
 
+// organizationUnitUsages reports the resource servers an organization unit owns. The number scanned is bounded
+// by MaxCompositeStoreRecords.
+func (rs *resourceService) organizationUnitUsages(
+	ctx context.Context, ouID string) ([]resourcedependency.ResourceDependency, error) {
+	servers, err := rs.resourceStore.GetResourceServerListByOUID(ctx, ouID, serverconst.MaxCompositeStoreRecords, 0)
+	if err != nil {
+		return nil, err
+	}
+	deps := make([]resourcedependency.ResourceDependency, 0, len(servers))
+	for _, server := range servers {
+		deps = append(deps, resourcedependency.ResourceDependency{
+			ResourceType:     resourcedependency.ResourceTypeResourceServer,
+			ID:               server.ID,
+			DisplayName:      server.Name,
+			BehaviorOnDelete: resourcedependency.BehaviorRestrict,
+		})
+	}
+	return deps, nil
+}
+
 // newResourceService creates a new instance of ResourceService.
 func newResourceService(
 	ouService oupkg.OrganizationUnitServiceInterface,
 	resourceStore resourceStoreInterface,
 	transactionerInstance providers.Transactioner,
-) (ResourceServiceInterface, error) {
+	authZENPDPService authZENPDPConnectionLookup,
+	valueCapturer declarativeresource.ValueCapturer,
+	projectValidator projectOUValidator,
+	bus eventbus.EventBusInterface,
+	authzService sysauthz.SystemAuthorizationServiceInterface,
+	sharingService sharing.SharingServiceInterface,
+	options ...Option,
+) (*resourceService, error) {
 	// Load default delimiter from config
 	defaultDelimiter := getDefaultDelimiter()
 	if err := validateDelimiter(defaultDelimiter); err != nil {
 		return nil, fmt.Errorf("configured permission delimiter is invalid")
 	}
 
-	return &resourceService{
-		logger:           *log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentName)),
-		resourceStore:    resourceStore,
-		ouService:        ouService,
-		defaultDelimiter: defaultDelimiter,
-		transactioner:    transactionerInstance,
-	}, nil
+	service := &resourceService{
+		logger:            *log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentName)),
+		resourceStore:     resourceStore,
+		ouService:         ouService,
+		authZENPDPService: authZENPDPService,
+		defaultDelimiter:  defaultDelimiter,
+		transactioner:     transactionerInstance,
+		valueCapturer:     valueCapturer,
+		projectValidator:  projectValidator,
+		bus:               bus,
+		authzService:      authzService,
+		sharingService:    sharingService,
+	}
+	for _, option := range options {
+		option(service)
+	}
+	return service, nil
+}
+
+// refuseManaged refuses a change to a resource server a control plane deployed, or to its resources or
+// actions, unless the change is the managed import's: only a deploy from the control plane changes them.
+func (rs *resourceService) refuseManaged(ctx context.Context, resourceServerID string) *tidcommon.ServiceError {
+	managed, err := managedresource.IsReadOnly(ctx, rs.managed, resourceServerID,
+		managedresource.TypeResourceServer)
+	if err != nil {
+		rs.logger.Error(ctx, "Failed to read whether a control plane deployed the resource server",
+			log.String("resourceServerID", resourceServerID), log.Error(err))
+		return &tidcommon.InternalServerError
+	}
+	if managed {
+		return ErrorManagedResourceServer.WithParams(map[string]string{"id": resourceServerID})
+	}
+	return nil
+}
+
+// withManaged reports a resource server a control plane deployed as read only. A failed read of that is
+// logged and taken as not: every write to such a server is refused whatever the read says.
+func (rs *resourceService) withManaged(ctx context.Context, resourceServer *providers.ResourceServer) (
+	*providers.ResourceServer, *tidcommon.ServiceError) {
+	deployed, err := managedresource.IsDeployed(ctx, rs.managed, resourceServer.ID,
+		managedresource.TypeResourceServer)
+	if err != nil {
+		rs.logger.Error(ctx, "Failed to read whether a control plane deployed the resource server",
+			log.String("resourceServerID", resourceServer.ID), log.Error(err))
+	}
+	if deployed {
+		resourceServer.IsReadOnly = true
+	}
+	return resourceServer, nil
+}
+
+// markManaged reports the listed resource servers a control plane deployed as read only.
+func (rs *resourceService) markManaged(ctx context.Context, resourceServers []providers.ResourceServer) {
+	if err := managedresource.MarkDeployed(ctx, rs.managed, resourceServers,
+		func(r *providers.ResourceServer) string { return r.ID },
+		func(r *providers.ResourceServer) { r.IsReadOnly = true },
+		managedresource.TypeResourceServer); err != nil {
+		// Every write to such a server is refused whatever the list says, so it is served without the flag.
+		rs.logger.Error(ctx, "Failed to read which resource servers a control plane deployed", log.Error(err))
+	}
 }
 
 // Resource Server Methods
@@ -228,10 +402,49 @@ func (rs *resourceService) CreateResourceServer(
 	ctx context.Context,
 	resourceServer providers.ResourceServer,
 ) (*providers.ResourceServer, *tidcommon.ServiceError) {
+	created, svcErr := rs.createResourceServer(ctx, resourceServer)
+	var id string
+	if svcErr == nil {
+		id = created.ID
+	}
+	rs.publishEvent(ctx, audit.EventResourceServerCreate, audit.TargetTypeResourceServer, audit.ActionCreate, id,
+		svcErr)
+	return created, svcErr
+}
+
+// createResourceServer creates a new resource server without publishing its audit event.
+func (rs *resourceService) createResourceServer(
+	ctx context.Context,
+	resourceServer providers.ResourceServer,
+) (*providers.ResourceServer, *tidcommon.ServiceError) {
 	rs.logger.Debug(ctx, "Creating resource server", log.String("name", resourceServer.Name))
 
+	if resourceServer.AuthorizationEngine.Type == "" {
+		resourceServer.AuthorizationEngine.Type = providers.AuthorizationEngineTypeRBAC
+	}
+	if svcErr := rs.validateAuthorizationEngine(ctx, &resourceServer.AuthorizationEngine); svcErr != nil {
+		return nil, svcErr
+	}
 	if err := rs.validateResourceServerCreate(resourceServer); err != nil {
 		return nil, err
+	}
+	// A resource server that names no organization unit goes to the system organization unit.
+	if resourceServer.OUID == "" {
+		systemOUID, svcErr := rs.ouService.GetSystemOUID(ctx)
+		if svcErr != nil {
+			return nil, svcErr
+		}
+		resourceServer.OUID = systemOUID
+	}
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionCreateResourceServer,
+		resourceServer.OUID); svcErr != nil {
+		return nil, svcErr
+	}
+	// A project checks that the resource server's organization unit belongs to it.
+	if resourceServer.ProjectID != "" {
+		if svcErr := rs.validateProjectOU(ctx, resourceServer.ProjectID, resourceServer.OUID); svcErr != nil {
+			return nil, svcErr
+		}
 	}
 
 	// Validate organization unit exists
@@ -269,7 +482,6 @@ func (rs *resourceService) CreateResourceServer(
 		return nil, &ErrorIdentifierConflict
 	}
 
-	// Set default type if not provided
 	if resourceServer.Type == "" {
 		resourceServer.Type = providers.ResourceServerTypeCustom
 	}
@@ -288,7 +500,7 @@ func (rs *resourceService) CreateResourceServer(
 			return nil, &tidcommon.InternalServerError
 		}
 	} else {
-		_, svcErr := rs.GetResourceServer(ctx, id)
+		_, svcErr := rs.getResourceServer(ctx, id)
 		if svcErr != nil && svcErr.Code != ErrorResourceServerNotFound.Code {
 			return nil, svcErr
 		}
@@ -307,13 +519,16 @@ func (rs *resourceService) CreateResourceServer(
 		}
 
 		createdRS = &providers.ResourceServer{
-			ID:          id,
-			Name:        resourceServer.Name,
-			Description: resourceServer.Description,
-			Identifier:  resourceServer.Identifier,
-			Type:        resourceServer.Type,
-			OUID:        resourceServer.OUID,
-			Delimiter:   resourceServer.Delimiter,
+			ID:                      id,
+			Name:                    resourceServer.Name,
+			Description:             resourceServer.Description,
+			Identifier:              resourceServer.Identifier,
+			Type:                    resourceServer.Type,
+			OUID:                    resourceServer.OUID,
+			ProjectID:               resourceServer.ProjectID,
+			Delimiter:               resourceServer.Delimiter,
+			HierarchicalPermissions: resourceServer.HierarchicalPermissions,
+			AuthorizationEngine:     resourceServer.AuthorizationEngine,
 		}
 		return nil
 	}); err != nil {
@@ -321,11 +536,65 @@ func (rs *resourceService) CreateResourceServer(
 	}
 
 	rs.logger.Debug(ctx, "Successfully created resource server", log.String("id", id))
+	rs.captureValues(ctx, createdRS)
 	return createdRS, nil
 }
 
 // GetResourceServer retrieves a resource server by ID.
 func (rs *resourceService) GetResourceServer(
+	ctx context.Context, id string,
+) (*providers.ResourceServer, *tidcommon.ServiceError) {
+	resourceServer, svcErr := rs.getResourceServer(ctx, id)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	ouID, svcErr := rs.readableInOU(ctx, resourceServer)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	if ouID != "" {
+		markSharedInOU(resourceServer, ouID)
+		return resourceServer, nil
+	}
+	// Read in its owning organization unit, as a shared resource server is read in the one it is shared with.
+	resourceServer.IsOwnedByOU = new(true)
+	return resourceServer, nil
+}
+
+// readableInOU checks the caller may read the resource server. A caller confined to an organization unit the
+// resource server is shared with reads it there: the unit is returned, and is empty for a read in the owner's unit.
+func (rs *resourceService) readableInOU(
+	ctx context.Context, resourceServer *providers.ResourceServer,
+) (string, *tidcommon.ServiceError) {
+	refusal := rs.checkResourceServerAccess(ctx, security.ActionReadResourceServer, resourceServer.OUID)
+	if refusal == nil {
+		return "", nil
+	}
+	ouID, svcErr := sharing.SharedIntoCallerOU(ctx, rs.authzService, rs.sharingService, &rs.logger,
+		ResourceServerSharingType, resourceServer.ID, resourceServer.OUID, refusal)
+	if svcErr != nil {
+		return "", svcErr
+	}
+	if ouID == "" {
+		return "", refusal
+	}
+	// A shared resource server is read in the caller's unit only by a caller who may read resource servers there.
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionReadResourceServer, ouID); svcErr != nil {
+		return "", svcErr
+	}
+	return ouID, nil
+}
+
+// markSharedInOU shows a resource server as an organization unit it is shared with sees it: under that unit, and
+// read only there.
+func markSharedInOU(resourceServer *providers.ResourceServer, ouID string) {
+	resourceServer.OUID = ouID
+	resourceServer.IsReadOnly = true
+	resourceServer.IsOwnedByOU = new(false)
+}
+
+// getResourceServer retrieves a resource server by its id without checking the caller.
+func (rs *resourceService) getResourceServer(
 	ctx context.Context, id string,
 ) (*providers.ResourceServer, *tidcommon.ServiceError) {
 	if id == "" {
@@ -342,7 +611,7 @@ func (rs *resourceService) GetResourceServer(
 		return nil, &tidcommon.InternalServerError
 	}
 
-	return &resourceServer, nil
+	return rs.withManaged(ctx, &resourceServer)
 }
 
 // GetResourceServerByIdentifier retrieves a resource server by its identifier.
@@ -364,18 +633,55 @@ func (rs *resourceService) GetResourceServerByIdentifier(
 		return nil, &tidcommon.InternalServerError
 	}
 
-	return &resourceServer, nil
+	return rs.withManaged(ctx, &resourceServer)
 }
 
 // GetResourceServerList retrieves a paginated list of resource servers.
 func (rs *resourceService) GetResourceServerList(
 	ctx context.Context, limit, offset int,
 ) (*ResourceServerList, *tidcommon.ServiceError) {
+	return rs.listResourceServers(ctx, limit, offset, false, "")
+}
+
+// GetOrganizationResourceServerList retrieves the organization-view paginated list of resource servers. On a
+// deployment that serves projects, it leaves out the resource servers of a project unless includeAll is set.
+func (rs *resourceService) GetOrganizationResourceServerList(
+	ctx context.Context, limit, offset int, includeAll bool,
+) (*ResourceServerList, *tidcommon.ServiceError) {
+	return rs.listResourceServers(ctx, limit, offset, !includeAll && rs.projectValidator != nil,
+		utils.IncludeAllQueryParam(includeAll))
+}
+
+// listResourceServers retrieves a paginated list of resource servers, leaving out the resource servers of a
+// project from the organization-wide listing when excludeProjects is set. extraQuery is appended to the
+// pagination links.
+func (rs *resourceService) listResourceServers(
+	ctx context.Context, limit, offset int, excludeProjects bool, extraQuery string,
+) (*ResourceServerList, *tidcommon.ServiceError) {
 	if err := validatePaginationParams(limit, offset); err != nil {
 		return nil, err
 	}
+	ouID, visible, svcErr := sysauthz.ResolveListOU(ctx, rs.authzService, &rs.logger,
+		security.ActionListResourceServers, "")
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	if !visible {
+		return emptyResourceServerList(limit, offset, ""), nil
+	}
+	// A caller confined to an organization unit lists what that unit sees: the resource servers it owns, then the
+	// ones shared with it.
+	if ouID != "" {
+		return rs.listResourceServersInOU(ctx, ouID, limit, offset, "")
+	}
 
-	totalCount, err := rs.resourceStore.GetResourceServerListCount(ctx)
+	countFn, listFn := rs.resourceStore.GetResourceServerListCount, rs.resourceStore.GetResourceServerList
+	if excludeProjects {
+		countFn = rs.resourceStore.GetResourceServerListCountOutsideProjects
+		listFn = rs.resourceStore.GetResourceServerListOutsideProjects
+	}
+
+	totalCount, err := countFn(ctx)
 	if err != nil {
 		if errors.Is(err, errResultLimitExceededInCompositeMode) {
 			return nil, &ErrResultLimitExceededInCompositeMode
@@ -384,7 +690,7 @@ func (rs *resourceService) GetResourceServerList(
 		return nil, &tidcommon.InternalServerError
 	}
 
-	resourceServers, err := rs.resourceStore.GetResourceServerList(ctx, limit, offset)
+	resourceServers, err := listFn(ctx, limit, offset)
 	if err != nil {
 		if errors.Is(err, errResultLimitExceededInCompositeMode) {
 			return nil, &ErrResultLimitExceededInCompositeMode
@@ -393,19 +699,246 @@ func (rs *resourceService) GetResourceServerList(
 		return nil, &tidcommon.InternalServerError
 	}
 
+	rs.markManaged(ctx, resourceServers)
 	response := &ResourceServerList{
 		TotalResults:    totalCount,
 		ResourceServers: resourceServers,
 		StartIndex:      offset + 1,
 		Count:           len(resourceServers),
-		Links:           buildPaginationLinks("/resource-servers", limit, offset, totalCount),
+		Links:           utils.BuildPaginationLinks("/resource-servers", limit, offset, totalCount, extraQuery),
 	}
 
 	return response, nil
 }
 
+// ouResourceServerListError answers a failure to list the resource servers of an organization unit.
+func (rs *resourceService) ouResourceServerListError(ctx context.Context, ouID string,
+	err error) *tidcommon.ServiceError {
+	if errors.Is(err, errResultLimitExceededInCompositeMode) {
+		return &ErrResultLimitExceededInCompositeMode
+	}
+	rs.logger.Error(ctx, "Failed to list resource servers in organization unit",
+		log.String("ouID", ouID), log.Error(err))
+	return &tidcommon.InternalServerError
+}
+
+// GetResourceServerListByOUID retrieves a paginated list of the resource servers an organization unit owns, followed
+// by the ones shared with it.
+func (rs *resourceService) GetResourceServerListByOUID(
+	ctx context.Context, ouID string, limit, offset int,
+) (*ResourceServerList, *tidcommon.ServiceError) {
+	if ouID == "" {
+		return nil, &ErrorInvalidRequestFormat
+	}
+	if err := validatePaginationParams(limit, offset); err != nil {
+		return nil, err
+	}
+	_, visible, svcErr := sysauthz.ResolveListOU(ctx, rs.authzService, &rs.logger, security.ActionListResourceServers,
+		ouID)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	if !visible {
+		return emptyResourceServerList(limit, offset,
+			utils.FilterQueryParam(map[string]any{filter.AttributeOUID: ouID})), nil
+	}
+	return rs.listResourceServersInOU(ctx, ouID, limit, offset,
+		utils.FilterQueryParam(map[string]any{filter.AttributeOUID: ouID}))
+}
+
+// listResourceServersInOU lists the resource servers an organization unit owns, followed by the ones shared with it,
+// for a caller already allowed to list them. A shared resource server is listed under the unit it is shared with,
+// and is read only there.
+func (rs *resourceService) listResourceServersInOU(
+	ctx context.Context, ouID string, limit, offset int, linkFilter string,
+) (*ResourceServerList, *tidcommon.ServiceError) {
+	ownedCount, err := rs.resourceStore.GetResourceServerListCountByOUID(ctx, ouID)
+	if err != nil {
+		return nil, rs.ouResourceServerListError(ctx, ouID, err)
+	}
+	sharedIDs, svcErr := rs.sharingService.ListVisibleResourceIDs(ctx, ResourceServerSharingType, ouID)
+	if svcErr != nil {
+		// An organization unit that does not exist has nothing shared with it.
+		if svcErr.Code != oupkg.ErrorOrganizationUnitNotFound.Code {
+			return nil, translateSharingError(svcErr)
+		}
+		sharedIDs = nil
+	}
+
+	owned, shared, err := utils.PaginateOwnedThenShared(
+		ownedCount,
+		func(limit, offset int) ([]providers.ResourceServer, error) {
+			return rs.resourceStore.GetResourceServerListByOUID(ctx, ouID, limit, offset)
+		},
+		sharedIDs,
+		func(ids []string) ([]providers.ResourceServer, error) { return rs.loadResourceServers(ctx, ids) },
+		func(server providers.ResourceServer) string { return server.ID },
+		limit, offset,
+	)
+	if err != nil {
+		return nil, rs.ouResourceServerListError(ctx, ouID, err)
+	}
+
+	rs.markManaged(ctx, owned)
+	for i := range owned {
+		owned[i].IsOwnedByOU = new(true)
+	}
+	for i := range shared {
+		markSharedInOU(&shared[i], ouID)
+	}
+	resourceServers := slices.Concat(owned, shared)
+	totalCount := ownedCount + len(sharedIDs)
+	return &ResourceServerList{
+		TotalResults:    totalCount,
+		ResourceServers: resourceServers,
+		StartIndex:      offset + 1,
+		Count:           len(resourceServers),
+		Links:           utils.BuildPaginationLinks("/resource-servers", limit, offset, totalCount, linkFilter),
+	}, nil
+}
+
+// loadResourceServers reads resource servers by ID in one read, in the order of the IDs, leaving out one that no
+// longer exists.
+func (rs *resourceService) loadResourceServers(
+	ctx context.Context, ids []string,
+) ([]providers.ResourceServer, error) {
+	found, err := rs.resourceStore.GetResourceServersByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]providers.ResourceServer, len(found))
+	for _, server := range found {
+		byID[server.ID] = server
+	}
+	servers := make([]providers.ResourceServer, 0, len(ids))
+	for _, id := range ids {
+		if server, ok := byID[id]; ok {
+			servers = append(servers, server)
+		}
+	}
+	return servers, nil
+}
+
+// GetResourceServerListByProject retrieves a paginated list of the resource servers of a project, narrowed
+// to the ones an organization unit owns when ouID is set. A project that does not exist has none.
+func (rs *resourceService) GetResourceServerListByProject(
+	ctx context.Context, projectID, ouID string, limit, offset int,
+) (*ResourceServerList, *tidcommon.ServiceError) {
+	if err := validatePaginationParams(limit, offset); err != nil {
+		return nil, err
+	}
+
+	extraQuery := "&" + projectIDQueryParam + "=" + url.QueryEscape(projectID)
+	if ouID != "" {
+		extraQuery += utils.FilterQueryParam(map[string]any{filter.AttributeOUID: ouID})
+	}
+	ouID, visible, svcErr := sysauthz.ResolveListOU(ctx, rs.authzService, &rs.logger,
+		security.ActionListResourceServers, ouID)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	if projectID == "" || !visible {
+		return &ResourceServerList{
+			ResourceServers: []providers.ResourceServer{},
+			StartIndex:      offset + 1,
+			Links:           utils.BuildPaginationLinks("/resource-servers", limit, offset, 0, extraQuery),
+		}, nil
+	}
+
+	totalCount, err := rs.resourceStore.GetResourceServerListCountByProject(ctx, projectID, ouID)
+	if err != nil {
+		if errors.Is(err, errResultLimitExceededInCompositeMode) {
+			return nil, &ErrResultLimitExceededInCompositeMode
+		}
+		rs.logger.Error(ctx, "Failed to get resource server count in project",
+			log.String("projectID", projectID), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+
+	resourceServers, err := rs.resourceStore.GetResourceServerListByProject(ctx, projectID, ouID, limit, offset)
+	if err != nil {
+		if errors.Is(err, errResultLimitExceededInCompositeMode) {
+			return nil, &ErrResultLimitExceededInCompositeMode
+		}
+		rs.logger.Error(ctx, "Failed to list resource servers in project",
+			log.String("projectID", projectID), log.Error(err))
+		return nil, &tidcommon.InternalServerError
+	}
+
+	rs.markManaged(ctx, resourceServers)
+	return &ResourceServerList{
+		TotalResults:    totalCount,
+		ResourceServers: resourceServers,
+		StartIndex:      offset + 1,
+		Count:           len(resourceServers),
+		Links:           utils.BuildPaginationLinks("/resource-servers", limit, offset, totalCount, extraQuery),
+	}, nil
+}
+
+// ProjectHasResourceServers reports whether any resource server, runtime or declared, belongs to the project.
+// A project with more resource servers than the composite store can count has resource servers.
+func (rs *resourceService) ProjectHasResourceServers(ctx context.Context, projectID string) (bool,
+	*tidcommon.ServiceError) {
+	count, err := rs.resourceStore.GetResourceServerListCountByProject(ctx, projectID, "")
+	if errors.Is(err, errResultLimitExceededInCompositeMode) {
+		return true, nil
+	}
+	if err != nil {
+		rs.logger.Error(ctx, "Failed to count the resource servers of a project",
+			log.String("projectID", projectID), log.Error(err))
+		return false, &tidcommon.InternalServerError
+	}
+	return count > 0, nil
+}
+
+// validateProjectOU checks that a resource server's organization unit belongs to its project. It returns
+// ErrorInvalidProject when no such project exists, and ErrorOUNotInProject when the organization unit is
+// outside the project.
+//
+// A deployment that serves no projects, such as a Data Plane, cannot check the project. It keeps the
+// project ID and organization unit as given so that imported configuration retains them.
+func (rs *resourceService) validateProjectOU(ctx context.Context, projectID, ouID string) *tidcommon.ServiceError {
+	if rs.projectValidator == nil {
+		return nil
+	}
+	svcErr := rs.projectValidator.ValidateProjectOU(ctx, projectID, ouID)
+	switch {
+	case svcErr == nil:
+		return nil
+	case svcErr.Code == projectscope.ProjectNotFoundErrorCode:
+		return &ErrorInvalidProject
+	case svcErr.Code == projectscope.OUNotInProjectErrorCode:
+		return &ErrorOUNotInProject
+	default:
+		return &tidcommon.InternalServerError
+	}
+}
+
 // UpdateResourceServer updates a resource server.
 func (rs *resourceService) UpdateResourceServer(
+	ctx context.Context,
+	id string, resourceServer providers.ResourceServer,
+) (*providers.ResourceServer, *tidcommon.ServiceError) {
+	updated, svcErr := rs.updateResourceServer(ctx, id, resourceServer)
+	rs.publishEvent(ctx, audit.EventResourceServerUpdate, audit.TargetTypeResourceServer, audit.ActionUpdate, id,
+		svcErr)
+	return updated, svcErr
+}
+
+// refuseImmutable refuses a change to a resource server deployed by a control plane, or declared in a file.
+func (rs *resourceService) refuseImmutable(ctx context.Context, id string) *tidcommon.ServiceError {
+	if svcErr := rs.refuseManaged(ctx, id); svcErr != nil {
+		return svcErr
+	}
+	if rs.IsResourceServerDeclarative(id) {
+		rs.logger.Debug(ctx, "Cannot modify declarative resource server", log.String("id", id))
+		return ErrorImmutableResourceServer.WithParams(map[string]string{"id": id})
+	}
+	return nil
+}
+
+// updateResourceServer updates a resource server without publishing its audit event.
+func (rs *resourceService) updateResourceServer(
 	ctx context.Context,
 	id string, resourceServer providers.ResourceServer,
 ) (*providers.ResourceServer, *tidcommon.ServiceError) {
@@ -426,24 +959,62 @@ func (rs *resourceService) UpdateResourceServer(
 		rs.logger.Error(ctx, "Failed to check resource server existence", log.Error(err))
 		return nil, &tidcommon.InternalServerError
 	}
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionUpdateResourceServer,
+		existingResServer.OUID); svcErr != nil {
+		return nil, svcErr
+	}
 
-	// Check if resource server is declarative (immutable)
-	if rs.IsResourceServerDeclarative(id) {
-		rs.logger.Debug(ctx, "Cannot modify declarative resource server", log.String("id", id))
-		return nil, ErrorImmutableResourceServer.WithParams(map[string]string{"id": id})
+	if svcErr := rs.refuseImmutable(ctx, id); svcErr != nil {
+		return nil, svcErr
+	}
+
+	// An update that names no organization unit keeps the resource server in its own, and one that names no
+	// project keeps it in its project.
+	if svcErr := rs.resolveUpdateOU(ctx, existingResServer.OUID, &resourceServer); svcErr != nil {
+		return nil, svcErr
+	}
+	if svcErr := rs.resolveUpdateProject(ctx, &existingResServer, &resourceServer); svcErr != nil {
+		return nil, svcErr
 	}
 
 	// Delimiter is always preserved from the existing record
 	resourceServer.Delimiter = existingResServer.Delimiter
+	resourceServer.HierarchicalPermissions = existingResServer.HierarchicalPermissions
 
 	// Type is immutable and always preserved from the existing record
 	resourceServer.Type = existingResServer.Type
+
+	if resourceServer.AuthorizationEngine.Type == "" {
+		resourceServer.AuthorizationEngine = existingResServer.AuthorizationEngine
+	}
+	if resourceServer.AuthorizationEngine.Type == "" {
+		resourceServer.AuthorizationEngine.Type = providers.AuthorizationEngineTypeRBAC
+	}
+	if svcErr := rs.validateAuthorizationEngine(ctx, &resourceServer.AuthorizationEngine); svcErr != nil {
+		return nil, svcErr
+	}
 
 	// Identifier: preserve existing if not provided; check uniqueness if changed
 	if resourceServer.Identifier == "" {
 		resourceServer.Identifier = existingResServer.Identifier
 	} else if resourceServer.Identifier != existingResServer.Identifier {
-		identifierExists, err := rs.resourceStore.CheckResourceServerIdentifierExists(ctx, resourceServer.Identifier)
+		if hasInvalidMCPIdentifier(resourceServer.Type, resourceServer.Identifier, rs.keepsReferences) {
+			return nil, &ErrorInvalidMCPIdentifier
+		}
+		var identifierExists bool
+		var err error
+		// An equivalent spelling of the current identifier only conflicts with a server that has it exactly.
+		if normalizeResourceIdentifier(resourceServer.Identifier) ==
+			normalizeResourceIdentifier(existingResServer.Identifier) {
+			_, err = rs.resourceStore.GetResourceServerByIdentifier(ctx, resourceServer.Identifier)
+			identifierExists = err == nil
+			if errors.Is(err, errResourceServerNotFound) {
+				err = nil
+			}
+		} else {
+			identifierExists, err = rs.resourceStore.CheckResourceServerIdentifierExists(
+				ctx, resourceServer.Identifier)
+		}
 		if err != nil {
 			rs.logger.Error(ctx, "Failed to check resource server identifier", log.Error(err))
 			return nil, &tidcommon.InternalServerError
@@ -476,6 +1047,10 @@ func (rs *resourceService) UpdateResourceServer(
 		}
 	}
 
+	if svcErr := rs.requireResourceServerMovable(ctx, id, &existingResServer, &resourceServer); svcErr != nil {
+		return nil, svcErr
+	}
+
 	var updatedRS *providers.ResourceServer
 	if err := rs.transactioner.Transact(ctx, func(txCtx context.Context) error {
 		if err := rs.resourceStore.UpdateResourceServer(txCtx, id, resourceServer); err != nil {
@@ -484,24 +1059,41 @@ func (rs *resourceService) UpdateResourceServer(
 		}
 
 		updatedRS = &providers.ResourceServer{
-			ID:          id,
-			Name:        resourceServer.Name,
-			Description: resourceServer.Description,
-			Identifier:  resourceServer.Identifier,
-			Type:        resourceServer.Type,
-			OUID:        resourceServer.OUID,
-			Delimiter:   resourceServer.Delimiter,
+			ID:                      id,
+			Name:                    resourceServer.Name,
+			Description:             resourceServer.Description,
+			Identifier:              resourceServer.Identifier,
+			Type:                    resourceServer.Type,
+			OUID:                    resourceServer.OUID,
+			ProjectID:               resourceServer.ProjectID,
+			Delimiter:               resourceServer.Delimiter,
+			HierarchicalPermissions: resourceServer.HierarchicalPermissions,
+			AuthorizationEngine:     resourceServer.AuthorizationEngine,
 		}
 		return nil
 	}); err != nil {
 		return nil, &tidcommon.InternalServerError
 	}
 
+	rs.captureValues(ctx, updatedRS)
 	return updatedRS, nil
 }
 
 // DeleteResourceServer deletes a resource server.
 func (rs *resourceService) DeleteResourceServer(ctx context.Context, id string) *tidcommon.ServiceError {
+	svcErr := rs.deleteResourceServer(ctx, id)
+	// A delete that found nothing to remove succeeds without an event, so no caller can record a
+	// deletion of an ID it made up.
+	if svcErr == errResourceServerNotFoundNoop {
+		return nil
+	}
+	rs.publishEvent(ctx, audit.EventResourceServerDelete, audit.TargetTypeResourceServer, audit.ActionDelete, id,
+		svcErr)
+	return svcErr
+}
+
+// deleteResourceServer deletes a resource server without publishing its audit event.
+func (rs *resourceService) deleteResourceServer(ctx context.Context, id string) *tidcommon.ServiceError {
 	if id == "" {
 		return &ErrorMissingID
 	}
@@ -512,13 +1104,20 @@ func (rs *resourceService) DeleteResourceServer(ctx context.Context, id string) 
 		return ErrorImmutableResourceServer.WithParams(map[string]string{"id": id})
 	}
 
-	_, err := rs.resourceStore.GetResourceServer(ctx, id)
+	existing, err := rs.resourceStore.GetResourceServer(ctx, id)
 	if err != nil {
 		if errors.Is(err, errResourceServerNotFound) {
-			return nil // Idempotent delete
+			return errResourceServerNotFoundNoop // Idempotent delete
 		}
 		rs.logger.Error(ctx, "Failed to check resource server existence", log.Error(err))
 		return &tidcommon.InternalServerError
+	}
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionDeleteResourceServer,
+		existing.OUID); svcErr != nil {
+		return svcErr
+	}
+	if svcErr := rs.refuseManaged(ctx, id); svcErr != nil {
+		return svcErr
 	}
 
 	// Refuse deletion when resources or actions still depend on this resource server. Dependencies
@@ -529,13 +1128,24 @@ func (rs *resourceService) DeleteResourceServer(ctx context.Context, id string) 
 	}
 
 	// Use transaction for write operation
+	var sharingErr *tidcommon.ServiceError
 	if err := rs.transactioner.Transact(ctx, func(txCtx context.Context) error {
 		if err := rs.resourceStore.DeleteResourceServer(txCtx, id); err != nil {
 			rs.logger.Error(ctx, "Failed to delete resource server", log.Error(err))
 			return err
 		}
-		return nil
+		// The sharing policies recorded against the resource server go with it, so one later created with
+		// the same id does not come back already shared.
+		if svcErr := rs.sharingService.DeletePoliciesForResource(
+			txCtx, ResourceServerSharingType, id); svcErr != nil {
+			sharingErr = svcErr
+			return errSharingPolicyRemovalRefused
+		}
+		return rs.cascadeDeleteDependents(txCtx, resourcedependency.ResourceTypeResourceServer, id)
 	}); err != nil {
+		if sharingErr != nil {
+			return translateSharingError(sharingErr)
+		}
 		return &tidcommon.InternalServerError
 	}
 
@@ -554,9 +1164,28 @@ func (rs *resourceService) CreateResource(
 	ctx context.Context,
 	resourceServerID string, resource providers.Resource,
 ) (*providers.Resource, *tidcommon.ServiceError) {
+	created, svcErr := rs.createResource(ctx, resourceServerID, resource)
+	var id string
+	if svcErr == nil {
+		id = created.ID
+	}
+	rs.publishEvent(ctx, audit.EventResourceServerResourceCreate, audit.TargetTypeResource, audit.ActionCreate, id,
+		svcErr)
+	return created, svcErr
+}
+
+// createResource creates a new resource under a resource server without publishing its audit event.
+func (rs *resourceService) createResource(
+	ctx context.Context,
+	resourceServerID string, resource providers.Resource,
+) (*providers.Resource, *tidcommon.ServiceError) {
 	// Validate resource server exists
-	resourceServer, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	resourceServer, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID,
+		security.ActionUpdateResourceServer)
 	if svcErr != nil {
+		return nil, svcErr
+	}
+	if svcErr := rs.refuseManaged(ctx, resourceServerID); svcErr != nil {
 		return nil, svcErr
 	}
 
@@ -649,7 +1278,7 @@ func (rs *resourceService) GetResource(
 	}
 
 	// Validate resource server exists
-	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID, security.ActionReadResourceServer)
 	if svcErr != nil {
 		return nil, svcErr
 	}
@@ -678,7 +1307,7 @@ func (rs *resourceService) GetResourceList(
 		return nil, &ErrorMissingID
 	}
 	// Validate resource server exists
-	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID, security.ActionReadResourceServer)
 	if svcErr != nil {
 		return nil, svcErr
 	}
@@ -719,7 +1348,7 @@ func (rs *resourceService) GetResourceList(
 		Resources:    resources,
 		StartIndex:   offset + 1,
 		Count:        len(resources),
-		Links:        buildPaginationLinks(baseURL, limit, offset, totalCount),
+		Links:        utils.BuildPaginationLinks(baseURL, limit, offset, totalCount, ""),
 	}
 
 	return response, nil
@@ -732,7 +1361,8 @@ func (rs *resourceService) GetAllResourceList(
 	if resourceServerID == "" {
 		return nil, &ErrorMissingID
 	}
-	if _, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID); svcErr != nil {
+	if _, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID,
+		security.ActionReadResourceServer); svcErr != nil {
 		return nil, svcErr
 	}
 
@@ -761,6 +1391,17 @@ func (rs *resourceService) UpdateResource(
 	ctx context.Context,
 	resourceServerID, id string, resource providers.Resource,
 ) (*providers.Resource, *tidcommon.ServiceError) {
+	updated, svcErr := rs.updateResource(ctx, resourceServerID, id, resource)
+	rs.publishEvent(ctx, audit.EventResourceServerResourceUpdate, audit.TargetTypeResource, audit.ActionUpdate, id,
+		svcErr)
+	return updated, svcErr
+}
+
+// updateResource updates a resource without publishing its audit event.
+func (rs *resourceService) updateResource(
+	ctx context.Context,
+	resourceServerID, id string, resource providers.Resource,
+) (*providers.Resource, *tidcommon.ServiceError) {
 	if id == "" || resourceServerID == "" {
 		return nil, &ErrorMissingID
 	}
@@ -769,14 +1410,17 @@ func (rs *resourceService) UpdateResource(
 	if rs.IsResourceServerDeclarative(resourceServerID) {
 		rs.logger.Debug(ctx,
 			"Cannot modify resource in declarative resource server",
-			log.String("resource_server_id", resourceServerID),
+			log.String("resourceServerID", resourceServerID),
 		)
 		return nil, ErrorImmutableResource.WithParams(map[string]string{"id": id})
 	}
 
 	// Validate resource server exists
-	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID, security.ActionUpdateResourceServer)
 	if svcErr != nil {
+		return nil, svcErr
+	}
+	if svcErr := rs.refuseManaged(ctx, resourceServerID); svcErr != nil {
 		return nil, svcErr
 	}
 
@@ -825,6 +1469,20 @@ func (rs *resourceService) UpdateResource(
 // DeleteResource deletes a resource.
 func (rs *resourceService) DeleteResource(
 	ctx context.Context, resourceServerID, id string) *tidcommon.ServiceError {
+	svcErr := rs.deleteResource(ctx, resourceServerID, id)
+	// A delete that found nothing to remove succeeds without an event, so no caller can record a
+	// deletion of an ID it made up.
+	if svcErr == errResourceNotFoundNoop {
+		return nil
+	}
+	rs.publishEvent(ctx, audit.EventResourceServerResourceDelete, audit.TargetTypeResource, audit.ActionDelete, id,
+		svcErr)
+	return svcErr
+}
+
+// deleteResource deletes a resource without publishing its audit event.
+func (rs *resourceService) deleteResource(
+	ctx context.Context, resourceServerID, id string) *tidcommon.ServiceError {
 	if id == "" || resourceServerID == "" {
 		return &ErrorMissingID
 	}
@@ -833,25 +1491,32 @@ func (rs *resourceService) DeleteResource(
 	if rs.IsResourceServerDeclarative(resourceServerID) {
 		rs.logger.Debug(ctx,
 			"Cannot delete resource in declarative resource server",
-			log.String("resource_server_id", resourceServerID),
+			log.String("resourceServerID", resourceServerID),
 		)
 		return ErrorImmutableResource.WithParams(map[string]string{"id": id})
 	}
 
 	// Validate resource server exists
-	_, err := rs.resourceStore.GetResourceServer(ctx, resourceServerID)
+	resourceServer, err := rs.resourceStore.GetResourceServer(ctx, resourceServerID)
 	if err != nil {
 		if errors.Is(err, errResourceServerNotFound) {
-			return nil // Idempotent delete
+			return errResourceNotFoundNoop // Idempotent delete
 		}
 		rs.logger.Error(ctx, "Failed to check resource server", log.Error(err))
 		return &tidcommon.InternalServerError
+	}
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionUpdateResourceServer,
+		resourceServer.OUID); svcErr != nil {
+		return svcErr
+	}
+	if svcErr := rs.refuseManaged(ctx, resourceServerID); svcErr != nil {
+		return svcErr
 	}
 
 	// Check resource exists
 	if _, err := rs.resourceStore.GetResource(ctx, id, resourceServerID); err != nil {
 		if errors.Is(err, errResourceNotFound) {
-			return nil // Idempotent delete
+			return errResourceNotFoundNoop // Idempotent delete
 		}
 		rs.logger.Error(ctx, "Failed to check resource existence", log.Error(err))
 		return &tidcommon.InternalServerError
@@ -869,7 +1534,7 @@ func (rs *resourceService) DeleteResource(
 			rs.logger.Error(ctx, "Failed to delete resource", log.Error(err))
 			return err
 		}
-		return nil
+		return rs.cascadeDeleteDependents(txCtx, resourcedependency.ResourceTypeResource, id)
 	}); err != nil {
 		return &tidcommon.InternalServerError
 	}
@@ -886,9 +1551,28 @@ func (rs *resourceService) CreateAction(
 	ctx context.Context,
 	resourceServerID string, resourceID *string, action providers.Action,
 ) (*providers.Action, *tidcommon.ServiceError) {
+	created, svcErr := rs.createAction(ctx, resourceServerID, resourceID, action)
+	var id string
+	if svcErr == nil {
+		id = created.ID
+	}
+	rs.publishEvent(ctx, audit.EventResourceServerActionCreate, audit.TargetTypeAction, audit.ActionCreate, id,
+		svcErr)
+	return created, svcErr
+}
+
+// createAction creates an action without publishing its audit event.
+func (rs *resourceService) createAction(
+	ctx context.Context,
+	resourceServerID string, resourceID *string, action providers.Action,
+) (*providers.Action, *tidcommon.ServiceError) {
 	// Validate resource server exists
-	resourceServer, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	resourceServer, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID,
+		security.ActionUpdateResourceServer)
 	if svcErr != nil {
+		return nil, svcErr
+	}
+	if svcErr := rs.refuseManaged(ctx, resourceServerID); svcErr != nil {
 		return nil, svcErr
 	}
 
@@ -989,11 +1673,18 @@ func (rs *resourceService) GetAction(
 	}
 
 	// Validate resource server exists
-	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID, security.ActionReadResourceServer)
 	if svcErr != nil {
 		return nil, svcErr
 	}
+	return rs.getAction(ctx, resourceServerID, resourceID, id)
+}
 
+// getAction reads an action of a resource server without checking the caller may read the server.
+func (rs *resourceService) getAction(
+	ctx context.Context,
+	resourceServerID string, resourceID *string, id string,
+) (*providers.Action, *tidcommon.ServiceError) {
 	// Validate resource if provided
 	var resID *string
 	if resourceID != nil {
@@ -1036,7 +1727,7 @@ func (rs *resourceService) GetActionList(
 	}
 
 	// Validate resource server exists
-	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID, security.ActionReadResourceServer)
 	if svcErr != nil {
 		return nil, svcErr
 	}
@@ -1082,7 +1773,7 @@ func (rs *resourceService) GetActionList(
 		Actions:      actions,
 		StartIndex:   offset + 1,
 		Count:        len(actions),
-		Links:        buildPaginationLinks(baseURL, limit, offset, totalCount),
+		Links:        utils.BuildPaginationLinks(baseURL, limit, offset, totalCount, ""),
 	}
 
 	return response, nil
@@ -1092,6 +1783,17 @@ func (rs *resourceService) GetActionList(
 // If resourceID is nil, updates action at resource server level.
 // If resourceID is provided, updates action at resource level.
 func (rs *resourceService) UpdateAction(
+	ctx context.Context,
+	resourceServerID string, resourceID *string, id string, action providers.Action,
+) (*providers.Action, *tidcommon.ServiceError) {
+	updated, svcErr := rs.updateAction(ctx, resourceServerID, resourceID, id, action)
+	rs.publishEvent(ctx, audit.EventResourceServerActionUpdate, audit.TargetTypeAction, audit.ActionUpdate, id,
+		svcErr)
+	return updated, svcErr
+}
+
+// updateAction updates an action without publishing its audit event.
+func (rs *resourceService) updateAction(
 	ctx context.Context,
 	resourceServerID string, resourceID *string, id string, action providers.Action,
 ) (*providers.Action, *tidcommon.ServiceError) {
@@ -1108,8 +1810,11 @@ func (rs *resourceService) UpdateAction(
 		return nil, ErrorImmutableAction.WithParams(map[string]string{"id": id})
 	}
 	// Validate resource server exists
-	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID, security.ActionUpdateResourceServer)
 	if svcErr != nil {
+		return nil, svcErr
+	}
+	if svcErr := rs.refuseManaged(ctx, resourceServerID); svcErr != nil {
 		return nil, svcErr
 	}
 
@@ -1178,30 +1883,44 @@ func (rs *resourceService) DeleteAction(
 	ctx context.Context,
 	resourceServerID string, resourceID *string, id string,
 ) *tidcommon.ServiceError {
-	if id == "" || resourceServerID == "" {
-		return &ErrorMissingID
+	inputs, shared, svcErr := rs.deleteAction(ctx, resourceServerID, resourceID, id)
+	// A delete that found nothing to remove succeeds without an event, so no caller can record a
+	// deletion of an ID it made up.
+	if svcErr == errActionNotFoundNoop {
+		return nil
+	}
+	rs.publishEvent(ctx, audit.EventResourceServerActionDelete, audit.TargetTypeAction, audit.ActionDelete, id,
+		svcErr)
+	if svcErr != nil {
+		return svcErr
 	}
 
-	if resourceID != nil && *resourceID == "" {
-		return &ErrorMissingID
-	}
+	// The cutoff moves once the removal is committed, so a token issued before the action was gone for
+	// every request is revoked too. A failure here is reported, but the action is already removed.
+	_, svcErr = rs.runSystemFlow(ctx, systemFlowRevocationPost, inputs, shared)
+	return svcErr
+}
 
-	// Check if resource server is declarative (immutable)
-	if rs.IsResourceServerDeclarative(resourceServerID) {
-		rs.logger.Debug(ctx,
-			"Cannot delete action in declarative resource server",
-			log.String("resource_server_id", resourceServerID),
-		)
-		return ErrorImmutableAction.WithParams(map[string]string{"id": id})
+// deleteAction deletes an action without publishing its audit event or running the revocation post flow.
+// It returns the post flow's inputs and what the pre flow shared.
+func (rs *resourceService) deleteAction(
+	ctx context.Context,
+	resourceServerID string, resourceID *string, id string,
+) (map[string]string, map[string]string, *tidcommon.ServiceError) {
+	if svcErr := rs.validateActionDelete(ctx, resourceServerID, resourceID, id); svcErr != nil {
+		return nil, nil, svcErr
 	}
 
 	// Validate resource server exists
-	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID)
+	_, svcErr := rs.validateAndGetResourceServer(ctx, resourceServerID, security.ActionUpdateResourceServer)
 	if svcErr != nil {
 		if svcErr.Code == ErrorResourceServerNotFound.Code {
-			return nil // Idempotent delete
+			return nil, nil, errActionNotFoundNoop // Idempotent delete
 		}
-		return svcErr
+		return nil, nil, svcErr
+	}
+	if svcErr := rs.refuseManaged(ctx, resourceServerID); svcErr != nil {
+		return nil, nil, svcErr
 	}
 
 	// Validate resource if provided
@@ -1210,9 +1929,9 @@ func (rs *resourceService) DeleteAction(
 		_, svcErr := rs.validateAndGetResourceByID(ctx, *resourceID, resourceServerID)
 		if svcErr != nil {
 			if svcErr.Code == ErrorResourceNotFound.Code {
-				return nil // Idempotent delete
+				return nil, nil, errActionNotFoundNoop // Idempotent delete
 			}
-			return svcErr
+			return nil, nil, svcErr
 		}
 		resID = resourceID
 	}
@@ -1221,10 +1940,20 @@ func (rs *resourceService) DeleteAction(
 	exists, err := rs.resourceStore.IsActionExist(ctx, id, resourceServerID, resID)
 	if err != nil {
 		rs.logger.Error(ctx, "Failed to check action existence", log.Error(err))
-		return &tidcommon.InternalServerError
+		return nil, nil, &tidcommon.InternalServerError
 	}
 	if !exists {
-		return nil // Idempotent delete
+		return nil, nil, errActionNotFoundNoop // Idempotent delete
+	}
+
+	// Revokes every token carrying the action's scope before the action is removed.
+	inputs := map[string]string{systemFlowInputResourceServer: resourceServerID, systemFlowInputAction: id}
+	if resID != nil {
+		inputs[systemFlowInputResource] = *resID
+	}
+	shared, svcErr := rs.runSystemFlow(ctx, systemFlowActionDeletePre, inputs, nil)
+	if svcErr != nil {
+		return nil, nil, svcErr
 	}
 
 	// Use transaction for write operation
@@ -1233,12 +1962,59 @@ func (rs *resourceService) DeleteAction(
 			rs.logger.Error(ctx, "Failed to delete action", log.Error(err))
 			return err
 		}
-		return nil
+		return rs.cascadeDeleteDependents(txCtx, resourcedependency.ResourceTypeAction, id)
 	}); err != nil {
-		return &tidcommon.InternalServerError
+		return nil, nil, &tidcommon.InternalServerError
 	}
 
-	return nil
+	return inputs, shared, nil
+}
+
+// publishEvent publishes the audit event of an attempt on the resource server, resource or action with id,
+// after the change committed or was refused. Names, identifiers, handles and permission strings are never
+// recorded. A delete removes the permissions roles hold on what it deletes without an event of their
+// own: a known limitation.
+func (rs *resourceService) publishEvent(ctx context.Context, name, targetType string, action audit.Action,
+	id string, svcErr *tidcommon.ServiceError) {
+	// A failed attempt keeps the ID the caller asked for, even one that matches nothing, as forensic
+	// evidence of what was probed; the payload caps it and the sink escapes it.
+	target := audit.Ref{Type: targetType, ID: id}
+	eventbus.TryPublish(ctx, rs.bus,
+		eventbus.NewEvent(ctx, name).With(audit.ChangePayload(ctx, target, action, svcErr)))
+}
+
+// ValidateDeleteAction runs DeleteAction's checks and returns the action's scope, revoked deployment-wide.
+func (rs *resourceService) ValidateDeleteAction(
+	ctx context.Context,
+	resourceServerID string, resourceID *string, id string,
+) (*revocation.AccessRevocationTarget, *tidcommon.ServiceError) {
+	if svcErr := rs.validateActionDelete(ctx, resourceServerID, resourceID, id); svcErr != nil {
+		return nil, svcErr
+	}
+
+	resourceServer, svcErr := rs.getResourceServer(ctx, resourceServerID)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionUpdateResourceServer,
+		resourceServer.OUID); svcErr != nil {
+		return nil, svcErr
+	}
+	if svcErr := rs.refuseManaged(ctx, resourceServerID); svcErr != nil {
+		return nil, svcErr
+	}
+	action, svcErr := rs.getAction(ctx, resourceServerID, resourceID, id)
+	if svcErr != nil {
+		return nil, svcErr
+	}
+
+	// Without an audience no token can carry the scope, so there is nothing to revoke.
+	if resourceServer == nil || resourceServer.Identifier == "" || action == nil || action.Permission == "" {
+		return &revocation.AccessRevocationTarget{}, nil
+	}
+	return &revocation.AccessRevocationTarget{
+		Scopes: []revocation.AudienceScope{{Audience: resourceServer.Identifier, Scope: action.Permission}},
+	}, nil
 }
 
 // ValidatePermissions checks if permissions exist for a given resource server.
@@ -1249,7 +2025,7 @@ func (rs *resourceService) ValidatePermissions(
 	permissions []string,
 ) ([]string, *tidcommon.ServiceError) {
 	rs.logger.Debug(ctx, "Validating permissions",
-		log.String("resourceServerId", resourceServerID),
+		log.String("resourceServerID", resourceServerID),
 		log.Int("permissionCount", len(permissions)))
 
 	if len(permissions) == 0 {
@@ -1261,12 +2037,12 @@ func (rs *resourceService) ValidatePermissions(
 	if err != nil {
 		if !errors.Is(err, errResourceServerNotFound) {
 			rs.logger.Error(ctx, "Failed to validate resource server existence",
-				log.String("resourceServerId", resourceServerID),
+				log.String("resourceServerID", resourceServerID),
 				log.Error(err))
 			return nil, &tidcommon.InternalServerError
 		}
 		rs.logger.Debug(ctx, "Resource server not found",
-			log.String("resourceServerId", resourceServerID))
+			log.String("resourceServerID", resourceServerID))
 		// Return all permissions as invalid if resource server doesn't exist
 		return permissions, nil
 	}
@@ -1275,7 +2051,7 @@ func (rs *resourceService) ValidatePermissions(
 	invalidPermissions, storeErr := rs.resourceStore.ValidatePermissions(ctx, resourceServerID, permissions)
 	if storeErr != nil {
 		rs.logger.Error(ctx, "Failed to validate permissions in store",
-			log.String("resourceServerId", resourceServerID),
+			log.String("resourceServerID", resourceServerID),
 			log.Error(storeErr))
 		return nil, &tidcommon.InternalServerError
 	}
@@ -1308,12 +2084,28 @@ func (rs *resourceService) ResolveResourceServerOUHandle(
 	return nil
 }
 
+// runSystemFlow runs a system flow with the given inputs, starting from what an earlier run shared, and
+// returns what this run shared. With system flows off it runs nothing.
+func (rs *resourceService) runSystemFlow(ctx context.Context, handle string,
+	inputs, runtimeData map[string]string) (map[string]string, *tidcommon.ServiceError) {
+	if rs.systemFlows == nil {
+		return nil, nil
+	}
+	result, svcErr := rs.systemFlows.ExecuteSystemFlow(ctx, &flowcommon.SystemFlowContext{
+		Handle: handle, Inputs: inputs, RuntimeData: runtimeData})
+	if svcErr != nil {
+		return nil, svcErr
+	}
+	return result.RuntimeData, nil
+}
+
 // Validation helper methods
 
 // validateAndGetResourceServer validates resource server exists and returns it.
 func (rs *resourceService) validateAndGetResourceServer(
 	ctx context.Context,
 	resourceServerID string,
+	action security.Action,
 ) (providers.ResourceServer, *tidcommon.ServiceError) {
 	resourceServer, err := rs.resourceStore.GetResourceServer(ctx, resourceServerID)
 	if err != nil {
@@ -1322,6 +2114,17 @@ func (rs *resourceService) validateAndGetResourceServer(
 		}
 		rs.logger.Error(ctx, "Failed to check resource server", log.Error(err))
 		return providers.ResourceServer{}, &tidcommon.InternalServerError
+	}
+	// Resources and actions belong to their resource server's organization unit. An organization unit the resource
+	// server is shared with reads them too.
+	if action == security.ActionReadResourceServer {
+		if _, svcErr := rs.readableInOU(ctx, &resourceServer); svcErr != nil {
+			return providers.ResourceServer{}, svcErr
+		}
+		return resourceServer, nil
+	}
+	if svcErr := rs.checkResourceServerAccess(ctx, action, resourceServer.OUID); svcErr != nil {
+		return providers.ResourceServer{}, svcErr
 	}
 	return resourceServer, nil
 }
@@ -1350,13 +2153,18 @@ func (rs *resourceService) validateResourceServerCreate(
 	if resourceServer.Name == "" {
 		return &ErrorInvalidRequestFormat
 	}
-	if resourceServer.OUID == "" {
-		return &ErrorInvalidRequestFormat
-	}
 	if resourceServer.Identifier == "" {
 		return &ErrorInvalidRequestFormat
 	}
 	if resourceServer.Type != "" && !resourceServer.Type.IsValid() {
+		return &ErrorInvalidRequestFormat
+	}
+	if hasInvalidMCPIdentifier(resourceServer.Type, resourceServer.Identifier, rs.keepsReferences) {
+		return &ErrorInvalidMCPIdentifier
+	}
+	if resourceServer.AuthorizationEngine.Type != "" &&
+		resourceServer.AuthorizationEngine.Type != providers.AuthorizationEngineTypeRBAC &&
+		resourceServer.AuthorizationEngine.Type != providers.AuthorizationEngineTypeAuthZENPDP {
 		return &ErrorInvalidRequestFormat
 	}
 	if resourceServer.Delimiter != "" {
@@ -1374,8 +2182,51 @@ func (rs *resourceService) validateResourceServerUpdate(
 	if resourceServer.Name == "" {
 		return &ErrorInvalidRequestFormat
 	}
-	if resourceServer.OUID == "" {
+	if resourceServer.AuthorizationEngine.Type != "" &&
+		resourceServer.AuthorizationEngine.Type != providers.AuthorizationEngineTypeRBAC &&
+		resourceServer.AuthorizationEngine.Type != providers.AuthorizationEngineTypeAuthZENPDP {
 		return &ErrorInvalidRequestFormat
+	}
+	return nil
+}
+
+// validateAuthorizationEngine normalizes and verifies resource-server authorization-engine settings.
+func (rs *resourceService) validateAuthorizationEngine(
+	ctx context.Context,
+	authorizationEngine *providers.AuthorizationEngineConfig,
+) *tidcommon.ServiceError {
+	switch authorizationEngine.Type {
+	case providers.AuthorizationEngineTypeRBAC:
+		authorizationEngine.Properties = providers.AuthorizationEngineProperties{}
+		return nil
+	case providers.AuthorizationEngineTypeAuthZENPDP:
+		if err := validateAuthZENPDPConnectionID(authorizationEngine); err != nil {
+			return &ErrorInvalidRequestFormat
+		}
+		if rs.authZENPDPService == nil {
+			rs.logger.Error(ctx, "AuthZEN PDP service is not configured")
+			return &tidcommon.InternalServerError
+		}
+		connection, svcErr := rs.authZENPDPService.GetAuthZENPDP(
+			ctx, authorizationEngine.Properties.PDPConnectionID)
+		if svcErr != nil {
+			return svcErr
+		}
+		if connection == nil {
+			return &ErrorInvalidRequestFormat
+		}
+		return nil
+	default:
+		return &ErrorInvalidRequestFormat
+	}
+}
+
+// validateAuthZENPDPConnectionID trims and requires the AuthZEN PDP connection ID.
+func validateAuthZENPDPConnectionID(authorizationEngine *providers.AuthorizationEngineConfig) error {
+	authorizationEngine.Properties.PDPConnectionID = strings.TrimSpace(
+		authorizationEngine.Properties.PDPConnectionID)
+	if authorizationEngine.Properties.PDPConnectionID == "" {
+		return errors.New("AuthZEN PDP connection ID is required")
 	}
 	return nil
 }
@@ -1422,6 +2273,29 @@ func (rs *resourceService) validateActionKind(kind providers.ActionKind) *tidcom
 	return nil
 }
 
+// validateActionDelete runs the request checks DeleteAction and ValidateDeleteAction share.
+func (rs *resourceService) validateActionDelete(
+	ctx context.Context, resourceServerID string, resourceID *string, id string,
+) *tidcommon.ServiceError {
+	if id == "" || resourceServerID == "" {
+		return &ErrorMissingID
+	}
+
+	if resourceID != nil && *resourceID == "" {
+		return &ErrorMissingID
+	}
+
+	// Check if resource server is declarative (immutable)
+	if rs.IsResourceServerDeclarative(resourceServerID) {
+		rs.logger.Debug(ctx,
+			"Cannot delete action in declarative resource server",
+			log.String("resourceServerID", resourceServerID),
+		)
+		return ErrorImmutableAction.WithParams(map[string]string{"id": id})
+	}
+	return nil
+}
+
 // validatePaginationParams validates pagination parameters.
 func validatePaginationParams(limit, offset int) *tidcommon.ServiceError {
 	if limit < 1 || limit > serverconst.MaxPageSize {
@@ -1432,45 +2306,6 @@ func validatePaginationParams(limit, offset int) *tidcommon.ServiceError {
 	}
 
 	return nil
-}
-
-// buildPaginationLinks constructs pagination links for a paginated response.
-func buildPaginationLinks(base string, limit, offset, totalCount int) []Link {
-	links := make([]Link, 0)
-
-	if offset > 0 {
-		links = append(links, Link{
-			Href: fmt.Sprintf("%s?offset=0&limit=%d", base, limit),
-			Rel:  "first",
-		})
-
-		prevOffset := offset - limit
-		if prevOffset < 0 {
-			prevOffset = 0
-		}
-		links = append(links, Link{
-			Href: fmt.Sprintf("%s?offset=%d&limit=%d", base, prevOffset, limit),
-			Rel:  "prev",
-		})
-	}
-
-	if offset+limit < totalCount {
-		nextOffset := offset + limit
-		links = append(links, Link{
-			Href: fmt.Sprintf("%s?offset=%d&limit=%d", base, nextOffset, limit),
-			Rel:  "next",
-		})
-	}
-
-	lastPageOffset := ((totalCount - 1) / limit) * limit
-	if offset < lastPageOffset {
-		links = append(links, Link{
-			Href: fmt.Sprintf("%s?offset=%d&limit=%d", base, lastPageOffset, limit),
-			Rel:  "last",
-		})
-	}
-
-	return links
 }
 
 // isValidPermissionCharacter checks if a character is valid for permission strings.
@@ -1484,7 +2319,7 @@ func validateDelimiter(delimiter string) *tidcommon.ServiceError {
 	if len(delimiter) != 1 {
 		return &ErrorInvalidDelimiter
 	}
-	if !strings.ContainsRune(ValidPermissionDelimiters, rune(delimiter[0])) {
+	if !strings.ContainsRune(serverconst.ValidPermissionDelimiters, rune(delimiter[0])) {
 		return &ErrorInvalidDelimiter
 	}
 	return nil
@@ -1506,8 +2341,49 @@ func validateHandle(handle string, delimiter string) *tidcommon.ServiceError {
 	return nil
 }
 
+// normalizeResourceIdentifier returns the RFC 3986 normal form used to compare resource server identifiers
+// for equivalence. A URL with a host and no user info has its scheme and host lowercased, and an http or https
+// URL that ends at the host gets "/". Every other character, and any other value, is kept as given.
+func normalizeResourceIdentifier(identifier string) string {
+	parsed, err := url.Parse(identifier)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil {
+		return identifier
+	}
+
+	authority, rest := identifier[len(parsed.Scheme)+len("://"):], ""
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		authority, rest = authority[:i], authority[i:]
+	} else if parsed.Scheme == "http" || parsed.Scheme == "https" {
+		rest = "/"
+	}
+	return parsed.Scheme + "://" + strings.ToLower(authority) + rest
+}
+
+// hasInvalidMCPIdentifier reports whether an MCP resource server identifier is not an http or https
+// URL with a host and no fragment. MCP clients send the server's canonical URL as the RFC 8707
+// resource parameter, so any other value can never match their token requests. A control plane keeps
+// a variable reference where a deployment's identifier belongs; the value it names is checked where it
+// is put in, on import into that deployment.
+func hasInvalidMCPIdentifier(resourceType providers.ResourceServerType, identifier string,
+	keepsReferences bool) bool {
+	if resourceType != providers.ResourceServerTypeMCP {
+		return false
+	}
+	if keepsReferences && valueref.IsWellFormedReference(identifier) && !valueref.IsSecretReference(identifier) {
+		return false
+	}
+	// url.Parse reports an empty fragment for a trailing "#" and keeps a "\" in the path, which clients
+	// rewrite to "/", so the raw value is checked for both.
+	parsed, err := url.Parse(identifier)
+	return err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" || strings.ContainsAny(identifier, "#\\")
+}
+
 // getDefaultDelimiter returns the default delimiter from configuration.
 func getDefaultDelimiter() string {
+	if !config.IsServerRuntimeInitialized() {
+		return ":"
+	}
 	delimiter := config.GetServerRuntime().Config.Resource.DefaultDelimiter
 	if delimiter == "" {
 		return ":" // Fallback default if not configured
@@ -1525,4 +2401,502 @@ func derivePermission(
 		return parentResource.Permission + resourceServer.Delimiter + handle
 	}
 	return handle
+}
+
+// checkResourceServerAccess checks the caller may perform the action on a resource server of the
+// organization unit.
+func (rs *resourceService) checkResourceServerAccess(ctx context.Context, action security.Action,
+	ouID string) *tidcommon.ServiceError {
+	allowed, svcErr := rs.authzService.IsActionAllowed(ctx, action,
+		&sysauthz.ActionContext{ResourceType: security.ResourceTypeResourceServer, OUID: ouID})
+	if svcErr != nil {
+		rs.logger.Error(ctx, "Failed to check authorization for action",
+			log.String("action", string(action)), log.Any("error", svcErr))
+		return &tidcommon.InternalServerError
+	}
+	if !allowed {
+		return &tidcommon.ErrorUnauthorized
+	}
+	return nil
+}
+
+// resolveUpdateProject keeps an updated resource server in its project when the update names none. The project is
+// checked only when the update changes the project or the organization unit, so a resource server whose project is
+// gone can still be edited.
+func (rs *resourceService) resolveUpdateProject(ctx context.Context, existing *providers.ResourceServer,
+	resourceServer *providers.ResourceServer) *tidcommon.ServiceError {
+	if resourceServer.ProjectID == "" {
+		resourceServer.ProjectID = existing.ProjectID
+	}
+	if resourceServer.ProjectID != "" && (resourceServer.ProjectID != existing.ProjectID ||
+		resourceServer.OUID != existing.OUID) {
+		if svcErr := rs.validateProjectOU(ctx, resourceServer.ProjectID, resourceServer.OUID); svcErr != nil {
+			return svcErr
+		}
+	}
+	return nil
+}
+
+// resolveUpdateOU keeps an updated resource server in its organization unit when the update names none.
+// Moving it places it in another organization unit, which the caller must be allowed to act for too.
+func (rs *resourceService) resolveUpdateOU(ctx context.Context, existingOUID string,
+	resourceServer *providers.ResourceServer) *tidcommon.ServiceError {
+	if resourceServer.OUID == "" {
+		resourceServer.OUID = existingOUID
+		return nil
+	}
+	if resourceServer.OUID == existingOUID {
+		return nil
+	}
+	return rs.checkResourceServerAccess(ctx, security.ActionUpdateResourceServer, resourceServer.OUID)
+}
+
+// translateSharingError maps a sharing framework error into this service's own codes, except a refusal this
+// package's sharing hooks raise.
+func translateSharingError(svcErr *tidcommon.ServiceError) *tidcommon.ServiceError {
+	if svcErr != nil && slices.Contains(sharingHookRefusals, svcErr.Code) {
+		return svcErr
+	}
+	return sharingErrors.Translate(svcErr)
+}
+
+// CreateSharingPolicy records which organization units a resource server is shared with. A policy is the
+// initiating organization unit's decision, so that unit is the one the caller must be allowed to act for.
+func (rs *resourceService) CreateSharingPolicy(
+	ctx context.Context, resourceServerID string, req sharing.PolicyRequest,
+) (sharing.Policy, *tidcommon.ServiceError) {
+	policy, svcErr := rs.createSharingPolicy(ctx, resourceServerID, req)
+	var policyID string
+	if svcErr == nil {
+		policyID = policy.ID
+	}
+	rs.publishSharingPolicyEvent(ctx, audit.EventResourceServerSharingPolicyCreate, audit.ActionCreate,
+		resourceServerID, policyID, svcErr)
+	return policy, svcErr
+}
+
+// createSharingPolicy records a sharing policy of a resource server without publishing its audit event.
+func (rs *resourceService) createSharingPolicy(
+	ctx context.Context, resourceServerID string, req sharing.PolicyRequest,
+) (sharing.Policy, *tidcommon.ServiceError) {
+	owningOUID, svcErr := rs.requireSharing(ctx, resourceServerID)
+	if svcErr != nil {
+		return sharing.Policy{}, svcErr
+	}
+	initiatingOUID := req.InitiatingOUID
+	if initiatingOUID == "" {
+		initiatingOUID = owningOUID
+	}
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionUpdateResourceServer,
+		initiatingOUID); svcErr != nil {
+		return sharing.Policy{}, svcErr
+	}
+	if svcErr := rs.refuseSharingWrite(ctx, resourceServerID, initiatingOUID == owningOUID); svcErr != nil {
+		return sharing.Policy{}, svcErr
+	}
+	policy, svcErr := rs.sharingService.CreatePolicy(ctx, ResourceServerSharingType, resourceServerID,
+		owningOUID, req)
+	return policy, translateSharingError(svcErr)
+}
+
+// GetSharingPolicy returns one of the resource server's sharing policies. The owner sees every decision about
+// its resource server; any other organization unit sees its own.
+func (rs *resourceService) GetSharingPolicy(
+	ctx context.Context, resourceServerID, policyID string,
+) (sharing.Policy, *tidcommon.ServiceError) {
+	owningOUID, policy, svcErr := rs.requireOwnPolicy(ctx, resourceServerID, policyID)
+	if svcErr != nil {
+		return sharing.Policy{}, svcErr
+	}
+	if svcErr := sysauthz.CheckActionInAnyOU(ctx, rs.authzService, &rs.logger, security.ActionReadResourceServer,
+		security.ResourceTypeResourceServer, owningOUID, policy.InitiatingOUID); svcErr != nil {
+		return sharing.Policy{}, svcErr
+	}
+	return policy, nil
+}
+
+// ListSharingPolicies returns one page of the resource server's sharing policies. A caller who may read
+// resource servers in the owning organization unit sees them all; any other caller sees the ones its own
+// organization units made.
+func (rs *resourceService) ListSharingPolicies(
+	ctx context.Context, resourceServerID string, limit, offset int,
+) (sharing.PolicyList, *tidcommon.ServiceError) {
+	owningOUID, svcErr := rs.requireSharing(ctx, resourceServerID)
+	if svcErr != nil {
+		return sharing.PolicyList{}, svcErr
+	}
+	return sharing.ListReadablePolicies(ctx, rs.sharingService, ResourceServerSharingType, resourceServerID,
+		owningOUID, limit, offset, func(ouID string) *tidcommon.ServiceError {
+			return rs.checkResourceServerAccess(ctx, security.ActionReadResourceServer, ouID)
+		}, translateSharingError)
+}
+
+// UpdateSharingPolicy replaces a sharing policy's contents. Only the organization unit whose decision it is
+// may change it.
+func (rs *resourceService) UpdateSharingPolicy(
+	ctx context.Context, resourceServerID, policyID string, req sharing.PolicyRequest,
+) (sharing.Policy, *tidcommon.ServiceError) {
+	updated, svcErr := rs.updateSharingPolicy(ctx, resourceServerID, policyID, req)
+	rs.publishSharingPolicyEvent(ctx, audit.EventResourceServerSharingPolicyUpdate, audit.ActionUpdate,
+		resourceServerID, policyID, svcErr)
+	return updated, svcErr
+}
+
+// updateSharingPolicy replaces a sharing policy of a resource server without publishing its audit event.
+func (rs *resourceService) updateSharingPolicy(
+	ctx context.Context, resourceServerID, policyID string, req sharing.PolicyRequest,
+) (sharing.Policy, *tidcommon.ServiceError) {
+	owningOUID, policy, svcErr := rs.requireOwnPolicy(ctx, resourceServerID, policyID)
+	if svcErr != nil {
+		return sharing.Policy{}, svcErr
+	}
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionUpdateResourceServer,
+		policy.InitiatingOUID); svcErr != nil {
+		return sharing.Policy{}, svcErr
+	}
+	if svcErr := rs.refuseSharingWrite(
+		ctx, resourceServerID, policy.InitiatingOUID == owningOUID); svcErr != nil {
+		return sharing.Policy{}, svcErr
+	}
+	updated, svcErr := rs.sharingService.UpdatePolicy(ctx, policyID, req)
+	return updated, translateSharingError(svcErr)
+}
+
+// DeleteSharingPolicy removes a sharing policy and the reshares issued beneath it.
+func (rs *resourceService) DeleteSharingPolicy(
+	ctx context.Context, resourceServerID, policyID string,
+) *tidcommon.ServiceError {
+	svcErr := rs.deleteSharingPolicy(ctx, resourceServerID, policyID)
+	// A delete that found no policy of the resource server succeeds without an event, so no caller can record
+	// a deletion of an ID it made up.
+	if svcErr == errSharingPolicyNotFoundNoop {
+		return nil
+	}
+	rs.publishSharingPolicyEvent(ctx, audit.EventResourceServerSharingPolicyDelete, audit.ActionDelete,
+		resourceServerID, policyID, svcErr)
+	return svcErr
+}
+
+// deleteSharingPolicy removes a sharing policy of a resource server without publishing its audit event.
+func (rs *resourceService) deleteSharingPolicy(
+	ctx context.Context, resourceServerID, policyID string,
+) *tidcommon.ServiceError {
+	owningOUID, policy, svcErr := rs.requireOwnPolicy(ctx, resourceServerID, policyID)
+	if svcErr != nil {
+		if svcErr.Code == ErrorSharingPolicyNotFound.Code {
+			return errSharingPolicyNotFoundNoop
+		}
+		return svcErr
+	}
+	if svcErr := rs.checkResourceServerAccess(ctx, security.ActionUpdateResourceServer,
+		policy.InitiatingOUID); svcErr != nil {
+		return svcErr
+	}
+	if svcErr := rs.refuseSharingWrite(
+		ctx, resourceServerID, policy.InitiatingOUID == owningOUID); svcErr != nil {
+		return svcErr
+	}
+	if policy.Declared {
+		return &ErrorSharingPolicyDeclared
+	}
+	return translateSharingError(rs.sharingService.DeletePolicy(ctx, policyID))
+}
+
+// ResolveSharingOverlay answers whether one organization unit owns the resource server or is shared it, which
+// policies reached it, and the permissions it holds there. A permissions rule that names no value covers the whole
+// server, so its value lists every permission the server defines.
+func (rs *resourceService) ResolveSharingOverlay(
+	ctx context.Context, resourceServerID, ouID string,
+) (sharing.ResolvedOverlay, *tidcommon.ServiceError) {
+	resourceServer, svcErr := rs.getResourceServer(ctx, resourceServerID)
+	if svcErr != nil {
+		return sharing.ResolvedOverlay{}, svcErr
+	}
+	if ouID == "" {
+		return sharing.ResolvedOverlay{}, &ErrorMissingOUIDParameter
+	}
+	if svcErr := sysauthz.CheckActionInAnyOU(ctx, rs.authzService, &rs.logger, security.ActionReadResourceServer,
+		security.ResourceTypeResourceServer, resourceServer.OUID, ouID); svcErr != nil {
+		return sharing.ResolvedOverlay{}, svcErr
+	}
+	overlay, svcErr := rs.sharingService.ResolveOverlayRules(ctx, ResourceServerSharingType, resourceServerID,
+		ouID)
+	if svcErr != nil {
+		// An id naming no organization unit leaves nothing to resolve either, and answering it as a malformed
+		// policy would describe a mistake the caller did not make.
+		if svcErr.Code == oupkg.ErrorOrganizationUnitNotFound.Code {
+			return sharing.ResolvedOverlay{}, &ErrorResourceServerNotSharedToOU
+		}
+		return sharing.ResolvedOverlay{}, translateSharingError(svcErr)
+	}
+	if !overlay.Visible {
+		return sharing.ResolvedOverlay{}, &ErrorResourceServerNotSharedToOU
+	}
+	rule, ok := overlay.Rules[permissionsFieldKey]
+	if !ok || rule.Value != nil {
+		return overlay, nil
+	}
+	permissions, svcErr := rs.listResourceServerPermissions(ctx, resourceServer)
+	if svcErr != nil {
+		return sharing.ResolvedOverlay{}, svcErr
+	}
+	// The resolved overlay may be the framework's cached copy, so the filled rule goes into a map of its own.
+	rules := maps.Clone(overlay.Rules)
+	rule.Value = &permissions
+	rules[permissionsFieldKey] = rule
+	overlay.Rules = rules
+	return overlay, nil
+}
+
+// IsResourceServerAvailableInOU reports whether the organization unit owns the resource server or a sharing policy
+// of it reaches the unit. It reads the resource server without the caller's authorization: it answers what the unit
+// may use, which a token request and a role write both ask whoever the caller is. A request acting for an
+// organization unit works the answer out once.
+func (rs *resourceService) IsResourceServerAvailableInOU(
+	ctx context.Context, resourceServerID, ouID string,
+) (bool, *tidcommon.ServiceError) {
+	memo := syscontext.GetAccessingOUMemo(ctx)
+	memoKey := "resource-server-available:" + resourceServerID + ":" + ouID
+	if memo != nil {
+		if available, ok := memo.Load(memoKey); ok {
+			return available.(bool), nil
+		}
+	}
+	available, svcErr := rs.isResourceServerAvailableInOU(ctx, resourceServerID, ouID)
+	if svcErr == nil && memo != nil {
+		memo.Store(memoKey, available)
+	}
+	return available, svcErr
+}
+
+// isResourceServerAvailableInOU answers IsResourceServerAvailableInOU.
+func (rs *resourceService) isResourceServerAvailableInOU(
+	ctx context.Context, resourceServerID, ouID string,
+) (bool, *tidcommon.ServiceError) {
+	resourceServer, svcErr := rs.getResourceServer(ctx, resourceServerID)
+	if svcErr != nil {
+		return false, svcErr
+	}
+	if resourceServer.OUID == ouID {
+		return true, nil
+	}
+	visible, svcErr := rs.sharingService.IsSharedWith(ctx, ResourceServerSharingType, resourceServerID, ouID)
+	if svcErr != nil {
+		// A unit that does not exist can use nothing.
+		if svcErr.Code == oupkg.ErrorOrganizationUnitNotFound.Code {
+			return false, nil
+		}
+		rs.logger.Error(ctx, "Failed to check whether a resource server is shared with an organization unit",
+			log.String("resourceServerID", resourceServerID), log.String("ouID", ouID),
+			log.String("code", svcErr.Code))
+		return false, &tidcommon.InternalServerError
+	}
+	return visible, nil
+}
+
+// ValidatePermissionsInOU validates permissions the organization unit uses: a resource server the unit may not use
+// is refused, and otherwise the permissions the resource server does not define are returned.
+func (rs *resourceService) ValidatePermissionsInOU(
+	ctx context.Context, resourceServerID, ouID string, permissions []string,
+) ([]string, *tidcommon.ServiceError) {
+	available, svcErr := rs.IsResourceServerAvailableInOU(ctx, resourceServerID, ouID)
+	if svcErr != nil {
+		// A resource server that does not exist defines none of the permissions, as ValidatePermissions answers.
+		if svcErr.Code == ErrorResourceServerNotFound.Code {
+			return permissions, nil
+		}
+		return nil, svcErr
+	}
+	if !available {
+		return nil, &ErrorResourceServerNotSharedToOU
+	}
+	return rs.ValidatePermissions(ctx, resourceServerID, permissions)
+}
+
+// refuseMoveWithDependencies refuses moving a resource server out of an organization unit whose roles still hold its
+// permissions: the unit would no longer own it, so those roles would confer none of them.
+func (rs *resourceService) refuseMoveWithDependencies(ctx context.Context, resourceServerID, ouID string,
+) *tidcommon.ServiceError {
+	used, err := rs.isUsedInOU(ctx, resourceServerID, ouID)
+	if err != nil {
+		rs.logger.Error(ctx, "Failed to check the use of a resource server in its organization unit",
+			log.String("resourceServerID", resourceServerID), log.String("ouID", ouID), log.Error(err))
+		return &tidcommon.InternalServerError
+	}
+	if used {
+		return &errorResourceServerUsedInOU
+	}
+	return nil
+}
+
+// requireResourceServerUnusedInOU refuses taking the resource server from an organization unit whose roles still
+// hold its permissions. A resource server being deleted is let through: its delete removes those permissions too.
+func (rs *resourceService) requireResourceServerUnusedInOU(ctx context.Context, resourceServerID, ouID string) error {
+	if _, err := rs.resourceStore.GetResourceServer(ctx, resourceServerID); err != nil {
+		if errors.Is(err, errResourceServerNotFound) {
+			return nil
+		}
+		return fmt.Errorf("failed to read resource server %s: %w", resourceServerID, err)
+	}
+	used, err := rs.isUsedInOU(ctx, resourceServerID, ouID)
+	if err != nil {
+		return err
+	}
+	if used {
+		return sharing.NewResourceTypeError(&errorResourceServerUsedInOU)
+	}
+	return nil
+}
+
+// isUsedInOU reports whether roles of the organization unit hold permissions of the resource server.
+func (rs *resourceService) isUsedInOU(ctx context.Context, resourceServerID, ouID string) (bool, error) {
+	if rs.dependencyRegistry == nil {
+		return false, nil
+	}
+	used, err := rs.dependencyRegistry.HasDependenciesInOU(ctx, resourcedependency.ResourceTypeResourceServer,
+		resourceServerID, ouID)
+	if err != nil {
+		return false, fmt.Errorf("failed to check the use of resource server %s in %s: %w", resourceServerID, ouID,
+			err)
+	}
+	return used, nil
+}
+
+// listResourceServerPermissions lists every permission a resource server defines: its own actions, its resources,
+// and the actions of each resource.
+func (rs *resourceService) listResourceServerPermissions(
+	ctx context.Context, resourceServer *providers.ResourceServer,
+) ([]string, *tidcommon.ServiceError) {
+	actionCount, err := rs.resourceStore.GetActionListCount(ctx, resourceServer.ID, nil, "")
+	if err != nil {
+		return nil, rs.permissionListingError(ctx, resourceServer.ID, err)
+	}
+	permissions := []string{}
+	if actionCount > 0 {
+		actions, err := rs.resourceStore.GetActionList(ctx, resourceServer.ID, nil, "", actionCount, 0)
+		if err != nil {
+			return nil, rs.permissionListingError(ctx, resourceServer.ID, err)
+		}
+		for _, action := range actions {
+			permissions = append(permissions, action.Permission)
+		}
+	}
+
+	rootCount, err := rs.resourceStore.GetResourceListCountByParent(ctx, resourceServer.ID, nil)
+	if err != nil {
+		return nil, rs.permissionListingError(ctx, resourceServer.ID, err)
+	}
+	if rootCount > 0 {
+		roots, err := rs.resourceStore.GetResourceListByParent(ctx, resourceServer.ID, nil, rootCount, 0)
+		if err != nil {
+			return nil, rs.permissionListingError(ctx, resourceServer.ID, err)
+		}
+		rootPermissions := make([]string, 0, len(roots))
+		for _, root := range roots {
+			rootPermissions = append(rootPermissions, root.Permission)
+		}
+		// The delimiter brings in every resource and action beneath each top-level resource.
+		covered, err := rs.resourceStore.GetDeclaredPermissions(
+			ctx, resourceServer.ID, rootPermissions, resourceServer.Delimiter)
+		if err != nil {
+			return nil, rs.permissionListingError(ctx, resourceServer.ID, err)
+		}
+		permissions = append(permissions, covered...)
+	}
+	slices.Sort(permissions)
+	return slices.Compact(permissions), nil
+}
+
+// permissionListingError answers a failure to list a resource server's permissions.
+func (rs *resourceService) permissionListingError(
+	ctx context.Context, resourceServerID string, err error,
+) *tidcommon.ServiceError {
+	if errors.Is(err, errResultLimitExceededInCompositeMode) {
+		return &ErrResultLimitExceededInCompositeMode
+	}
+	rs.logger.Error(ctx, "Failed to list the permissions of a resource server",
+		log.String("resourceServerID", resourceServerID), log.Error(err))
+	return &tidcommon.InternalServerError
+}
+
+// refuseSharingWrite refuses a sharing write the resource server's store mode or origin does not allow. When
+// resource servers load from files only, all their sharing is declared there. Otherwise the owner's own
+// policies of a declared resource server come from its file, and those of one a control plane deployed come
+// from the deploy; reshares by the units it reaches stay theirs to manage.
+func (rs *resourceService) refuseSharingWrite(
+	ctx context.Context, resourceServerID string, ownerIssued bool,
+) *tidcommon.ServiceError {
+	if getResourceStoreMode() == serverconst.StoreModeDeclarative {
+		return ErrorImmutableResourceServer.WithParams(map[string]string{"id": resourceServerID})
+	}
+	if !ownerIssued {
+		return nil
+	}
+	return rs.refuseImmutable(ctx, resourceServerID)
+}
+
+// requireSharing resolves the resource server a sharing call names and returns its owning organization unit,
+// so an unknown resource server answers as one rather than as a sharing failure. It reads the resource server
+// without the caller's authorization, because a sharing call is authorized against the organization unit
+// whose decision it concerns, which need not be the resource server's own.
+func (rs *resourceService) requireSharing(
+	ctx context.Context, resourceServerID string,
+) (string, *tidcommon.ServiceError) {
+	resourceServer, svcErr := rs.getResourceServer(ctx, resourceServerID)
+	if svcErr != nil {
+		return "", svcErr
+	}
+	return resourceServer.OUID, nil
+}
+
+// requireOwnPolicy fetches a policy and refuses one belonging to another resource. Without it a policy id
+// alone would reach any policy in the deployment through any resource server's path.
+func (rs *resourceService) requireOwnPolicy(
+	ctx context.Context, resourceServerID, policyID string,
+) (string, sharing.Policy, *tidcommon.ServiceError) {
+	owningOUID, svcErr := rs.requireSharing(ctx, resourceServerID)
+	if svcErr != nil {
+		return "", sharing.Policy{}, svcErr
+	}
+	policy, svcErr := rs.sharingService.GetPolicy(ctx, policyID)
+	if svcErr != nil {
+		return "", sharing.Policy{}, translateSharingError(svcErr)
+	}
+	if policy.ResourceType != ResourceServerSharingType || policy.ResourceID != resourceServerID {
+		return "", sharing.Policy{}, &ErrorSharingPolicyNotFound
+	}
+	return owningOUID, policy, nil
+}
+
+// requireResourceServerMovable refuses to move a shared resource server to another organization unit or
+// project: its policies were issued against that unit and project.
+func (rs *resourceService) requireResourceServerMovable(
+	ctx context.Context, resourceServerID string, from, to *providers.ResourceServer,
+) *tidcommon.ServiceError {
+	if from.OUID == to.OUID && from.ProjectID == to.ProjectID {
+		return nil
+	}
+	policies, svcErr := rs.sharingService.ListPolicies(ctx, ResourceServerSharingType, resourceServerID)
+	if svcErr != nil {
+		return translateSharingError(svcErr)
+	}
+	if len(policies) > 0 {
+		return &ErrorSharedResourceServerCannotMove
+	}
+	if from.OUID != to.OUID {
+		return rs.refuseMoveWithDependencies(ctx, resourceServerID, from.OUID)
+	}
+	return nil
+}
+
+// publishSharingPolicyEvent publishes the audit event of an attempt on a resource server's sharing policy:
+// the policy is the target and the resource server the subject. Reshares the framework re-narrows or removes
+// beneath a changed policy write no event of their own.
+func (rs *resourceService) publishSharingPolicyEvent(ctx context.Context, name string, action audit.Action,
+	resourceServerID, policyID string, svcErr *tidcommon.ServiceError) {
+	// A failed attempt keeps the IDs the caller sent, as evidence of what was probed.
+	target := audit.Ref{Type: audit.TargetTypeResourceServerSharingPolicy, ID: policyID}
+	subject := audit.Ref{Type: audit.TargetTypeResourceServer, ID: resourceServerID}
+	eventbus.TryPublish(ctx, rs.bus, eventbus.NewEvent(ctx, name).With(
+		audit.ChangePayloadWithSubject(ctx, target, subject, action, svcErr)))
 }

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "../auth/useAuth";
@@ -23,7 +8,7 @@ import { QRCodeSVG } from "qrcode.react";
 import {
   getMyUser,
   getSkyPassOffer,
-  updateMyCredentials,
+  updateMyCredential,
   updateMyUser
 } from "../api/userApi";
 
@@ -247,6 +232,7 @@ function Profile({ getAccessToken }) {
 }
 
 function PasswordSection({ getAccessTokenRef, disabled }) {
+  const [currentPassword, setCurrentPassword] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [isSaving, setIsSaving] = useState(false);
@@ -270,7 +256,8 @@ function PasswordSection({ getAccessTokenRef, disabled }) {
     setIsSaving(true);
     try {
       const accessToken = await getAccessTokenRef.current();
-      await updateMyCredentials(accessToken, { password });
+      await updateMyCredential(accessToken, "password", currentPassword, password);
+      setCurrentPassword("");
       setPassword("");
       setConfirm("");
       setMessage("Password updated.");
@@ -299,6 +286,17 @@ function PasswordSection({ getAccessTokenRef, disabled }) {
       )}
       <form onSubmit={handleSubmit}>
         <div style={rowGridStyle}>
+          <label style={fieldStyle}>
+            <span style={fieldLabelStyle}>Current password</span>
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(event) => setCurrentPassword(event.target.value)}
+              disabled={disabled || isSaving}
+              style={inputStyle}
+            />
+          </label>
           <label style={fieldStyle}>
             <span style={fieldLabelStyle}>New password</span>
             <input

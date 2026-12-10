@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package actorprovider
 
@@ -47,5 +32,20 @@ var ErrorEntityNotFound = tidcommon.ServiceError{
 	ErrorDescription: tidcommon.I18nMessage{
 		Key:          "error.entity_not_found_description",
 		DefaultValue: "The requested entity does not exist",
+	},
+}
+
+// ErrorActorLookupNotSupported is returned when the configured entity provider cannot look up
+// entities, so an actor cannot be resolved for a reason other than a failure.
+var ErrorActorLookupNotSupported = tidcommon.ServiceError{
+	Type: tidcommon.ServerErrorType,
+	Code: "ACP-1003",
+	Error: tidcommon.I18nMessage{
+		Key:          "error.actor_lookup_not_supported",
+		DefaultValue: "Actor lookup not supported",
+	},
+	ErrorDescription: tidcommon.I18nMessage{
+		Key:          "error.actor_lookup_not_supported_description",
+		DefaultValue: "The configured entity provider cannot look up entities",
 	},
 }

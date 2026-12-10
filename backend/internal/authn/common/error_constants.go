@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package common
 
@@ -171,17 +156,46 @@ var (
 			DefaultValue: "The subject in the assertion does not match the authenticated user",
 		},
 	}
-	// ErrorAmbiguousUser is the error when multiple users match the provided attributes.
-	ErrorAmbiguousUser = tidcommon.ServiceError{
+	// ErrorAccountLocked is the error returned when authentication is refused because the account is
+	// locked.
+	ErrorAccountLocked = tidcommon.ServiceError{
 		Type: tidcommon.ClientErrorType,
 		Code: "AUTHN-1011",
 		Error: tidcommon.I18nMessage{
-			Key:          "error.authnservice.ambiguous_user",
-			DefaultValue: "Ambiguous user",
+			Key:          "error.authnservice.account_locked",
+			DefaultValue: "Account locked",
 		},
 		ErrorDescription: tidcommon.I18nMessage{
-			Key:          "error.authnservice.ambiguous_user_description",
-			DefaultValue: "Multiple users match the provided attributes",
+			Key:          "error.authnservice.account_locked_description",
+			DefaultValue: "Sign-in is locked. Try again later or contact an administrator.",
+		},
+	}
+	// ErrorAccountSuspended is the error returned when authentication is refused because the account is
+	// suspended.
+	ErrorAccountSuspended = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "AUTHN-1012",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.authnservice.account_suspended",
+			DefaultValue: "Account suspended",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.authnservice.account_suspended_description",
+			DefaultValue: "This account is suspended. Contact an administrator",
+		},
+	}
+	// ErrorAccountExpired is the error returned when an operation is refused because the account's
+	// lifespan has ended.
+	ErrorAccountExpired = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "AUTHN-1013",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.authnservice.account_expired",
+			DefaultValue: "Account expired",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key:          "error.authnservice.account_expired_description",
+			DefaultValue: "This account's lifespan has ended. Contact an administrator",
 		},
 	}
 )

@@ -1,18 +1,5 @@
-# Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
-#
-# WSO2 LLC. licenses this file to you under the Apache License,
-# Version 2.0 (the "License"); you may not use this file except
-# in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied. See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# Copyright 2025 The ThunderID Authors
+# SPDX-License-Identifier: Apache-2.0
 
 {{- $usingSqlite := or (eq .Values.configuration.database.config.type "sqlite") (eq .Values.configuration.database.runtime_transient.type "sqlite") (eq .Values.configuration.database.entity.type "sqlite") (eq .Values.configuration.database.runtime_persistent.type "sqlite") }}
 {{- if and .Values.declarativeResources.enabled .Values.declarativeResources.configMap.name .Values.declarativeResources.secret.name }}
@@ -165,6 +152,13 @@ spec:
             - name: deployment-yaml-volume
               mountPath: /opt/thunderid/deployment.yaml
               subPath: deployment.yaml
+            {{- if (dig "server" "security" "trustedIssuer" "userLookup" "clientSecretRef" "name" "" .Values.configuration) }}
+            # The trusted issuer's user lookup client secret, from the Secret the values name.
+            - name: user-lookup-client-secret
+              mountPath: /opt/thunderid/config/secrets/user-lookup
+              readOnly: true
+            {{- end }}
+            {{- include "thunderid.redisTLSVolumeMounts" . | nindent 12 }}
             - name: gate-config-volume
               mountPath: /opt/thunderid/apps/gate/config.js
               subPath: gate-config.js
@@ -203,6 +197,17 @@ spec:
         - name: deployment-yaml-volume
           configMap:
             name: {{ include "thunderid.fullname" . }}-config-map
+        {{- with (dig "server" "security" "trustedIssuer" "userLookup" "clientSecretRef" (dict) .Values.configuration) }}
+        {{- if .name }}
+        - name: user-lookup-client-secret
+          secret:
+            secretName: {{ .name | quote }}
+            items:
+              - key: {{ .key | default "client-secret" | quote }}
+                path: client_secret
+        {{- end }}
+        {{- end }}
+        {{- include "thunderid.redisTLSVolumes" . | nindent 8 }}
         - name: gate-config-volume
           configMap:
             name: {{ include "thunderid.fullname" . }}-config-map

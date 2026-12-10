@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package mgt
 
@@ -22,37 +7,44 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
-	"github.com/thunder-id/thunderid/internal/system/config"
+	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
 )
 
 // i18nStoreInterface defines the interface for i18n store operations.
 type i18nStoreInterface interface {
-	GetDistinctLanguages() ([]string, error)
-	GetTranslations() (map[string]map[string]Translation, error)
-	GetTranslationsByNamespace(namespace string) (map[string]map[string]Translation, error)
-	GetTranslationsByKey(key string, namespace string) (map[string]Translation, error)
-	UpsertTranslationsByLanguage(language string, translations []Translation) error
-	UpsertTranslation(trans Translation) error
+	GetDistinctLanguages(ctx context.Context) ([]string, error)
+	GetTranslations(ctx context.Context) (map[string]map[string]Translation, error)
+	GetTranslationsByNamespace(ctx context.Context, namespace string) (map[string]map[string]Translation, error)
+	GetTranslationsByKey(ctx context.Context, key string, namespace string) (map[string]Translation, error)
+	UpsertTranslationsByLanguage(ctx context.Context, language string, translations []Translation) error
+	UpsertTranslation(ctx context.Context, trans Translation) error
 	UpsertTranslations(ctx context.Context, translations []Translation) error
-	DeleteTranslationsByLanguage(language string) error
-	DeleteTranslation(language string, key string, namespace string) error
+	DeleteTranslationsByLanguage(ctx context.Context, language string) error
+	DeleteTranslation(ctx context.Context, language string, key string, namespace string) error
 	DeleteTranslationsByNamespace(ctx context.Context, namespace string) error
 	DeleteTranslationsByKey(ctx context.Context, namespace string, key string) error
 }
 
 // i18nStore is the default implementation of i18nStoreInterface.
 type i18nStore struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
+}
+
+// scope returns the deployment id this request acts for. The id is put on the context at the
+// edge, so a request scopes by what it names; a context that never passed through the edge,
+// such as a start-up task or a background job, falls back to the configured identifier.
+func (s *i18nStore) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // newI18nStore creates a new instance of i18nStore.
 func newI18nStore() i18nStoreInterface {
 	return &i18nStore{
-		dbProvider:   provider.GetDBProvider(),
-		deploymentID: config.GetServerRuntime().Config.Server.Identifier,
+		dbProvider: provider.GetDBProvider(),
 	}
 }
 
@@ -66,13 +58,13 @@ func (s *i18nStore) getDBClient() (provider.DBClientInterface, error) {
 }
 
 // GetDistinctLanguages retrieves all distinct language codes that have translations.
-func (s *i18nStore) GetDistinctLanguages() ([]string, error) {
+func (s *i18nStore) GetDistinctLanguages(ctx context.Context) ([]string, error) {
 	dbClient, err := s.getDBClient()
 	if err != nil {
 		return nil, err
 	}
 
-	results, err := dbClient.Query(queryGetDistinctLanguages, s.deploymentID)
+	results, err := dbClient.Query(queryGetDistinctLanguages, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get distinct languages: %w", err)
 	}
@@ -90,13 +82,13 @@ func (s *i18nStore) GetDistinctLanguages() ([]string, error) {
 
 // GetTranslations retrieves all translations.
 // This implements TranslationStoreInterface.
-func (s *i18nStore) GetTranslations() (map[string]map[string]Translation, error) {
+func (s *i18nStore) GetTranslations(ctx context.Context) (map[string]map[string]Translation, error) {
 	dbClient, err := s.getDBClient()
 	if err != nil {
 		return nil, err
 	}
 
-	results, err := dbClient.Query(queryGetTranslations, s.deploymentID)
+	results, err := dbClient.Query(queryGetTranslations, s.scope(ctx))
 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get translations: %w", err)
@@ -107,13 +99,14 @@ func (s *i18nStore) GetTranslations() (map[string]map[string]Translation, error)
 
 // GetTranslations retrieves all translations of the given namespace.
 // This implements TranslationStoreInterface.
-func (s *i18nStore) GetTranslationsByNamespace(namespace string) (map[string]map[string]Translation, error) {
+func (s *i18nStore) GetTranslationsByNamespace(ctx context.Context,
+	namespace string) (map[string]map[string]Translation, error) {
 	dbClient, err := s.getDBClient()
 	if err != nil {
 		return nil, err
 	}
 
-	results, err := dbClient.Query(queryGetTranslationsByNamespace, namespace, s.deploymentID)
+	results, err := dbClient.Query(queryGetTranslationsByNamespace, namespace, s.scope(ctx))
 
 	if err != nil {
 		return nil, fmt.Errorf("failed to get translations: %w", err)
@@ -123,13 +116,14 @@ func (s *i18nStore) GetTranslationsByNamespace(namespace string) (map[string]map
 }
 
 // GetTranslationsByKey retrieves a single translation by key, and namespace.
-func (s *i18nStore) GetTranslationsByKey(key string, namespace string) (map[string]Translation, error) {
+func (s *i18nStore) GetTranslationsByKey(ctx context.Context, key string, namespace string) (map[string]Translation,
+	error) {
 	dbClient, err := s.getDBClient()
 	if err != nil {
 		return nil, err
 	}
 
-	results, err := dbClient.Query(queryGetTranslation, key, namespace, s.deploymentID)
+	results, err := dbClient.Query(queryGetTranslation, key, namespace, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get translation: %w", err)
 	}
@@ -138,7 +132,8 @@ func (s *i18nStore) GetTranslationsByKey(key string, namespace string) (map[stri
 }
 
 // InsertTranslation inserts a new translation.
-func (s *i18nStore) UpsertTranslationsByLanguage(language string, translations []Translation) error {
+func (s *i18nStore) UpsertTranslationsByLanguage(ctx context.Context, language string,
+	translations []Translation) error {
 	dbClient, err := s.getDBClient()
 	if err != nil {
 		return err
@@ -149,7 +144,7 @@ func (s *i18nStore) UpsertTranslationsByLanguage(language string, translations [
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
-	_, err = tx.Exec(queryDeleteTranslationsByLanguage, language, s.deploymentID)
+	_, err = tx.Exec(queryDeleteTranslationsByLanguage, language, s.scope(ctx))
 	if err != nil {
 		if rollbackErr := tx.Rollback(); rollbackErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to rollback transaction: %w", rollbackErr))
@@ -157,9 +152,13 @@ func (s *i18nStore) UpsertTranslationsByLanguage(language string, translations [
 		return fmt.Errorf("failed to delete translations: %w", err)
 	}
 
-	for _, trans := range translations {
-		_, err = tx.Exec(queryInsertTranslation, trans.Key, trans.Language, trans.Namespace,
-			trans.Value, s.deploymentID)
+	// Insert in multi-row batches: one statement per row costs a database round trip each, which on a
+	// remote database dominates the time a language with hundreds of keys takes to replace.
+	scope := s.scope(ctx)
+	for start := 0; start < len(translations); start += insertBatchSize {
+		end := min(start+insertBatchSize, len(translations))
+		batch := translations[start:end]
+		_, err = tx.Exec(buildInsertTranslationsQuery(len(batch)), insertTranslationArgs(batch, scope)...)
 		if err != nil {
 			if rollbackErr := tx.Rollback(); rollbackErr != nil {
 				err = errors.Join(err, fmt.Errorf("failed to rollback transaction: %w", rollbackErr))
@@ -175,16 +174,46 @@ func (s *i18nStore) UpsertTranslationsByLanguage(language string, translations [
 	return nil
 }
 
+// insertBatchSize is the most rows one multi-row insert carries: five parameters a row stays well
+// under the parameter limit of every supported database.
+const insertBatchSize = 100
+
+// insertTranslationsPrefix is the start of a multi-row insert of translations; the rows follow it.
+const insertTranslationsPrefix = `INSERT INTO "TRANSLATION" ` +
+	`(MESSAGE_KEY, LANGUAGE_CODE, NAMESPACE, VALUE, DEPLOYMENT_ID) VALUES `
+
+// buildInsertTranslationsQuery returns an insert of rows translations in one statement.
+func buildInsertTranslationsQuery(rows int) dbmodel.DBQuery {
+	placeholders := make([]string, rows)
+	for i := range placeholders {
+		n := i*5 + 1
+		placeholders[i] = fmt.Sprintf("($%d, $%d, $%d, $%d, $%d)", n, n+1, n+2, n+3, n+4)
+	}
+	return dbmodel.DBQuery{
+		ID:    fmt.Sprintf("I18N-05-BATCH-%d", rows),
+		Query: insertTranslationsPrefix + strings.Join(placeholders, ", "),
+	}
+}
+
+// insertTranslationArgs flattens translations into the arguments buildInsertTranslationsQuery expects.
+func insertTranslationArgs(translations []Translation, scope string) []any {
+	args := make([]any, 0, len(translations)*5)
+	for _, t := range translations {
+		args = append(args, t.Key, t.Language, t.Namespace, t.Value, scope)
+	}
+	return args
+}
+
 // UpsertTranslation creates or updates a translation.
 // Used for bulk operations where we want to insert or update as needed.
-func (s *i18nStore) UpsertTranslation(trans Translation) error {
+func (s *i18nStore) UpsertTranslation(ctx context.Context, trans Translation) error {
 	dbClient, err := s.getDBClient()
 	if err != nil {
 		return err
 	}
 
 	_, err = dbClient.Execute(queryUpsertTranslation, trans.Key, trans.Language, trans.Namespace,
-		trans.Value, s.deploymentID)
+		trans.Value, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to upsert translation: %w", err)
 	}
@@ -202,7 +231,7 @@ func (s *i18nStore) UpsertTranslations(ctx context.Context, translations []Trans
 
 	for _, trans := range translations {
 		if _, err = dbClient.ExecuteContext(ctx, queryUpsertTranslation, trans.Key, trans.Language,
-			trans.Namespace, trans.Value, s.deploymentID); err != nil {
+			trans.Namespace, trans.Value, s.scope(ctx)); err != nil {
 			return fmt.Errorf("failed to upsert translation: %w", err)
 		}
 	}
@@ -210,13 +239,13 @@ func (s *i18nStore) UpsertTranslations(ctx context.Context, translations []Trans
 }
 
 // DeleteTranslation deletes a translation by language, key, and namespace.
-func (s *i18nStore) DeleteTranslation(language string, key string, namespace string) error {
+func (s *i18nStore) DeleteTranslation(ctx context.Context, language string, key string, namespace string) error {
 	dbClient, err := s.getDBClient()
 	if err != nil {
 		return err
 	}
 
-	_, err = dbClient.Execute(queryDeleteTranslation, language, key, namespace, s.deploymentID)
+	_, err = dbClient.Execute(queryDeleteTranslation, language, key, namespace, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to delete translation: %w", err)
 	}
@@ -224,13 +253,13 @@ func (s *i18nStore) DeleteTranslation(language string, key string, namespace str
 }
 
 // DeleteTranslationsByLanguage deletes all translations for the given language.
-func (s *i18nStore) DeleteTranslationsByLanguage(language string) error {
+func (s *i18nStore) DeleteTranslationsByLanguage(ctx context.Context, language string) error {
 	dbClient, err := s.getDBClient()
 	if err != nil {
 		return err
 	}
 
-	_, err = dbClient.Execute(queryDeleteTranslationsByLanguage, language, s.deploymentID)
+	_, err = dbClient.Execute(queryDeleteTranslationsByLanguage, language, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to delete translation: %w", err)
 	}
@@ -245,7 +274,7 @@ func (s *i18nStore) DeleteTranslationsByKey(ctx context.Context, namespace strin
 		return err
 	}
 
-	_, err = dbClient.ExecuteContext(ctx, queryDeleteTranslationsByKey, namespace, key, s.deploymentID)
+	_, err = dbClient.ExecuteContext(ctx, queryDeleteTranslationsByKey, namespace, key, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to delete translations by namespace and key: %w", err)
 	}
@@ -260,7 +289,7 @@ func (s *i18nStore) DeleteTranslationsByNamespace(ctx context.Context, namespace
 		return err
 	}
 
-	_, err = dbClient.ExecuteContext(ctx, queryDeleteTranslationsByNamespace, namespace, s.deploymentID)
+	_, err = dbClient.ExecuteContext(ctx, queryDeleteTranslationsByNamespace, namespace, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to delete translations by namespace: %w", err)
 	}

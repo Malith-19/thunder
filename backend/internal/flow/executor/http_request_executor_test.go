@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -23,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
@@ -32,11 +18,13 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	sysContext "github.com/thunder-id/thunderid/internal/system/context"
+	httpservice "github.com/thunder-id/thunderid/internal/system/http"
 	"github.com/thunder-id/thunderid/tests/mocks/authnprovider/managermock"
 	"github.com/thunder-id/thunderid/tests/mocks/flow/coremock"
-	"github.com/thunder-id/thunderid/tests/mocks/oumock"
+	"github.com/thunder-id/thunderid/tests/mocks/ouprovidermock"
 )
 
 type HTTPRequestExecutorTestSuite struct {
@@ -65,7 +53,8 @@ func (suite *HTTPRequestExecutorTestSuite) SetupTest() {
 		[]providers.Input{}, []providers.Input{}, mock.Anything).
 		Return(newMockExecutor(ExecutorNameHTTPRequest, providers.ExecutorTypeUtility,
 			[]providers.Input{}, []providers.Input{}))
-	suite.executor = newHTTPRequestExecutor(mockFlowFactory, nil, suite.mockAuthnProvider)
+	suite.executor = newHTTPRequestExecutor(mockFlowFactory, nil, suite.mockAuthnProvider,
+		httpservice.Initialize(true))
 }
 
 func newHTTPRequestAuthUser() providers.AuthUser {
@@ -135,6 +124,56 @@ func (suite *HTTPRequestExecutorTestSuite) TestResolvePlaceholdersInConfig() {
 	// Verify body placeholders were resolved
 	assert.Equal(suite.T(), "testuser", receivedBody["user"])
 	assert.Equal(suite.T(), "test@example.com", receivedBody["email"])
+}
+
+func (suite *HTTPRequestExecutorTestSuite) TestResolveRequestPlaceholdersInConfig() {
+	var receivedURL string
+	var receivedHeaders http.Header
+	var receivedBody map[string]interface{}
+
+	suite.mockServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedURL = r.URL.RequestURI()
+		receivedHeaders = r.Header
+		err := json.NewDecoder(r.Body).Decode(&receivedBody)
+		if err != nil {
+			receivedBody = nil
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	ctx := &providers.NodeContext{
+		Context: common.WithCurrentRequest(context.Background(), &providers.CurrentRequest{
+			Headers: map[string][]string{"User-Agent": {"step-agent"}},
+		}),
+		ExecutionID: "test-flow",
+		NodeProperties: map[string]interface{}{
+			"url":    suite.mockServer.URL + "/collect?src={{request(init.query.utm_source)}}",
+			"method": "POST",
+			"headers": map[string]interface{}{
+				"X-Forwarded-Agent": "{{request(init.header.User-Agent)}}",
+				"X-Step-Agent":      "{{request(current.header.User-Agent)}}",
+			},
+			"body": map[string]interface{}{
+				"host":   "{{request(init.header.Host)}}",
+				"source": "{{request(init.query.utm_source)}}",
+			},
+		},
+	}
+	ctx.SetInitiatorRequest(&providers.InitiatorRequest{
+		Headers:     map[string][]string{"User-Agent": {"init-agent"}, "Host": {"id.example.com"}},
+		QueryParams: map[string][]string{"utm_source": {"newsletter"}},
+	})
+
+	execResp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecComplete, execResp.Status)
+
+	assert.Equal(suite.T(), "/collect?src=newsletter", receivedURL)
+	assert.Equal(suite.T(), "init-agent", receivedHeaders.Get("X-Forwarded-Agent"))
+	assert.Equal(suite.T(), "step-agent", receivedHeaders.Get("X-Step-Agent"))
+	assert.Equal(suite.T(), "id.example.com", receivedBody["host"])
+	assert.Equal(suite.T(), "newsletter", receivedBody["source"])
 }
 
 func (suite *HTTPRequestExecutorTestSuite) TestResolvePlaceholderUserIDSpecialHandling() {
@@ -533,6 +572,31 @@ func (suite *HTTPRequestExecutorTestSuite) TestExecute_ErrorHandling_FailOnError
 	assert.Equal(suite.T(), providers.ExecComplete, execResp.Status)
 }
 
+// A redirect is not followed and fails the step like an error status, rather than completing it with
+// nothing mapped.
+func (suite *HTTPRequestExecutorTestSuite) TestExecute_RedirectFailsTheStepWhenFailOnError() {
+	suite.mockServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://elsewhere.example.com/api", http.StatusFound)
+	}))
+
+	ctx := &providers.NodeContext{
+		ExecutionID: "test-flow",
+		NodeProperties: map[string]interface{}{
+			"url":             suite.mockServer.URL + "/api/moved",
+			"errorHandling":   `{"failOnError": true}`,
+			"responseMapping": map[string]interface{}{"userId": "response.data.id"},
+		},
+		UserInputs:  make(map[string]string),
+		RuntimeData: make(map[string]string),
+	}
+
+	execResp, err := suite.executor.Execute(ctx)
+
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), providers.ExecFailure, execResp.Status)
+	assert.Equal(suite.T(), &ErrHTTPRequestFailed, execResp.Error)
+}
+
 func (suite *HTTPRequestExecutorTestSuite) TestExecute_ErrorHandling_FailOnErrorTrue() {
 	suite.mockServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
@@ -556,7 +620,7 @@ func (suite *HTTPRequestExecutorTestSuite) TestExecute_ErrorHandling_FailOnError
 
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecFailure, execResp.Status)
-	assert.Contains(suite.T(), execResp.Error.ErrorDescription.DefaultValue, "HTTP request failed with status 400")
+	assert.Equal(suite.T(), &ErrHTTPRequestFailed, execResp.Error)
 }
 
 func (suite *HTTPRequestExecutorTestSuite) TestExecute_MissingURL() {
@@ -783,7 +847,7 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OUIDFromEntit
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	mockOUService := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	mockOUService := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 	mockOUService.On("GetOrganizationUnit", mock.Anything, "ou-auth-123").
 		Return(providers.OrganizationUnit{
 			ID:          "ou-auth-123",
@@ -802,7 +866,8 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OUIDFromEntit
 		[]providers.Input{}, []providers.Input{}, mock.Anything).
 		Return(newMockExecutor(ExecutorNameHTTPRequest, providers.ExecutorTypeUtility,
 			[]providers.Input{}, []providers.Input{}))
-	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider)
+	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider,
+		httpservice.Initialize(true))
 
 	ctx := &providers.NodeContext{
 		Context:     context.Background(),
@@ -841,7 +906,7 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OUIDFromRunti
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	mockOUService := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	mockOUService := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 	mockOUService.On("GetOrganizationUnit", mock.Anything, "ou-runtime-456").
 		Return(providers.OrganizationUnit{
 			ID:          "ou-runtime-456",
@@ -858,7 +923,8 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OUIDFromRunti
 		[]providers.Input{}, []providers.Input{}, mock.Anything).
 		Return(newMockExecutor(ExecutorNameHTTPRequest, providers.ExecutorTypeUtility,
 			[]providers.Input{}, []providers.Input{}))
-	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider)
+	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider,
+		httpservice.Initialize(true))
 
 	ctx := &providers.NodeContext{
 		Context:     context.Background(),
@@ -900,7 +966,7 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_RuntimeDataPr
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	mockOUService := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	mockOUService := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 	mockOUService.On("GetOrganizationUnit", mock.Anything, "ou-runtime-primary").
 		Return(providers.OrganizationUnit{
 			ID:     "ou-runtime-primary",
@@ -916,7 +982,8 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_RuntimeDataPr
 		[]providers.Input{}, []providers.Input{}, mock.Anything).
 		Return(newMockExecutor(ExecutorNameHTTPRequest, providers.ExecutorTypeUtility,
 			[]providers.Input{}, []providers.Input{}))
-	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider)
+	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider,
+		httpservice.Initialize(true))
 
 	ctx := &providers.NodeContext{
 		Context:     context.Background(),
@@ -954,7 +1021,7 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OverwritesExi
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	mockOUService := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	mockOUService := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 	mockOUService.On("GetOrganizationUnit", mock.Anything, "ou-overwrite-test").
 		Return(providers.OrganizationUnit{
 			ID:     "ou-overwrite-test",
@@ -972,7 +1039,8 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OverwritesExi
 		[]providers.Input{}, []providers.Input{}, mock.Anything).
 		Return(newMockExecutor(ExecutorNameHTTPRequest, providers.ExecutorTypeUtility,
 			[]providers.Input{}, []providers.Input{}))
-	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider)
+	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider,
+		httpservice.Initialize(true))
 
 	ctx := &providers.NodeContext{
 		Context:     context.Background(),
@@ -1009,7 +1077,7 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OULookupFailu
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	mockOUService := oumock.NewOrganizationUnitServiceInterfaceMock(suite.T())
+	mockOUService := ouprovidermock.NewOrganizationUnitProviderMock(suite.T())
 	mockOUService.On("GetOrganizationUnit", mock.Anything, "ou-not-found").
 		Return(providers.OrganizationUnit{}, &tidcommon.ServiceError{
 			Error:            tidcommon.I18nMessage{DefaultValue: "ou_not_found"},
@@ -1026,7 +1094,8 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OULookupFailu
 		[]providers.Input{}, []providers.Input{}, mock.Anything).
 		Return(newMockExecutor(ExecutorNameHTTPRequest, providers.ExecutorTypeUtility,
 			[]providers.Input{}, []providers.Input{}))
-	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider)
+	executor := newHTTPRequestExecutor(mockFlowFactory, mockOUService, mockAuthnProvider,
+		httpservice.Initialize(true))
 
 	ctx := &providers.NodeContext{
 		Context:     context.Background(),
@@ -1048,4 +1117,67 @@ func (suite *HTTPRequestExecutorTestSuite) TestEnrichOURuntimeData_OULookupFailu
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), providers.ExecComplete, execResp.Status)
 	assert.Equal(suite.T(), "{{ctx(ouHandle)}}", receivedBody["orgHandle"])
+}
+
+// sendTo sends a GET to url through an executor whose outbound clients allow or refuse private
+// addresses, and returns the error.
+func (suite *HTTPRequestExecutorTestSuite) sendTo(allowPrivate bool, url string) error {
+	executor := *suite.executor
+	executor.clients = httpservice.Initialize(allowPrivate)
+	response, err := executor.executeRequestWithRetry(
+		&providers.NodeContext{Context: context.Background(), ExecutionID: "test-flow"},
+		&httpRequestConfig{URL: url, Method: http.MethodGet, Timeout: 10})
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	return err
+}
+
+func (suite *HTTPRequestExecutorTestSuite) TestExecuteRequest_RefusesPrivateAddresses() {
+	suite.mockServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	loopback := strings.Replace(suite.mockServer.URL, "127.0.0.1", "localhost", 1)
+	for _, url := range []string{suite.mockServer.URL, loopback, "http://10.0.0.1:8080/",
+		"http://169.254.169.254/latest/meta-data/"} {
+		suite.ErrorIs(suite.sendTo(false, url), httpservice.ErrPrivateAddress, "reached %s", url)
+	}
+}
+
+func (suite *HTTPRequestExecutorTestSuite) TestExecuteRequest_ReachesPrivateAddressesWhenAllowed() {
+	suite.mockServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	loopback := strings.Replace(suite.mockServer.URL, "127.0.0.1", "localhost", 1)
+	for _, url := range []string{suite.mockServer.URL, loopback} {
+		suite.NoError(suite.sendTo(true, url), "refused %s", url)
+	}
+}
+
+// A step's headers can carry a credential, so a redirect is returned rather than followed, and the key
+// never reaches the host the redirect names.
+func (suite *HTTPRequestExecutorTestSuite) TestExecuteRequest_DoesNotFollowRedirects() {
+	landed := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		landed = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	suite.mockServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+
+	executor := *suite.executor
+	executor.clients = httpservice.Initialize(true)
+	response, err := executor.executeRequestWithRetry(
+		&providers.NodeContext{Context: context.Background(), ExecutionID: "test-flow"},
+		&httpRequestConfig{URL: suite.mockServer.URL, Method: http.MethodGet, Timeout: 10,
+			Headers: map[string]string{"X-API-Key": "secret"}})
+	suite.Require().NoError(err)
+	_ = response.Body.Close()
+
+	suite.Equal(http.StatusFound, response.StatusCode)
+	suite.False(landed, "the redirect was followed")
 }

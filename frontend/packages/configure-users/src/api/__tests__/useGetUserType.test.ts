@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {waitFor, renderHook} from '@thunderid/test-utils';
 import {describe, it, expect, beforeEach, afterEach, vi} from 'vitest';
@@ -47,7 +32,8 @@ vi.mock('@thunderid/contexts', async (importOriginal) => {
 describe('useGetUserType', () => {
   const mockSchema: ApiUserType = {
     id: 'schema-1',
-    name: 'Employee',
+    handle: 'employee',
+    displayName: 'Employee',
     schema: {
       username: {type: 'string', required: true, unique: true},
       email: {type: 'string', required: true},
@@ -88,7 +74,7 @@ describe('useGetUserType', () => {
 
     expect(result.current.data).toEqual(mockSchema);
     expect(result.current.data?.id).toBe(schemaId);
-    expect(result.current.data?.name).toBe('Employee');
+    expect(result.current.data?.displayName).toBe('Employee');
   });
 
   it('should make correct API call with schema ID', async () => {
@@ -209,8 +195,8 @@ describe('useGetUserType', () => {
   });
 
   it('should refetch when id changes', async () => {
-    const schema1 = {...mockSchema, id: 'schema-1', name: 'Employee'};
-    const schema2 = {...mockSchema, id: 'schema-2', name: 'Contractor'};
+    const schema1 = {...mockSchema, id: 'schema-1', handle: 'employee', displayName: 'Employee'};
+    const schema2 = {...mockSchema, id: 'schema-2', handle: 'contractor', displayName: 'Contractor'};
 
     mockHttpRequest.mockResolvedValueOnce({data: schema1}).mockResolvedValueOnce({data: schema2});
 
@@ -292,7 +278,8 @@ describe('useGetUserType', () => {
   it('should handle schema with complex properties', async () => {
     const complexSchema: ApiUserType = {
       id: 'schema-complex',
-      name: 'ComplexUser',
+      handle: 'complex-user',
+      displayName: 'ComplexUser',
       schema: {
         name: {type: 'string', required: true},
         age: {type: 'number', required: false},
@@ -327,8 +314,8 @@ describe('useGetUserType', () => {
   });
 
   it('should handle different schema IDs', async () => {
-    const schema1 = {...mockSchema, id: 'schema-1', name: 'Employee'};
-    const schema2 = {...mockSchema, id: 'schema-2', name: 'Contractor'};
+    const schema1 = {...mockSchema, id: 'schema-1', handle: 'employee', displayName: 'Employee'};
+    const schema2 = {...mockSchema, id: 'schema-2', handle: 'contractor', displayName: 'Contractor'};
 
     mockHttpRequest.mockResolvedValueOnce({data: schema1});
 

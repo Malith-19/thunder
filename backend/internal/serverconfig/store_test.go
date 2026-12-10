@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package serverconfig
 
@@ -28,6 +13,9 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/tests/mocks/database/providermock"
+
+	"github.com/thunder-id/thunderid/internal/system/config"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 )
 
 const testDeploymentID = "test-deployment-id"
@@ -45,10 +33,11 @@ func TestStoreTestSuite(t *testing.T) {
 }
 
 func (suite *StoreTestSuite) SetupTest() {
+	loadRuntimeForScope()
 	suite.ctx = context.Background()
 	suite.mockDBProvider = providermock.NewDBProviderInterfaceMock(suite.T())
 	suite.mockDBClient = providermock.NewDBClientInterfaceMock(suite.T())
-	suite.store = &serverConfigStore{dbProvider: suite.mockDBProvider, deploymentID: testDeploymentID}
+	suite.store = &serverConfigStore{dbProvider: suite.mockDBProvider}
 }
 
 func (suite *StoreTestSuite) expectDBClient() {
@@ -149,4 +138,46 @@ func (suite *StoreTestSuite) TestUpsertServerConfig_Error() {
 func (suite *StoreTestSuite) TestUpsertServerConfig_DBClientError() {
 	suite.expectDBClientError()
 	suite.Error(suite.store.UpsertServerConfig(suite.ctx, ServerConfig{Name: ConfigNameCORS, Value: corsValue}))
+}
+
+// loadRuntimeForScope loads a server runtime naming the deployment these tests assert on. The store
+// resolves its deployment from the runtime rather than holding one, and other suites in this package
+// reset the runtime, so it is loaded per test rather than once for the package.
+func loadRuntimeForScope() {
+	config.ResetServerRuntime()
+	_ = config.InitializeServerRuntime("", &config.Config{
+		Server: engineconfig.ServerConfig{Identifier: testDeploymentID},
+	})
+}
+
+// --- ReplaceServerConfigIf ---
+
+// A section read unset is written only while it stays unset, and one read set only while it still holds
+// what was read; a statement that writes no row reports the write lost.
+func (suite *StoreTestSuite) TestReplaceServerConfigIf() {
+	suite.expectDBClient()
+	suite.mockDBClient.On("ExecuteContext", mock.Anything, queryInsertServerConfigIfAbsent,
+		string(ConfigNameCORS), `["a"]`, testDeploymentID).Return(int64(1), nil).Once()
+	suite.mockDBClient.On("ExecuteContext", mock.Anything, queryReplaceServerConfigIf,
+		`["b"]`, string(ConfigNameCORS), testDeploymentID, `["a"]`).Return(int64(0), nil).Once()
+	suite.mockDBClient.On("ExecuteContext", mock.Anything, queryReplaceServerConfigIf,
+		`["c"]`, string(ConfigNameCORS), testDeploymentID, `["a"]`).Return(int64(0), errors.New("db down")).Once()
+
+	written, err := suite.store.ReplaceServerConfigIf(suite.ctx,
+		ServerConfig{Name: ConfigNameCORS, Value: json.RawMessage(`["a"]`)}, nil)
+	suite.NoError(err)
+	suite.True(written)
+	written, err = suite.store.ReplaceServerConfigIf(suite.ctx,
+		ServerConfig{Name: ConfigNameCORS, Value: json.RawMessage(`["b"]`)}, json.RawMessage(`["a"]`))
+	suite.NoError(err)
+	suite.False(written, "a write over a changed layer was reported written")
+	_, err = suite.store.ReplaceServerConfigIf(suite.ctx,
+		ServerConfig{Name: ConfigNameCORS, Value: json.RawMessage(`["c"]`)}, json.RawMessage(`["a"]`))
+	suite.Error(err)
+}
+
+func (suite *StoreTestSuite) TestReplaceServerConfigIf_ClientError() {
+	suite.expectDBClientError()
+	_, err := suite.store.ReplaceServerConfigIf(suite.ctx, ServerConfig{Name: ConfigNameCORS}, nil)
+	suite.Error(err)
 }

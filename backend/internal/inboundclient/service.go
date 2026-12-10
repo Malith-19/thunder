@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package inboundclient
 
@@ -23,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -31,20 +17,25 @@ import (
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
 	"github.com/thunder-id/thunderid/internal/cert"
+	"github.com/thunder-id/thunderid/internal/cimd"
 	layoutmgt "github.com/thunder-id/thunderid/internal/design/layout/mgt"
 	thememgt "github.com/thunder-id/thunderid/internal/design/theme/mgt"
 	"github.com/thunder-id/thunderid/internal/entityprovider"
 	"github.com/thunder-id/thunderid/internal/entitytype"
+	entitytypemodel "github.com/thunder-id/thunderid/internal/entitytype/model"
 	flowmgt "github.com/thunder-id/thunderid/internal/flow/mgt"
 	inboundmodel "github.com/thunder-id/thunderid/internal/inboundclient/model"
 	oauth2const "github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	oauthutils "github.com/thunder-id/thunderid/internal/oauth/oauth2/utils"
+	"github.com/thunder-id/thunderid/internal/sharing"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	syshttp "github.com/thunder-id/thunderid/internal/system/http"
+	"github.com/thunder-id/thunderid/internal/system/jose/jwe"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/internal/system/security"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
+	"github.com/thunder-id/thunderid/internal/system/valueref"
 )
 
 // InboundClientServiceInterface is the public API of the inbound client subsystem.
@@ -66,7 +57,7 @@ type InboundClientServiceInterface interface {
 	DeleteInboundClient(ctx context.Context, entityID string) error
 	// Validate resolves flow defaults and validates FK constraints and OAuth profile without persisting.
 	Validate(ctx context.Context, client *inboundmodel.InboundClient,
-		oauthProfile *providers.OAuthProfile, hasClientSecret bool) error
+		oauthProfile *providers.OAuthProfile, hasClientSecret bool, oauthClientID string) error
 	// RevalidateFKs re-runs FK validation for the inbound client identified by entityID. Used after
 	// a referenced resource (e.g. a flow) is updated to detect newly-inconsistent references.
 	RevalidateFKs(ctx context.Context, entityID string) error
@@ -78,6 +69,17 @@ type InboundClientServiceInterface interface {
 	GetOAuthProfileByEntityID(ctx context.Context, entityID string) (*providers.OAuthProfile, error)
 	// GetOAuthClientByClientID resolves a full OAuthClient by its public client_id.
 	GetOAuthClientByClientID(ctx context.Context, clientID string) (*providers.OAuthClient, error)
+	// IsClientAccessibleFromOU refuses a client that may not act for the given organization unit.
+	IsClientAccessibleFromOU(
+		ctx context.Context, client *providers.OAuthClient, ouID string,
+	) (bool, *tidcommon.ServiceError)
+	// IsClientAccessibleFromOUByEntityID is IsClientAccessibleFromOU for any client, by its entity id.
+	IsClientAccessibleFromOUByEntityID(ctx context.Context, entityID, ouID string) (bool, *tidcommon.ServiceError)
+	// IsClientShared reports whether any sharing policy exists for the client of the given entity.
+	IsClientShared(ctx context.Context, entityID string) (bool, *tidcommon.ServiceError)
+	// GetOAuthClientByEntityID returns the runtime OAuth client of the entity, or (nil, nil) when the
+	// entity does not exist or has no OAuth client registered.
+	GetOAuthClientByEntityID(ctx context.Context, entityID string) (*providers.OAuthClient, error)
 
 	// GetInboundClientAttributes returns the configured user attributes for a single inbound client.
 	// A missing inbound client is treated as one with no configured attributes.
@@ -96,6 +98,12 @@ type InboundClientServiceInterface interface {
 		*inboundmodel.Certificate, *CertOperationError)
 }
 
+// SharedTypeResolver names the sharing resource type an entity category is shareable under. The entity
+// service implements it from the categories the owning packages register.
+type SharedTypeResolver interface {
+	GetSharedResourceType(category providers.EntityCategory) (sharing.ResourceType, bool)
+}
+
 type inboundClientService struct {
 	store          inboundClientStoreInterface
 	transactioner  providers.Transactioner
@@ -105,7 +113,19 @@ type inboundClientService struct {
 	layoutMgt      layoutmgt.LayoutMgtServiceInterface
 	flowMgt        flowmgt.FlowMgtServiceInterface
 	entityType     entitytype.EntityTypeServiceInterface
+	cryptoProvider providers.RuntimeCryptoProvider
+	jweService     jwe.JWEServiceInterface
+	cimdService    cimd.CIMDServiceInterface
+	sharingService sharing.SharingServiceInterface
+	sharedTypes    SharedTypeResolver
 	logger         *log.Logger
+	// keepsReferences is set on a control plane, which keeps a value reference where a value belongs.
+	keepsReferences bool
+	// systemFlows is nil where system flows are off.
+	systemFlows systemFlowProvider
+	// allowPrivateAddresses is server.allow_private_addresses: whether a back-channel logout URI may
+	// name a loopback, link-local, private or unspecified host.
+	allowPrivateAddresses bool
 }
 
 // newInboundClientService creates and returns an inboundClientService with all dependencies wired.
@@ -116,7 +136,12 @@ func newInboundClientService(store inboundClientStoreInterface, transactioner pr
 	layoutMgt layoutmgt.LayoutMgtServiceInterface,
 	flowMgt flowmgt.FlowMgtServiceInterface,
 	entityType entitytype.EntityTypeServiceInterface,
-) InboundClientServiceInterface {
+	cryptoProvider providers.RuntimeCryptoProvider,
+	jweService jwe.JWEServiceInterface,
+	cimdService cimd.CIMDServiceInterface,
+	sharingService sharing.SharingServiceInterface,
+	sharedTypes SharedTypeResolver,
+) *inboundClientService {
 	return &inboundClientService{
 		store:          store,
 		transactioner:  transactioner,
@@ -126,6 +151,11 @@ func newInboundClientService(store inboundClientStoreInterface, transactioner pr
 		layoutMgt:      layoutMgt,
 		flowMgt:        flowMgt,
 		entityType:     entityType,
+		cryptoProvider: cryptoProvider,
+		jweService:     jweService,
+		cimdService:    cimdService,
+		sharingService: sharingService,
+		sharedTypes:    sharedTypes,
 		logger:         log.GetLogger().With(log.String(log.LoggerKeyComponentName, "InboundClientService")),
 	}
 }
@@ -139,7 +169,7 @@ func (s *inboundClientService) CreateInboundClient(ctx context.Context, client *
 	if client.ID != "" && s.store.IsDeclarative(ctx, client.ID) {
 		return ErrCannotModifyDeclarative
 	}
-	if err := s.resolveFlowDefaults(ctx, client); err != nil {
+	if err := s.resolveFlowDefaults(ctx, client, oauthProfile); err != nil {
 		return err
 	}
 	if err := s.reconcileReferencedFlows(ctx, client); err != nil {
@@ -148,17 +178,32 @@ func (s *inboundClientService) CreateInboundClient(ctx context.Context, client *
 	if fkErr := s.validateFKs(ctx, client); fkErr != nil {
 		return fkErr
 	}
-	if err := s.validateUserAttributesAgainstAllowedTypes(
-		ctx, client.AllowedUserTypes, client.Assertion, oauthProfile); err != nil {
+	validAttrs, attrErr := s.resolveValidUserAttributes(ctx, client.AllowedUserTypes)
+	if attrErr != nil {
+		return attrErr
+	}
+	if err := validateUserAttributes(validAttrs, client.Assertion, oauthProfile); err != nil {
 		return err
 	}
+	oauthClientID := s.resolveClientID(ctx, client.ID)
 	if oauthProfile != nil {
-		if vErr := validateOAuthProfile(oauthProfile, hasClientSecret); vErr != nil {
+		if err := s.validateCIMD(oauthClientID, oauthProfile, hasClientSecret, "", nil); err != nil {
+			return err
+		}
+		if vErr := validateOAuthProfile(ctx, s.profileToValidate(oauthProfile), hasClientSecret,
+			s.cryptoProvider, s.jweService, s.allowPrivateAddresses); vErr != nil {
 			return vErr
 		}
 	}
+	if err := s.validateSubjectAttributeMapping(
+		ctx, client.SubjectAttribute, client.AllowedUserTypes); err != nil {
+		return err
+	}
+	// Must run before applyInboundDefaults: UserInfo inherits the ID token list there.
+	seeded := seedScopeClaims(oauthProfile)
+	pruneScopeClaims(oauthProfile, scopeClaimPruneSet(seeded, client.AllowedUserTypes, validAttrs))
+	seedIDTokenUserAttributes(oauthProfile, validAttrs)
 	applyInboundDefaults(client, oauthProfile)
-	oauthClientID := s.resolveClientID(ctx, client.ID)
 	if err := validateOAuthCertificateClientID(oauthProfile, oauthClientID); err != nil {
 		return err
 	}
@@ -168,7 +213,7 @@ func (s *inboundClientService) CreateInboundClient(ctx context.Context, client *
 		}
 		if oauthProfile != nil {
 			if oauthProfile.Certificate != nil && oauthClientID != "" {
-				if _, vErr, opErr := s.createCertificate(
+				if _, opErr, vErr := s.createCertificate(
 					txCtx, oauthClientID, oauthProfile.Certificate,
 				); vErr != nil {
 					return vErr
@@ -218,7 +263,7 @@ func (s *inboundClientService) UpdateInboundClient(ctx context.Context, client *
 	if s.store.IsDeclarative(ctx, client.ID) {
 		return ErrCannotModifyDeclarative
 	}
-	if err := s.resolveFlowDefaults(ctx, client); err != nil {
+	if err := s.resolveFlowDefaults(ctx, client, oauthProfile); err != nil {
 		return err
 	}
 	if err := s.reconcileReferencedFlows(ctx, client); err != nil {
@@ -232,14 +277,27 @@ func (s *inboundClientService) UpdateInboundClient(ctx context.Context, client *
 		ctx, client.AllowedUserTypes, client.Assertion, oauthProfile); err != nil {
 		return err
 	}
+	// Capture existing OAuth client_id before the caller updates entity system attributes.
+	oldOAuthClientID := s.resolveClientID(ctx, client.ID)
 	if oauthProfile != nil {
-		if vErr := validateOAuthProfile(oauthProfile, hasClientSecret); vErr != nil {
+		existing, err := s.store.GetOAuthProfileByEntityID(ctx, client.ID)
+		if err != nil && !errors.Is(err, ErrInboundClientNotFound) {
+			return err
+		}
+		if err := s.validateCIMD(oauthClientID, oauthProfile, hasClientSecret, oldOAuthClientID,
+			existing); err != nil {
+			return err
+		}
+		if vErr := validateOAuthProfile(ctx, s.profileToValidate(oauthProfile), hasClientSecret,
+			s.cryptoProvider, s.jweService, s.allowPrivateAddresses); vErr != nil {
 			return vErr
 		}
 	}
+	if err := s.validateSubjectAttributeMapping(
+		ctx, client.SubjectAttribute, client.AllowedUserTypes); err != nil {
+		return err
+	}
 	applyInboundDefaults(client, oauthProfile)
-	// Capture existing OAuth client_id before the caller updates entity system attributes.
-	oldOAuthClientID := s.resolveClientID(ctx, client.ID)
 	if err := validateOAuthCertificateClientID(oauthProfile, oauthClientID); err != nil {
 		return err
 	}
@@ -260,7 +318,7 @@ func (s *inboundClientService) UpdateInboundClient(ctx context.Context, client *
 			if oauthProfile != nil {
 				oauthCert = oauthProfile.Certificate
 			}
-			if _, vErr, opErr := s.syncCertificate(
+			if _, opErr, vErr := s.syncCertificate(
 				txCtx, oauthClientID, oauthCert,
 			); vErr != nil {
 				return vErr
@@ -274,11 +332,11 @@ func (s *inboundClientService) UpdateInboundClient(ctx context.Context, client *
 
 // Validate resolves flow defaults and validates FK constraints and OAuth profile without persisting.
 func (s *inboundClientService) Validate(ctx context.Context, client *inboundmodel.InboundClient,
-	oauthProfile *providers.OAuthProfile, hasClientSecret bool) error {
+	oauthProfile *providers.OAuthProfile, hasClientSecret bool, oauthClientID string) error {
 	if client == nil {
 		return nil
 	}
-	if err := s.resolveFlowDefaults(ctx, client); err != nil {
+	if err := s.resolveFlowDefaults(ctx, client, oauthProfile); err != nil {
 		return err
 	}
 	if fkErr := s.validateFKs(ctx, client); fkErr != nil {
@@ -289,9 +347,28 @@ func (s *inboundClientService) Validate(ctx context.Context, client *inboundmode
 		return err
 	}
 	if oauthProfile != nil {
-		if vErr := validateOAuthProfile(oauthProfile, hasClientSecret); vErr != nil {
+		if err := s.validateCIMD(oauthClientID, oauthProfile, hasClientSecret, "", nil); err != nil {
+			return err
+		}
+		if vErr := validateOAuthProfile(ctx, s.profileToValidate(oauthProfile), hasClientSecret,
+			s.cryptoProvider, s.jweService, s.allowPrivateAddresses); vErr != nil {
 			return vErr
 		}
+	}
+	if err := s.validateSubjectAttributeMapping(
+		ctx, client.SubjectAttribute, client.AllowedUserTypes); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateCIMD applies the Client ID Metadata Document rules to the OAuth profile. existing is the
+// stored profile on an update, and nil on a create.
+func (s *inboundClientService) validateCIMD(oauthClientID string, oauthProfile *providers.OAuthProfile,
+	hasClientSecret bool, existingClientID string, existing *providers.OAuthProfile) error {
+	if svcErr := s.cimdService.ValidateOAuthProfile(
+		oauthClientID, oauthProfile, hasClientSecret, existingClientID, existing); svcErr != nil {
+		return &CIMDValidationError{Underlying: svcErr}
 	}
 	return nil
 }
@@ -327,12 +404,22 @@ func (s *inboundClientService) ResolveInboundAuthProfileHandles(
 	if s.flowMgt == nil {
 		return nil
 	}
+	// A profile may name a flow of another organization unit, such as a default flow, so the flows are
+	// read without the caller's authorization.
+	ctx = security.WithRuntimeContext(ctx)
 	if profile.AuthFlowID == "" && profile.AuthFlowHandle != "" {
 		flow, svcErr := s.flowMgt.GetFlowByHandle(ctx, profile.AuthFlowHandle, providers.FlowTypeAuthentication)
 		if svcErr != nil {
 			return ErrFKInvalidAuthFlow
 		}
 		profile.AuthFlowID = flow.ID
+	}
+	if profile.DeviceGrantFlowID == "" && profile.DeviceGrantFlowHandle != "" {
+		flow, svcErr := s.flowMgt.GetFlowByHandle(ctx, profile.DeviceGrantFlowHandle, providers.FlowTypeDeviceGrant)
+		if svcErr != nil {
+			return ErrFKInvalidDeviceGrantFlow
+		}
+		profile.DeviceGrantFlowID = flow.ID
 	}
 	if profile.RegistrationFlowID == "" && profile.RegistrationFlowHandle != "" {
 		flow, svcErr := s.flowMgt.GetFlowByHandle(ctx, profile.RegistrationFlowHandle, providers.FlowTypeRegistration)
@@ -363,28 +450,41 @@ func (s *inboundClientService) resolveClientID(ctx context.Context, entityID str
 	if s.entityProvider == nil {
 		return ""
 	}
-	e, epErr := s.entityProvider.GetEntity(entityID)
+	e, epErr := s.entityProvider.GetEntityProfile(ctx, entityID)
 	if epErr != nil {
 		s.logger.Warn(ctx, "Failed to resolve OAuth client_id from entity provider",
-			log.String("entityID", entityID), log.Error(epErr))
+			log.MaskedString(log.LoggerKeyEntityID, entityID), log.Error(epErr))
 		return ""
 	}
-	if e == nil {
-		return ""
-	}
-	var attrs map[string]interface{}
-	if err := json.Unmarshal(e.SystemAttributes, &attrs); err != nil || attrs == nil {
-		return ""
-	}
-	clientID, _ := attrs["clientId"].(string)
-	return clientID
+	return clientIDFromEntity(e)
 }
 
-// DeleteInboundClient removes the inbound client, OAuth profile, and certificates for the given entity.
+// DeleteInboundClient removes the inbound client, OAuth profile, and certificates for the given entity. It
+// revokes what the client issued and detaches it from the sessions it took part in. A failure to revoke before
+// the deletion deletes nothing and is returned. A failure after it is logged and the deletion reported as done,
+// since the client is gone and deleting again could not revoke anything more.
 func (s *inboundClientService) DeleteInboundClient(ctx context.Context, entityID string) error {
 	if s.store.IsDeclarative(ctx, entityID) {
 		return ErrCannotModifyDeclarative
 	}
+	inputs := map[string]string{systemFlowInputEntity: entityID}
+	shared, svcErr := s.runSystemFlow(ctx, systemFlowInboundClientDeletePre, inputs, nil)
+	if svcErr != nil {
+		return fmt.Errorf("%w: %s", errRevocationFailed, svcErr.Code)
+	}
+	if err := s.deleteInboundClient(ctx, entityID); err != nil {
+		return err
+	}
+	if _, svcErr = s.runSystemFlow(ctx, systemFlowRevocationPost, inputs, shared); svcErr != nil {
+		s.logger.Error(ctx, "The inbound client was deleted, but revoking what it issued while it was deleted "+
+			"failed; a token issued in that window can stay valid until it expires",
+			log.MaskedString("entityID", entityID), log.String("code", svcErr.Code))
+	}
+	return nil
+}
+
+// deleteInboundClient removes the inbound client, OAuth profile, and certificates in one transaction.
+func (s *inboundClientService) deleteInboundClient(ctx context.Context, entityID string) error {
 	// Capture OAuth client_id before the caller deletes the entity itself.
 	oauthClientID := s.resolveClientID(ctx, entityID)
 	return s.transactioner.Transact(ctx, func(txCtx context.Context) error {
@@ -514,7 +614,7 @@ func (s *inboundClientService) GetOAuthClientByClientID(ctx context.Context, cli
 		return nil, nil
 	}
 
-	entityIDPtr, epErr := s.entityProvider.IdentifyEntity(map[string]interface{}{"clientId": clientID})
+	entityIDPtr, epErr := s.entityProvider.IdentifyEntity(ctx, map[string]interface{}{"clientId": clientID})
 	if epErr != nil {
 		if epErr.Code == entityprovider.ErrorCodeEntityNotFound {
 			return nil, nil
@@ -524,16 +624,41 @@ func (s *inboundClientService) GetOAuthClientByClientID(ctx context.Context, cli
 	if entityIDPtr == nil {
 		return nil, nil
 	}
-	entityID := *entityIDPtr
-	e, epErr := s.entityProvider.GetEntity(entityID)
+	return s.oauthClientForEntity(ctx, *entityIDPtr, clientID)
+}
+
+// GetOAuthClientByEntityID returns the runtime OAuth client of the entity with the given id. The
+// client id comes from the entity's system attributes; an entity without one has no OAuth client.
+func (s *inboundClientService) GetOAuthClientByEntityID(ctx context.Context, entityID string) (
+	*providers.OAuthClient, error) {
+	if s.entityProvider == nil {
+		return nil, fmt.Errorf("entity provider not configured")
+	}
+	if entityID == "" {
+		return nil, nil
+	}
+	return s.oauthClientForEntity(ctx, entityID, "")
+}
+
+// oauthClientForEntity assembles the runtime OAuth client of an entity from the entity, its stored
+// OAuth profile, and its certificate. clientID may be empty, in which case it is read from the
+// entity's system attributes. It returns (nil, nil) when the entity, its client id, or its profile
+// is missing.
+func (s *inboundClientService) oauthClientForEntity(ctx context.Context, entityID, clientID string) (
+	*providers.OAuthClient, error) {
+	e, epErr := s.entityProvider.GetEntityProfile(ctx, entityID)
 	if epErr != nil {
 		if epErr.Code == entityprovider.ErrorCodeEntityNotFound {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("failed to load entity for client_id: %w", epErr)
+		return nil, fmt.Errorf("failed to load entity for OAuth client: %w", epErr)
 	}
-	ouID := e.OUID
-
+	if clientID == "" {
+		clientID = clientIDFromEntity(e)
+		if clientID == "" {
+			return nil, nil
+		}
+	}
 	oauthProfile, err := s.store.GetOAuthProfileByEntityID(ctx, entityID)
 	if err != nil && !errors.Is(err, ErrInboundClientNotFound) {
 		return nil, err
@@ -541,16 +666,125 @@ func (s *inboundClientService) GetOAuthClientByClientID(ctx context.Context, cli
 	if oauthProfile == nil {
 		return nil, nil
 	}
-
-	client := BuildOAuthClient(entityID, clientID, ouID, e.Category, oauthProfile)
-
+	client := BuildOAuthClient(entityID, clientID, e.OUID, e.Category, oauthProfile)
 	certificate, opErr := s.GetCertificate(ctx, cert.CertificateReferenceTypeOAuthApp, clientID)
 	if opErr != nil {
 		return nil, opErr
 	}
 	client.Certificate = certificate
-
 	return client, nil
+}
+
+// clientIDFromEntity returns the OAuth client_id recorded in the entity's system attributes, or "".
+func clientIDFromEntity(e *providers.Entity) string {
+	if e == nil {
+		return ""
+	}
+	var attrs map[string]interface{}
+	if err := json.Unmarshal(e.SystemAttributes, &attrs); err != nil || attrs == nil {
+		return ""
+	}
+	clientID, _ := attrs["clientId"].(string)
+	return clientID
+}
+
+// IsClientAccessibleFromOU reports whether a client may act for the given organization unit.
+func (s *inboundClientService) IsClientAccessibleFromOU(
+	ctx context.Context, client *providers.OAuthClient, accessingOUID string,
+) (bool, *tidcommon.ServiceError) {
+	if accessingOUID == "" || client == nil {
+		return true, nil
+	}
+	return s.isAccessibleFromOU(ctx, client.ID, client.OUID, client.EntityCategory, accessingOUID)
+}
+
+// IsClientAccessibleFromOUByEntityID reports whether a client may act for the given organization unit.
+func (s *inboundClientService) IsClientAccessibleFromOUByEntityID(
+	ctx context.Context, entityID, accessingOUID string,
+) (bool, *tidcommon.ServiceError) {
+	if accessingOUID == "" {
+		return true, nil
+	}
+	e, svcErr := s.getClientEntity(ctx, entityID)
+	if svcErr != nil || e == nil {
+		return false, svcErr
+	}
+	return s.isAccessibleFromOU(ctx, entityID, e.OUID, e.Category, accessingOUID)
+}
+
+// isAccessibleFromOU reports whether a client owned by ownerOUID may act for accessingOUID.
+func (s *inboundClientService) isAccessibleFromOU(ctx context.Context, entityID, ownerOUID string,
+	category providers.EntityCategory, accessingOUID string) (bool, *tidcommon.ServiceError) {
+	// A client's own organization unit needs no policy. The framework would answer the same, but
+	// only after resolving ownership, and this is the common case on the token path.
+	if ownerOUID == accessingOUID {
+		return true, nil
+	}
+
+	// A kind of client no resource type is registered for cannot be shared, so it is usable in its
+	// own organization unit alone.
+	if s.sharedTypes == nil || s.sharingService == nil {
+		return false, nil
+	}
+	rt, shareable := s.sharedTypes.GetSharedResourceType(category)
+	if !shareable {
+		return false, nil
+	}
+	accessible, svcErr := s.sharingService.IsVisible(ctx, rt, entityID, accessingOUID)
+	if svcErr != nil {
+		// A client error, such as an organization unit that does not exist, is caller input, not a failure.
+		if svcErr.Type == tidcommon.ClientErrorType {
+			s.logger.Debug(ctx, "Client access for an organization unit was not resolved",
+				log.String("clientID", entityID), log.String("errorCode", svcErr.Code))
+		} else {
+			s.logger.Error(ctx, "Failed to resolve client access for an organization unit",
+				log.String("clientID", entityID), log.Any("error", svcErr))
+		}
+		return false, svcErr
+	}
+	return accessible, nil
+}
+
+// IsClientShared reports whether any sharing policy exists for the client of the given entity.
+func (s *inboundClientService) IsClientShared(ctx context.Context, entityID string) (bool, *tidcommon.ServiceError) {
+	if s.sharedTypes == nil || s.sharingService == nil {
+		return false, nil
+	}
+	e, svcErr := s.getClientEntity(ctx, entityID)
+	if svcErr != nil || e == nil {
+		return false, svcErr
+	}
+	rt, shareable := s.sharedTypes.GetSharedResourceType(e.Category)
+	if !shareable {
+		return false, nil
+	}
+	policies, svcErr := s.sharingService.ListPolicies(ctx, rt, entityID)
+	if svcErr != nil {
+		s.logger.Error(ctx, "Failed to list the sharing policies of a client",
+			log.String("clientID", entityID), log.Any("error", svcErr))
+		return false, svcErr
+	}
+	return len(policies) > 0, nil
+}
+
+// getClientEntity returns the entity a client belongs to, or nil when it does not exist.
+func (s *inboundClientService) getClientEntity(
+	ctx context.Context, entityID string,
+) (*providers.Entity, *tidcommon.ServiceError) {
+	if s.entityProvider == nil {
+		s.logger.Error(ctx, "Entity provider not configured")
+		return nil, &tidcommon.InternalServerError
+	}
+	e, epErr := s.entityProvider.GetEntityProfile(ctx, entityID)
+	if epErr != nil {
+		if epErr.Code == entityprovider.ErrorCodeEntityNotFound {
+			return nil, nil
+		}
+		s.logger.Error(ctx, "Failed to load the entity of a client",
+			log.String("clientID", entityID), log.Error(epErr))
+		return nil, &tidcommon.InternalServerError
+	}
+	return e, nil
 }
 
 // BuildOAuthClient assembles an OAuthClient from a stored OAuthProfile and entity context.
@@ -564,12 +798,14 @@ func BuildOAuthClient(
 		EntityCategory:                     entityCategory,
 		RedirectURIs:                       p.RedirectURIs,
 		PostLogoutRedirectURIs:             p.PostLogoutRedirectURIs,
+		BackchannelLogoutURI:               p.BackchannelLogoutURI,
 		TokenEndpointAuthMethod:            providers.TokenEndpointAuthMethod(p.TokenEndpointAuthMethod),
 		PKCERequired:                       p.PKCERequired,
 		PublicClient:                       p.PublicClient,
 		RequirePushedAuthorizationRequests: p.RequirePushedAuthorizationRequests,
 		DPoPBoundAccessTokens:              p.DPoPBoundAccessTokens,
 		IncludeActClaim:                    p.IncludeActClaim,
+		ClientIDMetadataDocument:           p.ClientIDMetadataDocument,
 		Scopes:                             p.Scopes,
 		ScopeClaims:                        p.ScopeClaims,
 		Token:                              p.Token,
@@ -586,18 +822,38 @@ func BuildOAuthClient(
 	return client
 }
 
-// resolveFlowDefaults fills AuthFlowID, RegistrationFlowID, RecoveryFlowID, and SignOutFlowID
-// using a uniform chain: explicit override → OU default → server default (only auth has a
-// server-level default configured; registration/recovery/signout server defaults are intentionally
-// left empty to prevent CALL-node mismatches across independently configured flows).
-func (s *inboundClientService) resolveFlowDefaults(ctx context.Context, c *inboundmodel.InboundClient) error {
-	if s.flowMgt == nil || c == nil {
+// resolveFlowDefaults fills the configured inbound flow IDs. Authentication may use its configured
+// defaults. Device Grant requires an explicit flow assignment when the OAuth profile enables it.
+func (s *inboundClientService) resolveFlowDefaults(
+	ctx context.Context, c *inboundmodel.InboundClient, oauthProfile *providers.OAuthProfile,
+) error {
+	if c == nil {
+		return nil
+	}
+
+	// Drop registration/recovery bindings whose enable flag is false before any resolution so we
+	// never persist an ID that contradicts the toggle. This must run regardless of whether flowMgt
+	// is wired — persistence should still respect the caller's disabled intent.
+	if !c.IsRegistrationFlowEnabled {
+		c.RegistrationFlowID = ""
+	}
+	if !c.IsRecoveryFlowEnabled {
+		c.RecoveryFlowID = ""
+	}
+	deviceGrantEnabled := oauthProfileAllowsDeviceGrant(oauthProfile)
+	if !deviceGrantEnabled {
+		c.DeviceGrantFlowID = ""
+	} else if c.DeviceGrantFlowID == "" {
+		return ErrFKDeviceGrantFlowRequired
+	}
+
+	if s.flowMgt == nil {
 		return nil
 	}
 
 	ouID := ""
 	if s.entityProvider != nil && c.ID != "" {
-		if e, epErr := s.entityProvider.GetEntity(c.ID); epErr == nil && e != nil {
+		if e, epErr := s.entityProvider.GetEntityProfile(ctx, c.ID); epErr == nil && e != nil {
 			ouID = e.OUID
 		}
 	}
@@ -627,22 +883,27 @@ func (s *inboundClientService) resolveFlowDefaults(ctx context.Context, c *inbou
 	}
 	c.AuthFlowID = authID
 
-	regID, err := resolve(c.RegistrationFlowID, providers.FlowTypeRegistration)
-	if err != nil {
-		return err
+	// Try to resolve the registration and recovery flows if they are enabled.
+	// If the resolved ID is empty, disable the flow.
+	if c.IsRegistrationFlowEnabled {
+		regID, err := resolve(c.RegistrationFlowID, providers.FlowTypeRegistration)
+		if err != nil {
+			return err
+		}
+		c.RegistrationFlowID = regID
+		if c.RegistrationFlowID == "" {
+			c.IsRegistrationFlowEnabled = false
+		}
 	}
-	c.RegistrationFlowID = regID
-	if c.RegistrationFlowID == "" {
-		c.IsRegistrationFlowEnabled = false
-	}
-
-	recID, err := resolve(c.RecoveryFlowID, providers.FlowTypeRecovery)
-	if err != nil {
-		return err
-	}
-	c.RecoveryFlowID = recID
-	if c.RecoveryFlowID == "" {
-		c.IsRecoveryFlowEnabled = false
+	if c.IsRecoveryFlowEnabled {
+		recID, err := resolve(c.RecoveryFlowID, providers.FlowTypeRecovery)
+		if err != nil {
+			return err
+		}
+		c.RecoveryFlowID = recID
+		if c.RecoveryFlowID == "" {
+			c.IsRecoveryFlowEnabled = false
+		}
 	}
 
 	signOutID, err := resolve(c.SignOutFlowID, providers.FlowTypeSignOut)
@@ -650,8 +911,19 @@ func (s *inboundClientService) resolveFlowDefaults(ctx context.Context, c *inbou
 		return err
 	}
 	c.SignOutFlowID = signOutID
-
 	return nil
+}
+
+func oauthProfileAllowsDeviceGrant(profile *providers.OAuthProfile) bool {
+	if profile == nil {
+		return false
+	}
+	for _, grantType := range profile.GrantTypes {
+		if grantType == string(providers.GrantTypeDeviceCode) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsDeclarative reports whether the entity's inbound profile was loaded from a declarative resource file.
@@ -683,27 +955,27 @@ func (s *inboundClientService) GetCertificate(ctx context.Context, refType cert.
 
 // createCertificate validates and creates a new OAuth-app certificate record.
 func (s *inboundClientService) createCertificate(ctx context.Context, refID string,
-	in *inboundmodel.Certificate) (*inboundmodel.Certificate, error, *CertOperationError) {
+	in *inboundmodel.Certificate) (*inboundmodel.Certificate, *CertOperationError, error) {
 	c, vErr := validateCertificateInput(refID, "", in)
 	if vErr != nil {
-		return nil, vErr, nil
+		return nil, nil, vErr
 	}
 	if c == nil {
 		return nil, nil, nil
 	}
 	if _, svcErr := s.certService.CreateCertificate(ctx, c); svcErr != nil {
-		return nil, nil, &CertOperationError{Operation: CertOpCreate, RefType: c.RefType, Underlying: svcErr}
+		return nil, &CertOperationError{Operation: CertOpCreate, RefType: c.RefType, Underlying: svcErr}, nil
 	}
 	return &inboundmodel.Certificate{Type: c.Type, Value: c.Value}, nil, nil
 }
 
 // syncCertificate creates, updates, or deletes the OAuth-app certificate to match the desired state.
 func (s *inboundClientService) syncCertificate(ctx context.Context, refID string,
-	in *inboundmodel.Certificate) (*inboundmodel.Certificate, error, *CertOperationError) {
+	in *inboundmodel.Certificate) (*inboundmodel.Certificate, *CertOperationError, error) {
 	refType := cert.CertificateReferenceTypeOAuthApp
 	existing, svcErr := s.certService.GetCertificateByReference(ctx, refType, refID)
 	if svcErr != nil && svcErr.Code != cert.ErrorCertificateNotFound.Code {
-		return nil, nil, &CertOperationError{Operation: CertOpRetrieve, RefType: refType, Underlying: svcErr}
+		return nil, &CertOperationError{Operation: CertOpRetrieve, RefType: refType, Underlying: svcErr}, nil
 	}
 
 	existingID := ""
@@ -712,17 +984,17 @@ func (s *inboundClientService) syncCertificate(ctx context.Context, refID string
 	}
 	desired, vErr := validateCertificateInput(refID, existingID, in)
 	if vErr != nil {
-		return nil, vErr, nil
+		return nil, nil, vErr
 	}
 
 	if desired != nil {
 		if existing != nil {
 			if _, opErr := s.certService.UpdateCertificateByID(ctx, existing.ID, desired); opErr != nil {
-				return nil, nil, &CertOperationError{Operation: CertOpUpdate, RefType: refType, Underlying: opErr}
+				return nil, &CertOperationError{Operation: CertOpUpdate, RefType: refType, Underlying: opErr}, nil
 			}
 		} else {
 			if _, opErr := s.certService.CreateCertificate(ctx, desired); opErr != nil {
-				return nil, nil, &CertOperationError{Operation: CertOpCreate, RefType: refType, Underlying: opErr}
+				return nil, &CertOperationError{Operation: CertOpCreate, RefType: refType, Underlying: opErr}, nil
 			}
 		}
 		return &inboundmodel.Certificate{Type: desired.Type, Value: desired.Value}, nil, nil
@@ -730,7 +1002,7 @@ func (s *inboundClientService) syncCertificate(ctx context.Context, refID string
 
 	if existing != nil {
 		if opErr := s.certService.DeleteCertificateByReference(ctx, refType, refID); opErr != nil {
-			return nil, nil, &CertOperationError{Operation: CertOpDelete, RefType: refType, Underlying: opErr}
+			return nil, &CertOperationError{Operation: CertOpDelete, RefType: refType, Underlying: opErr}, nil
 		}
 	}
 	return nil, nil, nil
@@ -776,12 +1048,40 @@ func validateCertificateInput(refID, existingCertID string, in *inboundmodel.Cer
 	}
 }
 
-// validateOAuthProfile validates all fields of an OAuth profile data object.
-func validateOAuthProfile(p *providers.OAuthProfile, hasClientSecret bool) error {
+// referenceStandIn is checked in place of a redirect URI that is wholly a variable reference.
+const referenceStandIn = "https://reference.invalid/callback"
+
+// profileToValidate returns the profile as it is checked. A control plane keeps a reference to the
+// redirect URIs a deployment holds rather than the URIs, and those are checked where they are put in,
+// on import into that deployment; so each such reference is checked as a valid address would be, and
+// every other check still applies. Anywhere else the profile is checked as it is.
+func (s *inboundClientService) profileToValidate(p *providers.OAuthProfile) *providers.OAuthProfile {
+	if !s.keepsReferences || p == nil {
+		return p
+	}
+	checked := *p
+	checked.RedirectURIs = make([]string, len(p.RedirectURIs))
+	for i, uri := range p.RedirectURIs {
+		if valueref.IsWellFormedReference(uri) && !valueref.IsSecretReference(uri) {
+			uri = referenceStandIn
+		}
+		checked.RedirectURIs[i] = uri
+	}
+	return &checked
+}
+
+// validateOAuthProfile validates all fields of an OAuth profile data object. allowPrivateAddresses is
+// server.allow_private_addresses, which decides whether a back-channel logout URI may name a private host.
+func validateOAuthProfile(ctx context.Context, p *providers.OAuthProfile, hasClientSecret bool,
+	cryptoProvider providers.RuntimeCryptoProvider, jweService jwe.JWEServiceInterface,
+	allowPrivateAddresses bool) error {
 	if p == nil {
 		return nil
 	}
 	if err := validateRedirectURIs(p); err != nil {
+		return err
+	}
+	if err := validateBackchannelLogoutURI(p, allowPrivateAddresses); err != nil {
 		return err
 	}
 	if err := validateGrantAndResponseTypes(p); err != nil {
@@ -790,19 +1090,72 @@ func validateOAuthProfile(p *providers.OAuthProfile, hasClientSecret bool) error
 	if err := validateTokenEndpointAuthMethod(p, hasClientSecret); err != nil {
 		return err
 	}
+	if err := validateIDJAGConfig(p); err != nil {
+		return err
+	}
 	if p.PublicClient {
 		if err := validatePublicClient(p); err != nil {
 			return err
 		}
 	}
-	if err := validateUserInfoConfig(p); err != nil {
+	if err := validateUserInfoConfig(ctx, p, cryptoProvider, jweService); err != nil {
 		return err
 	}
-	if err := validateIDTokenConfig(p); err != nil {
+	if err := validateIDTokenConfig(ctx, p, cryptoProvider, jweService); err != nil {
 		return err
 	}
 	if err := validateAccessTokenConfig(p); err != nil {
 		return err
+	}
+	return nil
+}
+
+// validateBackchannelLogoutURI checks the back-channel logout URI: an absolute http or https URL
+// with a host, no userinfo, fragment or wildcard, https for a public client, and no private host unless
+// allowPrivateAddresses.
+func validateBackchannelLogoutURI(p *providers.OAuthProfile, allowPrivateAddresses bool) error {
+	uri := p.BackchannelLogoutURI
+	if uri == "" {
+		return nil
+	}
+	// A bare "#" parses to an empty fragment, so the delimiter is rejected rather than the parsed value.
+	if strings.ContainsAny(uri, "*#") {
+		return ErrOAuthInvalidBackchannelLogoutURI
+	}
+	parsed, err := sysutils.ParseURL(uri)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil {
+		return ErrOAuthInvalidBackchannelLogoutURI
+	}
+	if !allowPrivateAddresses && syshttp.IsPrivateHost(parsed.Hostname()) {
+		return ErrOAuthBackchannelLogoutURIPrivateHost
+	}
+	switch parsed.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if p.PublicClient {
+			return ErrOAuthBackchannelLogoutURIRequiresHTTPS
+		}
+		return nil
+	default:
+		return ErrOAuthInvalidBackchannelLogoutURI
+	}
+}
+
+// validateIDJAGConfig checks that a profile enabling ID-JAG issuance has the token-exchange grant,
+// through which ID-JAGs are issued, and at least one allowed audience to issue them for, none blank.
+func validateIDJAGConfig(p *providers.OAuthProfile) error {
+	if p.Token == nil || p.Token.IDJAG == nil || !p.Token.IDJAG.Enabled {
+		return nil
+	}
+	if !slices.Contains(p.GrantTypes, string(providers.GrantTypeTokenExchange)) {
+		return ErrOAuthClientIDJAGRequiresTokenExchange
+	}
+	audiences := p.Token.IDJAG.AllowedAudiences
+	if len(audiences) == 0 || slices.ContainsFunc(audiences, func(a string) bool {
+		return strings.TrimSpace(a) == ""
+	}) {
+		return ErrOAuthClientIDJAGRequiresAllowedAudience
 	}
 	return nil
 }
@@ -822,15 +1175,44 @@ func validateAccessTokenConfig(p *providers.OAuthProfile) error {
 	return nil
 }
 
+// configuredSigningAlgorithms returns the JWS algorithms the deployment's configured signing keys
+// support. This is narrower than the algorithms the crypto provider can compute, and matches what
+// discovery advertises, so a client cannot register an algorithm that has no key to sign with.
+func configuredSigningAlgorithms(
+	ctx context.Context, cryptoProvider providers.RuntimeCryptoProvider,
+) ([]string, error) {
+	keys, err := cryptoProvider.GetPublicKeys(ctx, providers.PublicKeyFilter{})
+	if err != nil {
+		log.GetLogger().Error(ctx, "Failed to retrieve public keys for signing algorithm validation",
+			log.Error(err))
+		return nil, fmt.Errorf("failed to retrieve signing keys: %w", err)
+	}
+
+	algs := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key.Algorithm != "" && !slices.Contains(algs, key.Algorithm) {
+			algs = append(algs, key.Algorithm)
+		}
+	}
+	return algs, nil
+}
+
 // validateUserInfoConfig validates the UserInfo signing and encryption configuration.
-func validateUserInfoConfig(p *providers.OAuthProfile) error {
+func validateUserInfoConfig(ctx context.Context, p *providers.OAuthProfile,
+	cryptoProvider providers.RuntimeCryptoProvider, jweService jwe.JWEServiceInterface) error {
 	if p.UserInfo == nil {
 		return nil
 	}
 	cfg := p.UserInfo
 
-	if cfg.SigningAlg != "" && !slices.Contains(inboundmodel.SupportedUserInfoSigningAlgs, cfg.SigningAlg) {
-		return ErrOAuthUserInfoUnsupportedSigningAlg
+	if cfg.SigningAlg != "" {
+		algs, err := configuredSigningAlgorithms(ctx, cryptoProvider)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(algs, cfg.SigningAlg) {
+			return ErrOAuthUserInfoUnsupportedSigningAlg
+		}
 	}
 
 	if cfg.EncryptionEnc != "" && cfg.EncryptionAlg == "" {
@@ -838,13 +1220,13 @@ func validateUserInfoConfig(p *providers.OAuthProfile) error {
 	}
 
 	if cfg.EncryptionAlg != "" {
-		if !slices.Contains(inboundmodel.SupportedUserInfoEncryptionAlgs, cfg.EncryptionAlg) {
+		if !slices.Contains(jweService.SupportedKeyEncryptionAlgorithms(), cfg.EncryptionAlg) {
 			return ErrOAuthUserInfoUnsupportedEncryptionAlg
 		}
 		if cfg.EncryptionEnc == "" {
 			return ErrOAuthUserInfoEncryptionAlgRequiresEnc
 		}
-		if !slices.Contains(inboundmodel.SupportedUserInfoEncryptionEncs, cfg.EncryptionEnc) {
+		if !slices.Contains(jweService.SupportedContentEncryptionAlgorithms(), cfg.EncryptionEnc) {
 			return ErrOAuthUserInfoUnsupportedEncryptionEnc
 		}
 		hasCert := p.Certificate != nil && p.Certificate.Type != ""
@@ -865,15 +1247,13 @@ func validateUserInfoConfig(p *providers.OAuthProfile) error {
 	if cfg.ResponseType != "" {
 		switch cfg.ResponseType {
 		case providers.UserInfoResponseTypeJWS:
-			if cfg.SigningAlg == "" {
-				return ErrOAuthUserInfoJWSRequiresSigningAlg
-			}
+			// Signing uses only the server's signing key as of now.
 		case providers.UserInfoResponseTypeJWE:
 			if cfg.EncryptionAlg == "" || cfg.EncryptionEnc == "" {
 				return ErrOAuthUserInfoJWERequiresEncryption
 			}
 		case providers.UserInfoResponseTypeNESTEDJWT:
-			if cfg.SigningAlg == "" || cfg.EncryptionAlg == "" || cfg.EncryptionEnc == "" {
+			if cfg.EncryptionAlg == "" || cfg.EncryptionEnc == "" {
 				return ErrOAuthUserInfoNestedJWTRequiresAll
 			}
 		case providers.UserInfoResponseTypeJSON:
@@ -887,11 +1267,22 @@ func validateUserInfoConfig(p *providers.OAuthProfile) error {
 
 // validateIDTokenConfig validates the ID token configuration.
 // responseType is the authoritative field; empty defaults to JWT.
-func validateIDTokenConfig(p *providers.OAuthProfile) error {
+func validateIDTokenConfig(ctx context.Context, p *providers.OAuthProfile,
+	cryptoProvider providers.RuntimeCryptoProvider, jweService jwe.JWEServiceInterface) error {
 	if p.Token == nil || p.Token.IDToken == nil {
 		return nil
 	}
 	cfg := p.Token.IDToken
+
+	if cfg.SigningAlg != "" {
+		algs, err := configuredSigningAlgorithms(ctx, cryptoProvider)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(algs, cfg.SigningAlg) {
+			return ErrOAuthIDTokenUnsupportedSigningAlg
+		}
+	}
 
 	if cfg.ResponseType == "" {
 		cfg.ResponseType = providers.IDTokenResponseTypeJWT
@@ -903,13 +1294,16 @@ func validateIDTokenConfig(p *providers.OAuthProfile) error {
 			return ErrOAuthIDTokenEncryptionFieldsNotAllowed
 		}
 	case providers.IDTokenResponseTypeJWE, providers.IDTokenResponseTypeNESTEDJWT:
-		if cfg.EncryptionAlg == "" || cfg.EncryptionEnc == "" {
+		if cfg.EncryptionAlg == "" {
+			return ErrOAuthIDTokenEncryptionEncRequiresAlg
+		}
+		if cfg.EncryptionEnc == "" {
 			return ErrOAuthIDTokenEncryptionAlgRequiresEnc
 		}
-		if !slices.Contains(inboundmodel.SupportedIDTokenEncryptionAlgs, cfg.EncryptionAlg) {
+		if !slices.Contains(jweService.SupportedKeyEncryptionAlgorithms(), cfg.EncryptionAlg) {
 			return ErrOAuthIDTokenUnsupportedEncryptionAlg
 		}
-		if !slices.Contains(inboundmodel.SupportedIDTokenEncryptionEncs, cfg.EncryptionEnc) {
+		if !slices.Contains(jweService.SupportedContentEncryptionAlgorithms(), cfg.EncryptionEnc) {
 			return ErrOAuthIDTokenUnsupportedEncryptionEnc
 		}
 		hasCert := p.Certificate != nil && p.Certificate.Type != ""
@@ -927,6 +1321,10 @@ func validateIDTokenConfig(p *providers.OAuthProfile) error {
 	return nil
 }
 
+// disallowedRedirectURISchemes are schemes that execute or embed content in the browser and so
+// can never be a legitimate redirect target.
+var disallowedRedirectURISchemes = []string{"javascript", "data", "vbscript"}
+
 // validateRedirectURIs validates redirect URIs and authorization_code grant requirements.
 func validateRedirectURIs(p *providers.OAuthProfile) error {
 	for _, redirectURI := range p.RedirectURIs {
@@ -938,6 +1336,9 @@ func validateRedirectURIs(p *providers.OAuthProfile) error {
 		}
 		parsedURI, err := sysutils.ParseURL(redirectURI)
 		if err != nil {
+			return ErrOAuthInvalidRedirectURI
+		}
+		if slices.Contains(disallowedRedirectURISchemes, parsedURI.Scheme) {
 			return ErrOAuthInvalidRedirectURI
 		}
 		// Custom URI schemes (RFC 8252 §7.1) don't require a host; path-only like "myapp:/callback" is valid.
@@ -1043,6 +1444,23 @@ func validateGrantAndResponseTypes(p *providers.OAuthProfile) error {
 	return nil
 }
 
+// UsesClientSecret reports whether an OAuth client authenticates with a client secret. Public clients
+// and clients using private_key_jwt or none cannot hold one.
+func UsesClientSecret(c *providers.OAuthConfigWithSecret) bool {
+	if c == nil {
+		return false
+	}
+	return AuthMethodUsesClientSecret(c.PublicClient, c.TokenEndpointAuthMethod)
+}
+
+// AuthMethodUsesClientSecret reports whether a client authenticating this way holds a client secret.
+// An unset method counts as holding one: the write path defaults it to client_secret_basic.
+func AuthMethodUsesClientSecret(publicClient bool, method providers.TokenEndpointAuthMethod) bool {
+	return !publicClient &&
+		method != providers.TokenEndpointAuthMethodPrivateKeyJWT &&
+		method != providers.TokenEndpointAuthMethodNone
+}
+
 // validateTokenEndpointAuthMethod validates the token endpoint auth method against cert and secret state.
 func validateTokenEndpointAuthMethod(p *providers.OAuthProfile, hasClientSecret bool) error {
 	err := validateWithAllowedTokenEndpointAuthMethod(p.TokenEndpointAuthMethod)
@@ -1050,11 +1468,6 @@ func validateTokenEndpointAuthMethod(p *providers.OAuthProfile, hasClientSecret 
 		return err
 	}
 	hasCert := p.Certificate != nil && p.Certificate.Type != ""
-	userInfoNeedsCert := p.UserInfo != nil && p.UserInfo.EncryptionAlg != ""
-	idTokenNeedsCert := p.Token != nil && p.Token.IDToken != nil &&
-		(p.Token.IDToken.ResponseType == providers.IDTokenResponseTypeJWE ||
-			p.Token.IDToken.ResponseType == providers.IDTokenResponseTypeNESTEDJWT)
-	needsCert := userInfoNeedsCert || idTokenNeedsCert
 
 	switch providers.TokenEndpointAuthMethod(p.TokenEndpointAuthMethod) {
 	case providers.TokenEndpointAuthMethodPrivateKeyJWT:
@@ -1065,15 +1478,14 @@ func validateTokenEndpointAuthMethod(p *providers.OAuthProfile, hasClientSecret 
 			return ErrOAuthPrivateKeyJWTCannotHaveClientSecret
 		}
 	case providers.TokenEndpointAuthMethodClientSecretBasic, providers.TokenEndpointAuthMethodClientSecretPost:
-		if hasCert && !needsCert {
-			return ErrOAuthClientSecretCannotHaveCertificate
-		}
+		// A certificate is allowed: it carries the client's public key for token encryption
+		// (JWE / NESTED_JWT), independent of how the client authenticates.
 	case providers.TokenEndpointAuthMethodNone:
 		if !p.PublicClient {
 			return ErrOAuthNoneAuthRequiresPublicClient
 		}
-		if (hasCert && !needsCert) || hasClientSecret {
-			return ErrOAuthNoneAuthCannotHaveCertOrSecret
+		if hasClientSecret {
+			return ErrOAuthNoneAuthCannotHaveSecret
 		}
 		if slices.Contains(p.GrantTypes, string(providers.GrantTypeClientCredentials)) {
 			return ErrOAuthClientCredentialsCannotUseNoneAuth
@@ -1162,6 +1574,9 @@ func (s *inboundClientService) validateFKs(ctx context.Context, c *inboundmodel.
 	if err := s.validateSignOutFlowID(ctx, c.SignOutFlowID); err != nil {
 		return err
 	}
+	if err := s.validateDeviceGrantFlowID(ctx, c.DeviceGrantFlowID); err != nil {
+		return err
+	}
 	if err := s.validateReferencedFlows(ctx, c); err != nil {
 		return err
 	}
@@ -1172,6 +1587,9 @@ func (s *inboundClientService) validateFKs(ctx context.Context, c *inboundmodel.
 		return err
 	}
 	if err := s.validateAllowedUserTypes(ctx, c.AllowedUserTypes); err != nil {
+		return err
+	}
+	if err := s.validateAllowedAgentTypes(ctx, c.AllowedAgentTypes); err != nil {
 		return err
 	}
 	return nil
@@ -1237,6 +1655,20 @@ func (s *inboundClientService) validateSignOutFlowID(ctx context.Context, flowID
 	return nil
 }
 
+func (s *inboundClientService) validateDeviceGrantFlowID(ctx context.Context, flowID string) error {
+	if flowID == "" || s.flowMgt == nil {
+		return nil
+	}
+	valid, svcErr := s.flowMgt.IsValidFlow(ctx, flowID, providers.FlowTypeDeviceGrant)
+	if svcErr != nil {
+		return ErrFKFlowServerError
+	}
+	if !valid {
+		return ErrFKInvalidDeviceGrantFlow
+	}
+	return nil
+}
+
 // validateThemeID validates that the theme ID exists.
 func (s *inboundClientService) validateThemeID(ctx context.Context, themeID string) error {
 	if themeID == "" || s.themeMgt == nil {
@@ -1265,23 +1697,51 @@ func (s *inboundClientService) validateLayoutID(ctx context.Context, layoutID st
 func (s *inboundClientService) validateAllowedUserTypes(
 	ctx context.Context, allowedUserTypes []string,
 ) error {
-	if len(allowedUserTypes) == 0 || s.entityType == nil {
+	return s.validateAllowedEntityTypes(ctx, entitytype.TypeCategoryUser, allowedUserTypes,
+		ErrFKInvalidUserType, ErrUserSchemaLookupFailed)
+}
+
+// validateAllowedAgentTypes validates that each allowed agent type corresponds to an existing agent type.
+// providers.AnyAgentType is accepted only as the sole entry, where it admits every agent type.
+func (s *inboundClientService) validateAllowedAgentTypes(
+	ctx context.Context, allowedAgentTypes []string,
+) error {
+	if slices.Equal(allowedAgentTypes, []string{providers.AnyAgentType}) {
 		return nil
 	}
-	existingUserTypes := make(map[string]bool)
+	if slices.Contains(allowedAgentTypes, providers.AnyAgentType) {
+		return ErrFKAnyAgentTypeNotAlone
+	}
+	return s.validateAllowedEntityTypes(ctx, entitytype.TypeCategoryAgent, allowedAgentTypes,
+		ErrFKInvalidAgentType, ErrAgentSchemaLookupFailed)
+}
+
+// validateAllowedEntityTypes validates that each handle in allowedTypes corresponds to an existing
+// entity type in the given category. invalidErr is returned for an unknown handle; lookupErr is
+// returned when the entity type service itself fails, so the caller can tell a client validation
+// failure from a server fault.
+func (s *inboundClientService) validateAllowedEntityTypes(
+	ctx context.Context, category entitytype.TypeCategory, allowedTypes []string,
+	invalidErr, lookupErr error,
+) error {
+	if len(allowedTypes) == 0 || s.entityType == nil {
+		return nil
+	}
+	existingTypes := make(map[string]bool)
 	limit := serverconst.MaxPageSize
 	offset := 0
 	for {
 		// Runtime context: skip authorization checks when fetching entity types.
 		entityTypeList, svcErr := s.entityType.GetEntityTypeList(
-			security.WithRuntimeContext(ctx), entitytype.TypeCategoryUser, limit, offset, false)
+			security.WithRuntimeContext(ctx), category, limit, offset, false)
 		if svcErr != nil {
-			s.logger.Error(ctx, "Failed to retrieve user type list for validation",
+			s.logger.Error(ctx, "Failed to retrieve entity type list for validation",
+				log.String("category", string(category)),
 				log.String("error", svcErr.Error.DefaultValue), log.String("code", svcErr.Code))
-			return ErrUserSchemaLookupFailed
+			return lookupErr
 		}
 		for _, schema := range entityTypeList.Types {
-			existingUserTypes[schema.Name] = true
+			existingTypes[schema.Handle] = true
 		}
 		if len(entityTypeList.Types) == 0 ||
 			offset+len(entityTypeList.Types) >= entityTypeList.TotalResults {
@@ -1289,9 +1749,48 @@ func (s *inboundClientService) validateAllowedUserTypes(
 		}
 		offset += limit
 	}
-	for _, userType := range allowedUserTypes {
-		if userType == "" || !existingUserTypes[userType] {
-			return ErrFKInvalidUserType
+	for _, entityTypeName := range allowedTypes {
+		if entityTypeName == "" || !existingTypes[entityTypeName] {
+			return invalidErr
+		}
+	}
+	return nil
+}
+
+// validateSubjectAttributeMapping validates that the subject attribute mapping is well-formed.
+// assumes that allowedUserTypes has been validated.
+func (s *inboundClientService) validateSubjectAttributeMapping(
+	ctx context.Context, subjectAttributeMapping map[string]string, allowedUserTypes []string,
+) error {
+	if len(subjectAttributeMapping) == 0 || s.entityType == nil {
+		return nil
+	}
+	for entityType, subjectAttribute := range subjectAttributeMapping {
+		if entityType == "" || subjectAttribute == "" {
+			return ErrFKInvalidSubjectAttributeMapping
+		}
+		if !slices.Contains(allowedUserTypes, entityType) {
+			return ErrFKInvalidSubjectAttributeMapping
+		}
+		// A subject attribute must be unique, required, non-credential, and string-backed: unique so it
+		// identifies a single user, required so every user of the type has it (a stable sub), and
+		// string-backed so it can be emitted as the string sub claim.
+		attrs, svcErr := s.entityType.GetAttributes(
+			security.WithRuntimeContext(ctx), entitytype.TypeCategoryUser, entityType,
+			entitytype.AttributeFilter{
+				AllowNonCredential: true,
+				RequiredOnly:       true,
+				UniqueOnly:         true,
+			})
+		if svcErr != nil {
+			s.logger.Error(ctx, "Failed to retrieve attributes for subject mapping validation",
+				log.String("error", svcErr.Error.DefaultValue), log.String("code", svcErr.Code))
+			return ErrUniqueAttributeLookupFailed
+		}
+		if !slices.ContainsFunc(attrs, func(a entitytype.AttributeInfo) bool {
+			return a.Attribute == subjectAttribute && entitytypemodel.IsStringBackedType(a.Type)
+		}) {
+			return ErrFKInvalidSubjectAttributeMapping
 		}
 	}
 	return nil
@@ -1307,21 +1806,29 @@ func (s *inboundClientService) validateUserAttributesAgainstAllowedTypes(
 	assertion *inboundmodel.AssertionConfig,
 	oauthProfile *providers.OAuthProfile,
 ) error {
-	if len(allowedEntityTypes) == 0 || s.entityType == nil {
+	// Skip the schema lookup entirely when there is nothing to validate.
+	if len(collectConfiguredUserAttributes(assertion, oauthProfile)) == 0 {
 		return nil
 	}
-
-	attrs := collectConfiguredUserAttributes(assertion, oauthProfile)
-	if len(attrs) == 0 {
-		return nil
-	}
-
 	validAttrs, err := s.resolveValidUserAttributes(ctx, allowedEntityTypes)
 	if err != nil {
 		return err
 	}
+	return validateUserAttributes(validAttrs, assertion, oauthProfile)
+}
 
-	for attr := range attrs {
+// validateUserAttributes checks the configured attribute lists against an already-resolved set of
+// valid attributes. A nil set means nothing to validate against, so anything is accepted.
+func validateUserAttributes(
+	validAttrs map[string]bool,
+	assertion *inboundmodel.AssertionConfig,
+	oauthProfile *providers.OAuthProfile,
+) error {
+	if validAttrs == nil {
+		return nil
+	}
+
+	for attr := range collectConfiguredUserAttributes(assertion, oauthProfile) {
 		if isComputedAttribute(attr) {
 			continue
 		}
@@ -1332,9 +1839,74 @@ func (s *inboundClientService) validateUserAttributesAgainstAllowedTypes(
 	return nil
 }
 
+// scopeClaimPruneSet returns the attribute set the mapping is pruned against. Defaults we seeded
+// for a client with no allowed user types are pruned against an empty set: the standard scopes are
+// kept, but none of their attributes are, since no schema declares them yet. A mapping the caller
+// supplied is never pruned this way, so it is still stored as sent.
+func scopeClaimPruneSet(seeded bool, allowedUserTypes []string, validAttrs map[string]bool) map[string]bool {
+	if seeded && len(allowedUserTypes) == 0 {
+		return map[string]bool{}
+	}
+	return validAttrs
+}
+
+// pruneScopeClaims drops attributes the allowed user types' schemas do not declare, keeping
+// computed ones. A scope emptied by the prune keeps its key, so it stays grantable with no claims.
+// A nil valid set leaves the mapping untouched.
+func pruneScopeClaims(oauthProfile *providers.OAuthProfile, validAttrs map[string]bool) {
+	if oauthProfile == nil || validAttrs == nil {
+		return
+	}
+	for scope, attrs := range oauthProfile.ScopeClaims {
+		kept := make([]string, 0, len(attrs))
+		for _, attr := range attrs {
+			if isComputedAttribute(attr) || validAttrs[attr] {
+				kept = append(kept, attr)
+			}
+		}
+		oauthProfile.ScopeClaims[scope] = kept
+	}
+}
+
+// seedIDTokenUserAttributes derives a new client's ID token attribute list from its scope-to-claims
+// mapping when the caller configured none. UserInfo inherits the list in applyInboundDefaults; the
+// access token and the assertion are not scope-driven and keep what was sent. Skipped without
+// allowed user types (nil validAttrs), since the mapping was then never pruned to a real schema.
+func seedIDTokenUserAttributes(oauthProfile *providers.OAuthProfile, validAttrs map[string]bool) {
+	if oauthProfile == nil || validAttrs == nil || len(oauthProfile.ScopeClaims) == 0 {
+		return
+	}
+	if oauthProfile.Token != nil && oauthProfile.Token.IDToken != nil &&
+		len(oauthProfile.Token.IDToken.UserAttributes) > 0 {
+		return
+	}
+
+	// The mapping is already seeded and pruned to the schema by this point.
+	derived := make(map[string]bool)
+	for _, attrs := range oauthProfile.ScopeClaims {
+		for _, attr := range attrs {
+			derived[attr] = true
+		}
+	}
+	if len(derived) == 0 {
+		return
+	}
+
+	attributes := slices.Collect(maps.Keys(derived))
+	slices.Sort(attributes)
+	if oauthProfile.Token == nil {
+		oauthProfile.Token = &providers.OAuthTokenConfig{}
+	}
+	if oauthProfile.Token.IDToken == nil {
+		oauthProfile.Token.IDToken = &providers.IDTokenConfig{}
+	}
+	oauthProfile.Token.IDToken.UserAttributes = attributes
+}
+
 // resolveValidUserAttributes returns the union of non-credential attribute names declared in the
-// schemas of the given allowed user types. Returns (nil, nil) when there are no allowed types or the
-// entity-type service is unavailable, signaling callers to skip attribute reconciliation.
+// schemas of the given allowed user types, with the verification claim of each email or mobile
+// attribute. Returns (nil, nil) when there are no allowed types or the entity-type service is
+// unavailable, signaling callers to skip attribute reconciliation.
 func (s *inboundClientService) resolveValidUserAttributes(
 	ctx context.Context,
 	allowedEntityTypes []string,
@@ -1345,7 +1917,8 @@ func (s *inboundClientService) resolveValidUserAttributes(
 	validAttrs := make(map[string]bool)
 	for _, entityTypeName := range allowedEntityTypes {
 		attrInfos, svcErr := s.entityType.GetAttributes(
-			security.WithRuntimeContext(ctx), entitytype.TypeCategoryUser, entityTypeName, false, true, false)
+			security.WithRuntimeContext(ctx), entitytype.TypeCategoryUser, entityTypeName,
+			entitytype.AttributeFilter{AllowNonCredential: true})
 		if svcErr != nil {
 			if svcErr.Type == tidcommon.ServerErrorType {
 				return nil, ErrUserSchemaLookupFailed
@@ -1355,14 +1928,17 @@ func (s *inboundClientService) resolveValidUserAttributes(
 		for _, info := range attrInfos {
 			validAttrs[info.Attribute] = true
 		}
+		for claim := range entitytypemodel.VerificationClaims(attrInfos) {
+			validAttrs[claim] = true
+		}
 	}
 	return validAttrs, nil
 }
 
-// stripUndeclaredUserAttributes removes from the application's token allow-lists any user attribute
-// no longer declared in the schema of its allowed user types, keeping computed attributes. The lists
-// are left holding only attributes validateUserAttributesAgainstAllowedTypes accepts. No-op when
-// there are no allowed types or the entity-type service is unavailable (matches the validator's skip).
+// stripUndeclaredUserAttributes removes from the token allow-lists and the scope-to-claims mapping
+// any user attribute no longer declared in the allowed user types' schemas, keeping computed ones.
+// Both are pruned together so a scope can never expose an attribute the lists may not carry. No-op
+// when there are no allowed types or the entity-type service is unavailable.
 func (s *inboundClientService) stripUndeclaredUserAttributes(
 	ctx context.Context,
 	allowedEntityTypes []string,
@@ -1374,13 +1950,14 @@ func (s *inboundClientService) stripUndeclaredUserAttributes(
 	for _, list := range lists {
 		configured += len(*list)
 	}
-	if configured == 0 {
+	if configured == 0 && (oauthProfile == nil || len(oauthProfile.ScopeClaims) == 0) {
 		return nil
 	}
 	validAttrs, err := s.resolveValidUserAttributes(ctx, allowedEntityTypes)
 	if err != nil || validAttrs == nil {
 		return err
 	}
+	pruneScopeClaims(oauthProfile, validAttrs)
 
 	dropped := make(map[string]bool)
 	for _, list := range lists {
@@ -1416,7 +1993,9 @@ func isComputedAttribute(attr string) bool {
 		oauth2const.ClaimOUID,
 		oauth2const.ClaimOUName,
 		oauth2const.ClaimOUHandle,
-		oauth2const.ClaimUserType:
+		oauth2const.ClaimUserType,
+		oauth2const.ClaimUserTypeHandle,
+		oauth2const.ClaimUserTypeName:
 		return true
 	}
 	return false
@@ -1483,8 +2062,19 @@ func applyInboundDefaults(c *inboundmodel.InboundClient, oauthProfile *providers
 		IDJAG:        resolveIDJAG(oauthProfile.Token),
 	}
 	oauthProfile.UserInfo = resolveUserInfo(oauthProfile.UserInfo, idToken)
-	// Persist the effective scope-to-claims mapping: standard OIDC defaults merged with any overrides.
-	oauthProfile.ScopeClaims = oauthutils.ResolveEffectiveScopeClaims(oauthProfile.ScopeClaims)
+}
+
+// seedScopeClaims gives a client the standard OIDC mapping when it is created without one; a
+// supplied mapping is stored exactly as sent. Create-only, so a scope removed later stays removed.
+// Declarative files are excluded by design: they are explicit configuration and get no defaults.
+// Reports whether the defaults were applied, so the caller can tell them apart from a mapping the
+// client supplied.
+func seedScopeClaims(oauthProfile *providers.OAuthProfile) bool {
+	if oauthProfile == nil || len(oauthProfile.ScopeClaims) > 0 {
+		return false
+	}
+	oauthProfile.ScopeClaims = oauthutils.DefaultScopeClaims()
+	return true
 }
 
 // getDefaultAssertionFromDeployment returns the assertion config from the deployment-level JWT settings.
@@ -1542,6 +2132,7 @@ func resolveOAuthTokens(in *providers.OAuthTokenConfig,
 			ValidityPeriod: in.IDToken.ValidityPeriod,
 			UserAttributes: in.IDToken.UserAttributes,
 			ResponseType:   in.IDToken.ResponseType,
+			SigningAlg:     in.IDToken.SigningAlg,
 			EncryptionAlg:  in.IDToken.EncryptionAlg,
 			EncryptionEnc:  in.IDToken.EncryptionEnc,
 		}
@@ -1687,6 +2278,7 @@ func (s *inboundClientService) walkReferencedFlows(
 		{c.RegistrationFlowID, providers.FlowTypeRegistration},
 		{c.RecoveryFlowID, providers.FlowTypeRecovery},
 		{c.SignOutFlowID, providers.FlowTypeSignOut},
+		{c.DeviceGrantFlowID, providers.FlowTypeDeviceGrant},
 	}
 	for _, start := range starts {
 		if start.id == "" {
@@ -1705,9 +2297,16 @@ func (s *inboundClientService) walkReferencedFlows(
 					return ErrFKInvalidRecoveryFlow
 				case providers.FlowTypeSignOut:
 					return ErrFKInvalidSignOutFlow
+				case providers.FlowTypeDeviceGrant:
+					return ErrFKInvalidDeviceGrantFlow
 				}
 			}
 			return ErrFKFlowServerError
+		}
+		if start.flowType == providers.FlowTypeDeviceGrant {
+			if !containsFlowType(targets, providers.FlowTypeAuthentication) {
+				return ErrFKInvalidDeviceGrantFlow
+			}
 		}
 
 		for _, t := range targets {
@@ -1727,26 +2326,22 @@ func (s *inboundClientService) walkReferencedFlows(
 				expected = c.RecoveryFlowID
 			case providers.FlowTypeSignOut:
 				expected = c.SignOutFlowID
+			case providers.FlowTypeDeviceGrant:
+				expected = c.DeviceGrantFlowID
 			default:
 				continue
 			}
 
 			if expected == "" {
 				// The inbound client has no binding for this type. On the reconcile path (create/update),
-				// we auto-fill the reg/recovery/signout binding with the reachable target and force
-				// the enable flag to false. On the validate-only path (flow update revalidation)
-				// we simply accept — no mutation, no rejection.
+				// we auto-fill the sign-out binding with the reachable target so the FK graph stays
+				// complete. Registration and recovery are never auto-filled: if the caller left the
+				// flag disabled, we must not persist a binding that will surface later as a phantom
+				// configuration and clash with a future auth-flow change.
 				if !reconcile {
 					continue
 				}
-				switch t.FlowType {
-				case providers.FlowTypeRegistration:
-					c.RegistrationFlowID = t.FlowID
-					c.IsRegistrationFlowEnabled = false
-				case providers.FlowTypeRecovery:
-					c.RecoveryFlowID = t.FlowID
-					c.IsRecoveryFlowEnabled = false
-				case providers.FlowTypeSignOut:
+				if t.FlowType == providers.FlowTypeSignOut {
 					c.SignOutFlowID = t.FlowID
 				}
 				continue
@@ -1766,4 +2361,13 @@ func (s *inboundClientService) walkReferencedFlows(
 	}
 
 	return nil
+}
+
+func containsFlowType(targets []flowmgt.CallTarget, flowType providers.FlowType) bool {
+	for _, target := range targets {
+		if target.FlowType == flowType {
+			return true
+		}
+	}
+	return false
 }

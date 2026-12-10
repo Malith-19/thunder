@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package importer
 
@@ -49,7 +34,8 @@ func (f *fakeServerConfigService) SetConfig(
 }
 
 func newServerConfigImportService(sc serverConfigAdapter) ImportServiceInterface {
-	return newImportService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, sc)
+	return newImportService(nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, sc, nil, nil, discardingBus{})
 }
 
 const serverConfigImportDoc = `resource_type: server_config
@@ -71,6 +57,23 @@ func TestImportResources_ServerConfig_SetsWritable(t *testing.T) {
 	assert.Equal(t, resourceTypeServerConfig, resp.Results[0].ResourceType)
 	assert.Equal(t, "cors", resp.Results[0].ResourceName)
 	assert.JSONEq(t, `["https://app.example.com", {"regex":"^https://x$"}]`, string(scSvc.set["cors"]))
+}
+
+func TestImportResources_ServerConfig_GatewayRefused(t *testing.T) {
+	scSvc := &fakeServerConfigService{}
+	svc := newServerConfigImportService(scSvc)
+
+	resp, err := svc.ImportResources(context.Background(), &ImportRequest{Content: `resource_type: server_config
+name: gateway
+value:
+  autoApply: true
+`})
+
+	require.Nil(t, err)
+	require.Len(t, resp.Results, 1)
+	assert.Equal(t, statusFailed, resp.Results[0].Status)
+	assert.Equal(t, "gateway", resp.Results[0].ResourceName)
+	assert.Empty(t, scSvc.set)
 }
 
 func TestImportResources_ServerConfig_DryRunDoesNotWrite(t *testing.T) {

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package connection //nolint:dupl // google mirrors github's identical shape, kept distinct per vendor
 
@@ -31,6 +16,7 @@ import (
 type googleConnectionRequest struct {
 	Name         string   `json:"name"`
 	Description  string   `json:"description,omitempty"`
+	OUID         string   `json:"ouId,omitempty"`
 	ClientID     string   `json:"clientId"`
 	ClientSecret string   `json:"clientSecret"`
 	RedirectURI  string   `json:"redirectUri"`
@@ -49,6 +35,7 @@ type googleConnectionResponse struct {
 	ID           string   `json:"id"`
 	Name         string   `json:"name"`
 	Description  string   `json:"description,omitempty"`
+	OUID         string   `json:"ouId,omitempty"`
 	Type         string   `json:"type"`
 	ClientID     string   `json:"clientId,omitempty"`
 	ClientSecret string   `json:"clientSecret,omitempty"`
@@ -61,6 +48,8 @@ type googleConnectionResponse struct {
 	TokenExchangeEnabled *bool  `json:"tokenExchangeEnabled,omitempty"`
 
 	AttributeConfiguration *providers.AttributeConfiguration `json:"attributeConfiguration,omitempty"`
+
+	connectionOwnership
 }
 
 func googleToIDPDTO(req googleConnectionRequest) (*providers.IDPDTO, error) {
@@ -96,6 +85,7 @@ func googleToIDPDTO(req googleConnectionRequest) (*providers.IDPDTO, error) {
 	return &providers.IDPDTO{
 		Name:                   req.Name,
 		Description:            req.Description,
+		OUID:                   req.OUID,
 		Type:                   providers.IDPTypeGoogle,
 		Properties:             props,
 		AttributeConfiguration: req.AttributeConfiguration,
@@ -111,6 +101,7 @@ func googleFromIDPDTO(dto providers.IDPDTO) (googleConnectionResponse, error) {
 		ID:                     dto.ID,
 		Name:                   dto.Name,
 		Description:            dto.Description,
+		OUID:                   dto.OUID,
 		Type:                   connectionTypeName(dto.Type),
 		ClientID:               values[idp.PropClientID],
 		ClientSecret:           values[idp.PropClientSecret],

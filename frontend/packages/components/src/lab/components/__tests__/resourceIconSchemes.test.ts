@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-argument */
 import {
@@ -24,8 +9,16 @@ import {
   ANONYMOUS_ENTITY_ICONS,
 } from '@thunderid/react';
 import {isAbsoluteUrl as isUrl} from '@thunderid/utils';
-import {describe, it, expect} from 'vitest';
+import {describe, it, expect, vi} from 'vitest';
 import {resolveResourceIcon} from '../resourceIconSchemes';
+
+const {resolveLogoUriMock} = vi.hoisted(() => ({resolveLogoUriMock: vi.fn()}));
+
+vi.mock('@thunderid/react', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  resolveLogoUriMock.mockImplementation(actual.resolveLogoUri as (...args: unknown[]) => unknown);
+  return {...actual, resolveLogoUri: resolveLogoUriMock};
+});
 
 describe('isUrl', () => {
   it('should recognize http and https URLs', () => {
@@ -118,5 +111,15 @@ describe('resolveResourceIcon', () => {
     const resolved = resolveResourceIcon(`avatar:shape=rounded,variant=anonymous_entity,content=${name}`);
     expect(resolved.type).toBe('image');
     expect(decodeURIComponent((resolved as {src: string}).src)).toContain(icon.color);
+  });
+
+  it('should resolve an avatar: spec to an empty emoji when avatar generation throws', () => {
+    resolveLogoUriMock.mockImplementationOnce(() => {
+      throw new URIError('URI malformed');
+    });
+    expect(resolveResourceIcon('avatar:shape=circle,variant=two_letter,colors=0,content=AB')).toEqual({
+      char: '',
+      type: 'emoji',
+    });
   });
 });

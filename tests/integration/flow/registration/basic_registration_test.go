@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package registration
 
@@ -131,7 +116,8 @@ var (
 	}
 
 	testUserType = testutils.UserType{
-		Name: "test-user-type",
+		Handle:      "test-user-type",
+		DisplayName: "Test User Type",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -162,8 +148,8 @@ var (
 
 type BasicRegistrationFlowTestSuite struct {
 	suite.Suite
-	config           *common.TestSuiteConfig
-	entityTypeID     string
+	config             *common.TestSuiteConfig
+	entityTypeID       string
 	testAppID          string
 	testOUID           string
 	testUserTypeName   string
@@ -193,7 +179,7 @@ func (ts *BasicRegistrationFlowTestSuite) SetupSuite() {
 		ts.T().Fatalf("Failed to create test user type during setup: %v", err)
 	}
 	ts.entityTypeID = schemaID
-	ts.testUserTypeName = testUserType.Name
+	ts.testUserTypeName = testUserType.Handle
 
 	// Create the registration flow
 	flowID, err := testutils.CreateFlow(testRegFlow)
@@ -220,9 +206,9 @@ func (ts *BasicRegistrationFlowTestSuite) SetupSuite() {
 		ClientID:                  "reg_flow_test_client",
 		ClientSecret:              "reg_flow_test_secret",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{testUserType.Name},
+		AllowedUserTypes:          []string{testUserType.Handle},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "userTypeName", "ouId", "ouName", "ouHandle"},
 		},
 	}
 
@@ -260,16 +246,16 @@ func (ts *BasicRegistrationFlowTestSuite) TearDownSuite() {
 		}
 	}
 
+	if ts.entityTypeID != "" {
+		if err := testutils.DeleteUserType(ts.entityTypeID); err != nil {
+			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
+		}
+	}
+
 	// Delete test organization unit
 	if ts.testOUID != "" {
 		if err := testutils.DeleteOrganizationUnit(ts.testOUID); err != nil {
 			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
-	if ts.entityTypeID != "" {
-		if err := testutils.DeleteUserType(ts.entityTypeID); err != nil {
-			ts.T().Logf("Failed to delete test user type during teardown: %v", err)
 		}
 	}
 }
@@ -340,7 +326,9 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlowSuccess() {
 	ts.Require().NotNil(jwtClaims, "JWT claims should not be nil")
 
 	// Validate JWT contains expected user type and OU ID
-	ts.Require().Equal(testUserType.Name, jwtClaims.UserType, "Expected userType to match created schema")
+	ts.Require().Equal(testUserType.Handle, jwtClaims.UserTypeHandle, "Expected userTypeHandle to match created schema")
+	ts.Require().Equal(testUserType.DisplayName, jwtClaims.UserTypeName,
+		"Expected userTypeName to match the user type's display name")
 	ts.Require().Equal(ts.testOUID, jwtClaims.OUID, "Expected ouId to match the created organization unit")
 	ts.Require().Equal(ts.testAppID, jwtClaims.Aud, "Expected aud to match the application ID")
 	ts.Require().NotEmpty(jwtClaims.Sub, "JWT subject should not be empty")
@@ -358,11 +346,36 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlowSuccess() {
 	}
 }
 
+func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlowDynamicInputsOrder() {
+	expected := []string{"email", "family_name", "given_name"}
+
+	// The schema attributes were returned in random order, so repeat to make a lucky pass unlikely.
+	for i := 0; i < 10; i++ {
+		flowStep, err := common.InitiateRegistrationFlow(ts.testAppID, false, nil, "")
+		ts.Require().NoError(err, "Failed to initiate registration flow")
+
+		inputs := map[string]string{
+			"username": common.GenerateUniqueUsername("orderuser"),
+			"password": "testpassword123",
+		}
+		step, err := common.CompleteFlow(flowStep.ExecutionID, inputs, "action_credentials",
+			flowStep.ChallengeToken)
+		ts.Require().NoError(err, "Failed to submit the credentials")
+		ts.Require().Equal("INCOMPLETE", step.FlowStatus, "Expected the schema attributes prompt")
+
+		identifiers := make([]string, 0, len(step.Data.Inputs))
+		for _, input := range step.Data.Inputs {
+			identifiers = append(identifiers, input.Identifier)
+		}
+		ts.Require().Equal(expected, identifiers, "Dynamic inputs should be ordered by attribute name")
+	}
+}
+
 func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlowDuplicateUser() {
 	// Create a test user first
 	testUser := testutils.User{
 		OUID: ts.testOUID,
-		Type: testUserType.Name,
+		Type: testUserType.Handle,
 		Attributes: json.RawMessage(`{
 			"username": "duplicateuser",
 			"password": "testpassword",
@@ -400,7 +413,8 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlowDuplicateUser
 	ts.Require().Equal("ERROR", completeFlowStep.FlowStatus, "Expected flow status to be ERROR")
 	ts.Require().Empty(completeFlowStep.Assertion, "No JWT assertion should be returned for failed registration")
 	ts.Require().NotNil(completeFlowStep.Error, "Error should be provided for duplicate user")
-	ts.Equal("User already exists", completeFlowStep.Error.Message.DefaultValue,
+	// The message names the entity category, so a duplicate agent reads "The agent already exists".
+	ts.Equal("The user already exists", completeFlowStep.Error.Message.DefaultValue,
 		"Error message should indicate duplicate username")
 }
 
@@ -470,7 +484,7 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlowInitialInvali
 	ts.Require().NotNil(jwtClaims, "JWT claims should not be nil")
 
 	// Validate JWT contains expected user type and OU ID
-	ts.Require().Equal(testUserType.Name, jwtClaims.UserType, "Expected userType to match created schema")
+	ts.Require().Equal(testUserType.Handle, jwtClaims.UserTypeHandle, "Expected userTypeHandle to match created schema")
 	ts.Require().Equal(ts.testOUID, jwtClaims.OUID, "Expected ouId to match the created organization unit")
 	ts.Require().Equal(ts.testAppID, jwtClaims.Aud, "Expected aud to match the application ID")
 	ts.Require().NotEmpty(jwtClaims.Sub, "JWT subject should not be empty")
@@ -518,7 +532,7 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlowSingleRequest
 	ts.Require().NotNil(jwtClaims, "JWT claims should not be nil")
 
 	// Validate JWT contains expected user type and OU ID
-	ts.Require().Equal(testUserType.Name, jwtClaims.UserType, "Expected userType to match created schema")
+	ts.Require().Equal(testUserType.Handle, jwtClaims.UserTypeHandle, "Expected userTypeHandle to match created schema")
 	ts.Require().Equal(ts.testOUID, jwtClaims.OUID, "Expected ouId to match the created organization unit")
 	ts.Require().Equal(ts.testAppID, jwtClaims.Aud, "Expected aud to match the application ID")
 	ts.Require().NotEmpty(jwtClaims.Sub, "JWT subject should not be empty")
@@ -550,7 +564,7 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlow_WithoutToken
 		ClientID:                  "reg_flow_test_client_no_token_config",
 		ClientSecret:              "reg_flow_test_secret_no_token_config",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{testUserType.Name},
+		AllowedUserTypes:          []string{testUserType.Handle},
 		// TokenConfig is nil - not specified
 	}
 
@@ -599,7 +613,7 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlow_WithoutToken
 	ts.Require().NotEmpty(jwtClaims.Sub, "JWT subject should not be empty")
 
 	// Verify userType and OU attributes are NOT present (since TokenConfig is not specified)
-	ts.Require().Empty(jwtClaims.UserType, "userType should NOT be present when TokenConfig is not specified")
+	ts.Require().Empty(jwtClaims.UserTypeHandle, "userTypeHandle should NOT be present when TokenConfig is not specified")
 	ts.Require().Empty(jwtClaims.OUID, "ouId should NOT be present when TokenConfig is not specified")
 	ts.Require().Empty(jwtClaims.OuName, "ouName should NOT be present when TokenConfig is not specified")
 	ts.Require().Empty(jwtClaims.OuHandle, "ouHandle should NOT be present when TokenConfig is not specified")
@@ -619,7 +633,7 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlow_WithEmptyUse
 		ClientID:                  "reg_flow_test_client_empty_attrs",
 		ClientSecret:              "reg_flow_test_secret_empty_attrs",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{testUserType.Name},
+		AllowedUserTypes:          []string{testUserType.Handle},
 		AssertionConfig: map[string]interface{}{
 			"userAttributes": []string{}, // Empty array
 		},
@@ -670,7 +684,7 @@ func (ts *BasicRegistrationFlowTestSuite) TestBasicRegistrationFlow_WithEmptyUse
 	ts.Require().NotEmpty(jwtClaims.Sub, "JWT subject should not be empty")
 
 	// Verify userType and OU attributes are NOT present (since user_attributes is empty)
-	ts.Require().Empty(jwtClaims.UserType, "userType should NOT be present when user_attributes is empty")
+	ts.Require().Empty(jwtClaims.UserTypeHandle, "userTypeHandle should NOT be present when user_attributes is empty")
 	ts.Require().Empty(jwtClaims.OUID, "ouId should NOT be present when user_attributes is empty")
 	ts.Require().Empty(jwtClaims.OuName, "ouName should NOT be present when user_attributes is empty")
 	ts.Require().Empty(jwtClaims.OuHandle, "ouHandle should NOT be present when user_attributes is empty")
@@ -864,7 +878,7 @@ func (ts *BasicRegistrationFlowTestSuite) TestSchemaDriverInputs_OptionalAttrPro
 		ClientID:                  "optional_attr_test_client",
 		ClientSecret:              "optional_attr_test_secret",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{testUserType.Name},
+		AllowedUserTypes:          []string{testUserType.Handle},
 		RegistrationFlowID:        flowID,
 		AuthFlowID:                ts.isolatedAuthFlowID,
 	})
@@ -1009,8 +1023,9 @@ func (ts *BasicRegistrationFlowTestSuite) TestSchemaDriverInputs_VerboseMeta_NoD
 // the displayName as the label, not the attribute identifier.
 func (ts *BasicRegistrationFlowTestSuite) TestSchemaDriverInputs_DisplayNameUsedAsMetaLabel() {
 	schemaWithDisplayName := testutils.UserType{
-		Name: "dn-label-test-type",
-		OUID: ts.testOUID,
+		Handle:      "dn-label-test-type",
+		DisplayName: "Dn Label Test Type",
+		OUID:        ts.testOUID,
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{"type": "string"},
 			"password": map[string]interface{}{"type": "string", "credential": true},
@@ -1047,7 +1062,7 @@ func (ts *BasicRegistrationFlowTestSuite) TestSchemaDriverInputs_DisplayNameUsed
 		ClientID:         "dn_label_test_client",
 		ClientSecret:     "dn_label_test_secret",
 		RedirectURIs:     []string{"http://localhost:3000/callback"},
-		AllowedUserTypes: []string{schemaWithDisplayName.Name},
+		AllowedUserTypes: []string{schemaWithDisplayName.Handle},
 	})
 	ts.Require().NoError(err, "Failed to create displayName test app")
 	defer func() {

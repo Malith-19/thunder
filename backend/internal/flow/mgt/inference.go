@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
@@ -27,7 +12,7 @@ import (
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/internal/flow/common"
-	"github.com/thunder-id/thunderid/internal/flow/executor"
+	"github.com/thunder-id/thunderid/internal/flow/executormeta"
 	"github.com/thunder-id/thunderid/internal/system/log"
 )
 
@@ -298,7 +283,7 @@ func (s *flowInferenceService) addDefaultLayout(node *providers.NodeDefinition) 
 // findAuthAssertNode finds the AuthAssertExecutor node in the flow and returns its ID
 func (s *flowInferenceService) findAuthAssertNode(nodes []providers.NodeDefinition) (string, bool) {
 	for _, node := range nodes {
-		if node.Executor != nil && node.Executor.Name == executor.ExecutorNameAuthAssert {
+		if node.Executor != nil && node.Executor.Name == executormeta.ExecutorNameAuthAssert {
 			return node.ID, true
 		}
 	}
@@ -308,7 +293,7 @@ func (s *flowInferenceService) findAuthAssertNode(nodes []providers.NodeDefiniti
 // hasProvisioningNode checks if a provisioning node already exists in the flow
 func (s *flowInferenceService) hasProvisioningNode(nodes []providers.NodeDefinition) bool {
 	for _, node := range nodes {
-		if node.Executor != nil && node.Executor.Name == executor.ExecutorNameProvisioning {
+		if node.Executor != nil && node.Executor.Name == executormeta.ExecutorNameProvisioning {
 			return true
 		}
 	}
@@ -345,7 +330,7 @@ func (s *flowInferenceService) createProvisioningNode(nextNodeID string, include
 		ID:   provisioningNodeID,
 		Type: string(common.NodeTypeTaskExecution),
 		Executor: &providers.ExecutorDefinition{
-			Name: executor.ExecutorNameProvisioning,
+			Name: executormeta.ExecutorNameProvisioning,
 		},
 		OnSuccess: nextNodeID,
 	}
@@ -360,7 +345,7 @@ func (s *flowInferenceService) createProvisioningNode(nextNodeID string, include
 // hasUserTypeResolverNode checks if a user type resolver node already exists in the flow
 func (s *flowInferenceService) hasUserTypeResolverNode(nodes []providers.NodeDefinition) bool {
 	for _, node := range nodes {
-		if node.Executor != nil && node.Executor.Name == executor.ExecutorNameUserTypeResolver {
+		if node.Executor != nil && node.Executor.Name == executormeta.ExecutorNameUserTypeResolver {
 			return true
 		}
 	}
@@ -376,7 +361,7 @@ func (s *flowInferenceService) createUserTypeResolverNode(
 		ID:   userTypeResolverNodeID,
 		Type: string(common.NodeTypeTaskExecution),
 		Executor: &providers.ExecutorDefinition{
-			Name: executor.ExecutorNameUserTypeResolver,
+			Name: executormeta.ExecutorNameUserTypeResolver,
 		},
 		OnIncomplete: promptNodeID,
 	}
@@ -544,8 +529,8 @@ func (s *flowInferenceService) insertPhoneInputPromptIfNeeded(
 	for _, node := range *nodes {
 		// Check for OTP generate node and capture phone input from executor inputs if defined
 		if node.Executor != nil &&
-			node.Executor.Name == executor.ExecutorNameOTPExecutor &&
-			node.Executor.Mode == executor.ExecutorModeGenerate &&
+			node.Executor.Name == executormeta.ExecutorNameOTPExecutor &&
+			node.Executor.Mode == executormeta.ExecutorModeGenerate &&
 			otpGenerateNodeID == "" {
 			otpGenerateNodeID = node.ID
 			for _, input := range node.Executor.Inputs {
@@ -606,7 +591,7 @@ func (s *flowInferenceService) insertPhoneInputPromptIfNeeded(
 	err := s.insertNodeBefore(nodes, phonePromptNode, otpGenerateNodeID)
 	if err != nil {
 		s.logger.Warn(ctx, "Failed to insert phone input prompt before OTP generate node",
-			log.String("nodeID", otpGenerateNodeID), log.Error(err))
+			log.String(log.LoggerKeyNodeID, otpGenerateNodeID), log.Error(err))
 		return
 	}
 

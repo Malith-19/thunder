@@ -1,28 +1,11 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
 import (
 	"context"
 	"testing"
-
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/thunder-id/thunderid/internal/system/config"
 
@@ -57,6 +40,7 @@ func (suite *DeclarativeModeServiceTestSuite) SetupTest() {
 		ouStore:       suite.store,
 		authzService:  newAllowAllAuthz(suite.T()),
 		transactioner: mtx,
+		bus:           discardingBus{},
 	}
 }
 
@@ -65,7 +49,7 @@ func (suite *DeclarativeModeServiceTestSuite) TearDownTest() {
 }
 
 func (suite *DeclarativeModeServiceTestSuite) TestCreateOrganizationUnit_FailsInDeclarativeMode() {
-	request := providers.OrganizationUnitRequestWithID{
+	request := OrganizationUnitRequestWithID{
 		Name:        "Test OU",
 		Handle:      "test-ou",
 		Description: "Test Description",
@@ -76,11 +60,11 @@ func (suite *DeclarativeModeServiceTestSuite) TestCreateOrganizationUnit_FailsIn
 	// Should fail with immutable resource error
 	assert.NotNil(suite.T(), err)
 	assert.Equal(suite.T(), ErrorCannotModifyDeclarativeResource.Code, err.Code)
-	assert.Equal(suite.T(), providers.OrganizationUnit{}, ou)
+	assert.Equal(suite.T(), OrganizationUnit{}, ou)
 }
 
 func (suite *DeclarativeModeServiceTestSuite) TestUpdateOrganizationUnit_FailsInDeclarativeMode() {
-	suite.store.On("GetOrganizationUnit", mock.Anything, "ou-1").Return(providers.OrganizationUnit{
+	suite.store.On("GetOrganizationUnit", mock.Anything, "ou-1").Return(OrganizationUnit{
 		ID:          "ou-1",
 		Name:        "Existing OU",
 		Handle:      "existing-ou",
@@ -88,7 +72,7 @@ func (suite *DeclarativeModeServiceTestSuite) TestUpdateOrganizationUnit_FailsIn
 	}, nil).Once()
 	suite.store.On("IsOrganizationUnitDeclarative", mock.Anything, "ou-1").Return(true).Once()
 
-	request := providers.OrganizationUnitRequestWithID{
+	request := OrganizationUnitRequestWithID{
 		Name:        "Updated OU",
 		Handle:      "updated-ou",
 		Description: "Updated Description",
@@ -99,12 +83,12 @@ func (suite *DeclarativeModeServiceTestSuite) TestUpdateOrganizationUnit_FailsIn
 	// Should fail with immutable resource error
 	assert.NotNil(suite.T(), err)
 	assert.Equal(suite.T(), ErrorCannotModifyDeclarativeResource.Code, err.Code)
-	assert.Equal(suite.T(), providers.OrganizationUnit{}, ou)
+	assert.Equal(suite.T(), OrganizationUnit{}, ou)
 }
 
 func (suite *DeclarativeModeServiceTestSuite) TestUpdateOrganizationUnitByPath_FailsInDeclarativeMode() {
 	suite.store.On("GetOrganizationUnitByPath", mock.Anything, []string{"path", "to", "ou"}).
-		Return(providers.OrganizationUnit{
+		Return(OrganizationUnit{
 			ID:          "ou-1",
 			Name:        "Existing OU",
 			Handle:      "existing-ou",
@@ -113,7 +97,7 @@ func (suite *DeclarativeModeServiceTestSuite) TestUpdateOrganizationUnitByPath_F
 		Once()
 	suite.store.On("IsOrganizationUnitDeclarative", mock.Anything, "ou-1").Return(true).Once()
 
-	request := providers.OrganizationUnitRequestWithID{
+	request := OrganizationUnitRequestWithID{
 		Name:        "Updated OU",
 		Handle:      "updated-ou",
 		Description: "Updated Description",
@@ -123,7 +107,7 @@ func (suite *DeclarativeModeServiceTestSuite) TestUpdateOrganizationUnitByPath_F
 
 	assert.NotNil(suite.T(), err)
 	assert.Equal(suite.T(), ErrorCannotModifyDeclarativeResource.Code, err.Code)
-	assert.Equal(suite.T(), providers.OrganizationUnit{}, ou)
+	assert.Equal(suite.T(), OrganizationUnit{}, ou)
 }
 
 func (suite *DeclarativeModeServiceTestSuite) TestDeleteOrganizationUnit_FailsInDeclarativeMode() {
@@ -139,7 +123,7 @@ func (suite *DeclarativeModeServiceTestSuite) TestDeleteOrganizationUnit_FailsIn
 
 func (suite *DeclarativeModeServiceTestSuite) TestDeleteOrganizationUnitByPath_FailsInDeclarativeMode() {
 	suite.store.On("GetOrganizationUnitByPath", mock.Anything, []string{"path", "to", "ou"}).
-		Return(providers.OrganizationUnit{
+		Return(OrganizationUnit{
 			ID: "ou-1",
 		}, nil).
 		Once()

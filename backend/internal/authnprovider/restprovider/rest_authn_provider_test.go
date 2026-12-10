@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package restprovider
 
@@ -24,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -49,24 +35,24 @@ func TestRestAuthnProviderTestSuite(t *testing.T) {
 func (suite *RestAuthnProviderTestSuite) setupMockClient() *httpmock.HTTPClientInterfaceMock {
 	client := httpmock.NewHTTPClientInterfaceMock(suite.T())
 	client.EXPECT().Do(mock.Anything).RunAndReturn(func(req *http.Request) (*http.Response, error) {
-		return http.DefaultClient.Do(req)
+		return http.DefaultClient.Do(req) //nolint:gosec // G704: requests go to the test's local httptest server
 	})
 	return client
 }
 
-// initRuntime installs a minimal server runtime so the REST registrar can build
-// an HTTP client (its TLS config reads GetServerRuntime).
-func (suite *RestAuthnProviderTestSuite) initRuntime() {
-	config.ResetServerRuntime()
-	suite.Require().NoError(config.InitializeServerRuntime("/tmp/test", &config.Config{}))
-	suite.T().Cleanup(config.ResetServerRuntime)
+// unguardedClients returns a factory that expects to build one unguarded client with timeout: the
+// provider's base URL is set by the deployment configuration.
+func (suite *RestAuthnProviderTestSuite) unguardedClients(
+	timeout time.Duration) *httpmock.OutboundClientFactoryInterfaceMock {
+	clients := httpmock.NewOutboundClientFactoryInterfaceMock(suite.T())
+	clients.EXPECT().NewUnguardedHTTPClient(timeout).Return(httpmock.NewHTTPClientInterfaceMock(suite.T()))
+	return clients
 }
 
 func (suite *RestAuthnProviderTestSuite) TestNewRestAuthnProvider_DefaultCorrelationHeader() {
-	suite.initRuntime()
 	p, err := Initialize(config.RestConfig{
 		BaseURL: "https://authn.example.com",
-	})
+	}, suite.unguardedClients(10*time.Second))
 	suite.Require().NoError(err)
 
 	provider := p.(*restAuthnProvider)
@@ -74,11 +60,11 @@ func (suite *RestAuthnProviderTestSuite) TestNewRestAuthnProvider_DefaultCorrela
 }
 
 func (suite *RestAuthnProviderTestSuite) TestNewRestAuthnProvider_ConfiguredCorrelationHeader() {
-	suite.initRuntime()
 	p, err := Initialize(config.RestConfig{
 		BaseURL:             "https://authn.example.com",
 		CorrelationIDHeader: "X-Trace-Token",
-	})
+		Timeout:             3,
+	}, suite.unguardedClients(3*time.Second))
 	suite.Require().NoError(err)
 
 	provider := p.(*restAuthnProvider)
@@ -86,8 +72,7 @@ func (suite *RestAuthnProviderTestSuite) TestNewRestAuthnProvider_ConfiguredCorr
 }
 
 func (suite *RestAuthnProviderTestSuite) TestNewRestAuthnProvider_MissingBaseURL() {
-	suite.initRuntime()
-	p, err := Initialize(config.RestConfig{})
+	p, err := Initialize(config.RestConfig{}, httpmock.NewOutboundClientFactoryInterfaceMock(suite.T()))
 	suite.Require().Error(err)
 	suite.Nil(p)
 }
@@ -407,4 +392,77 @@ func (suite *RestAuthnProviderTestSuite) TestEnroll_Failure() {
 	suite.NotNil(err)
 	suite.Equal(tidcommon.ClientErrorType, err.Type)
 	suite.Equal(authnprovidercm.ErrorCodeEnrollmentFailed, err.Code)
+}
+
+// --- SearchEntityReferences ---
+
+// The REST contract has no search, so an ambiguous lookup at an external provider fails closed.
+func (suite *RestAuthnProviderTestSuite) TestSearchEntityReferences_NotImplemented() {
+	provider := newRestAuthnProvider("http://unused", "", "X-Correlation-ID",
+		httpmock.NewHTTPClientInterfaceMock(suite.T()))
+	refs, svcErr := provider.SearchEntityReferences(context.Background(), map[string]interface{}{"email": "a"})
+
+	suite.Nil(refs)
+	suite.Require().NotNil(svcErr)
+	suite.Equal(authnprovidercm.ErrorCodeNotImplemented, svcErr.Code)
+}
+
+// --- StoreAccountLink ---
+
+func (suite *RestAuthnProviderTestSuite) TestStoreAccountLink_PostsTheDocumentedBody() {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		suite.Equal("/link-account", r.URL.Path)
+		suite.Equal(http.MethodPost, r.Method)
+
+		var req storeAccountLinkRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		suite.Equal("idp-a", req.IDPID)
+		suite.Equal("sub-1", req.Sub)
+		token, _ := req.EntityReferenceToken.(map[string]interface{})
+		suite.Equal("user123", token["userID"])
+
+		// The success response carries no body.
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	provider := newRestAuthnProvider(ts.URL, "apikey123", "X-Correlation-ID", suite.setupMockClient())
+	token := map[string]interface{}{"userID": "user123"}
+
+	suite.Nil(provider.StoreAccountLink(context.Background(), token, "idp-a", "sub-1"))
+}
+
+func (suite *RestAuthnProviderTestSuite) TestStoreAccountLink_ClientErrorDecodes() {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"code":        authnprovidercm.ErrorCodeInvalidRequest,
+			"message":     "Unsupported",
+			"description": "This provider does not store account links",
+		})
+	}))
+	defer ts.Close()
+
+	provider := newRestAuthnProvider(ts.URL, "", "X-Correlation-ID", suite.setupMockClient())
+	svcErr := provider.StoreAccountLink(context.Background(),
+		map[string]interface{}{"userID": "user123"}, "idp-a", "sub-1")
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(tidcommon.ClientErrorType, svcErr.Type)
+	suite.Equal(authnprovidercm.ErrorCodeInvalidRequest, svcErr.Code)
+}
+
+func (suite *RestAuthnProviderTestSuite) TestStoreAccountLink_ServerErrorIsInternal() {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "SOME-500", "message": "boom"})
+	}))
+	defer ts.Close()
+
+	provider := newRestAuthnProvider(ts.URL, "", "X-Correlation-ID", suite.setupMockClient())
+	svcErr := provider.StoreAccountLink(context.Background(),
+		map[string]interface{}{"userID": "user123"}, "idp-a", "sub-1")
+
+	suite.Require().NotNil(svcErr)
+	suite.Equal(tidcommon.ServerErrorType, svcErr.Type)
 }

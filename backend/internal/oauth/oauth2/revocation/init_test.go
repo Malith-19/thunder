@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package revocation
 
@@ -28,8 +13,10 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
+	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/discovery"
 	"github.com/thunder-id/thunderid/internal/system/config"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 	"github.com/thunder-id/thunderid/tests/mocks/jose/jwtmock"
 	"github.com/thunder-id/thunderid/tests/mocks/oauth/oauth2/discoverymock"
 )
@@ -57,10 +44,6 @@ func (suite *InitTestSuite) SetupTest() {
 
 	suite.mockJWTService = jwtmock.NewJWTServiceInterfaceMock(suite.T())
 	suite.mockDiscoveryService = discoverymock.NewDiscoveryServiceInterfaceMock(suite.T())
-	suite.mockDiscoveryService.On("GetOAuth2AuthorizationServerMetadata", mock.Anything).
-		Return(&discovery.OAuth2AuthorizationServerMetadata{
-			RevocationEndpoint: "https://localhost:8090/oauth2/revoke",
-		})
 }
 
 func (suite *InitTestSuite) TearDownTest() {
@@ -68,10 +51,9 @@ func (suite *InitTestSuite) TearDownTest() {
 }
 
 func (suite *InitTestSuite) TestInitialize() {
-	mux := http.NewServeMux()
+	enforcementService, revocationService, err := Initialize(revocationConfig(10), suite.mockJWTService, nil)
 
-	enforcementService, revocationService := Initialize(
-		mux, suite.mockJWTService, nil, nil, suite.mockDiscoveryService, nil, time.Hour, true)
+	assert.NoError(suite.T(), err)
 
 	assert.NotNil(suite.T(), enforcementService)
 	assert.Implements(suite.T(), (*EnforcementServiceInterface)(nil), enforcementService)
@@ -82,9 +64,16 @@ func (suite *InitTestSuite) TestInitialize() {
 }
 
 func (suite *InitTestSuite) TestInitialize_RegistersRoutes() {
+	suite.mockDiscoveryService.On("GetOAuth2AuthorizationServerMetadata", mock.Anything).
+		Return(&discovery.OAuth2AuthorizationServerMetadata{
+			RevocationEndpoint: "https://localhost:8090/oauth2/revoke",
+		})
 	mux := http.NewServeMux()
+	_, revocationService, err := Initialize(revocationConfig(10), suite.mockJWTService, nil)
+	assert.NoError(suite.T(), err)
 
-	Initialize(mux, suite.mockJWTService, nil, nil, suite.mockDiscoveryService, nil, time.Hour, true)
+	RegisterRoutes(mux, suite.mockJWTService, nil, nil, suite.mockDiscoveryService, revocationService, nil, nil,
+		engineconfig.ClientAssertionConfig{}, 0, discardingBus{})
 
 	// The pattern includes the method because of CORS middleware wrapping.
 	_, pattern := mux.Handler(&http.Request{Method: "POST", URL: &url.URL{Path: "/oauth2/revoke"}})
@@ -92,4 +81,46 @@ func (suite *InitTestSuite) TestInitialize_RegistersRoutes() {
 
 	_, pattern = mux.Handler(&http.Request{Method: "OPTIONS", URL: &url.URL{Path: "/oauth2/revoke"}})
 	assert.Contains(suite.T(), pattern, "/oauth2/revoke")
+}
+
+func (suite *InitTestSuite) TestInitialize_RejectsNegativeMaxEntriesPerChange() {
+	enforcementService, revocationService, err := Initialize(revocationConfig(-1), suite.mockJWTService, nil)
+
+	assert.ErrorContains(suite.T(), err, "oauth.revocation.criteria.max_entries_per_change")
+	assert.Nil(suite.T(), enforcementService)
+	assert.Nil(suite.T(), revocationService)
+}
+
+func (suite *InitTestSuite) TestInitialize_ReadsTheOAuthConfig() {
+	cfg := revocationConfig(7)
+	cfg.OAuth.RefreshToken.ValidityPeriod = 7200
+	explicit := false
+	cfg.OAuth.Revocation.TokenFamily.OnExplicitRevoke = &explicit
+	cfg.JWT.Leeway = 30
+
+	_, writeService, err := Initialize(cfg, suite.mockJWTService, nil)
+
+	suite.Require().NoError(err)
+	svc, ok := writeService.(*revocationService)
+	suite.Require().True(ok)
+	suite.Equal(7, svc.maxEntriesPerChange)
+	suite.Equal(2*time.Hour, svc.tokenFamilyLifetime)
+	suite.False(svc.revokeTokenFamily)
+	suite.Equal(30*time.Second, svc.validationLeeway)
+}
+
+func (suite *InitTestSuite) TestInitialize_ZeroMaxEntriesPerChangeIsKept() {
+	_, writeService, err := Initialize(revocationConfig(0), suite.mockJWTService, nil)
+
+	suite.Require().NoError(err)
+	svc, ok := writeService.(*revocationService)
+	suite.Require().True(ok)
+	suite.Equal(0, svc.maxEntriesPerChange)
+}
+
+func revocationConfig(maxEntriesPerChange int) oauthconfig.Config {
+	cfg := oauthconfig.Config{}
+	cfg.OAuth.RefreshToken.ValidityPeriod = 3600
+	cfg.OAuth.Revocation.Criteria.MaxEntriesPerChange = maxEntriesPerChange
+	return cfg
 }

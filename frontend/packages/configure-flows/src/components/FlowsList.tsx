@@ -1,0 +1,113 @@
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
+
+import {QueryErrorNotice, useFlowListColumns} from '@thunderid/components';
+import {useCapabilitiesContext, useProjectScope} from '@thunderid/contexts';
+import {useDataGridLocaleText} from '@thunderid/hooks';
+import {useLogger} from '@thunderid/logger/react';
+import {ListingTable} from '@wso2/oxygen-ui';
+import {useCallback, useState, type JSX} from 'react';
+import {useTranslation} from 'react-i18next';
+import {useNavigate} from 'react-router';
+import FlowDeleteDialog from './FlowDeleteDialog';
+import useGetFlows from '../api/useGetFlows';
+import useFlowRoutes from '../hooks/useFlowRoutes';
+import type {BasicFlowDefinition} from '../models/responses';
+
+export default function FlowsList(): JSX.Element {
+  const navigate = useNavigate();
+  const flowRoutes = useFlowRoutes();
+  const {t} = useTranslation();
+  const logger = useLogger('FlowsList');
+  const dataGridLocaleText = useDataGridLocaleText();
+  const {projectId} = useProjectScope();
+  const {can} = useCapabilitiesContext();
+  const {data, isLoading, error, refetch} = useGetFlows({projectId});
+  const visibleFlows = data?.flows ?? [];
+
+  // Resolves an error through the `flows` catalog. `t` defaults to the `common` namespace, so
+  // this forwards explicit `ns:` prefixes unchanged and prefixes bare keys with `flows:`, per
+  // getErrorMessage's namespace-resolution contract.
+  const tForErrors = useCallback(
+    (key: string, options?: Record<string, unknown>): string => t(key.includes(':') ? key : `flows:${key}`, options),
+    [t],
+  );
+
+  const [selectedFlow, setSelectedFlow] = useState<BasicFlowDefinition | null>(null);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState<boolean>(false);
+
+  const handleDeleteClick = useCallback((flow: BasicFlowDefinition): void => {
+    setSelectedFlow(flow);
+    setDeleteDialogOpen(true);
+  }, []);
+
+  const handleDeleteDialogClose = (): void => {
+    setDeleteDialogOpen(false);
+    setSelectedFlow(null);
+  };
+
+  const handleOpenClick = useCallback(
+    (flow: BasicFlowDefinition): void => {
+      (async (): Promise<void> => {
+        await navigate(flowRoutes.flows.detail(flow.id));
+      })().catch((_error: unknown) => {
+        logger.error('Failed to navigate to flow builder', {error: _error, flowId: flow.id});
+      });
+    },
+    [flowRoutes, logger, navigate],
+  );
+
+  const columns = useFlowListColumns<BasicFlowDefinition>({
+    onOpen: handleOpenClick,
+    onDelete: can('flow', 'delete') ? handleDeleteClick : undefined,
+  });
+
+  if (error) {
+    return (
+      <QueryErrorNotice
+        error={error}
+        t={tForErrors}
+        variant="block"
+        title={t('flows:listing.error.title')}
+        fallbackKey="listing.error.unknown"
+        fallbackDefaultValue="An unknown error occurred"
+        onRetry={() => void refetch()}
+      />
+    );
+  }
+
+  return (
+    <>
+      <ListingTable.Provider variant="data-grid-card" loading={isLoading}>
+        <ListingTable.Container disablePaper>
+          <ListingTable.DataGrid
+            rows={visibleFlows}
+            columns={columns}
+            getRowId={(row): string => (row as BasicFlowDefinition).id}
+            onRowClick={(params) => {
+              handleOpenClick(params.row as BasicFlowDefinition);
+            }}
+            initialState={{
+              pagination: {
+                paginationModel: {pageSize: 10},
+              },
+            }}
+            pageSizeOptions={[5, 10, 25, 50]}
+            disableRowSelectionOnClick
+            // Filtering is not wired end to end, so the column filter panel stays hidden.
+            disableColumnFilter
+            localeText={dataGridLocaleText}
+            autoHeight
+            sx={{
+              '& .MuiDataGrid-row': {
+                cursor: 'pointer',
+              },
+            }}
+          />
+        </ListingTable.Container>
+      </ListingTable.Provider>
+
+      <FlowDeleteDialog open={deleteDialogOpen} flowId={selectedFlow?.id ?? null} onClose={handleDeleteDialogClose} />
+    </>
+  );
+}

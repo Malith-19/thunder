@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package middleware
 
@@ -186,6 +171,46 @@ func TestCorrelationIDMiddleware_ResponseHeaderAlwaysSet(t *testing.T) {
 	correlationID := w.Header().Get("X-Correlation-ID")
 	if correlationID == "" {
 		t.Error("Expected X-Correlation-ID header to be set in response")
+	}
+}
+
+func TestCorrelationIDMiddleware_EchoesXRequestID(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+
+	middleware := CorrelationIDMiddleware(handler)
+
+	req := httptest.NewRequest("POST", "/test", nil)
+	req.Header.Set("X-Correlation-ID", "correlation-id")
+	req.Header.Set("X-Request-ID", "request-id")
+	w := httptest.NewRecorder()
+
+	middleware.ServeHTTP(w, req)
+
+	if got := w.Header().Get("X-Request-ID"); got != "request-id" {
+		t.Errorf("Expected X-Request-ID response header request-id, got %q", got)
+	}
+	if got := w.Header().Get("X-Correlation-ID"); got != "correlation-id" {
+		t.Errorf("Expected X-Correlation-ID response header correlation-id, got %q", got)
+	}
+}
+
+func TestCorrelationIDMiddleware_NoXRequestIDWhenAbsent(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	middleware := CorrelationIDMiddleware(handler)
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	req.Header.Set("X-Trace-ID", "trace-id")
+	w := httptest.NewRecorder()
+
+	middleware.ServeHTTP(w, req)
+
+	if got := w.Header().Get("X-Request-ID"); got != "" {
+		t.Errorf("Expected no X-Request-ID response header, got %q", got)
 	}
 }
 

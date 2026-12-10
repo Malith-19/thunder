@@ -1,26 +1,13 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package group
 
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
@@ -86,6 +73,7 @@ func (f *fileBasedGroupStore) GetGroupList(ctx context.Context, limit, offset in
 			Name:        grpData.Name,
 			Description: grpData.Description,
 			OUID:        grpData.OUID,
+			ProjectID:   grpData.ProjectID,
 			IsReadOnly:  true,
 		})
 	}
@@ -100,6 +88,61 @@ func (f *fileBasedGroupStore) GetGroupList(ctx context.Context, limit, offset in
 	}
 
 	return groups[start:end], nil
+}
+
+// GetGroupListCountOutsideProjects returns the number of declared groups that belong to no project.
+func (f *fileBasedGroupStore) GetGroupListCountOutsideProjects(ctx context.Context) (int, error) {
+	groups, err := f.groupsOutsideProjects(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return len(groups), nil
+}
+
+// GetGroupListOutsideProjects returns a page of the declared groups that belong to no project.
+func (f *fileBasedGroupStore) GetGroupListOutsideProjects(
+	ctx context.Context, limit, offset int,
+) ([]GroupBasicDAO, error) {
+	groups, err := f.groupsOutsideProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	start := max(offset, 0)
+	if start >= len(groups) {
+		return []GroupBasicDAO{}, nil
+	}
+	end := min(start+max(limit, 0), len(groups))
+	return groups[start:end], nil
+}
+
+// groupsOutsideProjects returns the declared groups that belong to no project.
+func (f *fileBasedGroupStore) groupsOutsideProjects(ctx context.Context) ([]GroupBasicDAO, error) {
+	list, err := f.GenericFileBasedStore.List()
+	if err != nil {
+		return nil, err
+	}
+
+	groups := make([]GroupBasicDAO, 0, len(list))
+	for _, item := range list {
+		grpData, err := groupFromDeclarativeData(item.ID.ID, item.Data)
+		if err != nil {
+			log.GetLogger().Warn(ctx, "Skipping malformed group in groupsOutsideProjects",
+				log.String("groupID", item.ID.ID), log.Error(err))
+			continue
+		}
+		if grpData.ProjectID != "" {
+			continue
+		}
+		groups = append(groups, GroupBasicDAO{
+			ID:          grpData.ID,
+			Name:        grpData.Name,
+			Description: grpData.Description,
+			OUID:        grpData.OUID,
+			IsReadOnly:  true,
+		})
+	}
+	return groups, nil
 }
 
 // GetGroupListCountByOUIDs returns the count of groups belonging to any of the given OUs.
@@ -132,6 +175,69 @@ func (f *fileBasedGroupStore) GetGroupListCountByOUIDs(ctx context.Context, ouID
 	return count, nil
 }
 
+// GetGroupListCountByProject returns the number of declared groups of a project, narrowed to the ones the
+// given organization units own when ouIDs is not empty.
+func (f *fileBasedGroupStore) GetGroupListCountByProject(
+	ctx context.Context, projectID string, ouIDs []string,
+) (int, error) {
+	groups, err := f.groupsByProject(ctx, projectID, ouIDs)
+	if err != nil {
+		return 0, err
+	}
+	return len(groups), nil
+}
+
+// GetGroupListByProject returns a page of the declared groups of a project, narrowed to the ones the given
+// organization units own when ouIDs is not empty.
+func (f *fileBasedGroupStore) GetGroupListByProject(
+	ctx context.Context, projectID string, ouIDs []string, limit, offset int,
+) ([]GroupBasicDAO, error) {
+	groups, err := f.groupsByProject(ctx, projectID, ouIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	start := max(offset, 0)
+	if start >= len(groups) {
+		return []GroupBasicDAO{}, nil
+	}
+	end := min(start+max(limit, 0), len(groups))
+	return groups[start:end], nil
+}
+
+// groupsByProject returns the declared groups of a project, narrowed to the ones the given organization
+// units own when ouIDs is not empty.
+func (f *fileBasedGroupStore) groupsByProject(
+	ctx context.Context, projectID string, ouIDs []string,
+) ([]GroupBasicDAO, error) {
+	list, err := f.GenericFileBasedStore.List()
+	if err != nil {
+		return nil, err
+	}
+
+	groups := make([]GroupBasicDAO, 0, len(list))
+	for _, item := range list {
+		grpData, err := groupFromDeclarativeData(item.ID.ID, item.Data)
+		if err != nil {
+			log.GetLogger().Warn(ctx, "Skipping malformed group in groupsByProject",
+				log.String("groupID", item.ID.ID), log.Error(err))
+			continue
+		}
+		if grpData.ProjectID != projectID || (len(ouIDs) > 0 && !slices.Contains(ouIDs, grpData.OUID)) {
+			continue
+		}
+		groups = append(groups, GroupBasicDAO{
+			ID:          grpData.ID,
+			Name:        grpData.Name,
+			Description: grpData.Description,
+			OUID:        grpData.OUID,
+			ProjectID:   grpData.ProjectID,
+			IsReadOnly:  true,
+		})
+	}
+	return groups, nil
+}
+
 // GetGroupListByOUIDs returns a paginated list of groups belonging to any of the given OUs.
 func (f *fileBasedGroupStore) GetGroupListByOUIDs(
 	ctx context.Context, ouIDs []string, limit, offset int,
@@ -162,6 +268,7 @@ func (f *fileBasedGroupStore) GetGroupListByOUIDs(
 				Name:        grpData.Name,
 				Description: grpData.Description,
 				OUID:        grpData.OUID,
+				ProjectID:   grpData.ProjectID,
 				IsReadOnly:  true,
 			})
 		}
@@ -212,6 +319,7 @@ func (f *fileBasedGroupStore) GetGroup(ctx context.Context, id string) (GroupDAO
 		Name:        grpData.Name,
 		Description: grpData.Description,
 		OUID:        grpData.OUID,
+		ProjectID:   grpData.ProjectID,
 		Members:     members,
 		IsReadOnly:  true,
 	}, nil
@@ -252,6 +360,30 @@ func (f *fileBasedGroupStore) GetGroupMembers(
 	}
 
 	return members[start:end], nil
+}
+
+// GetGroupMember returns the group's direct member with the given ID, or nil when there is none.
+func (f *fileBasedGroupStore) GetGroupMember(ctx context.Context, groupID, memberID string) (*Member, error) {
+	data, err := f.GenericFileBasedStore.Get(groupID)
+	if err != nil {
+		if isGroupNotFoundError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	grpData, err := groupFromDeclarativeData(groupID, data)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := range grpData.Members {
+		if grpData.Members[i].ID == memberID {
+			member := grpData.Members[i]
+			return &member, nil
+		}
+	}
+	return nil, nil
 }
 
 // GetGroupMemberCount returns the total count of members in a group.
@@ -392,6 +524,7 @@ func (f *fileBasedGroupStore) GetGroupsByOrganizationUnit(
 				Name:        grpData.Name,
 				Description: grpData.Description,
 				OUID:        grpData.OUID,
+				ProjectID:   grpData.ProjectID,
 				IsReadOnly:  true,
 			})
 		}
@@ -432,6 +565,12 @@ func (f *fileBasedGroupStore) DeleteMembershipsByMember(
 	return 0, nil
 }
 
+// GetMemberGroupIDs returns nothing for the file-based store: declarative groups hold no mutable
+// runtime memberships.
+func (f *fileBasedGroupStore) GetMemberGroupIDs(_ context.Context, _, _ string) ([]string, error) {
+	return nil, nil
+}
+
 // GetGroupsByIDs returns groups matching any of the given IDs.
 func (f *fileBasedGroupStore) GetGroupsByIDs(ctx context.Context, groupIDs []string) ([]GroupBasicDAO, error) {
 	if len(groupIDs) == 0 {
@@ -465,11 +604,59 @@ func (f *fileBasedGroupStore) GetGroupsByIDs(ctx context.Context, groupIDs []str
 			Name:        grpData.Name,
 			Description: grpData.Description,
 			OUID:        grpData.OUID,
+			ProjectID:   grpData.ProjectID,
 			IsReadOnly:  true,
 		})
 	}
 
 	return groups, nil
+}
+
+// GetGroupsByNames returns groups matching any of the given names, regardless of organization unit.
+func (f *fileBasedGroupStore) GetGroupsByNames(ctx context.Context, names []string) ([]GroupBasicDAO, error) {
+	if len(names) == 0 {
+		return []GroupBasicDAO{}, nil
+	}
+
+	wanted := make(map[string]bool, len(names))
+	for _, name := range names {
+		wanted[name] = true
+	}
+
+	list, err := f.GenericFileBasedStore.List()
+	if err != nil {
+		return nil, err
+	}
+
+	groups := make([]GroupBasicDAO, 0, len(names))
+	for _, item := range list {
+		grpData, err := groupFromDeclarativeData(item.ID.ID, item.Data)
+		if err != nil {
+			log.GetLogger().Warn(ctx, "Skipping malformed group in GetGroupsByNames",
+				log.String("groupID", item.ID.ID),
+				log.Error(err))
+			continue
+		}
+		if !wanted[grpData.Name] {
+			continue
+		}
+		groups = append(groups, GroupBasicDAO{
+			ID:          grpData.ID,
+			Name:        grpData.Name,
+			Description: grpData.Description,
+			OUID:        grpData.OUID,
+			ProjectID:   grpData.ProjectID,
+			IsReadOnly:  true,
+		})
+	}
+
+	return groups, nil
+}
+
+// IsGroupMemberDeclarative reports whether the group's declaration lists the member.
+func (f *fileBasedGroupStore) IsGroupMemberDeclarative(ctx context.Context, groupID, memberID string) (bool, error) {
+	member, err := f.GetGroupMember(ctx, groupID, memberID)
+	return member != nil, err
 }
 
 // IsGroupDeclarative returns true for all groups in the file-based store.
@@ -553,6 +740,52 @@ func (f *fileBasedGroupStore) GetTransitiveGroupsForEntity(
 	}
 
 	return result, nil
+}
+
+// GetTransitiveAncestorGroups resolves the ancestor chain of a single group.
+func (f *fileBasedGroupStore) GetTransitiveAncestorGroups(
+	ctx context.Context, groupID string,
+) ([]string, error) {
+	return resolveTransitiveGroupAncestors(ctx, f, groupID)
+}
+
+// GetDirectGroupParents retrieves the IDs of declarative groups that directly contain any of the
+// given groups as a nested member.
+func (f *fileBasedGroupStore) GetDirectGroupParents(
+	ctx context.Context, groupIDs []string,
+) ([]string, error) {
+	if len(groupIDs) == 0 {
+		return []string{}, nil
+	}
+
+	list, err := f.GenericFileBasedStore.List()
+	if err != nil {
+		return nil, err
+	}
+
+	wanted := make(map[string]bool, len(groupIDs))
+	for _, id := range groupIDs {
+		wanted[id] = true
+	}
+
+	parents := make([]string, 0)
+	for _, item := range list {
+		grpData, err := groupFromDeclarativeData(item.ID.ID, item.Data)
+		if err != nil {
+			// Return the error rather than skipping: a skipped entry could be a parent, and this
+			// result feeds an authorization decision. GetTransitiveGroupsForEntity keeps skipping,
+			// since it feeds listings.
+			return nil, fmt.Errorf("declarative group %q could not be parsed while resolving "+
+				"group ancestors: %w", item.ID.ID, err)
+		}
+		for _, member := range grpData.Members {
+			if member.Type == MemberTypeGroup && wanted[member.ID] {
+				parents = append(parents, grpData.ID)
+				break
+			}
+		}
+	}
+	return parents, nil
 }
 
 // isGroupNotFoundError checks whether the error signals a missing entity.

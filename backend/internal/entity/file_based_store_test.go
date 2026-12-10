@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entity
 
@@ -125,9 +110,14 @@ func (s *FileBasedStoreTestSuite) TestUnsupportedMutations() {
 
 	s.Error(s.store.UpdateEntity(s.ctx, &e))
 	s.Error(s.store.UpdateSystemAttributes(s.ctx, "e4", nil))
+	s.Error(s.store.UpdateOwnership(s.ctx, "e4", "ou2", testProjectID))
 	s.Error(s.store.UpdateCredentials(s.ctx, "e4", nil))
 	s.Error(s.store.UpdateSystemCredentials(s.ctx, "e4", nil))
 	s.Error(s.store.DeleteEntity(s.ctx, "e4"))
+	_, err := s.store.LockEntity(s.ctx, "e4")
+	s.Error(err)
+	_, err = s.store.LockEntityWithCredentials(s.ctx, "e4")
+	s.Error(err)
 }
 
 func (s *FileBasedStoreTestSuite) TestIdentifyEntity_NoMatch() {
@@ -144,6 +134,25 @@ func (s *FileBasedStoreTestSuite) TestIdentifyEntity_OneMatch() {
 	s.Equal("e6", *id)
 }
 
+func (s *FileBasedStoreTestSuite) TestIdentifyEntity_ArrayItemMatch() {
+	attrs, _ := json.Marshal(map[string]interface{}{"email": []string{"primary@test.com", "secondary@test.com"}})
+	s.seedEntity(providers.Entity{ID: "arr1", Category: providers.EntityCategoryUser, Attributes: attrs})
+
+	id, err := s.store.IdentifyEntity(s.ctx, map[string]interface{}{"email": "secondary@test.com"})
+	s.NoError(err)
+	s.Equal("arr1", *id)
+}
+
+func (s *FileBasedStoreTestSuite) TestIdentifyEntity_ArrayItemSharedWithScalar_Ambiguous() {
+	arrayAttrs, _ := json.Marshal(map[string]interface{}{"email": []string{"shared@test.com", "other@test.com"}})
+	scalarAttrs, _ := json.Marshal(map[string]interface{}{"email": "shared@test.com"})
+	s.seedEntity(providers.Entity{ID: "arr2", Category: providers.EntityCategoryUser, Attributes: arrayAttrs})
+	s.seedEntity(providers.Entity{ID: "scl2", Category: providers.EntityCategoryUser, Attributes: scalarAttrs})
+
+	_, err := s.store.IdentifyEntity(s.ctx, map[string]interface{}{"email": "shared@test.com"})
+	s.ErrorIs(err, ErrAmbiguousEntity)
+}
+
 func (s *FileBasedStoreTestSuite) TestIdentifyEntity_MultipleMatches() {
 	attrs1, _ := json.Marshal(map[string]interface{}{"email": "dup@test.com"})
 	attrs2, _ := json.Marshal(map[string]interface{}{"email": "dup@test.com"})
@@ -154,6 +163,39 @@ func (s *FileBasedStoreTestSuite) TestIdentifyEntity_MultipleMatches() {
 
 	_, err := s.store.IdentifyEntity(s.ctx, map[string]interface{}{"email": "dup@test.com"})
 	s.Error(err)
+}
+
+func (s *FileBasedStoreTestSuite) seedLinkedEntity(id, linkedIDs string) {
+	s.seedEntity(providers.Entity{ID: id, Category: providers.EntityCategoryUser,
+		SystemAttributes: json.RawMessage(`{"linkedIds":` + linkedIDs + `}`)})
+}
+
+func (s *FileBasedStoreTestSuite) TestResolveLinkedAccounts_OneMatch() {
+	s.seedLinkedEntity("linked1", `{"idp-a":{"sub-1":{}}}`)
+	s.seedLinkedEntity("other1", `{"idp-a":{"sub-2":{}}}`)
+
+	ids, err := s.store.ResolveLinkedAccounts(s.ctx, "idp-a", "sub-1")
+	s.Require().NoError(err)
+	s.Equal([]string{"linked1"}, ids)
+}
+
+func (s *FileBasedStoreTestSuite) TestResolveLinkedAccounts_NoMatch() {
+	s.seedEntity(makeTestEntity("plain1", "user", "ou1"))
+	s.seedLinkedEntity("linked2", `{"idp-b":{"sub-1":{}}}`)
+	s.seedLinkedEntity("malformed1", `"not-an-object"`)
+
+	ids, err := s.store.ResolveLinkedAccounts(s.ctx, "idp-a", "sub-1")
+	s.Require().NoError(err)
+	s.Empty(ids)
+}
+
+func (s *FileBasedStoreTestSuite) TestResolveLinkedAccounts_MultipleMatches() {
+	s.seedLinkedEntity("linked3", `{"idp-a":{"sub-1":{}}}`)
+	s.seedLinkedEntity("linked4", `{"idp-a":{"sub-1":{}}}`)
+
+	ids, err := s.store.ResolveLinkedAccounts(s.ctx, "idp-a", "sub-1")
+	s.Require().NoError(err)
+	s.ElementsMatch([]string{"linked3", "linked4"}, ids)
 }
 
 func (s *FileBasedStoreTestSuite) TestGetEntityListCount_WithCategoryAndFilter() {
@@ -211,6 +253,69 @@ func (s *FileBasedStoreTestSuite) TestGetEntityListByOUIDs_WithFilter() {
 	s.NoError(err)
 	s.Len(list, 1)
 	s.Equal("flt1", list[0].ID)
+}
+
+// A system attribute filter matches the system attributes only, never a schema attribute of the same
+// name; the other filters match as the list filters do.
+func (s *FileBasedStoreTestSuite) TestGetEntityListBySystemAttributes() {
+	withSystemAttrs := func(e providers.Entity, owner string) providers.Entity {
+		e.SystemAttributes, _ = json.Marshal(map[string]interface{}{"owner": owner})
+		return e
+	}
+	s.seedEntity(withSystemAttrs(makeTestEntity("own1", "agent", "ou-A"), "user-1"))
+	s.seedEntity(withSystemAttrs(makeTestEntity("own2", "agent", "ou-B"), "user-1"))
+	s.seedEntity(withSystemAttrs(makeTestEntity("other", "agent", "ou-A"), "user-2"))
+	s.seedEntity(withSystemAttrs(makeTestEntity("app1", "app", "ou-A"), "user-1"))
+	schemaOwner := makeTestEntity("schema", "agent", "ou-A")
+	schemaOwner.Attributes, _ = json.Marshal(map[string]interface{}{"owner": "user-1"})
+	s.seedEntity(schemaOwner)
+
+	byOwner := SystemAttributeQuery{SystemAttributes: map[string]interface{}{"owner": "user-1"}}
+	count, err := s.store.GetEntityListCountBySystemAttributes(s.ctx, "agent", byOwner)
+	s.NoError(err)
+	s.Equal(2, count)
+
+	list, err := s.store.GetEntityListBySystemAttributes(s.ctx, "agent", byOwner, 1, 0)
+	s.NoError(err)
+	s.Len(list, 1)
+
+	withAttr := byOwner
+	withAttr.Attributes = map[string]interface{}{"email": "own1@test.com"}
+	list, err = s.store.GetEntityListBySystemAttributes(s.ctx, "agent", withAttr, 10, 0)
+	s.NoError(err)
+	s.Require().Len(list, 1)
+	s.Equal("own1", list[0].ID)
+
+	count, err = s.store.GetEntityListCountBySystemAttributes(s.ctx, "agent", SystemAttributeQuery{})
+	s.NoError(err)
+	s.Zero(count, "no system attribute filter matches nothing")
+}
+
+func (s *FileBasedStoreTestSuite) TestGetEntityListBySystemAttributesAndOUIDs() {
+	withOwner := func(e providers.Entity, owner string) providers.Entity {
+		e.SystemAttributes, _ = json.Marshal(map[string]interface{}{"owner": owner})
+		return e
+	}
+	s.seedEntity(withOwner(makeTestEntity("ouA1", "agent", "ou-A"), "user-1"))
+	s.seedEntity(withOwner(makeTestEntity("ouB1", "agent", "ou-B"), "user-1"))
+	s.seedEntity(withOwner(makeTestEntity("ouB2", "agent", "ou-B"), "user-2"))
+
+	byOwner := SystemAttributeQuery{SystemAttributes: map[string]interface{}{"owner": "user-1"}}
+	count, err := s.store.GetEntityListCountBySystemAttributesAndOUIDs(s.ctx, "agent", byOwner, []string{"ou-B"})
+	s.NoError(err)
+	s.Equal(1, count)
+
+	list, err := s.store.GetEntityListBySystemAttributesAndOUIDs(
+		s.ctx, "agent", byOwner, []string{"ou-A", "ou-B"}, 1, 1)
+	s.NoError(err)
+	s.Len(list, 1, "paginated within the OUs")
+
+	count, err = s.store.GetEntityListCountBySystemAttributesAndOUIDs(s.ctx, "agent", byOwner, []string{})
+	s.NoError(err)
+	s.Zero(count, "an empty OU list matches nothing")
+	count, err = s.store.GetEntityListCountBySystemAttributesAndOUIDs(s.ctx, "agent", byOwner, nil)
+	s.NoError(err)
+	s.Zero(count, "a nil OU list matches nothing")
 }
 
 func (s *FileBasedStoreTestSuite) TestGetGroupCountForEntity() {
@@ -309,6 +414,17 @@ func (s *FileBasedStoreTestSuite) TestMatchesFilters() {
 	s.False(matchesFilters(json.RawMessage(`invalid-json`), map[string]interface{}{"k": "v"}))
 }
 
+func (s *FileBasedStoreTestSuite) TestMatchesFilters_ArrayMatchesAnyElement() {
+	attrs := json.RawMessage(`{"email":["a@b.com","c@d.com"],"codes":[1,2],"nested":[["a@b.com"]]}`)
+
+	s.True(matchesFilters(attrs, map[string]interface{}{"email": "a@b.com"}))
+	s.True(matchesFilters(attrs, map[string]interface{}{"email": "c@d.com"}))
+	s.False(matchesFilters(attrs, map[string]interface{}{"email": "x@y.com"}))
+	s.True(matchesFilters(attrs, map[string]interface{}{"codes": int64(2)}))
+	s.False(matchesFilters(json.RawMessage(`{"email":[]}`), map[string]interface{}{"email": "a@b.com"}))
+	s.False(matchesFilters(attrs, map[string]interface{}{"nested": "a@b.com"}), "nested arrays are not searched")
+}
+
 func (s *FileBasedStoreTestSuite) TestGetNestedValue() {
 	data := map[string]interface{}{
 		"a": map[string]interface{}{
@@ -365,4 +481,93 @@ func (s *FileBasedStoreTestSuite) TestSearchEntities_MultipleMatches() {
 	got, err := s.store.SearchEntities(s.ctx, map[string]interface{}{"email": "shared@test.com"})
 	s.NoError(err)
 	s.Len(got, 2)
+}
+
+func (s *FileBasedStoreTestSuite) TestProjectListing() {
+	inProject := makeTestEntity("p1", "app", "ou1")
+	inProject.ProjectID = testProjectID
+	inChild := makeTestEntity("p2", "app", "ou2")
+	inChild.ProjectID = testProjectID
+	otherCategory := makeTestEntity("p3", "agent", "ou1")
+	otherCategory.ProjectID = testProjectID
+	otherProject := makeTestEntity("p4", "app", "ou1")
+	otherProject.ProjectID = "project-2"
+	for _, e := range []providers.Entity{inProject, inChild, otherCategory, otherProject,
+		makeTestEntity("p5", "app", "ou1")} {
+		s.seedEntity(e)
+	}
+
+	count, err := s.store.GetEntityListCountByProject(s.ctx, "app", testProjectID, nil)
+	s.NoError(err)
+	s.Equal(2, count)
+
+	count, err = s.store.GetEntityListCountByProject(s.ctx, "app", testProjectID, []string{"ou2"})
+	s.NoError(err)
+	s.Equal(1, count)
+
+	list, err := s.store.GetEntityListByProject(s.ctx, "app", testProjectID, nil, 1, 0)
+	s.NoError(err)
+	s.Len(list, 1)
+
+	list, err = s.store.GetEntityListByProject(s.ctx, "app", testProjectID, []string{"ou2"}, 10, 0)
+	s.NoError(err)
+	s.Require().Len(list, 1)
+	s.Equal("p2", list[0].ID)
+
+	found, err := s.store.ProjectHasEntities(s.ctx, "project-2")
+	s.NoError(err)
+	s.True(found)
+
+	found, err = s.store.ProjectHasEntities(s.ctx, "project-3")
+	s.NoError(err)
+	s.False(found)
+}
+
+func (s *FileBasedStoreTestSuite) TestListingOutsideProjects() {
+	inProject := makeTestEntity("o1", "user", "ou1")
+	inProject.ProjectID = testProjectID
+	outside := makeTestEntity("o2", "user", "ou1")
+	outside.Attributes = json.RawMessage(`{"email":"a@b.com"}`)
+	outsideOtherOU := makeTestEntity("o3", "user", "ou2")
+	otherCategory := makeTestEntity("o4", "app", "ou1")
+	for _, e := range []providers.Entity{inProject, outside, outsideOtherOU, otherCategory} {
+		s.seedEntity(e)
+	}
+
+	count, err := s.store.GetEntityListCountOutsideProjects(s.ctx, "user", nil)
+	s.NoError(err)
+	s.Equal(2, count)
+
+	list, err := s.store.GetEntityListOutsideProjects(s.ctx, "user", 1, 0, nil)
+	s.NoError(err)
+	s.Len(list, 1)
+
+	list, err = s.store.GetEntityListOutsideProjects(s.ctx, "user", 10, 0,
+		map[string]interface{}{"email": "a@b.com"})
+	s.NoError(err)
+	s.Require().Len(list, 1)
+	s.Equal("o2", list[0].ID)
+}
+
+func (s *FileBasedStoreTestSuite) TestGetEntityListByType() {
+	ofType := func(e providers.Entity, entityType string) providers.Entity {
+		e.Type = entityType
+		return e
+	}
+	s.seedEntity(ofType(makeTestEntity("tool1", "agent", "ou-A"), "tools"))
+	s.seedEntity(ofType(makeTestEntity("tool2", "agent", "ou-B"), "tools"))
+	s.seedEntity(ofType(makeTestEntity("other", "agent", "ou-A"), "default"))
+	s.seedEntity(ofType(makeTestEntity("user1", "user", "ou-A"), "tools"))
+
+	list, err := s.store.GetEntityListByType(s.ctx, "agent", "tools", 10)
+	s.NoError(err)
+	s.Len(list, 2, "only the category's entities of the type are listed")
+
+	list, err = s.store.GetEntityListByType(s.ctx, "agent", "tools", 1)
+	s.NoError(err)
+	s.Len(list, 1, "capped at the limit")
+
+	list, err = s.store.GetEntityListByType(s.ctx, "agent", "unknown", 10)
+	s.NoError(err)
+	s.Empty(list)
 }

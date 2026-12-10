@@ -1,28 +1,19 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
+import {KeyValuePairsField, MaskedSecretField} from '@thunderid/components';
+import {useConfig} from '@thunderid/contexts';
 import {
+  Alert,
   Box,
   Collapse,
   Divider,
   FormControl,
   FormControlLabel,
+  FormHelperText,
   FormLabel,
+  MenuItem,
+  Select,
   Stack,
   Switch,
   TextField,
@@ -30,11 +21,14 @@ import {
 } from '@wso2/oxygen-ui';
 import {type JSX, type ReactNode, useMemo, useState} from 'react';
 import {Trans, useTranslation} from 'react-i18next';
-import MaskedSecretField from './MaskedSecretField';
+import AuthenticationSection from './AuthenticationSection';
 import ReadOnlyCopyField from './ReadOnlyCopyField';
-import {fieldsForMode, type ConnectionFieldDef} from '../config/connectionFormFields';
-import type {ConnectionType} from '../models/connection';
+import useConnectionMeta from '../api/useConnectionMeta';
+import {fieldsForMode, type ConnectionFieldDef, type ConnectionFieldOption} from '../config/connectionFormFields';
+import type {ConnectionType, OutboundAuthMethod} from '../models/connection';
 import {type ConnectionFormValues, validateConnectionForm} from '../utils/connectionFormMapping';
+
+const NO_EXCLUDED_FIELD_NAMES: ReadonlySet<string> = new Set();
 
 interface ConnectionFormProps {
   type: ConnectionType;
@@ -50,6 +44,9 @@ interface ConnectionFormProps {
   nameError?: string | null;
   /** Render the connection-name field (custom connections only; branded names are fixed). */
   showNameField?: boolean;
+  excludeFieldNames?: ReadonlySet<string>;
+  /** Render the authentication section inline. Off when the caller renders it separately. */
+  showAuthentication?: boolean;
   onFieldChange: (name: string, value: string) => void;
   onSecretReplacingChange: (replacing: boolean) => void;
 }
@@ -63,14 +60,25 @@ export default function ConnectionForm({
   vendorDisplayName,
   nameError = null,
   showNameField = true,
+  excludeFieldNames = NO_EXCLUDED_FIELD_NAMES,
+  showAuthentication = true,
   onFieldChange,
   onSecretReplacingChange,
 }: ConnectionFormProps): JSX.Element {
   const {t} = useTranslation('connections');
+  const {config} = useConfig();
+  const productName: string = config.brand.product_name;
   const fields: ConnectionFieldDef[] = useMemo(
-    () => fieldsForMode(type, mode).filter((field) => showNameField || field.name !== 'name'),
-    [type, mode, showNameField],
+    () =>
+      fieldsForMode(type, mode).filter(
+        (field) => (showNameField || field.name !== 'name') && !excludeFieldNames?.has(field.name),
+      ),
+    [excludeFieldNames, mode, showNameField, type],
   );
+  // Authentication methods are fetched rather than hardcoded, so a method added server-side
+  // reaches the form without a console change.
+  const {data: connectionMeta, isError: isConnectionMetaError} = useConnectionMeta(type);
+  const authenticationMethods: OutboundAuthMethod[] = connectionMeta?.authentication.methods ?? [];
 
   const [touched, setTouched] = useState<Record<string, boolean>>({});
 
@@ -83,19 +91,43 @@ export default function ConnectionForm({
     onFieldChange(name, value);
   };
 
-  const fieldError = (name: string): string | undefined => {
-    if (name === 'name' && nameError) {
+  // Applies the chosen option's field defaults on create, keeping any value the user customised.
+  const setSelectField = (field: ConnectionFieldDef, value: string): void => {
+    setField(field.name, value);
+    if (mode !== 'create') {
+      return;
+    }
+    const options: ConnectionFieldOption[] = field.options ?? [];
+    const chosen: ConnectionFieldOption | undefined = options.find((option) => option.value === value);
+    Object.entries(chosen?.fieldDefaults ?? {}).forEach(([name, defaultValue]) => {
+      const current: string = values[name] ?? '';
+      const isDefault: boolean = options.some((option) => option.fieldDefaults?.[name] === current);
+      if (current === '' || isDefault) {
+        setField(name, defaultValue);
+      }
+    });
+  };
+
+  const fieldError = (field: ConnectionFieldDef): string | undefined => {
+    if (field.name === 'name' && nameError) {
       return nameError;
     }
-    if (touched[name] && errors[name]) {
-      return t(errors[name]);
+    // An untouched empty field has nothing to correct yet, so it never shows a "required" error early.
+    const showImmediately = Boolean(field.showErrorImmediately && values[field.name]?.trim());
+    if ((showImmediately || touched[field.name]) && errors[field.name]) {
+      return t(errors[field.name]);
     }
     return undefined;
   };
 
   const isRequiredNow = (field: ConnectionFieldDef): boolean => {
     const requiredWhen: string | undefined = field.requiredWhen;
-    return Boolean(field.required) || (requiredWhen !== undefined && values[requiredWhen] === 'true');
+    return (
+      Boolean(field.required) ||
+      (requiredWhen !== undefined && values[requiredWhen] === 'true') ||
+      (field.requiredWhenValue?.field !== undefined &&
+        values[field.requiredWhenValue.field] === field.requiredWhenValue.value)
+    );
   };
 
   // Render a hint, resolving inline <code> markup in the translation to a styled code element.
@@ -103,6 +135,7 @@ export default function ConnectionForm({
     <Trans
       t={t}
       i18nKey={hintKey}
+      values={{productName}}
       components={{
         code: (
           <Box
@@ -144,7 +177,7 @@ export default function ConnectionForm({
               />
               {field.hintKey && (
                 <Typography variant="caption" color="text.secondary" sx={{display: 'block', ml: '52px'}}>
-                  {t(field.hintKey)}
+                  {t(field.hintKey, {productName})}
                 </Typography>
               )}
             </Box>
@@ -160,9 +193,51 @@ export default function ConnectionForm({
               replacing={secretReplacing}
               onReplacingChange={onSecretReplacingChange}
               required={mode === 'create' && field.required}
-              error={fieldError(field.name)}
-              hint={field.hintKey ? t(field.hintKey) : undefined}
+              error={fieldError(field)}
+              hint={field.hintKey ? t(field.hintKey, {productName}) : undefined}
             />
+          );
+        } else if (field.kind === 'key-value') {
+          fieldContent = (
+            <KeyValuePairsField
+              id={`connection-field-${field.name}`}
+              label={label}
+              value={values[field.name] ?? ''}
+              format={field.keyValueFormat}
+              onChange={(next) => setField(field.name, next)}
+              hint={field.hintKey ? renderHint(field.hintKey) : undefined}
+              namePlaceholder={field.placeholder}
+              addLabel={field.addLabelKey ? t(field.addLabelKey) : t('form.keyValue.add')}
+              hasStoredValues={mode === 'edit' && hasStoredSecret && field.name !== 'smsHttpHeaders'}
+              error={errors[field.name] ? t(errors[field.name]) : undefined}
+            />
+          );
+        } else if (field.kind === 'select') {
+          // A select can only hold one of its own choices, so an error on it is always a
+          // consequence of another control. It shows as soon as that control changes rather than
+          // on blur, which a select never receives.
+          const error: string | undefined = errors[field.name] ? t(errors[field.name]) : undefined;
+          fieldContent = (
+            <FormControl fullWidth required={isRequiredNow(field)} error={Boolean(error)}>
+              <FormLabel htmlFor={`connection-field-${field.name}`}>{label}</FormLabel>
+              <Select
+                id={`connection-field-${field.name}`}
+                value={values[field.name] ?? ''}
+                onChange={(e) => setSelectField(field, e.target.value)}
+                data-testid={`connection-field-select-${field.name}`}
+              >
+                {(field.options ?? []).map((option) => (
+                  <MenuItem key={option.value} value={option.value}>
+                    {option.label}
+                  </MenuItem>
+                ))}
+              </Select>
+              {error ? (
+                <FormHelperText>{error}</FormHelperText>
+              ) : (
+                field.hintKey && <FormHelperText>{t(field.hintKey, {productName})}</FormHelperText>
+              )}
+            </FormControl>
           );
         } else if (field.kind === 'readonly-copy') {
           fieldContent = (
@@ -178,22 +253,23 @@ export default function ConnectionForm({
             />
           );
         } else {
-          const error: string | undefined = fieldError(field.name);
+          const error: string | undefined = fieldError(field);
           const required: boolean = isRequiredNow(field);
           fieldContent = (
-            <FormControl fullWidth required={required} error={Boolean(error)}>
-              <FormLabel htmlFor={`connection-field-${field.name}`}>{label}</FormLabel>
-              <TextField
-                id={`connection-field-${field.name}`}
-                fullWidth
-                value={values[field.name] ?? ''}
-                placeholder={field.placeholder}
-                error={Boolean(error)}
-                helperText={error ?? (field.hintKey ? renderHint(field.hintKey) : undefined)}
-                onChange={(e) => setField(field.name, e.target.value)}
-                onBlur={() => setTouched((prev) => ({...prev, [field.name]: true}))}
-              />
-            </FormControl>
+            <TextField
+              labelPlacement="top"
+              label={label}
+              required={required}
+              id={`connection-field-${field.name}`}
+              fullWidth
+              type={field.kind === 'number' ? 'number' : undefined}
+              value={values[field.name] ?? ''}
+              placeholder={field.placeholder}
+              error={Boolean(error)}
+              helperText={error ?? (field.hintKey ? renderHint(field.hintKey) : undefined)}
+              onChange={(e) => setField(field.name, e.target.value)}
+              onBlur={() => setTouched((prev) => ({...prev, [field.name]: true}))}
+            />
           );
         }
 
@@ -217,6 +293,21 @@ export default function ConnectionForm({
           </Box>
         );
       })}
+
+      {showAuthentication && isConnectionMetaError && (
+        <Alert severity="error">{t('form.authentication.loadError')}</Alert>
+      )}
+      {showAuthentication && !isConnectionMetaError && (
+        <AuthenticationSection
+          methods={authenticationMethods}
+          values={values}
+          mode={mode}
+          secretReplacing={secretReplacing}
+          hasStoredSecret={hasStoredSecret}
+          onFieldChange={onFieldChange}
+          onSecretReplacingChange={onSecretReplacingChange}
+        />
+      )}
     </Stack>
   );
 }

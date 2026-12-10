@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package role
 
@@ -27,9 +12,12 @@ import (
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
+	"github.com/thunder-id/thunderid/internal/sharing"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/error/apierror"
+	"github.com/thunder-id/thunderid/internal/system/filter"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
@@ -60,7 +48,25 @@ func (rh *roleHandler) HandleRoleListRequest(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	roleList, svcErr := rh.roleService.GetRoleList(ctx, limit, offset)
+	filters, err := filter.ParseEqualityFilterParam(r.URL.Query())
+	if err != nil {
+		handleError(ctx, w, &ErrorInvalidFilter)
+		return
+	}
+
+	var roleList *RoleList
+	if query := r.URL.Query(); query.Has(projectIDQueryParam) {
+		roleList, svcErr = rh.roleService.GetRoleListByProject(
+			ctx, sysutils.SanitizeString(query.Get(projectIDQueryParam)), limit, offset, filters)
+	} else {
+		includeAll, parseErr := sysutils.ParseIncludeAllQueryParam(query)
+		if parseErr != nil {
+			handleError(ctx, w, &ErrorInvalidIncludeAll)
+			return
+		}
+		roleList, svcErr = rh.roleService.GetOrganizationRoleList(
+			ctx, limit, offset, filters, includeAll)
+	}
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -120,7 +126,7 @@ func (rh *roleHandler) HandleRolePostRequest(w http.ResponseWriter, r *http.Requ
 
 	sysutils.WriteSuccessResponse(ctx, w, http.StatusCreated, createdRole)
 
-	logger.Debug(ctx, "Successfully created role", log.String("roleId", createdRole.ID))
+	logger.Debug(ctx, "Successfully created role", log.String("roleID", createdRole.ID))
 }
 
 // HandleRoleGetRequest handles the get role by id request.
@@ -129,7 +135,7 @@ func (rh *roleHandler) HandleRoleGetRequest(w http.ResponseWriter, r *http.Reque
 	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, handlerLoggerComponentName))
 
 	id := r.PathValue("id")
-	serviceRole, svcErr := rh.roleService.GetRoleWithPermissions(ctx, id)
+	serviceRole, svcErr := rh.roleService.GetRoleInOU(ctx, id, r.URL.Query().Get("ouId"))
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -218,12 +224,25 @@ func (rh *roleHandler) HandleRoleAssignmentsGetRequest(w http.ResponseWriter, r 
 		return
 	}
 
+	// The assignments made in every organization unit are listed unless a filter names one.
+	filters, err := filter.ParseEqualityFilterParam(r.URL.Query())
+	if err != nil {
+		handleError(ctx, w, &ErrorInvalidFilter)
+		return
+	}
+	ouID, rest, err := filter.SplitOUIDFilter(filters)
+	if err != nil || len(rest) > 0 {
+		handleError(ctx, w, &ErrorInvalidFilter)
+		return
+	}
+
 	var serviceResponse *AssignmentList
 	if assigneeType != "" {
 		serviceResponse, svcErr = rh.assignmentService.GetRoleAssignmentsByType(
-			ctx, id, limit, offset, includeDisplay, assigneeType)
+			ctx, id, ouID, limit, offset, includeDisplay, assigneeType)
 	} else {
-		serviceResponse, svcErr = rh.assignmentService.GetRoleAssignments(ctx, id, limit, offset, includeDisplay)
+		serviceResponse, svcErr = rh.assignmentService.GetRoleAssignments(
+			ctx, id, ouID, limit, offset, includeDisplay)
 	}
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
@@ -233,7 +252,9 @@ func (rh *roleHandler) HandleRoleAssignmentsGetRequest(w http.ResponseWriter, r 
 	// Convert service response to HTTP response
 	httpAssignments := make([]AssignmentResponse, len(serviceResponse.Assignments))
 	for i, sa := range serviceResponse.Assignments {
-		httpAssignments[i] = AssignmentResponse(sa)
+		httpAssignments[i] = AssignmentResponse{
+			ID: sa.ID, Type: sa.Type, OUID: sa.OUID, Display: sa.Display, IsReadOnly: sa.PolicyID != "" || sa.IsManaged,
+		}
 	}
 
 	assignmentListResponse := &AssignmentListResponse{
@@ -271,7 +292,7 @@ func (rh *roleHandler) HandleRoleAddAssignmentsRequest(w http.ResponseWriter, r 
 	// Convert HTTP request to service request
 	serviceRequest := rh.toRoleAssignments(sanitizedRequest)
 
-	svcErr := rh.assignmentService.AddAssignments(ctx, id, serviceRequest)
+	svcErr := rh.assignmentService.AddAssignments(ctx, id, sanitizedRequest.OUID, serviceRequest)
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -298,7 +319,7 @@ func (rh *roleHandler) HandleRoleRemoveAssignmentsRequest(w http.ResponseWriter,
 	// Convert HTTP request to service request
 	serviceRequest := rh.toRoleAssignments(sanitizedRequest)
 
-	svcErr := rh.assignmentService.RemoveAssignments(ctx, id, serviceRequest)
+	svcErr := rh.assignmentService.RemoveAssignments(ctx, id, sanitizedRequest.OUID, serviceRequest)
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -314,16 +335,23 @@ func handleError(ctx context.Context, w http.ResponseWriter,
 	statusCode := http.StatusInternalServerError
 	if svcErr.Type == tidcommon.ClientErrorType {
 		switch svcErr.Code {
-		case ErrorRoleNotFound.Code:
+		case ErrorRoleNotFound.Code, ErrorSharingPolicyNotFound.Code, ErrorRoleNotSharedToOU.Code:
 			statusCode = http.StatusNotFound
-		case ErrorRoleNameConflict.Code:
+		case ErrorRoleNameConflict.Code, ErrorSharingPolicyExists.Code, ErrorSharingPolicyVersionMismatch.Code,
+			ErrorMandatedRoleCannotBeDeleted.Code, ErrorRoleMandatedInOU.Code:
 			statusCode = http.StatusConflict
 		case ErrorOrganizationUnitNotFound.Code,
 			ErrorInvalidRequestFormat.Code, ErrorMissingRoleID.Code,
 			ErrorInvalidLimit.Code, ErrorInvalidOffset.Code,
 			ErrorEmptyAssignments.Code,
-			ErrorInvalidAssignmentID.Code:
+			ErrorInvalidAssignmentID.Code,
+			ErrorSharedRoleCannotMove.Code, ErrorAssigneeNotInOU.Code, ErrorSharedRoleFieldNotEditable.Code,
+			ErrorRoleWithAssignmentsCannotMove.Code, ErrorInvalidFilter.Code, ErrorInvalidIncludeAll.Code,
+			ErrorSharedRoleNotEditable.Code,
+			ErrorInvalidProject.Code, ErrorOUNotInProject.Code, ErrorPersonalAgentNotAssignable.Code:
 			statusCode = http.StatusBadRequest
+		case tidcommon.ErrorUnauthorized.Code, sysauthz.ErrorGrantNotPermitted.Code, ErrorSharedRoleReadOnly.Code:
+			statusCode = http.StatusForbidden
 		default:
 			statusCode = http.StatusBadRequest
 		}
@@ -344,6 +372,7 @@ func (rh *roleHandler) sanitizeCreateRoleRequest(request *CreateRoleRequest) Cre
 		Name:        sysutils.SanitizeString(request.Name),
 		Description: sysutils.SanitizeString(request.Description),
 		OUID:        sysutils.SanitizeString(request.OUID),
+		ProjectID:   sysutils.SanitizeString(request.ProjectID),
 	}
 
 	if request.Permissions != nil {
@@ -379,6 +408,7 @@ func (rh *roleHandler) sanitizeUpdateRoleRequest(request *UpdateRoleRequest) Upd
 		Name:        sysutils.SanitizeString(request.Name),
 		Description: sysutils.SanitizeString(request.Description),
 		OUID:        sysutils.SanitizeString(request.OUID),
+		ProjectID:   sysutils.SanitizeString(request.ProjectID),
 	}
 
 	if request.Permissions != nil {
@@ -400,7 +430,7 @@ func (rh *roleHandler) sanitizeUpdateRoleRequest(request *UpdateRoleRequest) Upd
 
 // sanitizeAssignmentsRequest sanitizes the assignments request input.
 func (rh *roleHandler) sanitizeAssignmentsRequest(request *AssignmentsRequest) AssignmentsRequest {
-	sanitized := AssignmentsRequest{}
+	sanitized := AssignmentsRequest{OUID: sysutils.SanitizeString(request.OUID)}
 
 	if request.Assignments != nil {
 		sanitized.Assignments = make([]AssignmentRequest, len(request.Assignments))
@@ -447,13 +477,14 @@ func parsePaginationParams(query url.Values) (int, int, *tidcommon.ServiceError)
 func (rh *roleHandler) toRoleCreationDetail(req CreateRoleRequest) RoleCreationDetail {
 	serviceAssignments := make([]RoleAssignment, len(req.Assignments))
 	for i, a := range req.Assignments {
-		serviceAssignments[i] = RoleAssignment(a)
+		serviceAssignments[i] = RoleAssignment{ID: a.ID, Type: a.Type}
 	}
 
 	return RoleCreationDetail{
 		Name:        req.Name,
 		Description: req.Description,
 		OUID:        req.OUID,
+		ProjectID:   req.ProjectID,
 		Permissions: req.Permissions,
 		Assignments: serviceAssignments,
 	}
@@ -469,10 +500,16 @@ func (rh *roleHandler) toHTTPRoleResponse(role *RoleWithPermissions) *RoleRespon
 func (rh *roleHandler) toHTTPCreateRoleResponse(role *RoleWithPermissionsAndAssignments) *CreateRoleResponse {
 	httpAssignments := make([]AssignmentResponse, len(role.Assignments))
 	for i, sa := range role.Assignments {
+		// A role is created in its owner, so that is where these assignments are made.
 		httpAssignments[i] = AssignmentResponse{
 			ID:   sa.ID,
 			Type: sa.Type,
+			OUID: role.OUID,
 		}
+	}
+	permissions := role.Permissions
+	if permissions == nil {
+		permissions = make([]ResourcePermissions, 0)
 	}
 
 	return &CreateRoleResponse{
@@ -481,7 +518,8 @@ func (rh *roleHandler) toHTTPCreateRoleResponse(role *RoleWithPermissionsAndAssi
 		Description: role.Description,
 		OUID:        role.OUID,
 		OUHandle:    role.OUHandle,
-		Permissions: role.Permissions,
+		ProjectID:   role.ProjectID,
+		Permissions: permissions,
 		Assignments: httpAssignments,
 	}
 }
@@ -490,7 +528,109 @@ func (rh *roleHandler) toHTTPCreateRoleResponse(role *RoleWithPermissionsAndAssi
 func (rh *roleHandler) toRoleAssignments(req AssignmentsRequest) []RoleAssignment {
 	serviceAssignments := make([]RoleAssignment, len(req.Assignments))
 	for i, a := range req.Assignments {
-		serviceAssignments[i] = RoleAssignment(a)
+		serviceAssignments[i] = RoleAssignment{ID: a.ID, Type: a.Type}
 	}
 	return serviceAssignments
+}
+
+// HandleSharingPolicyPostRequest records a sharing policy on a role.
+func (rh *roleHandler) HandleSharingPolicyPostRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	wire, ok := sharing.DecodePolicyBody[sharing.PolicyCreateBody](ctx, w, r, ErrorInvalidRequestFormat)
+	if !ok {
+		return
+	}
+	req := wire.ToPolicyRequest()
+	// A reach not bounded by where the issuer sits is a deployment decision, so this API leaves it
+	// to a resource file or an import. An edit may still restate such a section to move its
+	// exclusions, and the framework refuses any edit that would introduce one.
+	if req.IsDeploymentWide() {
+		handleError(ctx, w, &ErrorDeploymentWideSharingNotAllowed)
+		return
+	}
+
+	policy, svcErr := rh.roleService.CreateSharingPolicy(ctx, r.PathValue("id"), req)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusCreated, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyListRequest returns one page of a role's sharing policies.
+func (rh *roleHandler) HandleSharingPolicyListRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	limit, offset, svcErr := parsePaginationParams(r.URL.Query())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+
+	roleID := r.PathValue("id")
+	list, svcErr := rh.roleService.ListSharingPolicies(ctx, roleID, limit, offset)
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyListResponse(
+		list, "/roles/"+roleID+"/sharing-policies", limit, offset))
+}
+
+// HandleSharingPolicyGetRequest returns one of a role's sharing policies.
+func (rh *roleHandler) HandleSharingPolicyGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	policy, svcErr := rh.roleService.GetSharingPolicy(ctx, r.PathValue("id"), r.PathValue("policyId"))
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyPutRequest replaces a sharing policy's contents.
+func (rh *roleHandler) HandleSharingPolicyPutRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	wire, ok := sharing.DecodePolicyBody[sharing.PolicyUpdateBody](ctx, w, r, ErrorInvalidRequestFormat)
+	if !ok {
+		return
+	}
+
+	policy, svcErr := rh.roleService.UpdateSharingPolicy(
+		ctx, r.PathValue("id"), r.PathValue("policyId"), wire.ToPolicyRequest())
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyDeleteRequest removes a sharing policy.
+func (rh *roleHandler) HandleSharingPolicyDeleteRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	if svcErr := rh.roleService.DeleteSharingPolicy(
+		ctx, r.PathValue("id"), r.PathValue("policyId")); svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleOverlayRuleGetRequest answers whether the organization unit named in ouId owns the role or
+// is shared it, and which policies reached it.
+func (rh *roleHandler) HandleOverlayRuleGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	overlay, svcErr := rh.roleService.ResolveSharingOverlay(ctx, r.PathValue("id"), r.URL.Query().Get("ouId"))
+	if svcErr != nil {
+		handleError(ctx, w, svcErr)
+		return
+	}
+
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToResolvedOverlayResponse(overlay))
 }

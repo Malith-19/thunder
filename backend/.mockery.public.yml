@@ -1,20 +1,5 @@
-# ------------------------------------------------------------------------------
-# Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
-#
-# WSO2 LLC. licenses this file to you under the Apache License,
-# Version 2.0 (the "License"); you may not use this file except
-# in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied. See the License for the
-# specific language governing permissions and limitations
-# under the License.
-# ------------------------------------------------------------------------------
+# Copyright 2025-2026 The ThunderID Authors
+# SPDX-License-Identifier: Apache-2.0
 
 # Mockery configuration file for generating public mocks
 template: testify
@@ -76,6 +61,14 @@ packages:
       dir: tests/mocks/certmock
       structname: '{{.InterfaceName}}Mock'
       pkgname: certmock
+      filename: "{{.InterfaceName}}_mock.go"
+
+  github.com/thunder-id/thunderid/internal/cimd:
+    config:
+      all: true
+      dir: tests/mocks/cimdmock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: cimdmock
       filename: "{{.InterfaceName}}_mock.go"
 
   github.com/thunder-id/thunderid/internal/system/jose/jwt:
@@ -161,6 +154,21 @@ packages:
           pkgname: cibamock
           filename: "{{.InterfaceName}}_mock.go"
 
+  github.com/thunder-id/thunderid/internal/oauth/oauth2/deviceauth:
+    interfaces:
+      DeviceAuthRequestStoreInterface:
+        config:
+          dir: tests/mocks/oauth/oauth2/deviceauthmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: deviceauthmock
+          filename: "{{.InterfaceName}}_mock.go"
+      DeviceAuthServiceInterface:
+        config:
+          dir: tests/mocks/oauth/oauth2/deviceauthmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: deviceauthmock
+          filename: "{{.InterfaceName}}_mock.go"
+
   github.com/thunder-id/thunderid/internal/oauth/oauth2/dpop:
     config:
       all: true
@@ -220,11 +228,13 @@ packages:
 
   github.com/thunder-id/thunderid/internal/user:
     config:
-      all: true
       dir: tests/mocks/usermock
       structname: '{{.InterfaceName}}Mock'
       pkgname: usermock
       filename: "{{.InterfaceName}}_mock.go"
+    interfaces:
+      ConfigurableUserService:
+      UserServiceInterface:
 
   github.com/thunder-id/thunderid/internal/authn:
     config:
@@ -290,6 +300,15 @@ packages:
       pkgname: magiclinkmock
       filename: "{{.InterfaceName}}_mock.go"
 
+  github.com/thunder-id/thunderid/internal/authn/openid4vp:
+    config:
+      dir: tests/mocks/authn/openid4vpmock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: openid4vpmock
+      filename: "{{.InterfaceName}}_mock.go"
+    interfaces:
+      OpenID4VPServiceInterface:
+
   github.com/thunder-id/thunderid/internal/authn/passkey:
     interfaces:
       PasskeyServiceInterface:
@@ -315,6 +334,24 @@ packages:
       pkgname: idpmock
       filename: "{{.InterfaceName}}_mock.go"
 
+  github.com/thunder-id/thunderid/internal/connection/authzenpdp:
+    interfaces:
+      AuthZENPDPServiceInterface:
+        config:
+          dir: tests/mocks/connection/authzenpdpmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: authzenpdpmock
+          filename: "{{.InterfaceName}}_mock.go"
+
+  github.com/thunder-id/thunderid/internal/connection/httpconnection:
+    interfaces:
+      HTTPConnectionServiceInterface:
+        config:
+          dir: tests/mocks/connection/httpconnectionmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: httpconnectionmock
+          filename: "{{.InterfaceName}}_mock.go"
+
   github.com/thunder-id/thunderid/internal/notification:
     config:
       all: true
@@ -332,12 +369,34 @@ packages:
       filename: "{{.InterfaceName}}_mock.go"
 
   github.com/thunder-id/thunderid/internal/system/http:
-    config:
-      all: true
-      dir: tests/mocks/httpmock
-      structname: '{{.InterfaceName}}Mock'
-      pkgname: httpmock
-      filename: "{{.InterfaceName}}_mock.go"
+    interfaces:
+      DialerInterface:
+        config:
+          dir: tests/mocks/httpmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: httpmock
+          filename: "{{.InterfaceName}}_mock.go"
+      HTTPClientInterface:
+        config:
+          dir: tests/mocks/httpmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: httpmock
+          filename: "{{.InterfaceName}}_mock.go"
+      OutboundClientFactoryInterface:
+        config:
+          dir: tests/mocks/httpmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: httpmock
+          filename: "{{.InterfaceName}}_mock.go"
+
+  github.com/thunder-id/thunderid/internal/system/outboundauth/smtpauth:
+    interfaces:
+      Session:
+        config:
+          dir: tests/mocks/outboundauth/smtpauthmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: smtpauthmock
+          filename: "{{.InterfaceName}}_mock.go"
 
   github.com/thunder-id/thunderid/internal/agent:
     config:
@@ -373,16 +432,23 @@ packages:
       pkgname: oumock
       filename: "{{.InterfaceName}}_mock.go"
     # ConfigurableOUService is intentionally excluded: it is only used for two-phase
-    # service wiring within the ou package (unused outside it), and its SetOUFlowResolver
-    # method takes the unexported ouFlowResolver interface, which cannot be referenced
-    # from this external mock package.
+    # service wiring within the ou package (unused outside it).
     interfaces:
+      HierarchyEnumeratorInterface:
       OUUserResolver:
       OUGroupResolver:
       OURoleResolver:
       OrganizationUnitServiceInterface:
       organizationUnitStoreInterface:
-      ouFlowResolver:
+
+  github.com/thunder-id/thunderid/internal/flow/config:
+    config:
+      dir: tests/mocks/flow/flowconfigmock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: flowconfigmock
+      filename: "{{.InterfaceName}}_mock.go"
+    interfaces:
+      ServerConfigReader:
 
   github.com/thunder-id/thunderid/internal/flow/core:
     config:
@@ -409,7 +475,8 @@ packages:
     interfaces:
       Service:
       Resolver:
-      HandleTransport:
+      HandleTransportInterface:
+      NotificationRecorderInterface:
 
   github.com/thunder-id/thunderid/internal/flow/mgt:
     config:
@@ -419,13 +486,16 @@ packages:
       pkgname: flowmgtmock
       filename: "{{.InterfaceName}}_mock.go"
   
+  # Only the registry is mocked outside this package. The rest of the executor interfaces are internal
+  # seams, and one of them names an unexported type, which a mock in another package cannot reference.
   github.com/thunder-id/thunderid/internal/flow/executor:
     config:
-      all: true
       dir: tests/mocks/flow/executormock
       structname: '{{.InterfaceName}}Mock'
       pkgname: executormock
       filename: "{{.InterfaceName}}_mock.go"
+    interfaces:
+      ExecutorRegistryInterface:
 
   github.com/thunder-id/thunderid/internal/flow/interceptor:
     config:
@@ -547,6 +617,15 @@ packages:
       pkgname: resourcemock
       filename: "{{.InterfaceName}}_mock.go"
 
+  github.com/thunder-id/thunderid/internal/authzdetail/mgt:
+    interfaces:
+      AuthorizationDetailMgtServiceInterface:
+        config:
+          dir: tests/mocks/authzdetailmgtmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: authzdetailmgtmock
+          filename: "{{.InterfaceName}}_mock.go"
+
   github.com/thunder-id/thunderid/internal/serverconfig:
     interfaces:
       ServerConfigService:
@@ -564,6 +643,33 @@ packages:
       pkgname: entityprovidermock
       filename: "{{.InterfaceName}}_mock.go"
 
+  github.com/thunder-id/thunderid/internal/identitygovernance:
+    interfaces:
+      IdentityGovernanceServiceInterface:
+        config:
+          dir: tests/mocks/identitygovernancemock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: identitygovernancemock
+          filename: "{{.InterfaceName}}_mock.go"
+
+  github.com/thunder-id/thunderid/internal/authnprovider/federatedsync:
+    interfaces:
+      FederatedSyncServiceInterface:
+        config:
+          dir: tests/mocks/authnprovider/federatedsyncmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: federatedsyncmock
+          filename: "{{.InterfaceName}}_mock.go"
+
+  github.com/thunder-id/thunderid/internal/attributeverification:
+    interfaces:
+      AttributeVerificationServiceInterface:
+        config:
+          dir: tests/mocks/attributeverificationmock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: attributeverificationmock
+          filename: "{{.InterfaceName}}_mock.go"
+
   github.com/thunder-id/thunderid/pkg/thunderidengine/providers:
     interfaces:
       AuthnProviderManager:
@@ -571,6 +677,18 @@ packages:
           dir: tests/mocks/authnprovider/managermock
           structname: '{{.InterfaceName}}Mock'
           pkgname: managermock
+          filename: "{{.InterfaceName}}_mock.go"
+      IdentityGovernanceProvider:
+        config:
+          dir: tests/mocks/identitygovernanceprovidermock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: identitygovernanceprovidermock
+          filename: "{{.InterfaceName}}_mock.go"
+      AttributeVerificationProvider:
+        config:
+          dir: tests/mocks/attributeverificationprovidermock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: attributeverificationprovidermock
           filename: "{{.InterfaceName}}_mock.go"
       AuthnProviderInterface:
         config:
@@ -584,6 +702,18 @@ packages:
           structname: '{{.InterfaceName}}Mock'
           pkgname: actorprovidermock
           filename: "{{.InterfaceName}}_mock.go"
+      AgentMgtProvider:
+        config:
+          dir: tests/mocks/agentmgtprovidermock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: agentmgtprovidermock
+          filename: "{{.InterfaceName}}_mock.go"
+      UserMgtProvider:
+        config:
+          dir: tests/mocks/usermgtprovidermock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: usermgtprovidermock
+          filename: "{{.InterfaceName}}_mock.go"
       FlowProvider:
         config:
           dir: tests/mocks/flow/flowexecmock
@@ -595,6 +725,18 @@ packages:
           dir: tests/mocks/consentprovidermock
           structname: '{{.InterfaceName}}Mock'
           pkgname: consentprovidermock
+          filename: "{{.InterfaceName}}_mock.go"
+      AuthorizationDetailProvider:
+        config:
+          dir: tests/mocks/authzdetailprovidermock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: authzdetailprovidermock
+          filename: "{{.InterfaceName}}_mock.go"
+      AuthorizationDetailTypeProvider:
+        config:
+          dir: tests/mocks/authzdetailtypeprovidermock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: authzdetailtypeprovidermock
           filename: "{{.InterfaceName}}_mock.go"
       ResourceServerProvider:
         config:
@@ -662,15 +804,40 @@ packages:
           structname: '{{.InterfaceName}}Mock'
           pkgname: runtimestoreprovidermock
           filename: "{{.InterfaceName}}_mock.go"
+      PermissionProvider:
+        config:
+          dir: tests/mocks/permissionprovidermock
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: permissionprovidermock
+          filename: "{{.InterfaceName}}_mock.go"
+
+  github.com/thunder-id/thunderid/internal/sharing:
+    config:
+      dir: tests/mocks/sharingmock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: sharingmock
+      filename: "{{.InterfaceName}}_mock.go"
+    interfaces:
+      SharingServiceInterface:
+
+  github.com/thunder-id/thunderid/internal/system/managedresource:
+    config:
+      dir: tests/mocks/managedresourcemock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: managedresourcemock
+      filename: "{{.InterfaceName}}_mock.go"
+    interfaces:
+      StoreInterface:
 
   github.com/thunder-id/thunderid/internal/system/sysauthz:
+    config:
+      dir: tests/mocks/sysauthzmock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: sysauthzmock
+      filename: "{{.InterfaceName}}_mock.go"
     interfaces:
       SystemAuthorizationServiceInterface:
-        config:
-          dir: tests/mocks/sysauthzmock
-          structname: '{{.InterfaceName}}Mock'
-          pkgname: sysauthzmock
-          filename: "{{.InterfaceName}}_mock.go"
+      OUHierarchyResolver:
 
   github.com/thunder-id/thunderid/internal/consent:
     interfaces:
@@ -689,21 +856,14 @@ packages:
       pkgname: attributecachemock
       filename: "{{.InterfaceName}}_mock.go"
 
-  github.com/thunder-id/thunderid/internal/system/email:
-    config:
-      all: true
-      dir: tests/mocks/emailmock
-      structname: '{{.InterfaceName}}Mock'
-      pkgname: emailmock
-      filename: "{{.InterfaceName}}_mock.go"
-
-  github.com/thunder-id/thunderid/internal/system/template:
-    config:
-      all: true
-      dir: tests/mocks/templatemock
-      structname: '{{.InterfaceName}}Mock'
-      pkgname: templatemock
-      filename: "{{.InterfaceName}}_mock.go"
+  github.com/thunder-id/thunderid/internal/system/resourcedependency:
+    interfaces:
+      Registry:
+        config:
+          dir: tests/mocks/resourcedependencymock
+          structname: 'RegistryMock'
+          pkgname: resourcedependencymock
+          filename: "Registry_mock.go"
 
   github.com/thunder-id/thunderid/internal/system/transaction:
     config:
@@ -728,3 +888,34 @@ packages:
       structname: '{{.InterfaceName}}Mock'
       pkgname: presentationmock
       filename: "{{.InterfaceName}}_mock.go"
+  github.com/thunder-id/thunderid/internal/scim/discovery:
+    config:
+      all: true
+      dir: tests/mocks/scim/discoverymock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: discoverymock
+      filename: "{{.InterfaceName}}_mock.go"
+  github.com/thunder-id/thunderid/internal/scim/groups:
+    config:
+      all: true
+      dir: tests/mocks/scim/groupsmock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: groupsmock
+      filename: "{{.InterfaceName}}_mock.go"
+  github.com/thunder-id/thunderid/internal/scim/users:
+    config:
+      all: true
+      dir: tests/mocks/scim/usersmock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: usersmock
+      filename: "{{.InterfaceName}}_mock.go"
+  github.com/thunder-id/thunderid/internal/system/eventbus:
+    config:
+      dir: tests/mocks/eventbusmock
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: eventbusmock
+      filename: "{{.InterfaceName}}_mock.go"
+    interfaces:
+      EventBusInterface:
+      RegistryInterface:
+      Subscriber:

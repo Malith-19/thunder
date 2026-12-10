@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package role
 
@@ -22,10 +7,11 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -37,41 +23,93 @@ var getDBProvider = provider.GetDBProvider
 type roleStoreInterface interface {
 	GetRoleListCount(ctx context.Context) (int, error)
 	GetRoleList(ctx context.Context, limit, offset int) ([]Role, error)
+	GetRoleListCountOutsideProjects(ctx context.Context) (int, error)
+	GetRoleListOutsideProjects(ctx context.Context, limit, offset int) ([]Role, error)
 	GetRoleListCountByOUID(ctx context.Context, ouID string) (int, error)
 	GetRoleListByOUID(ctx context.Context, ouID string, limit, offset int) ([]Role, error)
+	GetRoleListCountByProject(ctx context.Context, projectID, ouID string) (int, error)
+	GetRoleListByProject(ctx context.Context, projectID, ouID string, limit, offset int) ([]Role, error)
 	CreateRole(ctx context.Context, id string, role RoleCreationDetail) error
 	GetRole(ctx context.Context, id string) (RoleWithPermissions, error)
+	GetRolesByNames(ctx context.Context, names []string) ([]Role, error)
+	GetRolesByIDs(ctx context.Context, ids []string) ([]Role, error)
 	IsRoleExist(ctx context.Context, id string) (bool, error)
-	GetRoleAssignments(ctx context.Context, id string, limit, offset int) ([]RoleAssignment, error)
-	GetRoleAssignmentsByType(ctx context.Context, id string,
+	// The assignment reads take the organization unit the assignments were made in. An empty ouID
+	// reads the assignments made in every organization unit.
+	GetRoleAssignments(ctx context.Context, id, ouID string, limit, offset int) ([]RoleAssignment, error)
+	GetRoleAssignmentsByType(ctx context.Context, id, ouID string,
 		limit, offset int, assigneeType string) ([]RoleAssignment, error)
-	GetRoleAssignmentsCount(ctx context.Context, id string) (int, error)
-	GetRoleAssignmentsCountByType(ctx context.Context, id string, assigneeType string) (int, error)
+	GetRoleAssignmentsCount(ctx context.Context, id, ouID string) (int, error)
+	GetRoleAssignmentsCountByType(ctx context.Context, id, ouID string, assigneeType string) (int, error)
 	UpdateRole(ctx context.Context, id string, role RoleUpdateDetail) error
 	DeleteRole(ctx context.Context, id string) error
-	DeleteAssignmentsByRoleID(ctx context.Context, id string) error
+	DeleteAssignmentsByRoleID(ctx context.Context, id string) ([]RoleAssignment, error)
+	DeleteAssignmentsInOU(ctx context.Context, id, ouID string) ([]RoleAssignment, error)
 	DeleteAssignmentsByAssignee(ctx context.Context, assigneeType, assigneeID string) (int64, error)
+	HasAssigneeAssignments(ctx context.Context, assigneeType, assigneeID string) (bool, error)
 	AddAssignments(ctx context.Context, id string, assignments []RoleAssignment) error
 	RemoveAssignments(ctx context.Context, id string, assignments []RoleAssignment) error
+	// The mandated assignment methods write the rows a sharing policy owns. Direct assignments and
+	// the methods above never touch them, except the deletes that remove every row of a role,
+	// an assignee or an organization unit.
+	AddMandatedAssignments(ctx context.Context, policyID, roleID, ouID string, assignee RoleAssignment) error
+	ListMandatedAssignments(ctx context.Context, policyID string) ([]MandatedAssignment, error)
+	DeleteMandatedAssignments(ctx context.Context, policyID string, filter MandatedFilter) error
+	// ListMandatedRoleUnits lists each role a sharing policy mandates in an organization unit, once.
+	ListMandatedRoleUnits(ctx context.Context) ([]MandatedRoleUnit, error)
+	// ListMandatedAssignmentsForRole lists a role's mandated assignments in ouID, or in every unit when it is empty.
+	ListMandatedAssignmentsForRole(ctx context.Context, roleID, ouID string) ([]RoleAssignment, error)
+	// ListMandatedAssignmentsOfAssignee lists the role's mandated assignments to the assignee in ouID.
+	ListMandatedAssignmentsOfAssignee(ctx context.Context, roleID, ouID, assigneeID string) ([]RoleAssignment, error)
+	// GetDirectAssignments returns the direct assignments of the role in ouID to any of assigneeIDs.
+	GetDirectAssignments(ctx context.Context, roleID, ouID string, assigneeIDs []string) ([]RoleAssignment, error)
 	CheckRoleNameExists(ctx context.Context, ouID, name string) (bool, error)
 	CheckRoleNameExistsExcludingID(ctx context.Context, ouID, name, excludeRoleID string) (bool, error)
+	// GetAuthorizedPermissionsByResourceServer counts only assignments made in assignmentOUID when
+	// one is given, and assignments made anywhere otherwise.
 	GetAuthorizedPermissionsByResourceServer(
-		ctx context.Context, entityID string, groupIDs []string, resourceServerID string,
+		ctx context.Context, entityID string, groupIDs, roleIDs []string, assignmentOUID, resourceServerID string,
 		requestedPermissions []string) ([]string, error)
-	GetUserRoles(ctx context.Context, entityID string, groupIDs []string) ([]string, error)
+	// GetHeldPermissionsByResourceServer lists held permissions, scoped to the assignment OU when given.
+	GetHeldPermissionsByResourceServer(ctx context.Context, entityID string, groupIDs, roleIDs []string,
+		assignmentOUID, resourceServerID string) ([]string, error)
+	// GetAllPermissionsForAssignees returns every permission the entity and/or groups hold through
+	// their assigned roles, keyed by the organization unit the roles are assigned in and grouped by resource server
+	// there. It takes no filters: it enumerates.
+	GetAllPermissionsForAssignees(ctx context.Context, entityID string, groupIDs []string,
+	) (map[string][]ResourcePermissions, error)
+	// GetEntityRoleAssignmentOUIDs returns, for each role assigned to the entity directly or through the groups, the
+	// organization units it is assigned in.
+	GetEntityRoleAssignmentOUIDs(ctx context.Context, entityID string, groupIDs []string,
+	) (map[string][]string, error)
+	// GetUserRoles counts only the assignments made in assignmentOUID when one is given.
+	GetUserRoles(ctx context.Context, entityID string, groupIDs []string, assignmentOUID string) ([]string, error)
+	// GetReferencedPermissions returns the distinct permissions referenced by any role, grouped by
+	// resource server. Used to detect permissions left dangling by a resource deletion.
+	GetReferencedPermissions(ctx context.Context) ([]ResourcePermissions, error)
+	// GetRolesByPermission returns the roles that grant a permission on a resource server.
+	GetRolesByPermission(ctx context.Context, resourceServerID, permission string) ([]Role, error)
+	// IsResourceServerUsedInOU reports whether a role the organization unit owns holds a permission of the
+	// resource server.
+	IsResourceServerUsedInOU(ctx context.Context, resourceServerID, ouID string) (bool, error)
+	// DeleteRolePermission removes the given permission from every role that holds it.
+	DeleteRolePermission(ctx context.Context, resourceServerID, permission string) (int64, error)
 	// GetEntityRoleIDs returns the set of role IDs assigned to the entity directly or via
 	// group membership. Unlike GetUserRoles this does not require the role to exist in the
 	// underlying store; it returns raw assignee->role bindings. Used by the composite store
 	// to resolve permissions for declarative roles whose definitions live in the file store
-	// while their assignments live in the DB.
-	GetEntityRoleIDs(ctx context.Context, entityID string, groupIDs []string) ([]string, error)
+	// while their assignments live in the DB. A non-empty assignmentOUID counts only the
+	// assignments made there.
+	GetEntityRoleIDs(ctx context.Context, entityID string, groupIDs []string, assignmentOUID string) ([]string, error)
+	// GetDirectEntityRoleIDs returns the roles assigned directly to the entity in the organization unit
+	// that can be removed: stored, and not mandated by a sharing policy.
+	GetDirectEntityRoleIDs(ctx context.Context, entityID, assignmentOUID string) ([]string, error)
 	IsRoleDeclarative(ctx context.Context, roleID string) (bool, error)
 }
 
 // roleStore is the default implementation of roleStoreInterface.
 type roleStore struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
 }
 
 // newRoleStore creates a new instance of roleStore.
@@ -86,9 +124,14 @@ func newRoleStore() (roleStoreInterface, providers.Transactioner, error) {
 		return nil, nil, err
 	}
 	return &roleStore{
-		dbProvider:   dbProvider,
-		deploymentID: config.GetServerRuntime().Config.Server.Identifier,
+		dbProvider: dbProvider,
 	}, transactioner, nil
+}
+
+// scope returns the deployment id this request acts for, falling back to the configured
+// identifier for a context that never passed through the edge.
+func (s *roleStore) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // GetRoleListCount retrieves the total count of roles.
@@ -98,7 +141,7 @@ func (s *roleStore) GetRoleListCount(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	countResults, err := dbClient.QueryContext(ctx, queryGetRoleListCount, s.deploymentID)
+	countResults, err := dbClient.QueryContext(ctx, queryGetRoleListCount, s.scope(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("failed to execute count query: %w", err)
 	}
@@ -113,7 +156,46 @@ func (s *roleStore) GetRoleList(ctx context.Context, limit, offset int) ([]Role,
 		return nil, err
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryGetRoleList, limit, offset, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryGetRoleList, limit, offset, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to execute role list query: %w", err)
+	}
+
+	roles := make([]Role, 0)
+	for _, row := range results {
+		role, err := buildRoleBasicInfoFromResultRow(row)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build role from result row: %w", err)
+		}
+		roles = append(roles, role)
+	}
+
+	return roles, nil
+}
+
+// GetRoleListCountOutsideProjects retrieves the total count of the roles that belong to no project.
+func (s *roleStore) GetRoleListCountOutsideProjects(ctx context.Context) (int, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return 0, err
+	}
+
+	countResults, err := dbClient.QueryContext(ctx, queryGetRoleListCountOutsideProjects, s.scope(ctx))
+	if err != nil {
+		return 0, fmt.Errorf("failed to execute count query: %w", err)
+	}
+
+	return parseCountResult(countResults)
+}
+
+// GetRoleListOutsideProjects retrieves the roles that belong to no project, with pagination.
+func (s *roleStore) GetRoleListOutsideProjects(ctx context.Context, limit, offset int) ([]Role, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := dbClient.QueryContext(ctx, queryGetRoleListOutsideProjects, limit, offset, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute role list query: %w", err)
 	}
@@ -137,7 +219,7 @@ func (s *roleStore) GetRoleListCountByOUID(ctx context.Context, ouID string) (in
 		return 0, err
 	}
 
-	countResults, err := dbClient.QueryContext(ctx, queryGetRoleListCountByOUID, ouID, s.deploymentID)
+	countResults, err := dbClient.QueryContext(ctx, queryGetRoleListCountByOUID, ouID, s.scope(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("failed to execute count query: %w", err)
 	}
@@ -152,12 +234,67 @@ func (s *roleStore) GetRoleListByOUID(ctx context.Context, ouID string, limit, o
 		return nil, err
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryGetRoleListByOUID, ouID, limit, offset, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryGetRoleListByOUID, ouID, limit, offset, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute role list query: %w", err)
 	}
 
 	roles := make([]Role, 0)
+	for _, row := range results {
+		role, err := buildRoleBasicInfoFromResultRow(row)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build role from result row: %w", err)
+		}
+		roles = append(roles, role)
+	}
+
+	return roles, nil
+}
+
+// GetRoleListCountByProject retrieves the total count of the roles of a project, narrowed to the ones an
+// organization unit owns when ouID is set.
+func (s *roleStore) GetRoleListCountByProject(ctx context.Context, projectID, ouID string) (int, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return 0, err
+	}
+
+	var countResults []map[string]interface{}
+	if ouID == "" {
+		countResults, err = dbClient.QueryContext(ctx, queryGetRoleListCountByProject, projectID, s.scope(ctx))
+	} else {
+		countResults, err = dbClient.QueryContext(ctx, queryGetRoleListCountByProjectAndOUID,
+			projectID, ouID, s.scope(ctx))
+	}
+	if err != nil {
+		return 0, fmt.Errorf("failed to execute count query: %w", err)
+	}
+
+	return parseCountResult(countResults)
+}
+
+// GetRoleListByProject retrieves the roles of a project with pagination, narrowed to the ones an
+// organization unit owns when ouID is set.
+func (s *roleStore) GetRoleListByProject(
+	ctx context.Context, projectID, ouID string, limit, offset int,
+) ([]Role, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	var results []map[string]interface{}
+	if ouID == "" {
+		results, err = dbClient.QueryContext(ctx, queryGetRoleListByProject, projectID, limit, offset, s.scope(ctx))
+	} else {
+		results, err = dbClient.QueryContext(ctx, queryGetRoleListByProjectAndOUID,
+			projectID, ouID, limit, offset, s.scope(ctx))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to execute role list query: %w", err)
+	}
+
+	roles := make([]Role, 0, len(results))
 	for _, row := range results {
 		role, err := buildRoleBasicInfoFromResultRow(row)
 		if err != nil {
@@ -180,19 +317,25 @@ func (s *roleStore) CreateRole(ctx context.Context, id string, role RoleCreation
 		queryCreateRole,
 		id,
 		role.OUID,
+		sysutils.NullableString(role.ProjectID),
 		role.Name,
 		role.Description,
-		s.deploymentID,
+		s.scope(ctx),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
 	}
 
-	if err := addPermissionsToRole(ctx, dbClient, id, role.Permissions, s.deploymentID); err != nil {
+	if err := addPermissionsToRole(ctx, dbClient, id, role.Permissions, s.scope(ctx)); err != nil {
 		return err
 	}
 
-	if err := addAssignmentsToRole(ctx, dbClient, id, role.Assignments, s.deploymentID); err != nil {
+	// A role is created in its owner, so that is where the assignments it is created with are made.
+	assignments := make([]RoleAssignment, 0, len(role.Assignments))
+	for _, a := range role.Assignments {
+		assignments = append(assignments, RoleAssignment{ID: a.ID, Type: a.Type, OUID: role.OUID})
+	}
+	if err := addAssignmentsToRole(ctx, dbClient, id, assignments, s.scope(ctx)); err != nil {
 		return err
 	}
 
@@ -206,7 +349,7 @@ func (s *roleStore) GetRole(ctx context.Context, id string) (RoleWithPermissions
 		return RoleWithPermissions{}, err
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryGetRoleByID, id, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryGetRoleByID, id, s.scope(ctx))
 	if err != nil {
 		return RoleWithPermissions{}, fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -235,8 +378,75 @@ func (s *roleStore) GetRole(ctx context.Context, id string) (RoleWithPermissions
 		Name:        roleBasicInfo.Name,
 		Description: roleBasicInfo.Description,
 		OUID:        roleBasicInfo.OUID,
+		ProjectID:   roleBasicInfo.ProjectID,
 		Permissions: permissions,
 	}, nil
+}
+
+// GetRolesByNames retrieves roles by a list of names, regardless of organization unit.
+func (s *roleStore) GetRolesByNames(ctx context.Context, names []string) ([]Role, error) {
+	if len(names) == 0 {
+		return []Role{}, nil
+	}
+
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	query, args, err := buildGetRolesByNamesQuery(names, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to build get roles by names query: %w", err)
+	}
+
+	results, err := dbClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to execute query: %w", err)
+	}
+
+	roles := make([]Role, 0, len(results))
+	for _, row := range results {
+		role, err := buildRoleBasicInfoFromResultRow(row)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build role from result row: %w", err)
+		}
+		roles = append(roles, role)
+	}
+
+	return roles, nil
+}
+
+// GetRolesByIDs retrieves the roles with the given IDs. An ID naming no role is left out.
+func (s *roleStore) GetRolesByIDs(ctx context.Context, ids []string) ([]Role, error) {
+	if len(ids) == 0 {
+		return []Role{}, nil
+	}
+
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	query, args, err := buildGetRolesByIDsQuery(ids, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to build get roles by ids query: %w", err)
+	}
+
+	results, err := dbClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to execute query: %w", err)
+	}
+
+	roles := make([]Role, 0, len(results))
+	for _, row := range results {
+		role, err := buildRoleBasicInfoFromResultRow(row)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build role from result row: %w", err)
+		}
+		roles = append(roles, role)
+	}
+
+	return roles, nil
 }
 
 // IsRoleExist checks if a role exists by its ID without fetching its details.
@@ -246,7 +456,7 @@ func (s *roleStore) IsRoleExist(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryCheckRoleExists, id, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryCheckRoleExists, id, s.scope(ctx))
 	if err != nil {
 		return false, fmt.Errorf("failed to check role existence: %w", err)
 	}
@@ -255,13 +465,21 @@ func (s *roleStore) IsRoleExist(ctx context.Context, id string) (bool, error) {
 }
 
 // GetRoleAssignments retrieves assignments for a role with pagination.
-func (s *roleStore) GetRoleAssignments(ctx context.Context, id string, limit, offset int) ([]RoleAssignment, error) {
+func (s *roleStore) GetRoleAssignments(
+	ctx context.Context, id, ouID string, limit, offset int,
+) ([]RoleAssignment, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return nil, err
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryGetRoleAssignments, id, limit, offset, s.deploymentID)
+	var results []map[string]interface{}
+	if ouID == "" {
+		results, err = dbClient.QueryContext(ctx, queryGetRoleAssignments, id, limit, offset, s.scope(ctx))
+	} else {
+		results, err = dbClient.QueryContext(
+			ctx, queryGetRoleAssignmentsInOU, id, ouID, limit, offset, s.scope(ctx))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get role assignments: %w", err)
 	}
@@ -271,15 +489,21 @@ func (s *roleStore) GetRoleAssignments(ctx context.Context, id string, limit, of
 
 // GetRoleAssignmentsByType retrieves assignments for a role filtered by assignee type with pagination.
 func (s *roleStore) GetRoleAssignmentsByType(
-	ctx context.Context, id string, limit, offset int, assigneeType string,
+	ctx context.Context, id, ouID string, limit, offset int, assigneeType string,
 ) ([]RoleAssignment, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return nil, err
 	}
 
-	results, err := dbClient.QueryContext(
-		ctx, queryGetRoleAssignmentsByType, id, limit, offset, s.deploymentID, assigneeType)
+	var results []map[string]interface{}
+	if ouID == "" {
+		results, err = dbClient.QueryContext(
+			ctx, queryGetRoleAssignmentsByType, id, limit, offset, s.scope(ctx), assigneeType)
+	} else {
+		results, err = dbClient.QueryContext(
+			ctx, queryGetRoleAssignmentsByTypeInOU, id, assigneeType, ouID, limit, offset, s.scope(ctx))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get role assignments: %w", err)
 	}
@@ -299,9 +523,19 @@ func parseAssignmentResults(results []map[string]interface{}) ([]RoleAssignment,
 		if err != nil {
 			return nil, err
 		}
+		ouID, err := parseStringField(row, "assignment_ou_id")
+		if err != nil {
+			return nil, err
+		}
+		policyID, err := parseStringField(row, "sharing_policy_id")
+		if err != nil {
+			return nil, err
+		}
 		assignments = append(assignments, RoleAssignment{
-			ID:   assigneeID,
-			Type: AssigneeType(assigneeType),
+			ID:       assigneeID,
+			Type:     AssigneeType(assigneeType),
+			OUID:     ouID,
+			PolicyID: policyID,
 		})
 	}
 
@@ -309,13 +543,18 @@ func parseAssignmentResults(results []map[string]interface{}) ([]RoleAssignment,
 }
 
 // GetRoleAssignmentsCount retrieves the total count of assignments for a role.
-func (s *roleStore) GetRoleAssignmentsCount(ctx context.Context, id string) (int, error) {
+func (s *roleStore) GetRoleAssignmentsCount(ctx context.Context, id, ouID string) (int, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return 0, err
 	}
 
-	countResults, err := dbClient.QueryContext(ctx, queryGetRoleAssignmentsCount, id, s.deploymentID)
+	var countResults []map[string]interface{}
+	if ouID == "" {
+		countResults, err = dbClient.QueryContext(ctx, queryGetRoleAssignmentsCount, id, s.scope(ctx))
+	} else {
+		countResults, err = dbClient.QueryContext(ctx, queryGetRoleAssignmentsCountInOU, id, ouID, s.scope(ctx))
+	}
 	if err != nil {
 		return 0, fmt.Errorf("failed to get role assignments count: %w", err)
 	}
@@ -324,14 +563,22 @@ func (s *roleStore) GetRoleAssignmentsCount(ctx context.Context, id string) (int
 }
 
 // GetRoleAssignmentsCountByType retrieves the total count of assignments for a role filtered by type.
-func (s *roleStore) GetRoleAssignmentsCountByType(ctx context.Context, id string, assigneeType string) (int, error) {
+func (s *roleStore) GetRoleAssignmentsCountByType(
+	ctx context.Context, id, ouID string, assigneeType string,
+) (int, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
 		return 0, err
 	}
 
-	countResults, err := dbClient.QueryContext(
-		ctx, queryGetRoleAssignmentsCountByType, id, s.deploymentID, assigneeType)
+	var countResults []map[string]interface{}
+	if ouID == "" {
+		countResults, err = dbClient.QueryContext(
+			ctx, queryGetRoleAssignmentsCountByType, id, s.scope(ctx), assigneeType)
+	} else {
+		countResults, err = dbClient.QueryContext(
+			ctx, queryGetRoleAssignmentsCountByTypeInOU, id, assigneeType, ouID, s.scope(ctx))
+	}
 	if err != nil {
 		return 0, fmt.Errorf("failed to get role assignments count: %w", err)
 	}
@@ -349,10 +596,11 @@ func (s *roleStore) UpdateRole(ctx context.Context, id string, role RoleUpdateDe
 	rowsAffected, err := dbClient.ExecuteContext(ctx,
 		queryUpdateRole,
 		role.OUID,
+		sysutils.NullableString(role.ProjectID),
 		role.Name,
 		role.Description,
 		id,
-		s.deploymentID,
+		s.scope(ctx),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
@@ -362,7 +610,7 @@ func (s *roleStore) UpdateRole(ctx context.Context, id string, role RoleUpdateDe
 		return ErrRoleNotFound
 	}
 
-	if err := updateRolePermissions(ctx, dbClient, id, role.Permissions, s.deploymentID); err != nil {
+	if err := updateRolePermissions(ctx, dbClient, id, role.Permissions, s.scope(ctx)); err != nil {
 		return err
 	}
 
@@ -378,7 +626,7 @@ func (s *roleStore) DeleteRole(ctx context.Context, id string) error {
 		return err
 	}
 
-	rowsAffected, err := dbClient.ExecuteContext(ctx, queryDeleteRole, id, s.deploymentID)
+	rowsAffected, err := dbClient.ExecuteContext(ctx, queryDeleteRole, id, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -390,18 +638,34 @@ func (s *roleStore) DeleteRole(ctx context.Context, id string) error {
 	return nil
 }
 
-// DeleteAssignmentsByRoleID deletes all assignments for a role. Used for cascade delete.
-func (s *roleStore) DeleteAssignmentsByRoleID(ctx context.Context, id string) error {
+// DeleteAssignmentsByRoleID deletes all assignments for a role and returns the ones it removed. Used for
+// cascade delete. The rows are those the delete itself removed, so an assignment changed concurrently is
+// reported exactly when it is removed.
+func (s *roleStore) DeleteAssignmentsByRoleID(ctx context.Context, id string) ([]RoleAssignment, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	_, err = dbClient.ExecuteContext(ctx, queryDeleteAllRoleAssignments, id, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryDeleteAllRoleAssignments, id, s.scope(ctx))
 	if err != nil {
-		return fmt.Errorf("failed to delete assignments for role: %w", err)
+		return nil, fmt.Errorf("failed to delete assignments for role: %w", err)
 	}
-	return nil
+	return parseAssignmentResults(results)
+}
+
+// DeleteAssignmentsInOU deletes the assignments made in one organization unit for a role, and returns them.
+func (s *roleStore) DeleteAssignmentsInOU(ctx context.Context, id, ouID string) ([]RoleAssignment, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := dbClient.QueryContext(ctx, queryDeleteRoleAssignmentsInOU, id, ouID, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to delete assignments for role in organization unit: %w", err)
+	}
+	return parseAssignmentResults(results)
 }
 
 // DeleteAssignmentsByAssignee deletes all role assignments for a given assignee principal across
@@ -414,9 +678,111 @@ func (s *roleStore) DeleteAssignmentsByAssignee(
 	}
 
 	rowsAffected, err := dbClient.ExecuteContext(
-		ctx, queryDeleteRoleAssignmentsByAssignee, assigneeType, assigneeID, s.deploymentID)
+		ctx, queryDeleteRoleAssignmentsByAssignee, assigneeType, assigneeID, s.scope(ctx))
 	if err != nil {
 		return 0, fmt.Errorf("failed to delete assignments for assignee: %w", err)
+	}
+	return rowsAffected, nil
+}
+
+// HasAssigneeAssignments reports whether the assignee holds any role assignment.
+func (s *roleStore) HasAssigneeAssignments(
+	ctx context.Context, assigneeType, assigneeID string) (bool, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return false, err
+	}
+
+	countResults, err := dbClient.QueryContext(
+		ctx, queryCountAssigneeAssignments, assigneeType, assigneeID, s.scope(ctx))
+	if err != nil {
+		return false, fmt.Errorf("failed to count assignments for assignee: %w", err)
+	}
+
+	return parseBoolFromCount(countResults)
+}
+
+// GetReferencedPermissions returns the distinct permissions referenced by any role, grouped by
+// resource server.
+func (s *roleStore) GetReferencedPermissions(ctx context.Context) ([]ResourcePermissions, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := dbClient.QueryContext(ctx, queryGetReferencedPermissions, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get referenced permissions: %w", err)
+	}
+
+	byResourceServer := make(map[string][]string)
+	for _, row := range results {
+		resourceServerID, ok := row["resource_server_id"].(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to parse resource_server_id as string")
+		}
+		permission, ok := row["permission"].(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to parse permission as string")
+		}
+		byResourceServer[resourceServerID] = append(byResourceServer[resourceServerID], permission)
+	}
+
+	return resourcePermissionsFromMap(byResourceServer), nil
+}
+
+// GetRolesByPermission returns the roles that grant a permission on a resource server.
+func (s *roleStore) GetRolesByPermission(
+	ctx context.Context, resourceServerID, permission string) ([]Role, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := dbClient.QueryContext(ctx, queryGetRolesByPermission, resourceServerID, permission, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get roles by permission: %w", err)
+	}
+
+	roles := make([]Role, 0, len(results))
+	for _, row := range results {
+		role, err := buildRoleBasicInfoFromResultRow(row)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build role from result row: %w", err)
+		}
+		roles = append(roles, role)
+	}
+	return roles, nil
+}
+
+// IsResourceServerUsedInOU reports whether a role the organization unit owns holds a permission of the resource
+// server.
+func (s *roleStore) IsResourceServerUsedInOU(ctx context.Context, resourceServerID, ouID string) (bool, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return false, err
+	}
+
+	results, err := dbClient.QueryContext(ctx, queryCountOUPermissionsOfResourceServer, resourceServerID, ouID,
+		s.scope(ctx))
+	if err != nil {
+		return false, fmt.Errorf("failed to check the use of a resource server in an organization unit: %w", err)
+	}
+	return parseBoolFromCount(results)
+}
+
+// DeleteRolePermission removes the given permission from every role that holds it.
+func (s *roleStore) DeleteRolePermission(
+	ctx context.Context, resourceServerID, permission string) (int64, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return 0, err
+	}
+
+	rowsAffected, err := dbClient.ExecuteContext(
+		ctx, queryDeleteRolePermissionByValue, resourceServerID, permission, s.scope(ctx))
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete role permission: %w", err)
 	}
 	return rowsAffected, nil
 }
@@ -428,7 +794,7 @@ func (s *roleStore) AddAssignments(ctx context.Context, id string, assignments [
 		return err
 	}
 
-	return addAssignmentsToRole(ctx, dbClient, id, assignments, s.deploymentID)
+	return addAssignmentsToRole(ctx, dbClient, id, assignments, s.scope(ctx))
 }
 
 // RemoveAssignments removes assignments from a role.
@@ -440,7 +806,7 @@ func (s *roleStore) RemoveAssignments(ctx context.Context, id string, assignment
 
 	for _, assignment := range assignments {
 		_, err := dbClient.ExecuteContext(
-			ctx, queryDeleteRoleAssignmentsByIDs, id, assignment.Type, assignment.ID, s.deploymentID)
+			ctx, queryDeleteRoleAssignmentsByIDs, id, assignment.OUID, assignment.Type, assignment.ID, s.scope(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to remove assignment from role: %w", err)
 		}
@@ -448,10 +814,169 @@ func (s *roleStore) RemoveAssignments(ctx context.Context, id string, assignment
 	return nil
 }
 
+// AddMandatedAssignments adds the assignment a sharing policy mandates for a role in an organization unit.
+func (s *roleStore) AddMandatedAssignments(
+	ctx context.Context, policyID, roleID, ouID string, assignee RoleAssignment) error {
+	if policyID == "" {
+		return errEmptyPolicyID
+	}
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return err
+	}
+
+	_, err = dbClient.ExecuteContext(
+		ctx, queryCreateRoleAssignment, roleID, ouID, assignee.Type, assignee.ID, policyID, s.scope(ctx))
+	if err != nil {
+		return fmt.Errorf("failed to add mandated assignment to role: %w", err)
+	}
+	return nil
+}
+
+// ListMandatedAssignments lists the assignments a sharing policy mandates.
+func (s *roleStore) ListMandatedAssignments(ctx context.Context, policyID string) ([]MandatedAssignment, error) {
+	if policyID == "" {
+		return nil, errEmptyPolicyID
+	}
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := dbClient.QueryContext(ctx, queryGetMandatedAssignmentsByPolicy, policyID, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get mandated assignments: %w", err)
+	}
+
+	mandated := make([]MandatedAssignment, 0, len(results))
+	for _, row := range results {
+		roleID, err := parseStringField(row, "role_id")
+		if err != nil {
+			return nil, err
+		}
+		assignments, err := parseAssignmentResults([]map[string]interface{}{row})
+		if err != nil {
+			return nil, err
+		}
+		mandated = append(mandated, MandatedAssignment{RoleID: roleID, Assignment: assignments[0]})
+	}
+	return mandated, nil
+}
+
+// DeleteMandatedAssignments deletes the assignments a sharing policy mandates, in one organization
+// unit when the filter names one, for one role there when it also names a role, and everywhere otherwise.
+func (s *roleStore) DeleteMandatedAssignments(ctx context.Context, policyID string, filter MandatedFilter) error {
+	if policyID == "" {
+		return errEmptyPolicyID
+	}
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case filter.OUID == "" && filter.RoleID != "":
+		return errMandatedRoleWithoutOU
+	case filter.OUID == "":
+		_, err = dbClient.ExecuteContext(ctx, queryDeleteMandatedAssignmentsByPolicy, policyID, s.scope(ctx))
+	case filter.RoleID == "":
+		_, err = dbClient.ExecuteContext(
+			ctx, queryDeleteMandatedAssignmentsByPolicyInOU, policyID, filter.OUID, s.scope(ctx))
+	default:
+		_, err = dbClient.ExecuteContext(ctx, queryDeleteMandatedAssignmentsByPolicyRoleInOU,
+			policyID, filter.OUID, filter.RoleID, s.scope(ctx))
+	}
+	if err != nil {
+		return fmt.Errorf("failed to delete mandated assignments: %w", err)
+	}
+	return nil
+}
+
+// ListMandatedRoleUnits lists each role a sharing policy mandates in an organization unit, once.
+func (s *roleStore) ListMandatedRoleUnits(ctx context.Context) ([]MandatedRoleUnit, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := dbClient.QueryContext(ctx, queryGetMandatedRoleUnits, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get mandated roles: %w", err)
+	}
+
+	units := make([]MandatedRoleUnit, 0, len(results))
+	for _, row := range results {
+		fields, err := parseStringFields(row, "sharing_policy_id", "role_id", "assignment_ou_id")
+		if err != nil {
+			return nil, err
+		}
+		units = append(units, MandatedRoleUnit{PolicyID: fields[0], RoleID: fields[1], OUID: fields[2]})
+	}
+	return units, nil
+}
+
+// ListMandatedAssignmentsForRole lists a role's mandated assignments in ouID, or in every unit when it is empty.
+func (s *roleStore) ListMandatedAssignmentsForRole(
+	ctx context.Context, roleID, ouID string) ([]RoleAssignment, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	var results []map[string]interface{}
+	if ouID == "" {
+		results, err = dbClient.QueryContext(ctx, queryGetMandatedAssignmentsByRole, roleID, s.scope(ctx))
+	} else {
+		results, err = dbClient.QueryContext(
+			ctx, queryGetMandatedAssignmentsByRoleInOU, roleID, ouID, s.scope(ctx))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get mandated assignments of role: %w", err)
+	}
+	return parseAssignmentResults(results)
+}
+
+// ListMandatedAssignmentsOfAssignee lists the role's mandated assignments to the assignee in ouID.
+func (s *roleStore) ListMandatedAssignmentsOfAssignee(
+	ctx context.Context, roleID, ouID, assigneeID string) ([]RoleAssignment, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+	results, err := dbClient.QueryContext(
+		ctx, queryGetMandatedAssignmentsOfAssignee, roleID, ouID, assigneeID, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get mandated assignments of assignee: %w", err)
+	}
+	return parseAssignmentResults(results)
+}
+
+// GetDirectAssignments returns the direct assignments of the role in ouID to any of assigneeIDs.
+func (s *roleStore) GetDirectAssignments(
+	ctx context.Context, roleID, ouID string, assigneeIDs []string) ([]RoleAssignment, error) {
+	if len(assigneeIDs) == 0 {
+		return []RoleAssignment{}, nil
+	}
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	query, args, err := buildGetDirectAssignmentsQuery(roleID, ouID, assigneeIDs, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to build direct assignments query: %w", err)
+	}
+	results, err := dbClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get direct assignments of role: %w", err)
+	}
+	return parseAssignmentResults(results)
+}
+
 // getRolePermissions retrieves all permissions for a role.
 func (s *roleStore) getRolePermissions(
 	ctx context.Context, dbClient provider.DBClientInterface, id string) ([]ResourcePermissions, error) {
-	results, err := dbClient.QueryContext(ctx, queryGetRolePermissions, id, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryGetRolePermissions, id, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get role permissions: %w", err)
 	}
@@ -498,11 +1023,15 @@ func buildRoleBasicInfoFromResultRow(row map[string]interface{}) (Role, error) {
 		return Role{}, err
 	}
 
+	// A role in no project has no project ID.
+	projectID, _ := row["project_id"].(string)
+
 	return Role{
 		ID:          fields[0],
 		Name:        fields[1],
 		Description: fields[2],
 		OUID:        fields[3],
+		ProjectID:   projectID,
 	}, nil
 }
 
@@ -536,7 +1065,7 @@ func addAssignmentsToRole(
 ) error {
 	for _, assignment := range assignments {
 		_, err := dbClient.ExecuteContext(
-			ctx, queryCreateRoleAssignment, id, assignment.Type, assignment.ID, deploymentID)
+			ctx, queryCreateRoleAssignment, id, assignment.OUID, assignment.Type, assignment.ID, "", deploymentID)
 		if err != nil {
 			return fmt.Errorf("failed to add assignment to role: %w", err)
 		}
@@ -572,7 +1101,7 @@ func (s *roleStore) CheckRoleNameExists(ctx context.Context, ouID, name string) 
 		return false, err
 	}
 
-	results, err := dbClient.QueryContext(ctx, queryCheckRoleNameExists, ouID, name, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, queryCheckRoleNameExists, ouID, name, s.scope(ctx))
 	if err != nil {
 		return false, fmt.Errorf("failed to check role name existence: %w", err)
 	}
@@ -590,7 +1119,7 @@ func (s *roleStore) CheckRoleNameExistsExcludingID(
 	}
 
 	results, err := dbClient.QueryContext(
-		ctx, queryCheckRoleNameExistsExcludingID, ouID, name, excludeRoleID, s.deploymentID)
+		ctx, queryCheckRoleNameExistsExcludingID, ouID, name, excludeRoleID, s.scope(ctx))
 	if err != nil {
 		return false, fmt.Errorf("failed to check role name existence: %w", err)
 	}
@@ -600,11 +1129,115 @@ func (s *roleStore) CheckRoleNameExistsExcludingID(
 
 // GetAuthorizedPermissionsByResourceServer retrieves the permissions that an entity is authorized for based on
 // their direct role assignments and group memberships, scoped to a resource server when provided.
+// GetAllPermissionsForAssignees returns every permission granted to the entity and/or groups by
+// their assigned database-backed roles, keyed by assignment organization unit and grouped by resource server.
+func (s *roleStore) GetAllPermissionsForAssignees(
+	ctx context.Context, entityID string, groupIDs []string,
+) (map[string][]ResourcePermissions, error) {
+	if entityID == "" && len(groupIDs) == 0 {
+		return map[string][]ResourcePermissions{}, nil
+	}
+
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	if groupIDs == nil {
+		groupIDs = []string{}
+	}
+
+	query, args := buildAllPermissionsForAssigneesQuery(entityID, groupIDs, s.scope(ctx))
+
+	results, err := dbClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get all permissions for assignees: %w", err)
+	}
+
+	byOU := make(map[string]map[string][]string)
+	for _, row := range results {
+		ouID, ok := row["assignment_ou_id"].(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to parse assignment_ou_id as string")
+		}
+		resourceServerID, ok := row["resource_server_id"].(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to parse resource_server_id as string")
+		}
+		permission, ok := row["permission"].(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to parse permission as string")
+		}
+		addPermission(byOU, ouID, resourceServerID, permission)
+	}
+
+	return permissionsByOUFromMap(byOU), nil
+}
+
+// GetEntityRoleAssignmentOUIDs returns, for each role assigned to the entity directly or through the groups, the
+// organization units it is assigned in, whether the role is stored here or declared in files.
+func (s *roleStore) GetEntityRoleAssignmentOUIDs(
+	ctx context.Context, entityID string, groupIDs []string,
+) (map[string][]string, error) {
+	if groupIDs == nil {
+		groupIDs = []string{}
+	}
+	if entityID == "" && len(groupIDs) == 0 {
+		return map[string][]string{}, nil
+	}
+
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	query, args := buildEntityRoleAssignmentOUIDsQuery(entityID, groupIDs, s.scope(ctx))
+	results, err := dbClient.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get role assignment organization units: %w", err)
+	}
+
+	ouIDsByRole := make(map[string][]string, len(results))
+	for _, row := range results {
+		roleID, ok := row["role_id"].(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to parse role_id as string")
+		}
+		ouID, ok := row["assignment_ou_id"].(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to parse assignment_ou_id as string")
+		}
+		ouIDsByRole[roleID] = append(ouIDsByRole[roleID], ouID)
+	}
+	return ouIDsByRole, nil
+}
+
 func (s *roleStore) GetAuthorizedPermissionsByResourceServer(
 	ctx context.Context,
 	entityID string,
-	groupIDs []string,
-	resourceServerID string,
+	groupIDs, roleIDs []string,
+	assignmentOUID, resourceServerID string,
+	requestedPermissions []string,
+) ([]string, error) {
+	if len(requestedPermissions) == 0 {
+		return []string{}, nil
+	}
+	return s.getPermissions(ctx, entityID, groupIDs, roleIDs, assignmentOUID, resourceServerID, requestedPermissions)
+}
+
+// GetHeldPermissionsByResourceServer retrieves all held permissions for one resource server in one query.
+func (s *roleStore) GetHeldPermissionsByResourceServer(
+	ctx context.Context, entityID string, groupIDs, roleIDs []string, assignmentOUID, resourceServerID string,
+) ([]string, error) {
+	if entityID == "" && len(groupIDs) == 0 && len(roleIDs) == 0 {
+		return []string{}, nil
+	}
+	return s.getPermissions(ctx, entityID, groupIDs, roleIDs, assignmentOUID, resourceServerID, nil)
+}
+
+// getPermissions retrieves held permissions, optionally restricted to requested names.
+func (s *roleStore) getPermissions(
+	ctx context.Context, entityID string, groupIDs, roleIDs []string, assignmentOUID, resourceServerID string,
 	requestedPermissions []string,
 ) ([]string, error) {
 	dbClient, err := s.getConfigDBClient()
@@ -612,14 +1245,17 @@ func (s *roleStore) GetAuthorizedPermissionsByResourceServer(
 		return nil, err
 	}
 
-	// Handle nil groupIDs slice
+	// Handle nil groupIDs/roleIDs slices
 	if groupIDs == nil {
 		groupIDs = []string{}
+	}
+	if roleIDs == nil {
+		roleIDs = []string{}
 	}
 
 	// Build dynamic query based on provided parameters
 	query, args := buildAuthorizedPermissionsQuery(
-		entityID, groupIDs, resourceServerID, requestedPermissions, s.deploymentID)
+		entityID, groupIDs, roleIDs, assignmentOUID, resourceServerID, requestedPermissions, s.scope(ctx))
 
 	results, err := dbClient.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -638,7 +1274,7 @@ func (s *roleStore) GetAuthorizedPermissionsByResourceServer(
 
 // GetUserRoles retrieves the names of roles assigned to an entity directly and/or through group membership.
 func (s *roleStore) GetUserRoles(
-	ctx context.Context, entityID string, groupIDs []string,
+	ctx context.Context, entityID string, groupIDs []string, assignmentOUID string,
 ) ([]string, error) {
 	dbClient, err := s.getConfigDBClient()
 	if err != nil {
@@ -649,7 +1285,7 @@ func (s *roleStore) GetUserRoles(
 		groupIDs = []string{}
 	}
 
-	query, args := buildUserRolesQuery(entityID, groupIDs, s.deploymentID)
+	query, args := buildUserRolesQuery(entityID, groupIDs, assignmentOUID, s.scope(ctx))
 
 	results, err := dbClient.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -672,7 +1308,7 @@ func (s *roleStore) GetUserRoles(
 // composite store) use this to resolve permissions for declarative roles whose permission
 // rows are absent from the DB.
 func (s *roleStore) GetEntityRoleIDs(
-	ctx context.Context, entityID string, groupIDs []string,
+	ctx context.Context, entityID string, groupIDs []string, assignmentOUID string,
 ) ([]string, error) {
 	if groupIDs == nil {
 		groupIDs = []string{}
@@ -687,7 +1323,7 @@ func (s *roleStore) GetEntityRoleIDs(
 		return nil, err
 	}
 
-	query, args := buildEntityRoleIDsQuery(entityID, groupIDs, s.deploymentID)
+	query, args := buildEntityRoleIDsQuery(entityID, groupIDs, assignmentOUID, s.scope(ctx))
 
 	results, err := dbClient.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -701,6 +1337,32 @@ func (s *roleStore) GetEntityRoleIDs(
 		}
 	}
 
+	return roleIDs, nil
+}
+
+// GetDirectEntityRoleIDs retrieves the roles assigned directly to an entity in an organization unit,
+// leaving out the assignments a sharing policy mandates.
+func (s *roleStore) GetDirectEntityRoleIDs(
+	ctx context.Context, entityID, assignmentOUID string,
+) ([]string, error) {
+	dbClient, err := s.getConfigDBClient()
+	if err != nil {
+		return nil, err
+	}
+
+	results, err := dbClient.QueryContext(ctx, queryGetDirectEntityRoleIDs, entityID, assignmentOUID, s.scope(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get direct entity role IDs: %w", err)
+	}
+
+	roleIDs := make([]string, 0, len(results))
+	for _, row := range results {
+		id, ok := row["role_id"].(string)
+		if !ok {
+			return nil, fmt.Errorf("failed to parse role_id as string")
+		}
+		roleIDs = append(roleIDs, id)
+	}
 	return roleIDs, nil
 }
 

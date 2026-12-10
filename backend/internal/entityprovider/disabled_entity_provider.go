@@ -1,24 +1,10 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entityprovider
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -40,75 +26,78 @@ func newDisabledEntityProvider() EntityProviderInterface {
 }
 
 func (p *disabledEntityProvider) IdentifyEntity(
-	_ map[string]interface{}) (*string, *EntityProviderError) {
+	_ context.Context, _ map[string]interface{}) (*string, *EntityProviderError) {
 	return nil, errNotImplemented
 }
 
 func (p *disabledEntityProvider) SearchEntities(
-	_ map[string]interface{}) ([]*providers.Entity, *EntityProviderError) {
+	_ context.Context, _ map[string]interface{}) ([]*providers.Entity, *EntityProviderError) {
+	return nil, errNotImplemented
+}
+
+func (p *disabledEntityProvider) GetLinkedEntities(
+	_ context.Context, _, _ string) ([]*providers.Entity, *EntityProviderError) {
 	return nil, errNotImplemented
 }
 
 func (p *disabledEntityProvider) GetEntity(
-	_ string) (*providers.Entity, *EntityProviderError) {
+	_ context.Context, _ string) (*providers.Entity, *EntityProviderError) {
 	return nil, errNotImplemented
 }
 
-func (p *disabledEntityProvider) CreateEntity(_ *providers.Entity,
-	_ json.RawMessage) (*providers.Entity, *EntityProviderError) {
+// GetEntityProfile is not available without an entity provider.
+func (p *disabledEntityProvider) GetEntityProfile(
+	_ context.Context, _ string) (*providers.Entity, *EntityProviderError) {
 	return nil, errNotImplemented
 }
 
-func (p *disabledEntityProvider) UpdateEntity(_ string,
-	_ *providers.Entity) (*providers.Entity, *EntityProviderError) {
-	return nil, errNotImplemented
-}
-
-func (p *disabledEntityProvider) DeleteEntity(_ string) *EntityProviderError {
-	return errNotImplemented
-}
-
-func (p *disabledEntityProvider) UpdateCredentials(_ string,
+func (p *disabledEntityProvider) UpdateCredentials(_ context.Context, _ string,
 	_ json.RawMessage) *EntityProviderError {
 	return errNotImplemented
 }
 
-func (p *disabledEntityProvider) UpdateAttributes(_ string,
+func (p *disabledEntityProvider) UpdateAttributes(_ context.Context, _ string,
 	_ json.RawMessage) *EntityProviderError {
 	return errNotImplemented
 }
 
-func (p *disabledEntityProvider) UpdateSystemAttributes(_ string,
+func (p *disabledEntityProvider) UpdateSystemAttributes(_ context.Context, _ string,
 	_ json.RawMessage) *EntityProviderError {
 	return errNotImplemented
 }
 
-func (p *disabledEntityProvider) UpdateSystemCredentials(_ string,
+func (p *disabledEntityProvider) UpdateSystemCredentials(_ context.Context, _ string,
 	_ json.RawMessage) *EntityProviderError {
 	return errNotImplemented
 }
 
 func (p *disabledEntityProvider) GetTransitiveEntityGroups(
-	_ string) ([]providers.EntityGroup, *EntityProviderError) {
+	_ context.Context, _ string) ([]providers.EntityGroup, *EntityProviderError) {
+	return nil, errNotImplemented
+}
+
+func (p *disabledEntityProvider) GetTransitiveGroupAncestors(
+	_ context.Context, _ string) ([]string, *EntityProviderError) {
 	return nil, errNotImplemented
 }
 
 func (p *disabledEntityProvider) ValidateEntityIDs(
-	_ []string) ([]string, *EntityProviderError) {
+	_ context.Context, _ []string) ([]string, *EntityProviderError) {
 	return nil, errNotImplemented
 }
 
 func (p *disabledEntityProvider) GetEntitiesByIDs(
-	_ []string) ([]providers.Entity, *EntityProviderError) {
+	_ context.Context, _ []string) ([]providers.Entity, *EntityProviderError) {
 	return nil, errNotImplemented
 }
 
 func (p *disabledEntityProvider) GetEntityListCount(
-	_ providers.EntityCategory, _ map[string]interface{}) (int, *EntityProviderError) {
+	_ context.Context, _ providers.EntityCategory, _ map[string]interface{}) (int, *EntityProviderError) {
 	return 0, errNotImplemented
 }
 
 func (p *disabledEntityProvider) GetEntityList(
-	_ providers.EntityCategory, _, _ int, _ map[string]interface{}) ([]providers.Entity, *EntityProviderError) {
+	_ context.Context, _ providers.EntityCategory, _, _ int, _ map[string]interface{},
+) ([]providers.Entity, *EntityProviderError) {
 	return nil, errNotImplemented
 }

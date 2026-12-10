@@ -1,23 +1,9 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {I18nTextInput} from '@thunderid/components';
 import {useResolveDisplayName} from '@thunderid/hooks';
+import {isContactAttributeType, resolveAttributeRegex} from '@thunderid/utils';
 import {
   Alert,
   Box,
@@ -41,14 +27,17 @@ import {
   Tooltip,
   Typography,
 } from '@wso2/oxygen-ui';
-import {ChevronDown, ChevronRight, Info, Plus, Trash2} from '@wso2/oxygen-ui-icons-react';
+import {ArrowDown, ArrowUp, ChevronDown, ChevronRight, Info, Plus, Trash2} from '@wso2/oxygen-ui-icons-react';
 import {useEffect, useMemo, useRef, useState, type JSX, type ReactNode} from 'react';
 import {useTranslation} from 'react-i18next';
 import AttributeLibraryPanel from './AttributeLibraryPanel';
+import useMoveRows from '../../hooks/useMoveRows';
 import type {LibraryAttribute, SchemaPropertyInput, UIPropertyType} from '../../types/user-types';
 import {invalidateI18nCache} from '../../utils/invalidateI18nCache';
+import {getMissingPrimaryContactTypes} from '../../utils/primaryContacts';
 
-const supportsUnique = (type: UIPropertyType): boolean => type === 'string' || type === 'number' || type === 'enum';
+const supportsUnique = (type: UIPropertyType): boolean =>
+  type === 'string' || isContactAttributeType(type) || type === 'number' || type === 'enum';
 
 const supportsCredential = (type: UIPropertyType): boolean => type === 'string' || type === 'number';
 
@@ -62,7 +51,7 @@ export interface SchemaPropertyEditorProps {
   onPropertiesChange: (properties: SchemaPropertyInput[]) => void;
   enumInput: Record<string, string>;
   onEnumInputChange: (enumInput: Record<string, string>) => void;
-  userTypeName?: string;
+  userTypeHandle?: string;
   disabled?: boolean;
   /**
    * Whether the editor is operating on an already-persisted schema (edit flow) rather than a
@@ -87,7 +76,7 @@ export default function SchemaPropertyEditor({
   onPropertiesChange,
   enumInput,
   onEnumInputChange,
-  userTypeName = undefined,
+  userTypeHandle = undefined,
   disabled = false,
   isEditMode = false,
   footer = undefined,
@@ -95,7 +84,7 @@ export default function SchemaPropertyEditor({
   const {t} = useTranslation();
   const {resolveDisplayName} = useResolveDisplayName({handlers: {t}});
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const {rowRefs, moveRow: handleMoveProperty} = useMoveRows(properties, onPropertiesChange);
   const pendingScrollId = useRef<string | null>(null);
   const [pendingCredentialRemoveId, setPendingCredentialRemoveId] = useState<string | null>(null);
 
@@ -109,7 +98,7 @@ export default function SchemaPropertyEditor({
     if (!pendingScrollId.current) return;
     rowRefs.current[pendingScrollId.current]?.scrollIntoView({behavior: 'auto', block: 'center'});
     pendingScrollId.current = null;
-  }, [properties]);
+  }, [properties, rowRefs]);
 
   const toggleExpanded = (id: string): void => {
     setExpandedIds((prev) => ({...prev, [id]: !prev[id]}));
@@ -156,21 +145,24 @@ export default function SchemaPropertyEditor({
   ): void => {
     onPropertiesChange(
       properties.map((prop) =>
-        prop.id === id
-          ? {
-              ...prop,
-              [field]: value,
-              // Clear unique when credential is enabled.
-              ...(field === 'credential' && value && {unique: false}),
-              // Reset type-specific fields when the type changes.
-              ...(field === 'type' && {
-                enum: (value as UIPropertyType) === 'enum' ? prop.enum : [],
-                regex: '',
-                unique: supportsUnique(value as UIPropertyType) ? prop.unique : false,
-                credential: supportsCredential(value as UIPropertyType) ? prop.credential : false,
-              }),
-            }
-          : prop,
+        field === 'primary' && prop.id !== id && prop.type === properties.find((candidate) => candidate.id === id)?.type
+          ? {...prop, primary: false}
+          : prop.id === id
+            ? {
+                ...prop,
+                [field]: value,
+                // Clear unique when credential is enabled.
+                ...(field === 'credential' && value && {unique: false}),
+                // Reset type-specific fields when the type changes.
+                ...(field === 'type' && {
+                  enum: (value as UIPropertyType) === 'enum' ? prop.enum : [],
+                  primary: false,
+                  regex: resolveAttributeRegex(value),
+                  unique: supportsUnique(value as UIPropertyType) ? prop.unique : false,
+                  credential: supportsCredential(value as UIPropertyType) ? prop.credential : false,
+                }),
+              }
+            : prop,
       ),
     );
   };
@@ -208,7 +200,7 @@ export default function SchemaPropertyEditor({
       <AttributeLibraryPanel existingNames={existingNames} onAdd={handleAddAttribute} disabled={disabled} />
 
       <Stack direction="column" spacing={3}>
-        {properties.map((property) => (
+        {properties.map((property, index) => (
           <Paper
             key={property.id}
             ref={(el: HTMLDivElement | null) => {
@@ -222,60 +214,88 @@ export default function SchemaPropertyEditor({
               '&:hover': {borderColor: 'primary.main'},
             }}
           >
-            {/* Row header - click to expand the configuration */}
-            <Box
-              role="button"
-              tabIndex={0}
-              aria-label={
-                property.displayName
-                  ? resolveDisplayName(property.displayName)
-                  : property.name || t('userTypes:newAttribute', 'New property')
-              }
-              aria-expanded={expandedIds[property.id] ?? false}
-              onClick={() => toggleExpanded(property.id)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  toggleExpanded(property.id);
+            <Box sx={{display: 'flex', alignItems: 'center', gap: 1, px: 2, py: 1.5}}>
+              {/* Row header - click to expand the configuration */}
+              <Box
+                role="button"
+                tabIndex={0}
+                aria-label={
+                  property.displayName
+                    ? resolveDisplayName(property.displayName)
+                    : property.name || t('userTypes:newAttribute', 'New property')
                 }
-              }}
-              sx={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 1,
-                px: 2,
-                py: 1.5,
-                cursor: 'pointer',
-                userSelect: 'none',
-              }}
-            >
-              {expandedIds[property.id] ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
-              <Typography
-                variant="subtitle2"
-                sx={{fontWeight: 600, color: property.name ? 'text.primary' : 'text.secondary'}}
+                aria-expanded={expandedIds[property.id] ?? false}
+                onClick={() => toggleExpanded(property.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    toggleExpanded(property.id);
+                  }
+                }}
+                sx={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 1,
+                  flexGrow: 1,
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                }}
               >
-                {property.displayName
-                  ? resolveDisplayName(property.displayName)
-                  : property.name || t('userTypes:newAttribute', 'New property')}
-              </Typography>
-              {property.required && (
-                <Chip label={t('common:form.required', 'Required')} size="small" variant="outlined" />
+                {expandedIds[property.id] ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+                <Typography
+                  variant="subtitle2"
+                  sx={{fontWeight: 600, color: property.name ? 'text.primary' : 'text.secondary'}}
+                >
+                  {property.displayName
+                    ? resolveDisplayName(property.displayName)
+                    : property.name || t('userTypes:newAttribute', 'New property')}
+                </Typography>
+                {property.required && (
+                  <Chip label={t('common:form.required', 'Required')} size="small" variant="outlined" />
+                )}
+                {property.unique && <Chip label={t('userTypes:unique', 'Unique')} size="small" variant="outlined" />}
+                {property.primary && <Chip label={t('userTypes:primary', 'Primary')} size="small" variant="outlined" />}
+                {property.credential && (
+                  <Chip label={t('userTypes:credential', 'Credential')} size="small" variant="outlined" />
+                )}
+              </Box>
+              {!disabled && (
+                <>
+                  <Tooltip title={t('userTypes:moveUp', 'Move up')}>
+                    <span>
+                      <IconButton
+                        size="small"
+                        aria-label={t('userTypes:moveUp', 'Move up')}
+                        data-move="up"
+                        disabled={index === 0}
+                        onClick={() => handleMoveProperty(index, -1)}
+                      >
+                        <ArrowUp size={16} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                  <Tooltip title={t('userTypes:moveDown', 'Move down')}>
+                    <span>
+                      <IconButton
+                        size="small"
+                        aria-label={t('userTypes:moveDown', 'Move down')}
+                        data-move="down"
+                        disabled={index === properties.length - 1}
+                        onClick={() => handleMoveProperty(index, 1)}
+                      >
+                        <ArrowDown size={16} />
+                      </IconButton>
+                    </span>
+                  </Tooltip>
+                </>
               )}
-              {property.unique && <Chip label={t('userTypes:unique', 'Unique')} size="small" variant="outlined" />}
-              {property.credential && (
-                <Chip label={t('userTypes:credential', 'Credential')} size="small" variant="outlined" />
-              )}
-              <Box sx={{flexGrow: 1}} />
               {!disabled && (
                 <Tooltip title={t('userTypes:removeProperty', 'Remove property')}>
                   <IconButton
                     size="small"
                     color="error"
                     aria-label={t('userTypes:removeProperty', 'Remove property')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleRemoveProperty(property.id);
-                    }}
+                    onClick={() => handleRemoveProperty(property.id)}
                   >
                     <Trash2 size={16} />
                   </IconButton>
@@ -286,16 +306,16 @@ export default function SchemaPropertyEditor({
             {(expandedIds[property.id] ?? false) && (
               <Stack spacing={2} sx={{px: 3, pb: 3, pt: 1}}>
                 <Box sx={{display: 'grid', gridTemplateColumns: {xs: '1fr', md: '1fr 1fr'}, gap: 2}}>
-                  <FormControl fullWidth>
-                    <FormLabel>{t('userTypes:propertyName', 'Property Name')}</FormLabel>
-                    <TextField
-                      value={property.name}
-                      onChange={(e) => handlePropertyChange(property.id, 'name', e.target.value)}
-                      placeholder={t('userTypes:propertyNamePlaceholder', 'e.g., email, age, address')}
-                      size="small"
-                      disabled={disabled}
-                    />
-                  </FormControl>
+                  <TextField
+                    labelPlacement="top"
+                    label={t('userTypes:propertyName', 'Property name')}
+                    fullWidth
+                    value={property.name}
+                    onChange={(e) => handlePropertyChange(property.id, 'name', e.target.value)}
+                    placeholder={t('userTypes:propertyNamePlaceholder', 'e.g., email, age, address')}
+                    size="small"
+                    disabled={disabled}
+                  />
 
                   <FormControl fullWidth>
                     <FormLabel>{t('userTypes:propertyType', 'Type')}</FormLabel>
@@ -306,6 +326,8 @@ export default function SchemaPropertyEditor({
                       disabled={disabled}
                     >
                       <MenuItem value="string">{t('userTypes:types.string', 'String')}</MenuItem>
+                      <MenuItem value="email">{t('userTypes:types.email', 'Email')}</MenuItem>
+                      <MenuItem value="mobile">{t('userTypes:types.mobile', 'Mobile')}</MenuItem>
                       <MenuItem value="number">{t('userTypes:types.number', 'Number')}</MenuItem>
                       <MenuItem value="boolean">{t('userTypes:types.boolean', 'Boolean')}</MenuItem>
                       <MenuItem value="enum">{t('userTypes:types.enum', 'Enum')}</MenuItem>
@@ -314,7 +336,7 @@ export default function SchemaPropertyEditor({
                 </Box>
 
                 <I18nTextInput
-                  label={t('userTypes:displayName', 'Display Name')}
+                  label={t('userTypes:displayName', 'Display name')}
                   value={property.displayName}
                   onChange={(newValue: string) => handlePropertyChange(property.id, 'displayName', newValue)}
                   placeholder={t('userTypes:displayNamePlaceholder', 'e.g., First Name')}
@@ -322,12 +344,12 @@ export default function SchemaPropertyEditor({
                   labels={{
                     triggerTooltip: t('userTypes:displayNameI18n.tooltip', 'Configure translation'),
                     popoverTitle: t('userTypes:displayNameI18n.title', 'Translation'),
-                    createTitle: t('userTypes:displayNameI18n.createTitle', 'Create New Translation'),
+                    createTitle: t('userTypes:displayNameI18n.createTitle', 'Create new translation'),
                     createTooltip: t('userTypes:displayNameI18n.createTooltip', 'Create a new translation key'),
                     languageLabel: t('userTypes:displayNameI18n.language', 'Language'),
-                    keyLabel: t('userTypes:displayNameI18n.i18nKey', 'Translation Key'),
+                    keyLabel: t('userTypes:displayNameI18n.i18nKey', 'Translation key'),
                     selectKeyPlaceholder: t('userTypes:displayNameI18n.selectKey', 'Select a translation key'),
-                    valueLabel: t('userTypes:displayNameI18n.translationValue', 'Translation Value'),
+                    valueLabel: t('userTypes:displayNameI18n.translationValue', 'Translation value'),
                     resolvedValueLabel: t('userTypes:displayNameI18n.resolvedValue', 'Resolved value'),
                     keyRequiredError: t('userTypes:displayNameI18n.keyRequired', 'Translation key is required'),
                     valueRequiredError: t('userTypes:displayNameI18n.valueRequired', 'Translation value is required'),
@@ -341,14 +363,14 @@ export default function SchemaPropertyEditor({
                     unknownError: t('common:errors.unknown', 'An unknown error occurred'),
                   }}
                   defaultNewKey={
-                    userTypeName?.trim() && property.name.trim()
-                      ? `${userTypeName.trim()}.${property.name.trim()}`
+                    userTypeHandle?.trim() && property.name.trim()
+                      ? `${userTypeHandle.trim()}.${property.name.trim()}`
                       : undefined
                   }
                 />
 
                 {/* Checkbox options with info tooltips */}
-                <Box sx={{display: 'flex', gap: 3}}>
+                <Box sx={{display: 'flex', flexWrap: 'wrap', columnGap: 3}}>
                   <Tooltip
                     title={t('userTypes:tooltips.required', 'Users must provide a value for this field')}
                     placement="top"
@@ -370,6 +392,32 @@ export default function SchemaPropertyEditor({
                       }
                     />
                   </Tooltip>
+                  {!property.required && (
+                    <Tooltip
+                      title={t(
+                        'userTypes:tooltips.promptOnCreate',
+                        'Prompt for this optional field when an account is created: added by an admin, accepted from an invite, or signed up',
+                      )}
+                      placement="top"
+                      arrow
+                    >
+                      <FormControlLabel
+                        control={
+                          <Checkbox
+                            checked={!property.hiddenOnCreate}
+                            onChange={(e) => handlePropertyChange(property.id, 'hiddenOnCreate', !e.target.checked)}
+                            disabled={disabled}
+                          />
+                        }
+                        label={
+                          <Stack direction="row" alignItems="center" spacing={0.5} sx={{whiteSpace: 'nowrap'}}>
+                            <span>{t('userTypes:promptOnCreate', 'Ask when created')}</span>
+                            <Info size={14} color="inherit" />
+                          </Stack>
+                        }
+                      />
+                    </Tooltip>
+                  )}
                   {supportsUnique(property.type) && (
                     <Tooltip
                       title={t('userTypes:tooltips.unique', 'Each user must have a distinct value for this field')}
@@ -387,6 +435,40 @@ export default function SchemaPropertyEditor({
                         label={
                           <Stack direction="row" alignItems="center" spacing={0.5}>
                             <span>{t('userTypes:unique', 'Unique')}</span>
+                            <Info size={14} color="inherit" />
+                          </Stack>
+                        }
+                      />
+                    </Tooltip>
+                  )}
+                  {isContactAttributeType(property.type) && (
+                    <Tooltip
+                      title={
+                        property.primary &&
+                        properties.some(
+                          (candidate) =>
+                            candidate.id !== property.id && candidate.type === property.type && candidate.name.trim(),
+                        )
+                          ? t(
+                              'userTypes:tooltips.primarySelected',
+                              'Used as the primary contact for users. To change it, select Primary on another attribute of this type',
+                            )
+                          : t('userTypes:tooltips.primary', 'Used as the primary contact for users')
+                      }
+                      placement="top"
+                      arrow
+                    >
+                      <FormControlLabel
+                        control={
+                          <Checkbox
+                            checked={Boolean(property.primary)}
+                            disabled={disabled || Boolean(property.primary)}
+                            onChange={(event) => handlePropertyChange(property.id, 'primary', event.target.checked)}
+                          />
+                        }
+                        label={
+                          <Stack direction="row" alignItems="center" spacing={0.5}>
+                            <span>{t('userTypes:primary', 'Primary')}</span>
                             <Info size={14} color="inherit" />
                           </Stack>
                         }
@@ -438,23 +520,42 @@ export default function SchemaPropertyEditor({
                 )}
 
                 {/* String: regex pattern */}
-                {property.type === 'string' && (
-                  <FormControl fullWidth>
-                    <FormLabel>{t('userTypes:regexPattern', 'Regular Expression Pattern (Optional)')}</FormLabel>
-                    <TextField
-                      value={property.regex}
-                      onChange={(e) => handlePropertyChange(property.id, 'regex', e.target.value)}
-                      placeholder={t('userTypes:regexPlaceholder', 'e.g., ^[a-zA-Z0-9]+$')}
-                      size="small"
-                      disabled={disabled}
-                    />
-                  </FormControl>
+                {(property.type === 'string' || isContactAttributeType(property.type)) && (
+                  <TextField
+                    labelPlacement="top"
+                    label={
+                      isContactAttributeType(property.type)
+                        ? t('userTypes:contactRegexPattern', 'Regular expression pattern')
+                        : t('userTypes:regexPattern', 'Regular expression pattern (optional)')
+                    }
+                    fullWidth
+                    value={property.regex}
+                    required={isContactAttributeType(property.type)}
+                    error={isContactAttributeType(property.type) && !property.regex.trim()}
+                    helperText={
+                      isContactAttributeType(property.type) && !property.regex.trim()
+                        ? property.type === 'email'
+                          ? t(
+                              'userTypes:validationErrors.emailRegexRequired',
+                              'Enter a regular expression for email attributes.',
+                            )
+                          : t(
+                              'userTypes:validationErrors.mobileRegexRequired',
+                              'Enter a regular expression for mobile attributes.',
+                            )
+                        : undefined
+                    }
+                    onChange={(e) => handlePropertyChange(property.id, 'regex', e.target.value)}
+                    placeholder={t('userTypes:regexPlaceholder', 'e.g., ^[a-zA-Z0-9]+$')}
+                    size="small"
+                    disabled={disabled}
+                  />
                 )}
 
                 {/* Enum: value input + chips */}
                 {property.type === 'enum' && (
                   <FormControl fullWidth>
-                    <FormLabel>{t('userTypes:enumValues', 'Allowed Values (Enum) - Optional')}</FormLabel>
+                    <FormLabel>{t('userTypes:enumValues', 'Allowed values (enum) - optional')}</FormLabel>
                     <Box sx={{display: 'flex', gap: 1, mb: 1}}>
                       <TextField
                         value={enumInput[property.id] ?? ''}
@@ -500,21 +601,34 @@ export default function SchemaPropertyEditor({
 
         {!disabled && (
           <Button
-            variant="outlined"
+            variant="text"
+            color="primary"
             startIcon={<Plus size={16} />}
             onClick={handleAddCustomProperty}
             fullWidth
-            sx={{py: 1.5, borderStyle: 'dashed', '&:hover': {borderStyle: 'dashed'}}}
+            sx={{
+              py: 1.5,
+              border: '1px dashed',
+              borderColor: 'divider',
+              '&:hover': {border: '1px dashed', borderColor: 'primary.main'},
+            }}
           >
-            {t('userTypes:addProperty', 'Add Property')}
+            {t('userTypes:addProperty', 'Add property')}
           </Button>
         )}
 
+        {getMissingPrimaryContactTypes(properties).map((type) => (
+          <Alert key={type} severity="error">
+            {type === 'email'
+              ? t('userTypes:validationErrors.primaryEmail', 'Select one email attribute as the primary email.')
+              : t('userTypes:validationErrors.primaryMobile', 'Select one mobile attribute as the primary mobile.')}
+          </Alert>
+        ))}
         {footer}
       </Stack>
 
       <Dialog open={pendingCredentialRemoveId !== null} onClose={() => setPendingCredentialRemoveId(null)}>
-        <DialogTitle>{t('userTypes:removeCredentialDialog.title', 'Remove Credential Flag')}</DialogTitle>
+        <DialogTitle>{t('userTypes:removeCredentialDialog.title', 'Remove credential flag')}</DialogTitle>
         <DialogContent>
           <DialogContentText>
             {isEditMode
@@ -540,7 +654,7 @@ export default function SchemaPropertyEditor({
               setPendingCredentialRemoveId(null);
             }}
           >
-            {t('userTypes:removeCredentialDialog.confirm', 'Remove Credential')}
+            {t('userTypes:removeCredentialDialog.confirm', 'Remove credential')}
           </Button>
         </DialogActions>
       </Dialog>

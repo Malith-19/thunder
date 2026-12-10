@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
@@ -71,6 +56,55 @@ func (s *GraphTestSuite) TestAddNodeSuccess() {
 	retrievedNode, exists := s.graph.GetNode("node-1")
 	s.True(exists)
 	s.Equal("node-1", retrievedNode.GetID())
+}
+
+func (s *GraphTestSuite) addExecutorNode(id string, inputs ...providers.Input) {
+	node, err := s.factory.CreateNode(id, string(common.NodeTypeTaskExecution),
+		map[string]interface{}{}, false, false)
+	s.Require().NoError(err)
+	node.(ExecutorBackedNodeInterface).SetInputs(inputs)
+	s.Require().NoError(s.graph.AddNode(node))
+}
+
+func (s *GraphTestSuite) addPromptNode(id string, inputs ...providers.Input) {
+	node, err := s.factory.CreateNode(id, string(common.NodeTypePrompt),
+		map[string]interface{}{}, false, false)
+	s.Require().NoError(err)
+	node.(PromptNodeInterface).SetPrompts([]common.Prompt{{Inputs: inputs}})
+	s.Require().NoError(s.graph.AddNode(node))
+}
+
+func (s *GraphTestSuite) TestIsConstantInput_ConstantOnExecutorNode() {
+	s.addExecutorNode("exec", providers.Input{Identifier: "userType", DefaultValue: "employee", Constant: true})
+
+	s.True(s.graph.IsConstantInput("userType"))
+	s.False(s.graph.IsConstantInput("email"))
+}
+
+func (s *GraphTestSuite) TestIsConstantInput_OrdinaryInputIsNotConstant() {
+	s.addExecutorNode("exec", providers.Input{Identifier: "email", DefaultValue: "a@b.c"})
+	s.addPromptNode("prompt", providers.Input{Identifier: "username"})
+
+	s.False(s.graph.IsConstantInput("email"))
+	s.False(s.graph.IsConstantInput("username"))
+}
+
+func (s *GraphTestSuite) TestIsConstantInput_AskedAsOrdinaryInputElsewhere() {
+	s.addExecutorNode("exec", providers.Input{Identifier: "userType", DefaultValue: "employee", Constant: true})
+	s.addPromptNode("prompt", providers.Input{Identifier: "userType"})
+
+	s.False(s.graph.IsConstantInput("userType"))
+}
+
+func (s *GraphTestSuite) TestIsConstantInput_AskedAsOrdinaryInputOnAnotherExecutor() {
+	s.addExecutorNode("fixed", providers.Input{Identifier: "userType", DefaultValue: "employee", Constant: true})
+	s.addExecutorNode("asked", providers.Input{Identifier: "userType"})
+
+	s.False(s.graph.IsConstantInput("userType"))
+}
+
+func (s *GraphTestSuite) TestIsConstantInput_EmptyGraph() {
+	s.False(s.graph.IsConstantInput("userType"))
 }
 
 func (s *GraphTestSuite) TestAddNodeNil() {

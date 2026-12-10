@@ -1,25 +1,9 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package registration
 
 import (
-	"encoding/json"
 	"net/url"
 	"strings"
 	"testing"
@@ -144,7 +128,8 @@ var (
 	}
 
 	githubRegEntityType = testutils.UserType{
-		Name: "github_reg_flow_user",
+		Handle:      "github_reg_flow_user",
+		DisplayName: "Github Reg Flow User",
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
 				"type": "string",
@@ -152,9 +137,6 @@ var (
 			"password": map[string]interface{}{
 				"type":       "string",
 				"credential": true,
-			},
-			"sub": map[string]interface{}{
-				"type": "string",
 			},
 			"email": map[string]interface{}{
 				"type": "string",
@@ -265,9 +247,9 @@ var (
 		ClientID:                  "github_reg_flow_test_client",
 		ClientSecret:              "github_reg_flow_test_secret",
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
-		AllowedUserTypes:          []string{githubRegEntityType.Name},
+		AllowedUserTypes:          []string{githubRegEntityType.Handle},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 )
@@ -275,10 +257,6 @@ var (
 var (
 	githubRegTestAppID string
 	githubRegTestOUID  string
-)
-
-const (
-	mockGithubRegFlowPort = 8092
 )
 
 type GithubRegistrationFlowTestSuite struct {
@@ -297,8 +275,9 @@ func (ts *GithubRegistrationFlowTestSuite) SetupSuite() {
 	ts.config = &common.TestSuiteConfig{}
 
 	// Start mock GitHub server
-	ts.mockGithubServer = testutils.NewMockGithubOAuthServer(mockGithubRegFlowPort,
-		"test_github_client", "test_github_secret")
+	var err error
+	ts.mockGithubServer, err = testutils.NewMockGithubOAuthServer("github_registration_client", "github_registration_secret")
+	ts.Require().NoError(err, "Failed to create mock GitHub server")
 
 	email := "reguser@github.com"
 	ts.mockGithubServer.AddUser(&testutils.GithubUserInfo{
@@ -318,9 +297,6 @@ func (ts *GithubRegistrationFlowTestSuite) SetupSuite() {
 			Verified: true,
 		},
 	})
-
-	err := ts.mockGithubServer.Start()
-	ts.Require().NoError(err, "Failed to start mock GitHub server")
 
 	// Create test organization unit for GitHub registration tests
 	ouID, err := testutils.CreateOrganizationUnit(githubRegTestOU)
@@ -344,12 +320,12 @@ func (ts *GithubRegistrationFlowTestSuite) SetupSuite() {
 		Properties: []testutils.IDPProperty{
 			{
 				Name:     "client_id",
-				Value:    "test_github_client",
+				Value:    "github_registration_client",
 				IsSecret: false,
 			},
 			{
 				Name:     "client_secret",
-				Value:    "test_github_secret",
+				Value:    "github_registration_secret",
 				IsSecret: true,
 			},
 			{
@@ -429,13 +405,6 @@ func (ts *GithubRegistrationFlowTestSuite) TearDownSuite() {
 		}
 	}
 
-	// Delete test organization unit
-	if githubRegTestOUID != "" {
-		if err := testutils.DeleteOrganizationUnit(githubRegTestOUID); err != nil {
-			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
-		}
-	}
-
 	// Clean up any remaining users
 	if len(ts.config.CreatedUserIDs) > 0 {
 		if err := testutils.CleanupUsers(ts.config.CreatedUserIDs); err != nil {
@@ -445,6 +414,13 @@ func (ts *GithubRegistrationFlowTestSuite) TearDownSuite() {
 
 	if ts.entityTypeID != "" {
 		_ = testutils.DeleteUserType(ts.entityTypeID)
+	}
+
+	// Delete test organization unit
+	if githubRegTestOUID != "" {
+		if err := testutils.DeleteOrganizationUnit(githubRegTestOUID); err != nil {
+			ts.T().Logf("Failed to delete test organization unit during teardown: %v", err)
+		}
 	}
 
 	// Stop mock server
@@ -538,27 +514,21 @@ func (ts *GithubRegistrationFlowTestSuite) TestGithubRegistrationFlowCompleteSuc
 	ts.Require().NotNil(jwtClaims, "JWT claims should not be nil")
 
 	// Validate JWT contains expected user type and OU ID
-	ts.Require().Equal(githubRegEntityType.Name, jwtClaims.UserType, "Expected userType to match created schema")
+	ts.Require().Equal(githubRegEntityType.Handle, jwtClaims.UserTypeHandle, "Expected userTypeHandle to match created schema")
 	ts.Require().NotEmpty(jwtClaims.OUID, "Expected ouId to be present")
 	ts.Require().Equal(githubRegTestAppID, jwtClaims.Aud, "Expected aud to match the application ID")
 	ts.Require().NotEmpty(jwtClaims.Sub, "JWT subject should not be empty")
 
 	// Verify the user was created by searching via the user API
-	user, err := testutils.FindUserByAttribute("sub", "67890")
+	user, err := testutils.GetUserFromAssertion(completeFlowStep.Assertion)
 	if err != nil {
-		ts.T().Fatalf("Failed to retrieve user by sub: %v", err)
+		ts.T().Fatalf("Failed to retrieve the user the assertion was issued for: %v", err)
 	}
 	ts.Require().NotNil(user, "User should be found in user list after registration")
 
 	// Store the created user for cleanup
 	if user != nil {
 		ts.config.CreatedUserIDs = append(ts.config.CreatedUserIDs, user.ID)
-
-		// Verify user attributes
-		var attributes map[string]interface{}
-		err = json.Unmarshal(user.Attributes, &attributes)
-		ts.Require().NoError(err, "Should be able to unmarshal user attributes")
-		ts.Require().Equal("67890", attributes["sub"], "User sub should match")
 	}
 }
 
@@ -640,7 +610,7 @@ func (ts *GithubRegistrationFlowTestSuite) TestGithubRegistrationFlowDuplicateUs
 	ts.Require().Equal("COMPLETE", completeFlowStep.FlowStatus, "First registration should complete successfully")
 
 	// Store created user for cleanup
-	user, err := testutils.FindUserByAttribute("sub", "67890")
+	user, err := testutils.GetUserFromAssertion(completeFlowStep.Assertion)
 	if err == nil && user != nil {
 		ts.config.CreatedUserIDs = append(ts.config.CreatedUserIDs, user.ID)
 	}

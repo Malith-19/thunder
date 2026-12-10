@@ -1,22 +1,7 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
-import {Helmet} from '@thunderid/components';
+import {DocumentTitle, Helmet} from '@thunderid/components';
 import {useConfig} from '@thunderid/contexts';
 
 /**
@@ -33,8 +18,8 @@ function resolveFaviconHref(path: string): string {
 }
 
 /**
- * Manages document head metadata, specifically the favicon, with support for
- * separate light and dark variants.
+ * Manages document head metadata: the default document title, which pages override with
+ * their own `DocumentTitle`, and the favicon, with support for separate light and dark variants.
  *
  * Both variants are registered with a `prefers-color-scheme` media query so the
  * browser picks the matching favicon based on the operating system / browser
@@ -46,9 +31,12 @@ export default function Head() {
   const {favicon} = config.brand;
 
   return (
-    <Helmet>
-      <link rel="icon" href={resolveFaviconHref(favicon.light)} media="(prefers-color-scheme: light)" />
-      <link rel="icon" href={resolveFaviconHref(favicon.dark)} media="(prefers-color-scheme: dark)" />
-    </Helmet>
+    <>
+      <DocumentTitle />
+      <Helmet>
+        <link rel="icon" href={resolveFaviconHref(favicon.light)} media="(prefers-color-scheme: light)" />
+        <link rel="icon" href={resolveFaviconHref(favicon.dark)} media="(prefers-color-scheme: dark)" />
+      </Helmet>
+    </>
   );
 }

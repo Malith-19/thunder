@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {mkdirSync, realpathSync, rmSync, writeFileSync} from 'fs';
 import {tmpdir} from 'os';
@@ -125,6 +110,40 @@ describe('linkWorkspaceSource', () => {
     expect(callResolveId(plugin, '@thunderid/foo/widgets')).toBe(
       normalizePath(join(packageDir, 'src', 'widgets', 'index.ts')),
     );
+  });
+
+  it('redirects a wildcard subpath export to the matching source file', () => {
+    delete process.env['VITEST'];
+    writeJson(join(appRoot, 'package.json'), {dependencies: {'@thunderid/foo': 'workspace:*'}});
+    const packageDir = createLinkedPackage(appRoot, '@thunderid/foo', {
+      '.': {import: './dist/index.js'},
+      './*': {import: './dist/*.js'},
+    });
+    mkdirSync(join(packageDir, 'src', 'pages'), {recursive: true});
+    writeFileSync(join(packageDir, 'src', 'index.ts'), 'export default 1;');
+    writeFileSync(join(packageDir, 'src', 'pages', 'ListPage.tsx'), 'export default 2;');
+
+    const plugin = linkWorkspaceSource();
+    callConfigResolved(plugin, {command: 'serve', root: appRoot});
+
+    expect(callResolveId(plugin, '@thunderid/foo')).toBe(normalizePath(join(packageDir, 'src', 'index.ts')));
+    expect(callResolveId(plugin, '@thunderid/foo/pages/ListPage')).toBe(
+      normalizePath(join(packageDir, 'src', 'pages', 'ListPage.tsx')),
+    );
+    expect(callResolveId(plugin, '@thunderid/foo/pages/Missing')).toBeUndefined();
+  });
+
+  it('does not resolve a wildcard subpath export outside the package source', () => {
+    delete process.env['VITEST'];
+    writeJson(join(appRoot, 'package.json'), {dependencies: {'@thunderid/foo': 'workspace:*'}});
+    const packageDir = createLinkedPackage(appRoot, '@thunderid/foo', {'./*': {import: './dist/*.js'}});
+    mkdirSync(join(packageDir, 'src'), {recursive: true});
+    writeFileSync(join(packageDir, 'secret.ts'), 'export default 1;');
+
+    const plugin = linkWorkspaceSource();
+    callConfigResolved(plugin, {command: 'serve', root: appRoot});
+
+    expect(callResolveId(plugin, '@thunderid/foo/../secret')).toBeUndefined();
   });
 
   it('ignores dependencies that are not @thunderid workspace packages', () => {

@@ -1,31 +1,22 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package serverconfig
 
 import (
 	"context"
+	"encoding/json"
+	"time"
 
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	"github.com/thunder-id/thunderid/internal/system/log"
 )
 
 const serverConfigCacheName = "ServerConfigByNameCache"
+
+// serverConfigCacheTTL is how long a node keeps a section it read, unless cache.properties sets a TTL for
+// the cache. A write made on another node reaches this one within it.
+const serverConfigCacheTTL = 30 * time.Second
 
 // cachedBackStore wraps a serverConfigStoreInterface with an in-memory cache for GetServerConfig.
 // Writes invalidate the affected cache entry.
@@ -65,6 +56,15 @@ func (c *cachedBackStore) UpsertServerConfig(ctx context.Context, cfg ServerConf
 	}
 	c.invalidateServerConfig(ctx, cfg.Name)
 	return nil
+}
+
+// ReplaceServerConfigIf writes through to the database, and drops the cached layer whether or not it
+// wrote: a write that lost read a stale layer, so the next read goes to the database.
+func (c *cachedBackStore) ReplaceServerConfigIf(ctx context.Context, cfg ServerConfig,
+	expected json.RawMessage) (bool, error) {
+	written, err := c.inner.ReplaceServerConfigIf(ctx, cfg, expected)
+	c.invalidateServerConfig(ctx, cfg.Name)
+	return written, err
 }
 
 // --- Cache helpers ---

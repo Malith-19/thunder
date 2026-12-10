@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package openid4vp
 
@@ -45,7 +30,6 @@ type walletInterface interface {
 		*VerifiedPresentation, string, *tidcommon.ServiceError,
 	)
 	SubmitError(ctx context.Context, state, code, description string) *tidcommon.ServiceError
-	GetTrustAnchors() []TrustAnchorInfo
 }
 
 // OpenID4VP protocol constants.
@@ -71,18 +55,13 @@ func (s *openid4vpService) GetRequestObject(ctx context.Context, state string) (
 		return "", toServiceError(err)
 	}
 
-	dcql := def.DCQL
-	if s.trust != nil {
-		dcql.TrustedAuthorityKeyIDs = s.trust.skisFor(dcql.TrustedAuthorities)
-	}
-
 	claims, err := buildRequestObject(requestConfig{
 		ClientID:          s.clientID,
 		ResponseURI:       s.responseURI(state),
 		ResponseMode:      ResponseModeDirectPostJWT,
 		Audience:          s.cfg.RequestAudience,
 		Validity:          s.cfg.RequestValidity,
-		DCQL:              dcql,
+		DCQL:              def.DCQL,
 		ResponseEncValues: s.cfg.ResponseEncValues,
 		VerifierInfo:      s.cfg.VerifierInfo,
 	}, requestParams{
@@ -150,8 +129,8 @@ func (s *openid4vpService) SubmitResponse(
 	var lastErr error
 	for _, presentation := range candidates {
 		cred, verr := verifySDJWTPresentation(
-			presentation, s.trust, policy.Audience, rs.Nonce, policy.Leeway, policy.KeyBindingMaxAge,
-			policy.EnforceTrustedIssuer, policy.EnforceKeyBinding, policy.TrustedAuthorities)
+			presentation, def.trust, policy.Audience, rs.Nonce, policy.Leeway, policy.KeyBindingMaxAge,
+			policy.EnforceKeyBinding)
 		if verr != nil {
 			lastErr = verr
 			continue
@@ -168,10 +147,17 @@ func (s *openid4vpService) SubmitResponse(
 		return nil, "", toServiceError(s.fail(ctx, rs, lastErr))
 	}
 	if def.DeriveSubject != nil {
-		if subject := def.DeriveSubject(vp); subject != "" {
-			vp.Subject = subject
-		}
+		vp.Subject = def.DeriveSubject(vp)
 	}
+	if def.subjectClaim != "" && vp.Subject == "" {
+		return nil, "", toServiceError(s.fail(ctx, rs,
+			fmt.Errorf("%w: %s", ErrInvalidSubjectClaim, def.subjectClaim)))
+	}
+	vp.SubjectClaim = def.subjectClaim
+	vp.DefinitionID = def.id
+	// A link is recorded only under a connection id that fits the identifier column.
+	vp.IssuerTrusted = vp.IssuerTrusted && def.id != "" &&
+		len(LinkedConnectionID(def.id, vp.Issuer)) <= maxLinkedConnectionIDLength
 
 	rs.Status = StatusCompleted
 	rs.Result = vp
@@ -200,24 +186,6 @@ func (s *openid4vpService) SubmitError(
 	}
 	_ = s.fail(ctx, rs, fmt.Errorf("wallet reported error: %s", reason))
 	return nil
-}
-
-// GetTrustAnchors returns the configured trust anchors (root CAs).
-func (s *openid4vpService) GetTrustAnchors() []TrustAnchorInfo {
-	if s.trust == nil {
-		return []TrustAnchorInfo{}
-	}
-	anchors := s.trust.list()
-	out := make([]TrustAnchorInfo, 0, len(anchors))
-	for _, a := range anchors {
-		out = append(out, TrustAnchorInfo{
-			Name:     a.Name,
-			Subject:  a.Subject,
-			SKI:      a.SKI,
-			NotAfter: a.NotAfter,
-		})
-	}
-	return out
 }
 
 func (s *openid4vpService) requestURI(state string) string {
@@ -481,7 +449,7 @@ func (r *authorizationResponse) presentationsFor(credentialID string) ([]string,
 func verifySDJWTPresentation(
 	presentation string, trust *trustAnchorStore,
 	expectedAudience, expectedNonce string, leeway, maxIATAge time.Duration,
-	enforceTrustedIssuer, enforceKeyBinding bool, allowedAnchors []string,
+	enforceKeyBinding bool,
 ) (*verifiedCredential, error) {
 	p, err := sdjwt.Parse(presentation)
 	if err != nil {
@@ -493,24 +461,17 @@ func verifySDJWTPresentation(
 		return nil, fmt.Errorf("%w: %w", ErrInvalidPresentation, err)
 	}
 	issuer, _ := issuerClaims["iss"].(string)
-	if issuer == "" {
-		return nil, fmt.Errorf("%w: credential missing iss", ErrInvalidPresentation)
-	}
 
 	chain, err := x5cChain(p.IssuerJWT)
 	if err != nil {
 		return nil, err
 	}
-	issuerLeaf := chain[0]
-	if enforceTrustedIssuer {
-		if trust == nil {
-			return nil, fmt.Errorf("%w: no trust anchors configured", ErrUntrustedIssuer)
-		}
-		var err error
-		issuerLeaf, err = trust.verifyChain(chain, time.Now(), allowedAnchors)
-		if err != nil {
-			return nil, err
-		}
+	if trust == nil {
+		return nil, fmt.Errorf("%w: presentation definition has no trusted authorities", ErrUntrustedIssuer)
+	}
+	issuerLeaf, err := trust.verifyChain(chain, time.Now())
+	if err != nil {
+		return nil, err
 	}
 	if err := sdjwt.VerifyIssuerSignature(p, issuerLeaf.PublicKey); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidPresentation, err)
@@ -532,20 +493,56 @@ func verifySDJWTPresentation(
 		}
 	}
 
+	issuer, bound := authenticatedIssuer(issuer, issuerLeaf)
 	vct, _ := cred.Claims["vct"].(string)
-	var keyBindingThumbprint string
-	if cred.ConfirmationKey != nil {
-		if jkt, jktErr := jws.ComputeJKT(cred.ConfirmationKey); jktErr == nil {
-			keyBindingThumbprint = jkt
+	return &verifiedCredential{
+		Issuer:         issuer,
+		IssuerBound:    bound,
+		VCT:            vct,
+		Claims:         cred.Claims,
+		DisclosedPaths: cred.DisclosedPaths,
+	}, nil
+}
+
+// authenticatedIssuer returns the issuer the trusted leaf certificate authenticates for a credential that
+// claims iss, and whether iss is bound to it. iss names the issuer only when the certificate carries it.
+// Otherwise the certificate names the issuer: iss is optional in SD-JWT VC, and one naming another issuer
+// is only the issuer's own claim, so the credential still verifies but its holder cannot sign in.
+func authenticatedIssuer(iss string, leaf *x509.Certificate) (string, bool) {
+	if issuerMatchesCertificate(iss, leaf) {
+		return iss, true
+	}
+	named := issuerFromCertificate(leaf)
+	return named, iss == "" && named != ""
+}
+
+// issuerMatchesCertificate reports whether iss names the certificate that signed the credential: iss equals
+// a URI SAN, or is the https origin of a DNS SAN. Without it, any issuer under a trusted anchor could assert
+// another issuer's iss. A DNS SAN binds only a host, so an iss with a path or port is refused, as two issuers
+// on one host could otherwise assert each other's, and a wildcard SAN names no single issuer.
+func issuerMatchesCertificate(iss string, leaf *x509.Certificate) bool {
+	for _, uri := range leaf.URIs {
+		if uri.String() == iss {
+			return true
 		}
 	}
-	return &verifiedCredential{
-		Issuer:               issuer,
-		VCT:                  vct,
-		Claims:               cred.Claims,
-		DisclosedPaths:       cred.DisclosedPaths,
-		KeyBindingThumbprint: keyBindingThumbprint,
-	}, nil
+	return slices.ContainsFunc(leaf.DNSNames, func(name string) bool {
+		return !strings.Contains(name, "*") && strings.EqualFold(iss, "https://"+name)
+	})
+}
+
+// issuerFromCertificate names the issuer by the certificate's first URI SAN, else the https origin of its
+// first non-wildcard DNS SAN, so it matches what issuerMatchesCertificate accepts for an explicit iss.
+func issuerFromCertificate(leaf *x509.Certificate) string {
+	if len(leaf.URIs) > 0 {
+		return leaf.URIs[0].String()
+	}
+	for _, name := range leaf.DNSNames {
+		if !strings.Contains(name, "*") {
+			return "https://" + name
+		}
+	}
+	return ""
 }
 
 // x5cChain extracts the leaf-first DER certificate chain from the issuer JWT's x5c header (RFC 7515).
@@ -588,9 +585,10 @@ func finalizePresentation(cred *verifiedCredential, policy policy) (*VerifiedPre
 
 	subject, _ := cred.Claims["sub"].(string)
 	return &VerifiedPresentation{
-		Subject:              subject,
-		Claims:               flattenClaims(cred.Claims),
-		KeyBindingThumbprint: cred.KeyBindingThumbprint,
+		Issuer:        cred.Issuer,
+		IssuerTrusted: cred.IssuerBound,
+		Subject:       subject,
+		Claims:        flattenClaims(cred.Claims),
 	}, nil
 }
 
@@ -677,18 +675,14 @@ func flattenInto(out map[string]interface{}, prefix string, node map[string]inte
 	}
 }
 
-// defaultSubjectDeriver returns a deriver that falls back to the key-binding thumbprint when sub is absent.
-func defaultSubjectDeriver() subjectDeriver {
+// subjectDeriverFor identifies the holder by the named claim, and by nothing when none is named. The
+// key-binding key is no identity: a wallet reset or a batch-issued copy carries a different one.
+func subjectDeriverFor(subjectClaim string) subjectDeriver {
 	return func(vp *VerifiedPresentation) string {
-		if vp == nil {
+		if subjectClaim == "" {
 			return ""
 		}
-		if vp.Subject != "" {
-			return vp.Subject
-		}
-		if vp.KeyBindingThumbprint != "" {
-			return "urn:ietf:params:oauth:jwk-thumbprint:sha-256:" + vp.KeyBindingThumbprint
-		}
-		return ""
+		value, _ := vp.Claims[subjectClaim].(string)
+		return value
 	}
 }

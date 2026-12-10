@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package connection
 
@@ -57,7 +42,7 @@ func (s *VonageTestSuite) TestToSenderDTOMapsFields() {
 	})
 	s.Require().NoError(err)
 	s.Equal(ncommon.NotificationSenderTypeMessage, dto.Type)
-	s.Equal(ncommon.MessageProviderTypeVonage, dto.Provider)
+	s.Equal(ncommon.NotificationProviderTypeVonage, dto.Provider)
 	s.Equal("OTP over SMS", dto.Description)
 
 	values, err := propertyValues(dto.Properties)
@@ -74,7 +59,7 @@ func (s *VonageTestSuite) TestCreateMasksSecret() {
 			ID:       "vo-1",
 			Name:     "My Vonage",
 			Type:     ncommon.NotificationSenderTypeMessage,
-			Provider: ncommon.MessageProviderTypeVonage,
+			Provider: ncommon.NotificationProviderTypeVonage,
 			Properties: []cmodels.Property{
 				mustProperty(s.T(), ncommon.VonagePropKeyAPIKey, "a1b2c3d4", false),
 				mustProperty(s.T(), ncommon.VonagePropKeyAPISecret, "sec", true),
@@ -87,7 +72,7 @@ func (s *VonageTestSuite) TestCreateMasksSecret() {
 	})
 	req := httptest.NewRequest(http.MethodPost, "/connections/vonage", bytes.NewReader(body))
 	rr := httptest.NewRecorder()
-	createSMSHandler(s.handler, vonageToSenderDTO, vonageFromSenderDTO)(rr, req)
+	createSenderHandler(s.handler, vonageToSenderDTO, vonageFromSenderDTO)(rr, req)
 
 	s.Equal(http.StatusCreated, rr.Code)
 	var resp vonageConnectionResponse
@@ -105,7 +90,7 @@ func (s *VonageTestSuite) TestGetRoundTrip() {
 			ID:       "vo-1",
 			Name:     "My Vonage",
 			Type:     ncommon.NotificationSenderTypeMessage,
-			Provider: ncommon.MessageProviderTypeVonage,
+			Provider: ncommon.NotificationProviderTypeVonage,
 			Properties: []cmodels.Property{
 				mustProperty(s.T(), ncommon.VonagePropKeyAPIKey, "a1b2c3d4", false),
 				mustProperty(s.T(), ncommon.VonagePropKeyAPISecret, "sec", true),
@@ -116,7 +101,8 @@ func (s *VonageTestSuite) TestGetRoundTrip() {
 	req := httptest.NewRequest(http.MethodGet, "/connections/vonage/vo-1", nil)
 	req.SetPathValue("id", "vo-1")
 	rr := httptest.NewRecorder()
-	getSMSHandler(s.handler, ncommon.MessageProviderTypeVonage, vonageFromSenderDTO)(rr, req)
+	getSenderHandler(s.handler, ncommon.NotificationSenderTypeMessage,
+		ncommon.NotificationProviderTypeVonage, vonageFromSenderDTO)(rr, req)
 
 	s.Equal(http.StatusOK, rr.Code)
 	var resp vonageConnectionResponse
@@ -125,4 +111,16 @@ func (s *VonageTestSuite) TestGetRoundTrip() {
 	s.Equal("a1b2c3d4", resp.APIKey)
 	s.Equal(maskedSecretValue, resp.APISecret)
 	s.Equal("ThunderID", resp.SenderID)
+}
+
+func (s *VonageTestSuite) TestOUCarriedThroughMapping() {
+	dto, err := vonageToSenderDTO(vonageConnectionRequest{
+		Name: "n", OUID: "ou-1", APIKey: "k", APISecret: "s", SenderID: "x",
+	})
+	s.Require().NoError(err)
+	s.Equal("ou-1", dto.OUID)
+
+	resp, err := vonageFromSenderDTO(*dto)
+	s.Require().NoError(err)
+	s.Equal("ou-1", resp.OUID)
 }

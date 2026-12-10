@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package mgt
 
@@ -126,6 +111,20 @@ var (
 		ErrorDescription: tidcommon.I18nMessage{
 			Key:          "error.i18nservice.empty_translations_description",
 			DefaultValue: "At least one translation must be provided",
+		},
+	} // ErrorManagedLanguage is the error returned when attempting to change the translations of a language a
+	// control plane deployed. Only a deploy from the control plane changes them.
+	ErrorManagedLanguage = tidcommon.ServiceError{
+		Type: tidcommon.ClientErrorType,
+		Code: "I18N-1009",
+		Error: tidcommon.I18nMessage{
+			Key:          "error.i18nservice.managed_language",
+			DefaultValue: "Cannot modify a language deployed by the control plane",
+		},
+		ErrorDescription: tidcommon.I18nMessage{
+			Key: "error.i18nservice.managed_language_description",
+			DefaultValue: "The language's translations were deployed by the control plane and can only be " +
+				"changed there",
 		},
 	}
 )

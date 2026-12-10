@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {Box, Typography} from '@wso2/oxygen-ui';
 import {BookOpen, Bot, GraduationCap, ShieldCheck, Sparkles, User, Zap} from '@wso2/oxygen-ui-icons-react';
@@ -170,7 +155,7 @@ const arrowDefs = (id: string) => (
 // The user asks a question; the agent gets its own token from ThunderID, then
 // calls the tool with it. ThunderID sits above the Agent so the token exchange
 // reads as a short round trip.
-export function AgentOwnTokenFlow() {
+export function AgentOwnTokenFlow({action = 'List modules'}: {action?: string}) {
   const W = 600;
   const H = 320;
   return (
@@ -190,7 +175,7 @@ export function AgentOwnTokenFlow() {
       <ThunderNode left={210} top={12} width={130} height={72} />
       <UserNode left={8} top={205} width={100} height={82} />
       <AgentNode left={210} top={205} width={130} height={82} />
-      <ToolNode left={455} top={78} width={140} action="List modules" actionIcon={<BookOpen size={24} />} />
+      <ToolNode left={455} top={78} width={140} action={action} actionIcon={<BookOpen size={24} />} />
 
       <FlowLabel n={1} text="asks" left={122} top={204} />
       <FlowLabel n={2} text="get token" left={136} top={132} />
@@ -204,7 +189,7 @@ export function AgentOwnTokenFlow() {
 // The user asks; the agent prompts them to sign in, the user signs in to
 // ThunderID, ThunderID returns a delegated token, and the agent then calls the
 // tool with the user's authority.
-export function AgentOboFlow() {
+export function AgentOboFlow({action = 'Enroll module'}: {action?: string}) {
   const W = 600;
   const H = 340;
   return (
@@ -224,7 +209,7 @@ export function AgentOboFlow() {
       <UserNode left={25} top={24} width={130} height={76} />
       <ThunderNode left={385} top={24} width={160} height={76} />
       <AgentNode left={25} top={230} width={140} height={90} />
-      <ToolNode left={420} top={158} width={140} action="Enroll module" actionIcon={<GraduationCap size={24} />} />
+      <ToolNode left={420} top={158} width={140} action={action} actionIcon={<GraduationCap size={24} />} />
 
       <FlowLabel n={1} text="ask to sign in" left={6} top={150} />
       <FlowLabel n={2} text="signs in" left={208} top={22} />

@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -25,6 +10,7 @@ import {
   SignUp,
   useThunderID,
   type EmbeddedFlowComponent,
+  type FlowExpiryRedirect,
 } from '@thunderid/react';
 import {EMAIL_REGEX} from '@thunderid/utils';
 import {Box, Button, Alert, Typography, AlertTitle, CircularProgress} from '@wso2/oxygen-ui';
@@ -33,6 +19,7 @@ import {useRef, useState} from 'react';
 import {Trans, useTranslation} from 'react-i18next';
 import {useNavigate} from 'react-router';
 import RouteConfig from '../../configs/RouteConfig';
+import FlowExpired from '../FlowExpired/FlowExpired';
 
 export default function SignUpBox(): JSX.Element {
   const navigate = useNavigate();
@@ -152,8 +139,30 @@ export default function SignUpBox(): JSX.Element {
       showLogo={!isDesignEnabled}
       logoDisplay={!isDesignEnabled ? {xs: 'flex', md: 'none'} : {display: 'none'}}
     >
-      <SignUp afterSignUpUrl={afterSignUpUrl}>
-        {({values, fieldErrors, error, touched, handleInputChange, handleSubmit, isLoading, components}: any) => {
+      <SignUp afterSignUpUrl={afterSignUpUrl} afterFlowExpiredUrl={appUrl}>
+        {({
+          values,
+          fieldErrors,
+          error,
+          touched,
+          handleInputChange,
+          handleSubmit,
+          isFlowExpired,
+          isFlowRestarted,
+          flowExpiryRedirect,
+          isLoading,
+          components,
+          additionalData,
+        }: any) => {
+          if (isFlowExpired) {
+            return (
+              <FlowExpired
+                applicationName={meta?.application?.name}
+                redirect={flowExpiryRedirect as FlowExpiryRedirect | null}
+              />
+            );
+          }
+
           const renderComponents = components as EmbeddedFlowComponent[] | undefined;
 
           if (!renderComponents) {
@@ -199,6 +208,11 @@ export default function SignUpBox(): JSX.Element {
 
           return (
             <>
+              {isFlowRestarted && (
+                <Alert severity="info" sx={{mb: 2}}>
+                  {t('auth:flowExpired.restarted', 'Your session expired, so we started again.')}
+                </Alert>
+              )}
               {error && (
                 <Alert severity="error" sx={{mb: 2}}>
                   <AlertTitle>{t('signup:errors.signup.failed.message')}</AlertTitle>
@@ -222,6 +236,7 @@ export default function SignUpBox(): JSX.Element {
                       fieldErrors={mergedErrors}
                       isLoading={isLoading as boolean}
                       resolve={resolve}
+                      additionalData={additionalData as Record<string, unknown> | undefined}
                       onInputChange={wrappedInputChange}
                       onSubmit={(action, inputs) => {
                         const isTrigger =

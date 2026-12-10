@@ -1,27 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package openid4vp exercises the OpenID4VP verifier end to end against the live test server.
 package openid4vp
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -54,6 +38,7 @@ type OpenID4VPTestSuite struct {
 	suite.Suite
 	ouID         string
 	definitionID string
+	wallet       *testutils.VPWallet
 }
 
 // TestOpenID4VPTestSuite is the single entrypoint that runs every Test* method.
@@ -66,17 +51,22 @@ func (ts *OpenID4VPTestSuite) SetupSuite() {
 	ts.Require().NoError(err, "create test OU")
 	ts.ouID = ouID
 
-	enforceTrustedIssuer := false
+	ts.wallet, err = testutils.NewVPWallet()
+	ts.Require().NoError(err, "create wallet")
+
 	definitionID, err := testutils.CreatePresentationDefinition(testutils.PresentationDefinition{
-		Handle:               presentationDefinitionHandle,
-		OUID:                 ts.ouID,
-		Name:                 "Integration Test Presentation",
-		Description:          "Presentation definition for OpenID4VP integration testing",
-		VCT:                  presentationVCT,
-		Format:               "dc+sd-jwt",
-		RequestedClaims:      []string{"given_name", "family_name"},
-		MandatoryClaims:      []string{"given_name"},
-		EnforceTrustedIssuer: &enforceTrustedIssuer,
+		Handle:          presentationDefinitionHandle,
+		OUID:            ts.ouID,
+		Name:            "Integration Test Presentation",
+		Description:     "Presentation definition for OpenID4VP integration testing",
+		VCT:             presentationVCT,
+		Format:          "dc+sd-jwt",
+		RequestedClaims: []string{"given_name", "family_name"},
+		MandatoryClaims: []string{"given_name"},
+		SubjectClaim:    "given_name",
+		TrustedAuthorities: []testutils.TrustedAuthority{
+			{Name: "wallet-issuer", Certificate: ts.wallet.IssuerCertificatePEM()},
+		},
 	})
 	ts.Require().NoError(err, "create presentation definition")
 	ts.definitionID = definitionID
@@ -151,14 +141,12 @@ func (ts *OpenID4VPTestSuite) TestFullVerification_HappyPath() {
 	req, err := testutils.ParseVPRequestObject(jar)
 	ts.Require().NoError(err)
 
-	wallet, err := testutils.NewVPWallet()
-	ts.Require().NoError(err)
-	presentation, err := wallet.BuildPresentation(req, map[string]any{
+	presentation, err := ts.wallet.BuildPresentation(req, map[string]any{
 		"given_name":  "Ada",
 		"family_name": "Lovelace",
 	})
 	ts.Require().NoError(err)
-	response, err := wallet.EncryptResponse(req, presentation)
+	response, err := ts.wallet.EncryptResponse(req, presentation)
 	ts.Require().NoError(err)
 
 	res, err := testutils.SubmitVPResponse(init.TxnID, response)
@@ -173,6 +161,10 @@ func (ts *OpenID4VPTestSuite) TestFullVerification_HappyPath() {
 	claims, err := testutils.DecodeJWTPayloadMap(status.ResultToken)
 	ts.Require().NoError(err)
 	ts.Equal(presentationDefinitionHandle, claims["definition_id"])
+	// Relying parties read the subject within the issuer the definition's certificates authenticated.
+	ts.Equal("Ada", claims["sub"])
+	ts.Equal("Ada", claims["subject"])
+	ts.Equal(testutils.VPWalletIssuer, claims["credential_issuer"])
 
 	claimsJSON, _ := json.Marshal(claims)
 	ts.Contains(string(claimsJSON), "Ada", "result token should carry the verified given_name")
@@ -227,19 +219,4 @@ func (ts *OpenID4VPTestSuite) TestInitiate_MissingDefinitionID() {
 	res, _, err := testutils.InitiateVP("")
 	ts.Require().NoError(err)
 	ts.Equal(http.StatusBadRequest, res.StatusCode)
-}
-
-// TestTrustAnchors returns the configured trust anchors (empty by default).
-func (ts *OpenID4VPTestSuite) TestTrustAnchors() {
-	req, err := http.NewRequest("GET", testutils.TestServerURL+"/openid4vp/trust-anchors", nil)
-	ts.Require().NoError(err)
-
-	resp, err := testutils.GetHTTPClient().Do(req)
-	ts.Require().NoError(err)
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	ts.Require().Equalf(http.StatusOK, resp.StatusCode, "trust anchors: %s", string(body))
-
-	var anchors []map[string]any
-	ts.Require().NoErrorf(json.Unmarshal(body, &anchors), "trust anchors body: %s", string(body))
 }

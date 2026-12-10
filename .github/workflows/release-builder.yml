@@ -11,17 +11,33 @@ on:
   #   - cron: '30 6 * * 5'
   workflow_dispatch:
     inputs:
+      branch:
+        description: 'Branch to build the release from'
+        required: false
+        type: string
+        default: 'release'
+      version:
+        description: 'Release version to build (e.g. v1.0.0-beta3). Overrides bump_type and use_existing_version.'
+        required: false
+        type: string
+        default: ''
+      commit_version_bump:
+        description: 'Commit the given version to version.txt, Helm chart and sample apps on the release branch'
+        required: false
+        type: boolean
+        default: false
       bump_type:
-        description: 'Version bump type to apply to version.txt (major, minor, or patch)'
+        description: 'Version bump type to apply to version.txt (major, minor, patch or milestone). Ignored when version is given.'
         required: false
         type: choice
         options:
           - minor
           - patch
           - major
+          - milestone
         default: minor
       use_existing_version:
-        description: 'Use version as-is (no bump, no auto-commit)'
+        description: 'Use version.txt as-is (no bump, no auto-commit). Ignored when version is given.'
         required: false
         type: boolean
         default: false
@@ -45,81 +61,125 @@ env:
   GOFLAGS: "-mod=readonly"
   PRODUCT_NAME: "ThunderID"
   PRODUCT_NAME_LOWER: "thunderid"
-  RELEASE_BRANCH: "release"
+  RELEASE_BRANCH: ${{ inputs.branch || 'release' }}
   RELEASE_GIT_USER_NAME: "thunderid-automation-bot"
-  RELEASE_GIT_USER_EMAIL: "thunderid-bot@wso2.com"
+  RELEASE_GIT_USER_EMAIL: "thunderid-bot@thunderid.dev"
   NODE_VERSION: "lts/*"
   PNPM_VERSION: "latest"
 
 jobs:
-  build:
-    name: ⚡ Build
+  resolve:
+    name: 🔎 Resolve Release Commit
     runs-on: ubuntu-latest
     outputs:
+      sha: ${{ steps.commit.outputs.sha }}
       version: ${{ steps.get_version.outputs.version }}
+      semver: ${{ steps.get_version.outputs.semver }}
       prerelease: ${{ steps.get_version.outputs.prerelease }}
       run_performance_test: ${{ steps.get_version.outputs.run_performance_test }}
-      use_existing_version: ${{ steps.get_version.outputs.use_existing_version }}
+      commit_version: ${{ steps.get_version.outputs.commit_version }}
+      cli_suite: ${{ steps.cli_suite.outputs.present }}
+      server_pack: ${{ steps.layout.outputs.server_pack }}
+      quickstart_pack: ${{ steps.layout.outputs.quickstart_pack }}
+      latest: ${{ steps.latest.outputs.latest }}
     steps:
-      - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: 📥 Checkout Release Branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ secrets.THUNDER_AUTOMATION_BOT }}
           ref: ${{ env.RELEASE_BRANCH }}
+          persist-credentials: false
+
+      - name: 📌 Pin the Release Commit
+        id: commit
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "✅ Branch '${RELEASE_BRANCH}' resolves to $SHA"
 
       - name: 📝 Determine Release Version
         id: get_version
+        env:
+          VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          # Read current version from version.txt
-          if [ ! -f version.txt ] || [ -z "$(cat version.txt | tr -d '[:space:]')" ]; then
-            echo "❌ Error: version.txt not found or empty"
-            exit 1
-          fi
-          CURRENT_VERSION=$(tr -d '[:space:]' < version.txt)
-          # Strip leading 'v' for semver parsing
-          SEMVER="${CURRENT_VERSION#v}"
-
-          if [[ $SEMVER =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
-            CUR_MAJOR="${BASH_REMATCH[1]}"
-            CUR_MINOR="${BASH_REMATCH[2]}"
-            CUR_PATCH="${BASH_REMATCH[3]}"
-          else
-            echo "❌ Error: Could not parse version '$CURRENT_VERSION' from version.txt"
-            exit 1
-          fi
-
           PRERELEASE="${{ github.event.inputs.prerelease }}"
           RUN_PERF_TEST="${{ github.event.inputs.run_performance_test }}"
           BUMP_TYPE="${{ github.event.inputs.bump_type }}"
           USE_EXISTING_VERSION="${{ github.event.inputs.use_existing_version }}"
+          COMMIT_VERSION_BUMP="${{ github.event.inputs.commit_version_bump }}"
 
-          if [ "$USE_EXISTING_VERSION" == "true" ]; then
-            VERSION="$CURRENT_VERSION"
-            echo "✅ Using existing version from version.txt: $VERSION"
+          VERSION_INPUT=$(printf '%s' "$VERSION_INPUT" | tr -d '[:space:]')
+
+          if [ -n "$VERSION_INPUT" ]; then
+            # An explicit version takes precedence over bump_type and use_existing_version
+            VERSION="$VERSION_INPUT"
+            # Accept the version with or without the leading 'v'
+            [[ $VERSION == v* ]] || VERSION="v$VERSION"
+            COMMIT_VERSION="$COMMIT_VERSION_BUMP"
+            echo "✅ Using version from workflow input: $VERSION (ignoring bump_type and use_existing_version)"
           else
-            case "$BUMP_TYPE" in
-              major)
-                VERSION="v$((CUR_MAJOR + 1)).0.0"
-                ;;
-              minor)
-                VERSION="v${CUR_MAJOR}.$((CUR_MINOR + 1)).0"
-                ;;
-              patch)
-                VERSION="v${CUR_MAJOR}.${CUR_MINOR}.$((CUR_PATCH + 1))"
-                ;;
-              *)
-                echo "❌ Error: Invalid bump_type '$BUMP_TYPE'. Must be major, minor, or patch."
-                exit 1
-                ;;
-            esac
+            # Read current version from version.txt
+            if [ ! -f version.txt ] || [ -z "$(cat version.txt | tr -d '[:space:]')" ]; then
+              echo "❌ Error: version.txt not found or empty"
+              exit 1
+            fi
+            CURRENT_VERSION=$(tr -d '[:space:]' < version.txt)
+            # Strip leading 'v' for semver parsing
+            SEMVER="${CURRENT_VERSION#v}"
+
+            if [[ $SEMVER =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+              CUR_MAJOR="${BASH_REMATCH[1]}"
+              CUR_MINOR="${BASH_REMATCH[2]}"
+              CUR_PATCH="${BASH_REMATCH[3]}"
+            else
+              echo "❌ Error: Could not parse version '$CURRENT_VERSION' from version.txt"
+              exit 1
+            fi
+
+            if [ "$USE_EXISTING_VERSION" == "true" ]; then
+              VERSION="$CURRENT_VERSION"
+              COMMIT_VERSION="false"
+              echo "✅ Using existing version from version.txt: $VERSION"
+            else
+              case "$BUMP_TYPE" in
+                major)
+                  VERSION="v$((CUR_MAJOR + 1)).0.0"
+                  ;;
+                minor)
+                  VERSION="v${CUR_MAJOR}.$((CUR_MINOR + 1)).0"
+                  ;;
+                patch)
+                  VERSION="v${CUR_MAJOR}.${CUR_MINOR}.$((CUR_PATCH + 1))"
+                  ;;
+                milestone)
+                  # The other bump types drop the suffix, only this one advances a milestone.
+                  MILESTONE="${SEMVER#*-}"
+                  if [ "$MILESTONE" = "$SEMVER" ] || ! [[ $MILESTONE =~ ^m([0-9]+)$ ]]; then
+                    echo "❌ Error: '$CURRENT_VERSION' is not a milestone version"
+                    echo "❌ bump_type 'milestone' steps an -mN suffix, for example v1.1.0-m1 to v1.1.0-m2"
+                    echo "❌ To start a milestone line, or for any other pre-release, pass an explicit 'version'"
+                    exit 1
+                  fi
+                  MILESTONE_NUMBER="${BASH_REMATCH[1]}"
+                  VERSION="v${SEMVER%%-*}-m$((10#$MILESTONE_NUMBER + 1))"
+                  echo "🔎 Milestone bump: ${CURRENT_VERSION} is milestone ${MILESTONE_NUMBER} of ${SEMVER%%-*}"
+                  ;;
+                *)
+                  echo "❌ Error: Invalid bump_type '$BUMP_TYPE'. Must be major, minor, patch or milestone."
+                  exit 1
+                  ;;
+              esac
+              COMMIT_VERSION="true"
+            fi
           fi
 
-          echo "✅ Selected release version: $VERSION (use_existing_version: $USE_EXISTING_VERSION, bump: $BUMP_TYPE, Prerelease: $PRERELEASE, Perf Test: $RUN_PERF_TEST)"
+          echo "✅ Selected release version: $VERSION (Commit version: $COMMIT_VERSION, Prerelease: $PRERELEASE, Perf Test: $RUN_PERF_TEST)"
           echo "version=$VERSION" >> $GITHUB_OUTPUT
+          # The distribution file names carry the version without the leading 'v'
+          echo "semver=${VERSION#v}" >> $GITHUB_OUTPUT
           echo "prerelease=$PRERELEASE" >> $GITHUB_OUTPUT
           echo "run_performance_test=$RUN_PERF_TEST" >> $GITHUB_OUTPUT
-          echo "use_existing_version=$USE_EXISTING_VERSION" >> $GITHUB_OUTPUT
+          echo "commit_version=$COMMIT_VERSION" >> $GITHUB_OUTPUT
 
       - name: ✅ Validate Release Version
         run: |
@@ -136,121 +196,244 @@ jobs:
           # Check if tag already exists
           if git rev-parse "$VERSION" >/dev/null 2>&1; then
             echo "❌ Error: Version '$VERSION' already exists as a git tag"
-            echo "❌ Please update version.txt with a new version before running the release"
+            echo "❌ Please pass a new 'version' input or update version.txt before running the release"
             exit 1
+          fi
+
+      # Only a stable release newer than every released version moves `latest`. A pre-release, or
+      # a patch on an older release line, leaves it on the newest release.
+      - name: 🏷️ Decide Whether This Release Is the Latest
+        id: latest
+        env:
+          VERSION: ${{ steps.get_version.outputs.version }}
+          PRERELEASE: ${{ steps.get_version.outputs.prerelease }}
+        run: |
+          STABLE_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [ "$PRERELEASE" = "true" ] || ! [[ $VERSION =~ $STABLE_PATTERN ]]; then
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ $VERSION is a pre-release, so latest stays where it is"
+            exit 0
+          fi
+          HIGHEST="$( (git tag -l 'v*' | grep -E "$STABLE_PATTERN"; echo "$VERSION") | sort -V | tail -1)"
+          if [ "$HIGHEST" = "$VERSION" ]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+            echo "✅ $VERSION is the newest release, so latest moves to it"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ $HIGHEST is newer than $VERSION, so latest stays on $HIGHEST"
+            echo "ℹ️ \`$HIGHEST\` is newer than \`$VERSION\`, so \`latest\` stays on \`$HIGHEST\`." \
+              >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "✅ Version '$VERSION' does not exist yet - proceeding with release"
 
-      - name: 🏷️ Update Product Version
-        if: ${{ steps.get_version.outputs.use_existing_version != 'true' }}
+      - name: 🔒 Verify Composite Action Compatibility
         run: |
-          VERSION="${{ steps.get_version.outputs.version }}"
-          echo "$VERSION" > version.txt
-          echo "✅ Updated version.txt to $VERSION"
+          set -uo pipefail
+          # Composite action files are read from the workspace, while this workflow comes
+          # from the dispatch ref, and a mismatch is only a warning at runtime.
+          status=0
 
-      - name: 📝 Update Helm and Sample App Versions
-        if: ${{ steps.get_version.outputs.use_existing_version != 'true' }}
+          check() {
+            local dir="$1"
+            shift
+            if [ ! -f "$dir/action.yml" ]; then
+              echo "::error::$dir/action.yml does not exist at the release commit"
+              status=1
+              return
+            fi
+            # A checkout here would replace the workspace and undo the pinned commit.
+            if grep -q 'actions/checkout' "$dir/action.yml"; then
+              echo "::error::$dir/action.yml checks out its own ref, which would replace the pinned release commit. Forward-port the fix to '${RELEASE_BRANCH}'."
+              status=1
+            fi
+            local input
+            for input in "$@"; do
+              if ! awk '/^inputs:/{f=1;next} /^[^[:space:]]/{f=0} f' "$dir/action.yml" \
+                 | grep -qE "^[[:space:]]{2}${input}:"; then
+                echo "::error::$dir/action.yml does not declare the input '$input' that this workflow passes"
+                status=1
+              fi
+            done
+          }
+
+          check .github/actions/setup-go
+          check .github/actions/setup-node
+          check .github/actions/build-multiplatform
+          check .github/actions/run-integration-tests database-type
+          check .github/actions/setup-samples-environment download-certificates
+          check .github/actions/update-sample-versions version
+          check .github/actions/release-notification webhook product-name release-name release-tag release-url
+
+          if [ "$status" -ne 0 ]; then
+            echo "::error::The release commit is not compatible with this workflow revision."
+            exit 1
+          fi
+          echo "✅ Every composite action this workflow uses is present and compatible"
+
+      # Branches that predate tests/e2e-cli still get the CLI release gate. The CLI is released from
+      # main, apart from the product, so main's CLI and suite are what users run against this
+      # release: the gate takes them from this workflow's own commit instead of skipping.
+      - name: 🔎 Detect the CLI End-to-End Suite
+        id: cli_suite
         run: |
-          VERSION="${{ steps.get_version.outputs.version }}"
-          SEMVER_VERSION="${VERSION#v}"
-
-          echo "📝 Updating install/helm/Chart.yaml to $SEMVER_VERSION"
-          sed -i -E "s/^version: .*/version: ${SEMVER_VERSION}/" install/helm/Chart.yaml
-          sed -i -E "s/^appVersion: .*/appVersion: \"${SEMVER_VERSION}\"/" install/helm/Chart.yaml
-
-          echo "📝 Updating OpenChoreo Helm chart versions to $SEMVER_VERSION"
-          sed -i -E "s/^version: .*/version: ${SEMVER_VERSION}/" install/openchoreo/helm/Chart.yaml
-          sed -i -E "s/^appVersion: .*/appVersion: \"${SEMVER_VERSION}\"/" install/openchoreo/helm/Chart.yaml
-          sed -i -E "s/^version: .*/version: ${SEMVER_VERSION}/" install/openchoreo/helm/charts/${PRODUCT_NAME_LOWER}-oc-componenttype/Chart.yaml
-          sed -i -E "s/^version: .*/version: ${SEMVER_VERSION}/" install/openchoreo/helm/charts/${PRODUCT_NAME_LOWER}-component/Chart.yaml
-          sed -i -E "s/^version: .*/version: ${SEMVER_VERSION}/" install/openchoreo/${PRODUCT_NAME_LOWER}-oc-resourcetype/Chart.yaml
-          # Update sub-chart dependency versions in the umbrella chart (indented version: entries)
-          sed -i -E "s/(^[[:space:]]+version: \")[^\"]*/\1${SEMVER_VERSION}/" install/openchoreo/helm/Chart.yaml
-
-          echo "📝 Updating sample app package versions to $SEMVER_VERSION"
-          cd samples/apps/react-api-based-sample
-          npm version "$SEMVER_VERSION" --no-git-tag-version --allow-same-version
-
-          cd "$GITHUB_WORKSPACE/samples/apps/react-sdk-sample"
-          npm version "$SEMVER_VERSION" --no-git-tag-version --allow-same-version
-
-          cd "$GITHUB_WORKSPACE/samples/apps/react-vanilla-sample"
-          npm version "$SEMVER_VERSION" --no-git-tag-version --allow-same-version
-
-          cd server
-          npm version "$SEMVER_VERSION" --no-git-tag-version --allow-same-version
-
-          cd "$GITHUB_WORKSPACE/samples/apps/wayfinder-sample"
-          npm version "$SEMVER_VERSION" --no-git-tag-version --allow-same-version
-
-          cd "$GITHUB_WORKSPACE"
-          echo "✅ Updated Helm chart and sample app versions to $SEMVER_VERSION"
-
-      - name: 📤 Commit and Push Version Bump
-        if: ${{ steps.get_version.outputs.use_existing_version != 'true' }}
-        run: |
-          VERSION="${{ steps.get_version.outputs.version }}"
-
-          git config --local user.name "${{ env.RELEASE_GIT_USER_NAME }}"
-          git config --local user.email "${{ env.RELEASE_GIT_USER_EMAIL }}"
-
-          git add \
-            version.txt \
-            README.md \
-            install/helm/Chart.yaml \
-            install/openchoreo/helm/Chart.yaml \
-            install/openchoreo/helm/charts/${PRODUCT_NAME_LOWER}-oc-componenttype/Chart.yaml \
-            install/openchoreo/helm/charts/${PRODUCT_NAME_LOWER}-component/Chart.yaml \
-            install/openchoreo/${PRODUCT_NAME_LOWER}-oc-resourcetype/Chart.yaml \
-            samples/apps/react-api-based-sample/package.json \
-            samples/apps/react-sdk-sample/package.json \
-            samples/apps/react-vanilla-sample/package.json \
-            samples/apps/react-vanilla-sample/server/package.json \
-            samples/apps/wayfinder-sample/package.json
-
-          if git diff --cached --quiet; then
-            echo "✅ No changes to commit (files already at $VERSION)"
+          if [ -f tests/e2e-cli/package.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "✅ tests/e2e-cli is present, so the CLI release gate runs it from the release commit"
           else
-            git commit -m "[Release] Bump version to ${VERSION}"
-            git push origin HEAD:release
-            echo "✅ Pushed version bump commit to release branch"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ tests/e2e-cli is absent on '${RELEASE_BRANCH}', so the CLI release gate runs main's"
+            echo "ℹ️ \`tests/e2e-cli\` is absent on \`${RELEASE_BRANCH}\`, so the CLI release gate ran main's CLI and suite." \
+              >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: ⚙️ Set up Go Environment  
-        uses: ./.github/actions/setup-go  
+      # Branches that predate the Control Plane and Data Plane split ship a single server pack
+      # named after the product, with no gateway or quickstart pack.
+      - name: 🔎 Detect the Distribution Layout
+        id: layout
+        run: |
+          if grep -q '^PRODUCT_FOLDER=\${BINARY_NAME}-gateway-' build.sh; then
+            echo "server_pack=${PRODUCT_NAME_LOWER}-gateway" >> "$GITHUB_OUTPUT"
+            echo "quickstart_pack=true" >> "$GITHUB_OUTPUT"
+            echo "✅ '${RELEASE_BRANCH}' ships the Data Plane and quickstart packs"
+          else
+            echo "server_pack=${PRODUCT_NAME_LOWER}" >> "$GITHUB_OUTPUT"
+            echo "quickstart_pack=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ '${RELEASE_BRANCH}' predates the Data Plane split, so it ships a single server pack"
+            echo "ℹ️ \`${RELEASE_BRANCH}\` predates the Data Plane split, so it ships a single server pack." \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      - name: 🗄️ Cache Go Modules  
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4  
-        id: cache-go-modules  
-        with:  
-          path: |  
-            ~/.cache/go-build  
-            ~/go/pkg/mod  
-          key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}  
-          restore-keys: |  
-            ${{ runner.os }}-go-modules-  
+      - name: 📋 Record the Release Commit
+        run: |
+          echo "Building \`${{ steps.get_version.outputs.version }}\` from \`${RELEASE_BRANCH}\` at commit \`${{ steps.commit.outputs.sha }}\`." \
+            >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 📦 Install Dependencies  
-        run: |  
-          cd backend  
-          go mod download  
-          cd ../tests/integration  
-          go mod download  
+  test-unit:
+    name: 🧪 Backend Unit Tests
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 Checkout the Release Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
 
-      - name: 🧹 Clean Previous Builds  
+      - name: 🔒 Assert the Release Commit
+        run: |
+          EXPECTED='${{ needs.resolve.outputs.sha }}'
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Workspace is at $ACTUAL but the release commit is $EXPECTED"
+            exit 1
+          fi
+
+      - name: ⚙️ Set up Go Environment
+        uses: ./.github/actions/setup-go
+
+      - name: 📦 Install Dependencies
+        run: |
+          cd backend
+          go mod download
+
+      - name: 🧪 Run Unit Tests
+        run: make test_unit
+
+  build:
+    name: ⚡ Build Release Artifacts
+    needs: [resolve, test-unit]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 Checkout the Release Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 🔒 Assert the Release Commit
+        run: |
+          EXPECTED='${{ needs.resolve.outputs.sha }}'
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Workspace is at $ACTUAL but the release commit is $EXPECTED"
+            exit 1
+          fi
+
+      - name: ⚙️ Set up Go Environment
+        uses: ./.github/actions/setup-go
+
+      - name: 📦 Install Dependencies
+        run: |
+          cd backend
+          go mod download
+
+      - name: 📦 Install pnpm for Frontend Build
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          run_install: false
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: ⚙️ Set up Node.js for Frontend Build
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 🏷️ Apply the Release Version
+        # An RC keeps the branch's version in the product; only the file names
+        # carry the dispatched version. See 8befa638a.
+        if: ${{ needs.resolve.outputs.commit_version == 'true' }}
+        run: |
+          echo "${{ needs.resolve.outputs.version }}" > version.txt
+          echo "✅ Building the product as ${{ needs.resolve.outputs.version }}"
+
+      - name: 🧹 Clean Previous Builds
         run: make clean
 
-      - name: 🔨 Build Product with Coverage  
-        run: |  
-          set -e  
-          make build_with_coverage_only OS=$(go env GOOS) ARCH=$(go env GOARCH)
-          
-          # Find the built distribution
-          DIST_PATH=$(find target/dist -name "$PRODUCT_NAME_LOWER-*.zip" | head -1)
-          echo "Built distribution: $DIST_PATH"
+      - name: 🔨 Build Release Artifacts
+        uses: ./.github/actions/build-multiplatform
 
-      - name: 📦 Upload Built Distribution
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: 🔍 Verify the Distribution Set
+        env:
+          SERVER_PACK: ${{ needs.resolve.outputs.server_pack }}
+          QUICKSTART_PACK: ${{ needs.resolve.outputs.quickstart_pack }}
+        run: |
+          # The archives are named from version.txt, which the release job renames to the
+          # release version once the artifact has been tested.
+          SEMVER=$(tr -d '[:space:]' < version.txt)
+          SEMVER="${SEMVER#v}"
+          names=("$SERVER_PACK")
+          if [ "$QUICKSTART_PACK" = "true" ]; then
+            names+=("$PRODUCT_NAME_LOWER")
+          fi
+          missing=0
+          for target in linux-x64 linux-arm64 macos-x64 macos-arm64 win-x64; do
+            for name in "${names[@]}"; do
+              archive="target/dist/${name}-${SEMVER}-${target}.zip"
+              if [ ! -f "$archive" ]; then
+                echo "::error::Expected distribution $archive was not produced"
+                missing=1
+              fi
+            done
+          done
+          if [ "$missing" -ne 0 ]; then
+            ls -l target/dist/
+            exit 1
+          fi
+          echo "✅ All ${names[*]} distributions carry version $SEMVER"
+          ls -l target/dist/
+
+          {
+            echo "### 📦 Built artifacts"
+            echo
+            echo "| Archive | SHA-256 |"
+            echo "|---|---|"
+            for archive in target/dist/*.zip; do
+              echo "| \`$(basename "$archive")\` | \`$(sha256sum "$archive" | cut -d' ' -f1)\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 📦 Upload the Release Distribution
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: product-distribution
           path: target/dist/*.zip
@@ -258,7 +441,7 @@ jobs:
 
   test-integration:
     name: 🧪 Integration Tests (${{ matrix.database }})
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -279,336 +462,214 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: 📥 Checkout the Release Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_BRANCH }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
 
-      - name: ⚙️ Set up Go Environment
-        uses: ./.github/actions/setup-go
+      - name: 🔒 Assert the Release Commit
+        run: |
+          EXPECTED='${{ needs.resolve.outputs.sha }}'
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Workspace is at $ACTUAL but the release commit is $EXPECTED"
+            exit 1
+          fi
 
-      - name: 🗄️ Cache Go Modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        id: cache-go-modules
+      - name: 📥 Download the Release Distribution
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-modules-
+          name: product-distribution
+          path: target/dist/
 
-      - name: 📦 Install Dependencies
-        run: |
-          cd backend
-          go mod download
-          cd ../tests/integration
-          go mod download
-
-      - name: 📝 Configure Test Database
-        run: |
-          chmod +x tests/integration/resources/scripts/setup-test-config.sh
-          ./tests/integration/resources/scripts/setup-test-config.sh
+      - name: 🔍 Verify the Distribution Under Test
         env:
-          DB_TYPE: ${{ matrix.database }}
+          SERVER_PACK: ${{ needs.resolve.outputs.server_pack }}
+        run: |
+          archive="$(ls target/dist/${SERVER_PACK}-[0-9]*-linux-x64.zip 2>/dev/null | head -1)"
+          if [ -z "$archive" ]; then
+            echo "::error::no ${SERVER_PACK}-[0-9]*-linux-x64.zip in the release artifact"
+            ls -l target/dist/
+            exit 1
+          fi
+          echo "Testing $(basename "$archive") ($(sha256sum "$archive" | cut -d' ' -f1))"
 
       - name: 🧪 Run Integration Tests (${{ matrix.database }})
         uses: ./.github/actions/run-integration-tests
         with:
           database-type: ${{ matrix.database }}
-          coverage-enabled: true
 
-  validate-windows:
-    name: 🪟 Validate Windows PowerShell
-    needs: build
-    uses: ./.github/workflows/windows-powershell-validation.yml
-
-  build-and-package:
-    name: 📦 Build and Package Release
-    runs-on: ubuntu-latest
-    needs: [build, test-integration, validate-windows]
+  test-windows:
+    name: 🪟 Validate Windows Distribution
+    needs: [resolve, build]
+    runs-on: windows-latest
     steps:
-      - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          fetch-depth: 0
-          ref: ${{ env.RELEASE_BRANCH }}
-
-      - name: 🏷️ Update Product Version
-        run: |
-          VERSION="${{ needs.build.outputs.version }}"
-          echo "$VERSION" > version.txt
-
-      - name: ⚙️ Set up Go Environment
-        uses: ./.github/actions/setup-go
-
-      - name: 🗄️ Cache Go Modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        id: cache-go-modules
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-modules-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-modules-
-
-      - name: 📦 Install Dependencies
-        run: |
-          cd backend
-          go mod download
-          cd ../tests/integration
-          go mod download
-
-      - name: 📦 Install pnpm for Frontend Build
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
-        with:
-          run_install: false
-          version: ${{ env.PNPM_VERSION }}
-
-      - name: ⚙️ Set up Node.js for Frontend Build
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: 🔨 Build Release Artifacts
-        uses: ./.github/actions/build-multiplatform
-
-      - name: 📝 Read Updated Version
-        id: version
-        run: echo "version=$(cat version.txt)" >> $GITHUB_OUTPUT
-
-      - name: 📦 Upload Backend Distribution Artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: 📥 Download the Release Distribution
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: product-distribution
-          path: target/dist/*.zip
-          if-no-files-found: error
-          overwrite: true
+          path: .
 
-      - name: 🏷️ Create Git Tag
+      - name: 📂 Extract Windows Build
+        env:
+          SERVER_PACK: ${{ needs.resolve.outputs.server_pack }}
         run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
+          Write-Host "📂 Extracting build..."
 
-          TAG_VERSION="${{ needs.build.outputs.version }}"
-          if [[ ! $TAG_VERSION == v* ]]; then
-            TAG_VERSION="v$TAG_VERSION"
-          fi
+          # Find the zip file
+          $zipFile = Get-ChildItem -Filter "$env:SERVER_PACK-*-win-*.zip" | Where-Object { $_.Name -match "^$($env:SERVER_PACK)-\d" } | Select-Object -First 1
 
-          git tag -a "$TAG_VERSION" -m "Release $TAG_VERSION"
-          git push origin "$TAG_VERSION"
-
-      - name: 🐳 Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: 🔐 Log in to GitHub Container Registry
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 🐳 Build and Push Multi-Arch Docker Image
-        run: |
-          # Build image under the repository owner with the product name
-          OWNER_NAME=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          IMAGE_NAME="ghcr.io/${OWNER_NAME}/${PRODUCT_NAME_LOWER}"
-          
-          # Get version without 'v' prefix for Docker tags
-          DOCKER_VERSION="${{ needs.build.outputs.version }}"
-          if [[ $DOCKER_VERSION == v* ]]; then
-            DOCKER_VERSION="${DOCKER_VERSION#v}"
-          fi
-          
-          echo "🐳 Building and pushing Docker image: ${IMAGE_NAME}:${DOCKER_VERSION}"
-          
-          # Build and push multi-arch image with version and latest tags.
-          # No key material is baked into the image; each deployment generates its own via setup.sh.
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            --tag "${IMAGE_NAME}:${DOCKER_VERSION}" \
-            --tag "${IMAGE_NAME}:latest" \
-            --push \
-            .
-          
-          echo "✅ Docker image pushed successfully!"
-          echo "📦 Image available at: ${IMAGE_NAME}:${DOCKER_VERSION}"
-          echo "📦 Image available at: ${IMAGE_NAME}:latest"
-
-      - name: 📦 Publish Docker Compose (Quick Start) to GHCR
-        run: |
-          OWNER_NAME=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          DOCKER_VERSION="${{ needs.build.outputs.version }}"
-          if [[ $DOCKER_VERSION == v* ]]; then
-            DOCKER_VERSION="${DOCKER_VERSION#v}"
-          fi
-
-          COMPOSE_IMAGE="ghcr.io/${OWNER_NAME}/${PRODUCT_NAME_LOWER}-quick-start"
-
-          docker compose -f install/quick-start/docker-compose.yml publish \
-            --resolve-image-digests -y "${COMPOSE_IMAGE}:${DOCKER_VERSION}"
-
-          docker compose -f install/quick-start/docker-compose.yml publish \
-            --resolve-image-digests -y "${COMPOSE_IMAGE}:latest"
-
-          echo "✅ Docker Compose published successfully!"
-          echo "📦 Available at: ${COMPOSE_IMAGE}:${DOCKER_VERSION}"
-          echo "📦 Available at: ${COMPOSE_IMAGE}:latest"
-
-      - name: 🏷️ Update Helm Values Image Tag
-        run: |
-          # Get version without 'v' prefix
-          CHART_VERSION="${{ needs.build.outputs.version }}"
-          if [[ $CHART_VERSION == v* ]]; then
-            CHART_VERSION="${CHART_VERSION#v}"
-          fi
-          
-          echo "📝 Updating Helm values.yaml with image tag ${CHART_VERSION}"
-          
-          # Check if the file exists and has the expected pattern
-          if ! grep -q "tag: \"" install/helm/values.yaml; then
-            echo "❌ Error: Could not find 'tag: \"' pattern in install/helm/values.yaml"
-            echo "File may have been modified or corrupted"
+          if (-not $zipFile) {
+            Write-Host "❌ No distribution zip found"
             exit 1
-          fi
-          
-          # Update values.yaml with the new image tag
-          sed -i "s/tag: \"[^\"]*\"/tag: \"${CHART_VERSION}\"/" install/helm/values.yaml
+          }
 
-          echo "📝 Updating OpenChoreo Helm values with image tag ${CHART_VERSION}"
-          sed -i "s/tag: \"[^\"]*\"/tag: \"${CHART_VERSION}\"/" install/openchoreo/helm/values.yaml
-          sed -i "s/tag: \"[^\"]*\"/tag: \"${CHART_VERSION}\"/" install/openchoreo/helm/charts/${PRODUCT_NAME_LOWER}-component/values.yaml
-          
-          # Verify the replacement was successful
-          if ! grep -q "tag: \"${CHART_VERSION}\"" install/helm/values.yaml; then
-            echo "❌ Error: Failed to update image tag in values.yaml"
-            echo "Expected to find: tag: \"${CHART_VERSION}\""
-            echo "Current content:"
-            grep "tag:" install/helm/values.yaml
+          Write-Host "Found: $($zipFile.Name)"
+
+          # Extract the archive
+          Expand-Archive -Path $zipFile.FullName -DestinationPath "." -Force
+
+          # Find the extracted directory
+          $extractedDir = Get-ChildItem -Directory -Filter "$env:SERVER_PACK-*-win-*" | Where-Object { $_.Name -match "^$($env:SERVER_PACK)-\d" } | Select-Object -First 1
+
+          if (-not $extractedDir) {
+            Write-Host "❌ No extracted directory found"
             exit 1
-          fi
-          
-          echo "✅ Successfully updated values.yaml with image tag: ${CHART_VERSION}"
-          echo "✅ Verification passed - new tag is present in file"
-          grep "tag:" install/helm/values.yaml | head -1
+          }
 
-      - name: ⚙️ Set up Helm
-        uses: azure/setup-helm@5119fcb9089d432beecbf79bb2c7915207344b78 # v3
-        with:
-          version: 'v3.12.3'
+          Write-Host "✅ Extraction completed"
+          Write-Host "📁 Extracted to: $($extractedDir.Name)"
 
-      - name: 📦 Package and Push Helm Chart to GHCR
+          # Save the directory name for later steps
+          $extractedDir.Name | Out-File -FilePath "server-dir.txt"
+
+          Write-Host "📁 Contents:"
+          Get-ChildItem -Path $extractedDir.FullName | Select-Object Name, Length
+        shell: pwsh
+
+      - name: ⚙️ Run setup.ps1
         run: |
-          CHART_NAME="$PRODUCT_NAME_LOWER"
-          OWNER_NAME=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          HELM_REGISTRY="ghcr.io/${OWNER_NAME}"
-          
-          # Get version without 'v' prefix for Helm chart version
-          CHART_VERSION="${{ needs.build.outputs.version }}"
-          if [[ $CHART_VERSION == v* ]]; then
-            CHART_VERSION="${CHART_VERSION#v}"
-          fi
-          
-          echo "📦 Packaging Helm chart: ${CHART_NAME} version ${CHART_VERSION}"
+          # Get the server directory name
+          $serverDir = Get-Content "server-dir.txt" -Raw
+          $serverDir = $serverDir.Trim()
 
-          # Ensure target directory exists
-          mkdir -p target/dist/
-          
-          # Package the Helm chart
-          helm package install/helm --version "${CHART_VERSION}" --app-version "${CHART_VERSION}" --destination target/dist/
+          Write-Host "⚙️ Running setup.ps1..."
 
-          # Validate package was created
-          if [ ! -f "target/dist/${CHART_NAME}-${CHART_VERSION}.tgz" ]; then
-            echo "❌ Error: Helm chart package not found"
+          cd $serverDir
+
+          # Set environment variables for setup
+          $env:BOOTSTRAP_FAIL_FAST = "true"
+          $env:DEBUG = "false"  # Disable debug logging
+
+          # Run setup script
+          .\setup.ps1
+
+          Write-Host "✅ Setup completed successfully"
+        shell: pwsh
+        timeout-minutes: 10
+
+      - name: 🚀 Start Server
+        run: |
+          # Get the server directory name
+          $serverDir = Get-Content "server-dir.txt" -Raw
+          $serverDir = $serverDir.Trim()
+
+          Write-Host "Starting server in background..."
+          Write-Host "Working directory: $serverDir"
+
+          cd $serverDir
+
+          # Start server in background using Start-Process
+          # This ensures the server runs in the same session context and ports are accessible
+          $startScript = Join-Path (Get-Location) "start.ps1"
+          $proc = Start-Process -FilePath "pwsh" -ArgumentList @("-File", $startScript) -WorkingDirectory (Get-Location) -NoNewWindow -PassThru
+
+          Write-Host "Server process started (PID: $($proc.Id))"
+          Write-Host "Waiting for server to start..."
+
+          # Wait for server to initialize
+          Start-Sleep -Seconds 15
+
+          # Check if process is still running
+          if ($proc.HasExited) {
+            Write-Host "❌ Server process exited unexpectedly"
+            Write-Host "Exit Code: $($proc.ExitCode)"
             exit 1
-          fi
+          }
 
-          # Authenticate Helm to GHCR
-          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
-          
-          # Push the Helm chart to GHCR
-          helm push "target/dist/${CHART_NAME}-${CHART_VERSION}.tgz" "oci://${HELM_REGISTRY}/helm-charts"
-          
-          echo "✅ Helm chart pushed successfully!"
-          echo "📦 Helm chart available at: oci://${HELM_REGISTRY}/helm-charts"
+          Write-Host "✅ Server process is running (PID: $($proc.Id))"
 
-      - name: 📝 Calculate Next Version
-        id: next_version
+          # Wait additional time for server to be fully ready
+          Write-Host "Waiting for server to be fully ready..."
+          Start-Sleep -Seconds 15
+
+          # Save process ID for cleanup
+          $pidFilePath = Join-Path $env:GITHUB_WORKSPACE "server-pid.txt"
+          $proc.Id | Out-File -FilePath $pidFilePath
+          Write-Host "Saved PID to: $pidFilePath"
+        timeout-minutes: 5
+        shell: pwsh
+
+      - name: 🛑 Stop Server
+        if: always()
         run: |
-          # Get the current release version and remove 'v' prefix
-          RELEASE_VERSION="${{ needs.build.outputs.version }}"
-          if [[ $RELEASE_VERSION == v* ]]; then
-            RELEASE_VERSION="${RELEASE_VERSION#v}"
-          fi
-          
-          # Parse version components (handle both X.Y and X.Y.Z formats)
-          if [[ $RELEASE_VERSION =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
-            # X.Y.Z format
-            MAJOR="${BASH_REMATCH[1]}"
-            MINOR="${BASH_REMATCH[2]}"
-            PATCH="${BASH_REMATCH[3]}"
-          elif [[ $RELEASE_VERSION =~ ^([0-9]+)\.([0-9]+) ]]; then
-            # X.Y format
-            MAJOR="${BASH_REMATCH[1]}"
-            MINOR="${BASH_REMATCH[2]}"
-            PATCH="0"
-          else
-            echo "❌ Error: Unable to parse version format: $RELEASE_VERSION"
-            exit 1
-          fi
-          
-          # Bump minor version for next development cycle
-          NEXT_MINOR=$((MINOR + 1))
-          NEXT_VERSION="${MAJOR}.${NEXT_MINOR}.0"
-          
-          echo "✅ Next development version: $NEXT_VERSION"
-          echo "next_version=$NEXT_VERSION" >> $GITHUB_OUTPUT
+          Write-Host "🛑 Cleaning up server..."
 
-      - name: 🏷️ Update Product Version
-        run: |
-          NEXT_VERSION="v${{ steps.next_version.outputs.next_version }}"
-          echo "$NEXT_VERSION" > version.txt
-          echo "✅ Updated version.txt to $NEXT_VERSION"
+          # Stop the server process using saved PID
+          $pidFilePath = Join-Path $env:GITHUB_WORKSPACE "server-pid.txt"
+          if (Test-Path $pidFilePath) {
+            $serverPid = Get-Content $pidFilePath -Raw
+            $serverPid = $serverPid.Trim()
 
-      - name: 📦 Install pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
-        with:
-          run_install: false
-          version: ${{ env.PNPM_VERSION }}
+            $proc = Get-Process -Id $serverPid -ErrorAction SilentlyContinue
+            if ($proc) {
+              Write-Host "⏹️ Stopping server process (PID: $serverPid)"
+              Stop-Process -Id $serverPid -Force -ErrorAction SilentlyContinue
+              Write-Host "✅ Server process stopped"
+            } else {
+              Write-Host "ℹ️ Server process (PID: $serverPid) already exited"
+            }
+          } else {
+            Write-Host "ℹ️ PID file not found (server may not have started)"
+          }
 
-      - name: ⚙️ Set up Node.js for Version Update
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
+          # Also find and kill any remaining server processes by name
+          $serverProcesses = Get-Process -Name "$env:PRODUCT_NAME_LOWER" -ErrorAction SilentlyContinue
+          if ($serverProcesses) {
+            Write-Host "⏹️ Found server process(es), stopping..."
+            foreach ($proc in $serverProcesses) {
+              Write-Host "  Stopping server process (PID: $($proc.Id))"
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "✅ All server processes stopped"
+          } else {
+            Write-Host "✅ No running server processes found"
+          }
 
-      - name: 🏷️ Update Sample Apps Version
-        run: |
-          NEXT_VERSION="${{ steps.next_version.outputs.next_version }}"
-          echo "📝 Setting sample apps version to $NEXT_VERSION"
-
-          for sample in react-vanilla-sample react-sdk-sample react-api-based-sample wayfinder-sample; do
-            cd "$GITHUB_WORKSPACE/samples/apps/$sample"
-            pnpm version "$NEXT_VERSION" --no-git-tag-version --no-git-checks --allow-same-version
-          done
-
-          cd "$GITHUB_WORKSPACE/samples/apps/react-vanilla-sample/server"
-          npm version "$NEXT_VERSION" --no-git-tag-version --allow-same-version
-
-          cd "$GITHUB_WORKSPACE"
-          echo "✅ Updated sample apps version to $NEXT_VERSION"
-
+          Write-Host "✅ Cleanup complete"
+        shell: pwsh
 
   package-samples:
     name: 📦 Package Samples
+    needs: [resolve, build]
     runs-on: ubuntu-latest
-    needs: [build, build-and-package]
     steps:
-      - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: 📥 Checkout the Release Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ env.RELEASE_BRANCH }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 🔒 Assert the Release Commit
+        run: |
+          EXPECTED='${{ needs.resolve.outputs.sha }}'
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Workspace is at $ACTUAL but the release commit is $EXPECTED"
+            exit 1
+          fi
 
       - name: ⚙️ Setup Samples Environment
         uses: ./.github/actions/setup-samples-environment
@@ -618,39 +679,332 @@ jobs:
       - name: 📝 Update Sample Apps Version
         uses: ./.github/actions/update-sample-versions
         with:
-          version: ${{ needs.build.outputs.version }}
+          version: ${{ needs.resolve.outputs.version }}
 
       - name: 📦 Build and Package Samples
         run: ./scripts/package-samples.sh
 
       - name: 📦 Upload Sample Artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.PRODUCT_NAME_LOWER }}-samples
           path: target/dist/*.zip
           if-no-files-found: error
 
+  test-cli:
+    name: 🎭 Verify the CLI Installs This Release
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 Checkout the Release Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 🔒 Assert the Release Commit
+        run: |
+          EXPECTED='${{ needs.resolve.outputs.sha }}'
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Workspace is at $ACTUAL but the release commit is $EXPECTED"
+            exit 1
+          fi
+
+      # The release branch predates the suite, so the CLI and the suite come from this workflow's
+      # commit on main, which is where the CLI is released from. The product under test is still
+      # the distribution this run built from the release commit.
+      - name: 📥 Take the CLI and Its Suite From main
+        if: ${{ needs.resolve.outputs.cli_suite != 'true' }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout FETCH_HEAD -- tests/e2e-cli tools/cli tools/npx
+          echo "✅ Using tests/e2e-cli, tools/cli and tools/npx from $GITHUB_SHA"
+
+      # global-setup.ts builds the CLI binary that the npx wrapper resolves.
+      - name: ⚙️ Set up Go Environment
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: tools/cli/go.mod
+          cache-dependency-path: tools/cli/go.sum
+
+      - name: 📥 Download the Release Distribution
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: product-distribution
+          path: target/dist/
+
+      - name: 📦 Install pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          run_install: false
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: ⚙️ Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Lane 3 of the CLI end-to-end strategy: the release gate.
+      #
+      # Everything below this point publishes: the tag, the container images, the npm package.
+      # This is the last moment a broken pairing can be caught, and it is caught by driving the
+      # real CLI against the artifacts this run just built, through the same --product-version
+      # knob an operator uses for a mirror.
+      #
+      # The sample project is excluded: it needs a browser and the sample bundle packaged
+      # alongside the product. What matters here is that the release installs, sets up, starts
+      # and answers.
+      - name: 📦 Install CLI E2E Dependencies
+        working-directory: tests/e2e-cli
+        run: pnpm install --frozen-lockfile
+
+      - name: 🎭 Verify the CLI Can Install This Release
+        working-directory: tests/e2e-cli
+        env:
+          E2E_PRODUCT_DIST: ${{ github.workspace }}/target/dist
+        run: pnpm run test:no-sample
+
+      - name: 📄 Upload CLI Verification Report on Failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-cli-verification
+          path: |
+            tests/e2e-cli/playwright-report/
+            tests/e2e-cli/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  docker-images:
+    name: 🐳 Publish Container Images
+    needs: [resolve, build, test-integration, test-windows, test-cli, package-samples]
+    if: ${{ !cancelled()
+      && needs.resolve.result == 'success'
+      && needs.build.result == 'success'
+      && needs.test-integration.result == 'success'
+      && needs.test-windows.result == 'success'
+      && needs.package-samples.result == 'success'
+      && (needs.test-cli.result == 'success' || needs.test-cli.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 Checkout the Release Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: 🔒 Assert the Release Commit
+        run: |
+          EXPECTED='${{ needs.resolve.outputs.sha }}'
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Workspace is at $ACTUAL but the release commit is $EXPECTED"
+            exit 1
+          fi
+
+      - name: 📥 Download the Release Distribution
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: product-distribution
+          path: target/dist/
+
+      - name: 📦 Stage the Docker Build Context
+        env:
+          SERVER_PACK: ${{ needs.resolve.outputs.server_pack }}
+        run: |
+          # Only the two Linux archives, so the context stays small and the root
+          # .dockerignore (which excludes target) does not apply.
+          rm -rf target/docker && mkdir -p target/docker
+          for arch in x64 arm64; do
+            archive="$(ls target/dist/${SERVER_PACK}-[0-9]*-linux-${arch}.zip 2>/dev/null | head -1)"
+            if [ -z "$archive" ]; then
+              echo "::error::no ${SERVER_PACK}-[0-9]*-linux-${arch}.zip in the release artifact"
+              ls -l target/dist/
+              exit 1
+            fi
+            cp "$archive" target/docker/
+          done
+
+      - name: 🐳 Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: 🔐 Log in to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🐳 Build and Push Multi-Arch Docker Image
+        env:
+          SERVER_PACK: ${{ needs.resolve.outputs.server_pack }}
+        run: |
+          # Build image under the repository owner with the server pack name
+          OWNER_NAME=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE_NAME="ghcr.io/${OWNER_NAME}/${SERVER_PACK}"
+
+          # Get version without 'v' prefix for Docker tags
+          DOCKER_VERSION="${{ needs.resolve.outputs.version }}"
+          if [[ $DOCKER_VERSION == v* ]]; then
+            DOCKER_VERSION="${DOCKER_VERSION#v}"
+          fi
+
+          echo "🐳 Building and pushing Docker image: ${IMAGE_NAME}:${DOCKER_VERSION}"
+
+          # Versioned tag only. `latest` and the compose artifact are what users resolve,
+          # so the release job moves them once the GitHub release exists.
+          # No key material is baked into the image; each deployment generates its own via setup.sh.
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file .github/docker/Dockerfile.release \
+            --tag "${IMAGE_NAME}:${DOCKER_VERSION}" \
+            --push \
+            target/docker
+
+          echo "✅ Docker image pushed successfully!"
+          echo "📦 Image available at: ${IMAGE_NAME}:${DOCKER_VERSION}"
+
+      - name: 📦 Stage the Quickstart Docker Build Context
+        if: ${{ needs.resolve.outputs.quickstart_pack == 'true' }}
+        run: |
+          rm -rf target/docker-quickstart && mkdir -p target/docker-quickstart
+          for arch in x64 arm64; do
+            archive="$(ls target/dist/${PRODUCT_NAME_LOWER}-[0-9]*-linux-${arch}.zip 2>/dev/null | head -1)"
+            if [ -z "$archive" ]; then
+              echo "::error::no ${PRODUCT_NAME_LOWER}-[0-9]*-linux-${arch}.zip in the release artifact"
+              ls -l target/dist/
+              exit 1
+            fi
+            cp "$archive" target/docker-quickstart/
+          done
+          cp .github/docker/quickstart-entrypoint.sh target/docker-quickstart/
+
+      - name: 🐳 Build and Push Multi-Arch Quickstart Docker Image
+        if: ${{ needs.resolve.outputs.quickstart_pack == 'true' }}
+        run: |
+          OWNER_NAME=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE_NAME="ghcr.io/${OWNER_NAME}/${PRODUCT_NAME_LOWER}"
+
+          DOCKER_VERSION="${{ needs.resolve.outputs.version }}"
+          if [[ $DOCKER_VERSION == v* ]]; then
+            DOCKER_VERSION="${DOCKER_VERSION#v}"
+          fi
+
+          echo "🐳 Building and pushing Docker image: ${IMAGE_NAME}:${DOCKER_VERSION}"
+
+          # Versioned tag only, for the same reason as the Data Plane image above.
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file .github/docker/Dockerfile.release.quickstart \
+            --tag "${IMAGE_NAME}:${DOCKER_VERSION}" \
+            --push \
+            target/docker-quickstart
+
+          echo "✅ Quickstart Docker image pushed successfully!"
+          echo "📦 Image available at: ${IMAGE_NAME}:${DOCKER_VERSION}"
+
   release:
     name: 🚀 Release
+    needs: [resolve, build, test-integration, test-windows, test-cli, package-samples, docker-images]
+    if: ${{ !cancelled()
+      && needs.resolve.result == 'success'
+      && needs.build.result == 'success'
+      && needs.test-integration.result == 'success'
+      && needs.test-windows.result == 'success'
+      && needs.package-samples.result == 'success'
+      && needs.docker-images.result == 'success'
+      && (needs.test-cli.result == 'success' || needs.test-cli.result == 'skipped') }}
     runs-on: ubuntu-latest
-    needs: [build, build-and-package, package-samples]
     outputs:
       release_tag: ${{ steps.release_info.outputs.release_tag }}
     steps:
-      - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      # The only job that writes to the repository, so the only checkout with credentials.
+      - name: 📥 Checkout the Release Commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ env.RELEASE_BRANCH }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          token: ${{ secrets.THUNDER_AUTOMATION_BOT }}
+
+      - name: 🔒 Assert the Release Commit
+        run: |
+          EXPECTED='${{ needs.resolve.outputs.sha }}'
+          ACTUAL="$(git rev-parse HEAD)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Workspace is at $ACTUAL but the release commit is $EXPECTED"
+            exit 1
+          fi
+
+      - name: 🏷️ Apply the Release Version
+        if: ${{ needs.resolve.outputs.commit_version == 'true' }}
+        run: |
+          VERSION="${{ needs.resolve.outputs.version }}"
+          SEMVER_VERSION="${VERSION#v}"
+
+          echo "$VERSION" > version.txt
+          echo "✅ Updated version.txt to $VERSION"
+
+          echo "📝 Updating install/helm/Chart.yaml to $SEMVER_VERSION"
+          sed -i -E "s/^version: .*/version: ${SEMVER_VERSION}/" install/helm/Chart.yaml
+          sed -i -E "s/^appVersion: .*/appVersion: \"${SEMVER_VERSION}\"/" install/helm/Chart.yaml
+
+          echo "📝 Updating sample app package versions to $SEMVER_VERSION"
+          for sample in react-api-based-sample react-sdk-sample vanilla-sample wayfinder-sample; do
+            cd "$GITHUB_WORKSPACE/samples/apps/$sample"
+            npm version "$SEMVER_VERSION" --no-git-tag-version --allow-same-version
+          done
+
+          cd "$GITHUB_WORKSPACE"
+          echo "✅ Updated Helm chart and sample app versions to $SEMVER_VERSION"
+
+      - name: 📤 Commit and Push Version Bump
+        if: ${{ needs.resolve.outputs.commit_version == 'true' }}
+        run: |
+          VERSION='${{ needs.resolve.outputs.version }}'
+
+          git config --local user.name "${{ env.RELEASE_GIT_USER_NAME }}"
+          git config --local user.email "${{ env.RELEASE_GIT_USER_EMAIL }}"
+
+          git add \
+            version.txt \
+            install/helm/Chart.yaml \
+            samples/apps/react-api-based-sample/package.json \
+            samples/apps/react-sdk-sample/package.json \
+            samples/apps/vanilla-sample/package.json \
+            samples/apps/wayfinder-sample/package.json
+
+          if git diff --cached --quiet; then
+            echo "✅ No changes to commit (files already at $VERSION)"
+          else
+            git commit -m "[Release] Bump version to ${VERSION}"
+            git push origin "HEAD:${RELEASE_BRANCH}"
+            echo "✅ Pushed version bump commit to ${RELEASE_BRANCH} branch"
+          fi
+
+      - name: 🏷️ Create Git Tag
+        run: |
+          git config --local user.name "${{ env.RELEASE_GIT_USER_NAME }}"
+          git config --local user.email "${{ env.RELEASE_GIT_USER_EMAIL }}"
+
+          TAG_VERSION="${{ needs.resolve.outputs.version }}"
+          if [[ ! $TAG_VERSION == v* ]]; then
+            TAG_VERSION="v$TAG_VERSION"
+          fi
+
+          git tag -a "$TAG_VERSION" -m "Release $TAG_VERSION"
+          git push origin "$TAG_VERSION"
+          echo "✅ Tagged $(git rev-parse HEAD) as $TAG_VERSION"
 
       - name: 📥 Download Backend Artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: product-distribution
           path: ./backend-artifacts
 
       - name: 📥 Download Sample Artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ${{ env.PRODUCT_NAME_LOWER }}-samples
           path: ./sample-artifacts
@@ -668,26 +1022,124 @@ jobs:
           echo "✅ Combined all artifacts:"
           ls -la target/dist/
 
+      - name: 🏷️ Name Distributions After the Release Version
+        run: |
+          # The product is built from version.txt so a release candidate stays identical to
+          # its GA build; only the distribution file name carries the release version.
+          RELEASE_VERSION="${{ needs.resolve.outputs.version }}"
+          RELEASE_VERSION="${RELEASE_VERSION#v}"
+          BUILT_VERSION=$(tr -d '[:space:]' < version.txt)
+          BUILT_VERSION="${BUILT_VERSION#v}"
+
+          if [ "$BUILT_VERSION" == "$RELEASE_VERSION" ]; then
+            echo "✅ Distributions already carry the release version $RELEASE_VERSION"
+            exit 0
+          fi
+
+          echo "📦 Renaming distributions from $BUILT_VERSION to $RELEASE_VERSION"
+          RENAMED=0
+          for name in "${PRODUCT_NAME_LOWER}-gateway" "${PRODUCT_NAME_LOWER}"; do
+            for zip in target/dist/${name}-${BUILT_VERSION}-*.zip; do
+              [ -e "$zip" ] || continue
+              SUFFIX="${zip#target/dist/${name}-${BUILT_VERSION}-}"
+              mv "$zip" "target/dist/${name}-${RELEASE_VERSION}-${SUFFIX}"
+              echo "  ${name}-${BUILT_VERSION}-${SUFFIX} -> ${name}-${RELEASE_VERSION}-${SUFFIX}"
+              RENAMED=$((RENAMED + 1))
+            done
+          done
+
+          if [ "$RENAMED" -eq 0 ]; then
+            echo "❌ Error: no distributions matched ${PRODUCT_NAME_LOWER}-gateway-${BUILT_VERSION}-*.zip"
+            ls -l target/dist/
+            exit 1
+          fi
+          echo "✅ Renamed $RENAMED distribution(s) to $RELEASE_VERSION"
+
       - name: 📦 Upload Final Combined Artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: final-distribution
           path: target/dist/*.zip
           if-no-files-found: error
 
-      - name: 📝 Read Version
-        id: version
+      - name: 🏷️ Update Helm Values Image Tag
         run: |
-          VERSION="${{ needs.build.outputs.version }}"
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          # Get version without 'v' prefix
+          CHART_VERSION="${{ needs.resolve.outputs.version }}"
+          if [[ $CHART_VERSION == v* ]]; then
+            CHART_VERSION="${CHART_VERSION#v}"
+          fi
+
+          echo "📝 Updating Helm values.yaml with image tag ${CHART_VERSION}"
+
+          # Check if the file exists and has the expected pattern
+          if ! grep -q "tag: \"" install/helm/values.yaml; then
+            echo "❌ Error: Could not find 'tag: \"' pattern in install/helm/values.yaml"
+            echo "File may have been modified or corrupted"
+            exit 1
+          fi
+
+          # Update values.yaml with the new image tag
+          sed -i "s/tag: \"[^\"]*\"/tag: \"${CHART_VERSION}\"/" install/helm/values.yaml
+
+          # Verify the replacement was successful
+          if ! grep -q "tag: \"${CHART_VERSION}\"" install/helm/values.yaml; then
+            echo "❌ Error: Failed to update image tag in values.yaml"
+            echo "Expected to find: tag: \"${CHART_VERSION}\""
+            echo "Current content:"
+            grep "tag:" install/helm/values.yaml
+            exit 1
+          fi
+
+          echo "✅ Successfully updated values.yaml with image tag: ${CHART_VERSION}"
+          grep "tag:" install/helm/values.yaml | head -1
+
+      - name: ⚙️ Set up Helm
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: 'v3.12.3'
+
+      - name: 📦 Package and Push Helm Chart to GHCR
+        run: |
+          CHART_NAME="$PRODUCT_NAME_LOWER"
+          OWNER_NAME=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          HELM_REGISTRY="ghcr.io/${OWNER_NAME}"
+          # Get version without 'v' prefix for Helm chart version
+          CHART_VERSION="${{ needs.resolve.outputs.version }}"
+          if [[ $CHART_VERSION == v* ]]; then
+            CHART_VERSION="${CHART_VERSION#v}"
+          fi
+
+          echo "📦 Packaging Helm chart: ${CHART_NAME} version ${CHART_VERSION}"
+
+          # Ensure target directory exists
+          mkdir -p target/dist/
+
+          # Package the Helm chart
+          helm package install/helm --version "${CHART_VERSION}" --app-version "${CHART_VERSION}" --destination target/dist/
+
+          # Validate package was created
+          if [ ! -f "target/dist/${CHART_NAME}-${CHART_VERSION}.tgz" ]; then
+            echo "❌ Error: Helm chart package not found"
+            exit 1
+          fi
+
+          # Authenticate Helm to GHCR
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u ${{ github.actor }} --password-stdin
+
+          # Push the Helm chart to GHCR
+          helm push "target/dist/${CHART_NAME}-${CHART_VERSION}.tgz" "oci://${HELM_REGISTRY}/helm-charts"
+
+          echo "✅ Helm chart pushed successfully!"
+          echo "📦 Helm chart available at: oci://${HELM_REGISTRY}/helm-charts"
 
       - name: 📝 Generate Automatic Release Notes
         id: generate_notes
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const currentTag = '${{ needs.build.outputs.version }}';
-            
+            const currentTag = '${{ needs.resolve.outputs.version }}';
+
             try {
               // Get only the 2 most recent releases (current + previous)
               const { data: releases } = await github.rest.repos.listReleases({
@@ -697,10 +1149,10 @@ jobs:
               });
 
               console.log(`Found ${releases.length} recent release(s)`);
-              
+
               // Find the previous release (skip the current one if it exists)
               let previousTag = null;
-              
+
               if (releases.length === 0) {
                 console.log('No previous releases found - this is the first release');
               } else if (releases.length === 1) {
@@ -727,7 +1179,7 @@ jobs:
               if (previousTag !== null && previousTag !== undefined) {
                 console.log(`Will compare ${previousTag}...${currentTag}`);
               }
-              
+
               // Generate release notes
               // Build the request parameters conditionally
               const releaseNotesParams = {
@@ -735,14 +1187,14 @@ jobs:
                 repo: context.repo.repo,
                 tag_name: currentTag,
               };
-              
+
               // Only include previous_tag_name if it exists
               if (previousTag !== null && previousTag !== undefined) {
                 releaseNotesParams.previous_tag_name = previousTag;
               }
-              
+
               const { data } = await github.rest.repos.generateReleaseNotes(releaseNotesParams);
-              
+
               // Only save to file if we have actual content
               const releaseNotesBody = data.body || '';
               if (releaseNotesBody.trim().length > 0) {
@@ -753,7 +1205,7 @@ jobs:
               } else {
                 console.log('⚠️ Generated release notes are empty, skipping file creation');
               }
-              
+
               return releaseNotesBody;
             } catch (error) {
               console.log('⚠️ Could not generate release notes:', error.message);
@@ -763,26 +1215,28 @@ jobs:
 
       - name: 📝 Extract README Content for Release
         id: readme_extract
+        env:
+          SERVER_PACK: ${{ needs.resolve.outputs.server_pack }}
         run: |
           # Get the release version without v prefix for replacement
-          RELEASE_VERSION="${{ needs.build.outputs.version }}"
+          RELEASE_VERSION="${{ needs.resolve.outputs.version }}"
           if [[ $RELEASE_VERSION == v* ]]; then
             RELEASE_VERSION="${RELEASE_VERSION#v}"
           fi
-          
+
           # Extract introduction (everything before ## Architecture)
           INTRO=$(awk '/^## Architecture/{exit} {print}' README.md)
-          
+
           # Extract Quick Start section
           QUICKSTART=$(sed -n '/^## ⚡ Quickstart/,/^---$/p' README.md | head -n -1)
-          
+
           # Extract license section including header
           LICENSE=$(grep -A 5 "^## License" README.md)
 
           # Replace <version> placeholders with actual version
           INTRO=$(echo "$INTRO" | sed "s/<version>/$RELEASE_VERSION/g")
           QUICKSTART=$(echo "$QUICKSTART" | sed "s/<version>/$RELEASE_VERSION/g")
-          
+
           # Replace 'latest' placeholders with actual version for release notes
           INTRO=$(echo "$INTRO" | sed "s/:latest/:$RELEASE_VERSION/g")
           QUICKSTART=$(echo "$QUICKSTART" | sed "s/:latest/:$RELEASE_VERSION/g")
@@ -797,11 +1251,11 @@ jobs:
           PRODUCT_TABLE=$(printf "%s\n%s\n%s\n%s\n%s\n%s\n%s" \
             "   | OS | Architecture | Download Link |" \
             "   |-------|-------------|-------------|" \
-            "   | macOS | ARM64 (Apple Silicon) | [${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-macos-arm64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-macos-arm64.zip) |" \
-            "   | macOS | x64 (Intel) | [${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-macos-x64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-macos-x64.zip) |" \
-            "   | Linux | x64 | [${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-linux-x64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-linux-x64.zip) |" \
-            "   | Linux | ARM64 | [${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-linux-arm64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-linux-arm64.zip) |" \
-            "   | Windows | x64 | [${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-win-x64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}-win-x64.zip) |")
+            "   | macOS | ARM64 (Apple Silicon) | [${SERVER_PACK}-${RELEASE_VERSION}-macos-arm64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${SERVER_PACK}-${RELEASE_VERSION}-macos-arm64.zip) |" \
+            "   | macOS | x64 (Intel) | [${SERVER_PACK}-${RELEASE_VERSION}-macos-x64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${SERVER_PACK}-${RELEASE_VERSION}-macos-x64.zip) |" \
+            "   | Linux | x64 | [${SERVER_PACK}-${RELEASE_VERSION}-linux-x64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${SERVER_PACK}-${RELEASE_VERSION}-linux-x64.zip) |" \
+            "   | Linux | ARM64 | [${SERVER_PACK}-${RELEASE_VERSION}-linux-arm64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${SERVER_PACK}-${RELEASE_VERSION}-linux-arm64.zip) |" \
+            "   | Windows | x64 | [${SERVER_PACK}-${RELEASE_VERSION}-win-x64.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/${SERVER_PACK}-${RELEASE_VERSION}-win-x64.zip) |")
 
           # Replace the download instruction with the table using awk for proper handling
           QUICKSTART=$(echo "$QUICKSTART" | awk -v table="$PRODUCT_TABLE" '
@@ -813,17 +1267,17 @@ jobs:
           ')
 
           # Remove the example paragraph that follows (it's now redundant with the table)
-          QUICKSTART=$(echo "$QUICKSTART" | sed '/For example, if you are using a MacOS machine with a Apple Silicon (ARM64) processor, you would download `'"${PRODUCT_NAME_LOWER}-${RELEASE_VERSION}"'-macos-arm64\.zip`\./d')
-          
+          QUICKSTART=$(echo "$QUICKSTART" | sed '/For example, if you are using a MacOS machine with a Apple Silicon (ARM64) processor, you would download `'"${SERVER_PACK}-${RELEASE_VERSION}"'-macos-arm64\.zip`\./d')
+
           # Build single download links for each sample (arch-agnostic)
-          VANILLA_SAMPLE_LINK="[sample-app-react-vanilla-${RELEASE_VERSION}.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/sample-app-react-vanilla-${RELEASE_VERSION}.zip)"
+          VANILLA_SAMPLE_LINK="[sample-app-vanilla-${RELEASE_VERSION}.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/sample-app-vanilla-${RELEASE_VERSION}.zip)"
           SDK_SAMPLE_LINK="[sample-app-react-sdk-${RELEASE_VERSION}.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/sample-app-react-sdk-${RELEASE_VERSION}.zip)"
           API_SAMPLE_LINK="[sample-app-react-api-based-${RELEASE_VERSION}.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/sample-app-react-api-based-${RELEASE_VERSION}.zip)"
           WAYFINDER_SAMPLE_LINK="[sample-app-wayfinder-${RELEASE_VERSION}.zip](https://github.com/${{ github.repository }}/releases/download/v${RELEASE_VERSION}/sample-app-wayfinder-${RELEASE_VERSION}.zip)"
 
           # Replace per-arch sample download instructions with single download links
           QUICKSTART=$(echo "$QUICKSTART" | awk -v link="$VANILLA_SAMPLE_LINK" '
-            /Download `sample-app-react-vanilla-.*` from the \[.*release\]/ {
+            /Download `sample-app-vanilla-.*` from the \[.*release\]/ {
               print "   " link
               next
             }
@@ -881,24 +1335,88 @@ jobs:
 
       - name: 📦 Create GitHub Release
         id: create_release
-        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
-          tag_name: ${{ steps.version.outputs.version }}
-          name: ${{ env.PRODUCT_NAME }} ${{ steps.version.outputs.version }}
+          tag_name: ${{ needs.resolve.outputs.version }}
+          name: ${{ env.PRODUCT_NAME }} ${{ needs.resolve.outputs.version }}
           draft: false
-          prerelease: ${{ needs.build.outputs.prerelease }}
+          prerelease: ${{ needs.resolve.outputs.prerelease }}
+          make_latest: ${{ needs.resolve.outputs.latest }}
           files: target/dist/*.zip
           body: ${{ env.RELEASE_BODY }}
           generate_release_notes: false
 
+      - name: 🔐 Log in to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🐳 Point latest at the Released Version
+        if: ${{ needs.resolve.outputs.latest == 'true' }}
+        env:
+          SERVER_PACK: ${{ needs.resolve.outputs.server_pack }}
+          QUICKSTART_PACK: ${{ needs.resolve.outputs.quickstart_pack }}
+        run: |
+          # Re-points the tag from the manifest docker-images already pushed. No rebuild
+          # and no layer upload, so this cannot produce a different image.
+          OWNER_NAME=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE_NAME="ghcr.io/${OWNER_NAME}/${SERVER_PACK}"
+          DOCKER_VERSION='${{ needs.resolve.outputs.semver }}'
+
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:latest" \
+            "${IMAGE_NAME}:${DOCKER_VERSION}"
+
+          echo "✅ ${IMAGE_NAME}:latest now points at ${DOCKER_VERSION}"
+
+          if [ "$QUICKSTART_PACK" != "true" ]; then
+            exit 0
+          fi
+
+          QUICKSTART_IMAGE_NAME="ghcr.io/${OWNER_NAME}/${PRODUCT_NAME_LOWER}"
+          docker buildx imagetools create \
+            --tag "${QUICKSTART_IMAGE_NAME}:latest" \
+            "${QUICKSTART_IMAGE_NAME}:${DOCKER_VERSION}"
+
+          echo "✅ ${QUICKSTART_IMAGE_NAME}:latest now points at ${DOCKER_VERSION}"
+
+      - name: 📦 Publish Docker Compose (Quick Start) to GHCR
+        env:
+          LATEST: ${{ needs.resolve.outputs.latest }}
+        run: |
+          # The versioned artifact pins the images to this release, since `latest` may not point at it.
+          OWNER_NAME=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          COMPOSE_IMAGE="ghcr.io/${OWNER_NAME}/${PRODUCT_NAME_LOWER}-quick-start"
+          DOCKER_VERSION='${{ needs.resolve.outputs.semver }}'
+
+          # The compose file names the upstream registry, so point it at the images this run pushed.
+          sed -E "s#^([[:space:]]*image: )ghcr\.io/thunder-id/#\1ghcr.io/${OWNER_NAME}/#" \
+            install/quick-start/docker-compose.yml > install/quick-start/docker-compose.owner.yml
+          sed -E "s#^([[:space:]]*image: .+):latest\$#\1:${DOCKER_VERSION}#" \
+            install/quick-start/docker-compose.owner.yml > install/quick-start/docker-compose.release.yml
+          docker compose -f install/quick-start/docker-compose.release.yml publish \
+            --resolve-image-digests -y "${COMPOSE_IMAGE}:${DOCKER_VERSION}"
+          echo "📦 Available at: ${COMPOSE_IMAGE}:${DOCKER_VERSION}"
+
+          # Runs after `latest` has moved, because the compose file resolves latest.
+          if [ "$LATEST" = "true" ]; then
+            docker compose -f install/quick-start/docker-compose.owner.yml publish \
+              --resolve-image-digests -y "${COMPOSE_IMAGE}:latest"
+            echo "📦 Available at: ${COMPOSE_IMAGE}:latest"
+          fi
+
+          echo "✅ Docker Compose published successfully!"
+
       - name: 🔔 Set Release Info
         id: release_info
         run: |
-          RELEASE_VERSION="${{ steps.version.outputs.version }}"
+          RELEASE_VERSION='${{ needs.resolve.outputs.version }}'
           echo "release_name=${PRODUCT_NAME} ${RELEASE_VERSION}" >> $GITHUB_OUTPUT
           echo "release_tag=${RELEASE_VERSION}" >> $GITHUB_OUTPUT
           echo "release_url=https://github.com/${{ github.repository }}/releases/tag/${RELEASE_VERSION}" >> $GITHUB_OUTPUT
-      
+
       - name: 🔔 Send Release Notification
         uses: ./.github/actions/release-notification
         with:
@@ -911,23 +1429,22 @@ jobs:
   trigger-performance-test:
     name: 🧪 Trigger Performance Test
     runs-on: ubuntu-latest
-    needs: [build, release]
-    if: ${{ needs.build.outputs.run_performance_test == 'true' }}
+    needs: [resolve, release]
+    if: ${{ !cancelled()
+      && needs.release.result == 'success'
+      && needs.resolve.outputs.run_performance_test == 'true' }}
     steps:
-      - name: 📥 Checkout Code
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ env.RELEASE_BRANCH }}
-
       - name: ⚡ Trigger Performance Test Workflows
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SERVER_PACK: ${{ needs.resolve.outputs.server_pack }}
         with:
           github-token: ${{ secrets.THUNDER_GITHUB_BOT_TOKEN }}
           script: |
             // Construct the pack URL using the release version
             const releaseTag = '${{ needs.release.outputs.release_tag }}';
-            const productNameLower = process.env.PRODUCT_NAME_LOWER;
-            const serverDistributionUrl = `https://github.com/${{ github.repository }}/releases/download/${releaseTag}/${productNameLower}-${releaseTag.replace('v', '')}-linux-x64.zip`;
+            const serverPack = process.env.SERVER_PACK;
+            const serverDistributionUrl = `https://github.com/${{ github.repository }}/releases/download/${releaseTag}/${serverPack}-${releaseTag.replace('v', '')}-linux-x64.zip`;
             const pushBenchmarkToGitHub = ${{ github.repository == 'thunder-id/thunderid' }};
 
             try {
@@ -947,22 +1464,24 @@ jobs:
             } catch (error) {
               console.error(`❌ Failed to trigger performance test workflow:`, error);
             }
-            
+
             // Return success
             return {success: true};
 
   trigger-deploy-docs:
     name: 📚 Trigger Deploy Documentation
     runs-on: ubuntu-latest
-    needs: [build, release]
+    needs: [resolve, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     steps:
       - name: 📚 Trigger Deploy Documentation Workflow
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ secrets.THUNDER_AUTOMATION_BOT }}
           script: |
             try {
               console.log('🔄 Triggering deploy-docs workflow...');
+              // Always built from main, whatever branch is being released.
               await github.rest.actions.createWorkflowDispatch({
                 owner: context.repo.owner,
                 repo: context.repo.repo,

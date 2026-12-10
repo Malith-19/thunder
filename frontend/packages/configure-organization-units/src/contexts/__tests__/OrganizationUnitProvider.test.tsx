@@ -1,22 +1,8 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {renderHook, act} from '@testing-library/react';
+import {ProjectScopeProvider} from '@thunderid/contexts';
 import {useContext} from 'react';
 import type {ReactNode} from 'react';
 import {describe, it, expect} from 'vitest';
@@ -109,5 +95,32 @@ describe('OrganizationUnitProvider', () => {
     expect(result.current.loadedItems).toEqual(new Set());
     // expandedItems should be preserved
     expect(result.current.expandedItems).toEqual(['ou-1']);
+  });
+
+  it('starts the tree again when the selected project changes', () => {
+    let projectId = 'project-1';
+    const {result, rerender} = renderHook(() => useOrganizationUnitContext(), {
+      wrapper: ({children}: {children: ReactNode}) => (
+        <ProjectScopeProvider project={{id: projectId}}>
+          <OrganizationUnitProvider>{children}</OrganizationUnitProvider>
+        </ProjectScopeProvider>
+      ),
+    });
+
+    act(() => {
+      result.current.setTreeItems([{id: 'ou-1', label: 'Test', handle: 'test'}]);
+      result.current.setExpandedItems(['ou-1']);
+      result.current.setLoadedItems(new Set(['ou-1']));
+    });
+
+    rerender();
+    expect(result.current.treeItems).toHaveLength(1);
+
+    projectId = 'project-2';
+    rerender();
+
+    expect(result.current.treeItems).toEqual([]);
+    expect(result.current.expandedItems).toEqual([]);
+    expect(result.current.loadedItems).toEqual(new Set());
   });
 });

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package thememgt
 
@@ -58,7 +43,14 @@ func (th *themeMgtHandler) HandleThemeListRequest(w http.ResponseWriter, r *http
 		return
 	}
 
-	themeList, svcErr := th.themeMgtService.GetThemeList(ctx, limit, offset)
+	// An empty projectId= still lists by project, and so returns no themes rather than every theme.
+	var themeList *ThemeList
+	if query := r.URL.Query(); query.Has(projectIDQueryParam) {
+		themeList, svcErr = th.themeMgtService.GetThemeListByProject(
+			ctx, sysutils.SanitizeString(query.Get(projectIDQueryParam)), limit, offset)
+	} else {
+		themeList, svcErr = th.themeMgtService.GetThemeList(ctx, limit, offset)
+	}
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
@@ -72,6 +64,7 @@ func (th *themeMgtHandler) HandleThemeListRequest(w http.ResponseWriter, r *http
 			Handle:             theme.Handle,
 			DisplayName:        theme.DisplayName,
 			Description:        theme.Description,
+			ProjectID:          theme.ProjectID,
 			DefaultColorScheme: defaultColorScheme,
 			PrimaryColor:       primaryColor,
 			CreatedAt:          theme.CreatedAt,
@@ -109,6 +102,7 @@ func (th *themeMgtHandler) HandleThemePostRequest(w http.ResponseWriter, r *http
 		Handle:      createRequest.Handle,
 		DisplayName: createRequest.DisplayName,
 		Description: createRequest.Description,
+		ProjectID:   sysutils.SanitizeString(createRequest.ProjectID),
 		Theme:       createRequest.Theme,
 	})
 	if svcErr != nil {
@@ -121,6 +115,7 @@ func (th *themeMgtHandler) HandleThemePostRequest(w http.ResponseWriter, r *http
 		Handle:      createdTheme.Handle,
 		DisplayName: createdTheme.DisplayName,
 		Description: createdTheme.Description,
+		ProjectID:   createdTheme.ProjectID,
 		Theme:       createdTheme.Theme,
 		CreatedAt:   createdTheme.CreatedAt,
 		UpdatedAt:   createdTheme.UpdatedAt,
@@ -142,17 +137,7 @@ func (th *themeMgtHandler) HandleThemeGetRequest(w http.ResponseWriter, r *http.
 		return
 	}
 
-	themeResponse := Theme{
-		ID:          theme.ID,
-		Handle:      theme.Handle,
-		DisplayName: theme.DisplayName,
-		Description: theme.Description,
-		Theme:       theme.Theme,
-		CreatedAt:   theme.CreatedAt,
-		UpdatedAt:   theme.UpdatedAt,
-	}
-
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, themeResponse)
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, toThemeGetResponse(theme))
 
 	th.logger.Debug(ctx, "Successfully retrieved theme configuration", log.String("id", id))
 }
@@ -167,6 +152,7 @@ func (th *themeMgtHandler) HandleThemePutRequest(w http.ResponseWriter, r *http.
 		return
 	}
 
+	updateRequest.ProjectID = sysutils.SanitizeString(updateRequest.ProjectID)
 	updatedTheme, svcErr := th.themeMgtService.UpdateTheme(ctx, id, *updateRequest)
 	if svcErr != nil {
 		handleError(ctx, w, svcErr)
@@ -178,6 +164,7 @@ func (th *themeMgtHandler) HandleThemePutRequest(w http.ResponseWriter, r *http.
 		Handle:      updatedTheme.Handle,
 		DisplayName: updatedTheme.DisplayName,
 		Description: updatedTheme.Description,
+		ProjectID:   updatedTheme.ProjectID,
 		Theme:       updatedTheme.Theme,
 		CreatedAt:   updatedTheme.CreatedAt,
 		UpdatedAt:   updatedTheme.UpdatedAt,
@@ -264,6 +251,8 @@ func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.S
 	switch {
 	case svcErr == &ErrorThemeNotFound:
 		statusCode = http.StatusNotFound
+	case svcErr.Code == tidcommon.ErrorUnauthorized.Code:
+		statusCode = http.StatusForbidden
 	case svcErr.Type == tidcommon.ClientErrorType:
 		statusCode = http.StatusBadRequest
 	}
@@ -275,4 +264,18 @@ func handleError(ctx context.Context, w http.ResponseWriter, svcErr *tidcommon.S
 	}
 
 	sysutils.WriteErrorResponse(ctx, w, statusCode, errResp)
+}
+
+// toThemeGetResponse builds the body a read of a theme returns.
+func toThemeGetResponse(theme *Theme) Theme {
+	return Theme{
+		ID:          theme.ID,
+		Handle:      theme.Handle,
+		DisplayName: theme.DisplayName,
+		Description: theme.Description,
+		ProjectID:   theme.ProjectID,
+		Theme:       theme.Theme,
+		CreatedAt:   theme.CreatedAt,
+		UpdatedAt:   theme.UpdatedAt,
+	}
 }

@@ -1,172 +1,184 @@
-/**
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
-import {PageLoader} from '@thunderid/components';
-import {OrganizationUnitProvider} from '@thunderid/configure-organization-units';
-import {TranslationCreateProvider} from '@thunderid/configure-translations';
-import {UserTypeCreateProvider} from '@thunderid/configure-user-types';
-import {UserCreateProvider} from '@thunderid/configure-users';
+import {CapabilityGuard, PageLoader, PageLoadingAnimation} from '@thunderid/components';
+import type {NotificationChannel} from '@thunderid/configure-notification-templates';
 import {RoutesProvider, ToastProvider} from '@thunderid/contexts';
 import {ProtectedRoute} from '@thunderid/react-router';
 import {lazy, Suspense, type JSX} from 'react';
 import {BrowserRouter, Navigate, Outlet, Route, Routes} from 'react-router';
 import RouteConfig, {ROUTE_SEGMENTS} from './configs/RouteConfig';
-import AgentCreateProvider from './features/agents/contexts/AgentCreate/AgentCreateProvider';
-import ApplicationCreateProvider from './features/applications/contexts/ApplicationCreate/ApplicationCreateProvider';
-import LayoutBuilderProvider from './features/design/contexts/LayoutBuilder/LayoutBuilderProvider';
-import ThemeBuilderProvider from './features/design/contexts/ThemeBuilder/ThemeBuilderProvider';
-import GroupCreateProvider from './features/groups/contexts/GroupCreate/GroupCreateProvider';
-import RoleCreateProvider from './features/roles/contexts/RoleCreate/RoleCreateProvider';
-import WelcomeRedirect from './features/welcome/components/WelcomeRedirect';
-import GetStartedPage from './features/welcome/pages/GetStartedPage';
-import TryoutSecuringAIAgentsPage from './features/welcome/pages/TryoutSecuringAIAgentsPage';
-import TryoutSecuringApplicationPage from './features/welcome/pages/TryoutSecuringApplicationPage';
-import TryoutSecuringMCPPage from './features/welcome/pages/TryoutSecuringMCPPage';
 import DashboardLayout from './layouts/DashboardLayout';
 import FullScreenLayout from './layouts/FullScreenLayout';
 
-const ViewAgentTypePage = lazy(() =>
-  import('@thunderid/configure-agent-types').then((m) => ({default: m.ViewAgentTypePage})),
+// The Import / Export landing offers both, so either one opens it.
+const IMPORT_OR_EXPORT = [
+  {resource: 'import', action: 'create'},
+  {resource: 'export', action: 'create'},
+];
+
+// The route-scoped providers are loaded lazily, like the pages they wrap. Importing them statically
+// would put their packages in the entry graph, and since the pages are imported dynamically from the
+// same package entry points, every page of those packages (and the packages they import) would then
+// load before the first paint.
+const AgentTypeCreateProvider = lazy(
+  () => import('@thunderid/configure-agent-types/contexts/AgentTypeCreate/AgentTypeCreateProvider'),
 );
-const CreateOrganizationUnitPage = lazy(() =>
-  import('@thunderid/configure-organization-units').then((m) => ({default: m.CreateOrganizationUnitPage})),
+const ApplicationCreateProvider = lazy(
+  () => import('@thunderid/configure-applications/contexts/ApplicationCreate/ApplicationCreateProvider'),
 );
-const OrganizationUnitEditPage = lazy(() =>
-  import('@thunderid/configure-organization-units').then((m) => ({default: m.OrganizationUnitEditPage})),
+const LayoutBuilderProvider = lazy(
+  () => import('@thunderid/configure-design/contexts/LayoutBuilder/LayoutBuilderProvider'),
 );
-const OrganizationUnitsListPage = lazy(() =>
-  import('@thunderid/configure-organization-units').then((m) => ({default: m.OrganizationUnitsListPage})),
+const ThemeBuilderProvider = lazy(
+  () => import('@thunderid/configure-design/contexts/ThemeBuilder/ThemeBuilderProvider'),
 );
-const TranslationCreatePage = lazy(() =>
-  import('@thunderid/configure-translations').then((m) => ({default: m.TranslationCreatePage})),
+const GroupCreateProvider = lazy(() => import('@thunderid/configure-groups/contexts/GroupCreate/GroupCreateProvider'));
+const OrganizationUnitProvider = lazy(
+  () => import('@thunderid/configure-organization-units/contexts/OrganizationUnitProvider'),
 );
+const RoleCreateProvider = lazy(() => import('@thunderid/configure-roles/contexts/RoleCreate/RoleCreateProvider'));
+const TranslationCreateProvider = lazy(
+  () => import('@thunderid/configure-translations/contexts/TranslationCreate/TranslationCreateProvider'),
+);
+const UserTypeCreateProvider = lazy(
+  () => import('@thunderid/configure-user-types/contexts/UserTypeCreate/UserTypeCreateProvider'),
+);
+const SessionsPanel = lazy(() => import('@thunderid/configure-sessions/components/SessionsPanel'));
+const AgentTypesListPage = lazy(() => import('@thunderid/configure-agent-types/pages/AgentTypesListPage'));
+const CreateAgentTypePage = lazy(() => import('@thunderid/configure-agent-types/pages/CreateAgentTypePage'));
+const ViewAgentTypePage = lazy(() => import('@thunderid/configure-agent-types/pages/ViewAgentTypePage'));
+const CreateOrganizationUnitPage = lazy(
+  () => import('@thunderid/configure-organization-units/pages/CreateOrganizationUnitPage'),
+);
+const OrganizationUnitEditPage = lazy(
+  () => import('@thunderid/configure-organization-units/pages/OrganizationUnitEditPage'),
+);
+const OrganizationUnitsListPage = lazy(
+  () => import('@thunderid/configure-organization-units/pages/OrganizationUnitsListPage'),
+);
+const OrganizationUnitDefaultFlowsSettings = lazy(
+  () => import('@thunderid/configure-flows/components/OrganizationUnitDefaultFlowsSettings'),
+);
+const TranslationCreatePage = lazy(() => import('@thunderid/configure-translations/pages/TranslationCreatePage'));
 const TranslationsEditPage = lazy(() =>
-  import('./lib/monaco-setup').then(() =>
-    import('@thunderid/configure-translations').then((m) => ({default: m.TranslationsEditPage})),
+  import('./lib/monaco-setup').then(() => import('@thunderid/configure-translations/pages/TranslationsEditPage')),
+);
+const TranslationsListPage = lazy(() => import('@thunderid/configure-translations/pages/TranslationsListPage'));
+const NotificationTemplatesListPage = lazy(
+  () => import('@thunderid/configure-notification-templates/pages/NotificationTemplatesListPage'),
+);
+const NotificationTemplateEditPage = lazy(
+  () => import('@thunderid/configure-notification-templates/pages/NotificationTemplateEditPage'),
+);
+const NotificationTemplateCreatePage = lazy(
+  () => import('@thunderid/configure-notification-templates/pages/NotificationTemplateCreatePage'),
+);
+const UserAddPage = lazy(() => import('@thunderid/configure-users/pages/UserAddRoute'));
+const UserEditPage = lazy(() => import('@thunderid/configure-users/pages/UserEditPage'));
+const UsersListPage = lazy(() => import('@thunderid/configure-users/pages/UsersListPage'));
+const ResourceServersListPage = lazy(
+  () => import('@thunderid/configure-resource-servers/pages/ResourceServersListPage'),
+);
+const ResourceServerEditPage = lazy(() => import('@thunderid/configure-resource-servers/pages/ResourceServerEditPage'));
+const CreateResourceServerPage = lazy(
+  () => import('@thunderid/configure-resource-servers/pages/CreateResourceServerPage'),
+);
+const AuthorizationDetailTypesListPage = lazy(
+  () => import('@thunderid/configure-resource-servers/pages/AuthorizationDetailTypesListPage'),
+);
+const AuthorizationDetailTypeEditPage = lazy(() =>
+  import('./lib/monaco-setup').then(
+    () => import('@thunderid/configure-resource-servers/pages/AuthorizationDetailTypeEditPage'),
   ),
 );
-const TranslationsListPage = lazy(() =>
-  import('@thunderid/configure-translations').then((m) => ({default: m.TranslationsListPage})),
-);
-const UserAddPage = lazy(() => import('@thunderid/configure-users').then((m) => ({default: m.UserAddPage})));
-const UserCreatePage = lazy(() => import('@thunderid/configure-users').then((m) => ({default: m.UserCreatePage})));
-const UserEditPage = lazy(() => import('@thunderid/configure-users').then((m) => ({default: m.UserEditPage})));
-const UsersListPage = lazy(() => import('@thunderid/configure-users').then((m) => ({default: m.UsersListPage})));
-const ResourceServersListPage = lazy(() =>
-  import('@thunderid/configure-resource-servers').then((m) => ({default: m.ResourceServersListPage})),
-);
-const ResourceServerEditPage = lazy(() =>
-  import('@thunderid/configure-resource-servers').then((m) => ({default: m.ResourceServerEditPage})),
-);
-const CreateResourceServerPage = lazy(() =>
-  import('@thunderid/configure-resource-servers').then((m) => ({default: m.CreateResourceServerPage})),
+const CreateAuthorizationDetailTypePage = lazy(() =>
+  import('./lib/monaco-setup').then(
+    () => import('@thunderid/configure-resource-servers/pages/CreateAuthorizationDetailTypePage'),
+  ),
 );
 
-const AgentCreatePage = lazy(() => import('./features/agents/pages/AgentCreatePage'));
-const AgentEditPage = lazy(() => import('./features/agents/pages/AgentEditPage'));
-const AgentsListPage = lazy(() => import('./features/agents/pages/AgentsListPage'));
-const ApplicationCreatePage = lazy(() => import('./features/applications/pages/ApplicationCreatePage'));
+const AgentOnboardPage = lazy(() => import('@thunderid/configure-agents/pages/AgentAddRoute'));
+const AgentEditPage = lazy(() =>
+  import('./lib/monaco-setup').then(() => import('@thunderid/configure-agents/pages/AgentEditPage')),
+);
+const AgentsListPage = lazy(() => import('@thunderid/configure-agents/pages/AgentsListPage'));
+const ApplicationCreatePage = lazy(() => import('@thunderid/configure-applications/pages/ApplicationCreatePage'));
 const ApplicationEditPage = lazy(() =>
-  import('./lib/monaco-setup').then(() => import('./features/applications/pages/ApplicationEditPage')),
+  import('./lib/monaco-setup').then(() => import('@thunderid/configure-applications/pages/ApplicationEditPage')),
 );
-const ApplicationsListPage = lazy(() => import('./features/applications/pages/ApplicationsListPage'));
-const ApplicationTemplateSelectPage = lazy(() => import('./features/applications/pages/ApplicationTemplateSelectPage'));
-const DesignPage = lazy(() => import('./features/design/pages/DesignPage'));
+const ApplicationsListPage = lazy(() => import('@thunderid/configure-applications/pages/ApplicationsListPage'));
+const ApplicationTemplateSelectPage = lazy(
+  () => import('@thunderid/configure-applications/pages/ApplicationTemplateSelectPage'),
+);
+const DesignPage = lazy(() => import('@thunderid/configure-design/pages/DesignPage'));
 const LayoutBuilderPage = lazy(() =>
-  import('./lib/monaco-setup').then(() => import('./features/design/pages/LayoutBuilderPage')),
+  import('./lib/monaco-setup').then(() => import('@thunderid/configure-design/pages/LayoutBuilderPage')),
 );
-const ThemeBuilderPage = lazy(() => import('./features/design/pages/ThemeBuilderPage'));
-const ThemeCreatePage = lazy(() => import('./features/design/pages/ThemeCreatePage'));
-const FlowCreatePage = lazy(() => import('./features/flows/pages/FlowCreatePage'));
-const FlowsListPage = lazy(() => import('./features/flows/pages/FlowsListPage'));
-const CreateGroupPage = lazy(() => import('./features/groups/pages/CreateGroupPage'));
-const GroupEditPage = lazy(() => import('./features/groups/pages/GroupEditPage'));
-const GroupsListPage = lazy(() => import('./features/groups/pages/GroupsListPage'));
-const HomePage = lazy(() => import('./features/home/pages/HomePage'));
+const ThemeBuilderPage = lazy(() => import('@thunderid/configure-design/pages/ThemeBuilderPage'));
+const ThemeCreatePage = lazy(() => import('@thunderid/configure-design/pages/ThemeCreatePage'));
+const FlowCreatePage = lazy(() => import('@thunderid/configure-flows/pages/FlowCreatePage'));
+const FlowsListPage = lazy(() => import('@thunderid/configure-flows/pages/FlowsListPage'));
+const CreateGroupPage = lazy(() => import('@thunderid/configure-groups/pages/CreateGroupPage'));
+const GroupEditPage = lazy(() => import('@thunderid/configure-groups/pages/GroupEditPage'));
+const GroupsListPage = lazy(() => import('@thunderid/configure-groups/pages/GroupsListPage'));
+const HomePage = lazy(() => import('@thunderid/configure-onboarding/pages/HomePage'));
 const ExportPage = lazy(() =>
-  import('./lib/monaco-setup').then(() => import('./features/import-export/pages/ExportPage')),
+  import('./lib/monaco-setup').then(() => import('@thunderid/configure-import-export/pages/ExportPage')),
 );
 const ImportConfigurationSummaryPage = lazy(() =>
-  import('./lib/monaco-setup').then(() => import('./features/import-export/pages/ImportConfigurationSummaryPage')),
+  import('./lib/monaco-setup').then(
+    () => import('@thunderid/configure-import-export/pages/ImportConfigurationSummaryPage'),
+  ),
 );
 const ImportConfigurationUploadPage = lazy(
-  () => import('./features/import-export/pages/ImportConfigurationUploadPage'),
+  () => import('@thunderid/configure-import-export/pages/ImportConfigurationUploadPage'),
 );
 const ImportConfigurationValidatePage = lazy(
-  () => import('./features/import-export/pages/ImportConfigurationValidatePage'),
+  () => import('@thunderid/configure-import-export/pages/ImportConfigurationValidatePage'),
 );
-const ImportExportPage = lazy(() => import('./features/import-export/pages/ImportExportPage'));
-const ConnectionsListPage = lazy(() =>
-  import('@thunderid/configure-connections').then((m) => ({default: m.ConnectionsListPage})),
+const ImportExportPage = lazy(() => import('@thunderid/configure-import-export/pages/ImportExportPage'));
+const ConnectionsListPage = lazy(() => import('@thunderid/configure-connections/pages/ConnectionsListPage'));
+const ConnectionDetailPage = lazy(() => import('@thunderid/configure-connections/pages/ConnectionDetailPage'));
+const ConnectionConfigureWizardPage = lazy(
+  () => import('@thunderid/configure-connections/pages/ConnectionConfigureWizardPage'),
 );
-const ConnectionDetailPage = lazy(() =>
-  import('@thunderid/configure-connections').then((m) => ({default: m.ConnectionDetailPage})),
+const ConnectionCreateWizardPage = lazy(
+  () => import('@thunderid/configure-connections/pages/ConnectionCreateWizardPage'),
 );
-const ConnectionConfigureWizardPage = lazy(() =>
-  import('@thunderid/configure-connections').then((m) => ({default: m.ConnectionConfigureWizardPage})),
-);
-const ConnectionCreateWizardPage = lazy(() =>
-  import('@thunderid/configure-connections').then((m) => ({default: m.ConnectionCreateWizardPage})),
-);
-const FlowBuilderPage = lazy(() => import('./features/flows/pages/FlowBuilderPage'));
-const CreateRolePage = lazy(() => import('./features/roles/pages/CreateRolePage'));
-const RoleEditPage = lazy(() => import('./features/roles/pages/RoleEditPage'));
-const RolesListPage = lazy(() => import('./features/roles/pages/RolesListPage'));
-const SettingsPage = lazy(() => import('./features/settings/pages/SettingsPage'));
-const TrustedIssuerDetailPage = lazy(() =>
-  import('@thunderid/configure-connections').then((m) => ({default: m.TrustedIssuerDetailPage})),
-);
+const FlowBuilderPage = lazy(() => import('@thunderid/configure-flows/pages/FlowBuilderPage'));
+const CreateRolePage = lazy(() => import('@thunderid/configure-roles/pages/CreateRolePage'));
+const RoleEditPage = lazy(() => import('@thunderid/configure-roles/pages/RoleEditPage'));
+const RolesListPage = lazy(() => import('@thunderid/configure-roles/pages/RolesListPage'));
+const SettingsPage = lazy(() => import('@thunderid/configure-settings/pages/SettingsPage'));
+const TrustedIssuerDetailPage = lazy(() => import('@thunderid/configure-connections/pages/TrustedIssuerDetailPage'));
 const VerifiablePresentationsListPage = lazy(
-  () => import('./features/verifiable-presentations/pages/VerifiablePresentationsListPage'),
+  () => import('@thunderid/configure-verifiable-credentials/pages/VerifiablePresentationsListPage'),
 );
 const VerifiablePresentationCreatePage = lazy(
-  () => import('./features/verifiable-presentations/pages/VerifiablePresentationCreatePage'),
+  () => import('@thunderid/configure-verifiable-credentials/pages/VerifiablePresentationCreatePage'),
 );
 const VerifiablePresentationEditPage = lazy(
-  () => import('./features/verifiable-presentations/pages/VerifiablePresentationEditPage'),
+  () => import('@thunderid/configure-verifiable-credentials/pages/VerifiablePresentationEditPage'),
 );
 const VerifiableCredentialsListPage = lazy(
-  () => import('./features/verifiable-credentials/pages/VerifiableCredentialsListPage'),
+  () => import('@thunderid/configure-verifiable-credentials/pages/VerifiableCredentialsListPage'),
 );
 const VerifiableCredentialCreatePage = lazy(
-  () => import('./features/verifiable-credentials/pages/VerifiableCredentialCreatePage'),
+  () => import('@thunderid/configure-verifiable-credentials/pages/VerifiableCredentialCreatePage'),
 );
 const VerifiableCredentialEditPage = lazy(
-  () => import('./features/verifiable-credentials/pages/VerifiableCredentialEditPage'),
+  () => import('@thunderid/configure-verifiable-credentials/pages/VerifiableCredentialEditPage'),
 );
-const CreateUserTypePage = lazy(() =>
-  import('@thunderid/configure-user-types').then((m) => ({default: m.CreateUserTypePage})),
-);
-const UserTypesListPage = lazy(() =>
-  import('@thunderid/configure-user-types').then((m) => ({default: m.UserTypesListPage})),
-);
-const ViewUserTypePage = lazy(() =>
-  import('@thunderid/configure-user-types').then((m) => ({default: m.ViewUserTypePage})),
-);
-const CreateProjectPage = lazy(() => import('./features/welcome/pages/CreateProjectPage'));
-const WelcomePage = lazy(() => import('./features/welcome/pages/WelcomePage'));
+const CreateUserTypePage = lazy(() => import('@thunderid/configure-user-types/pages/CreateUserTypePage'));
+const UserTypesListPage = lazy(() => import('@thunderid/configure-user-types/pages/UserTypesListPage'));
+const ViewUserTypePage = lazy(() => import('@thunderid/configure-user-types/pages/ViewUserTypePage'));
 
 export default function App(): JSX.Element {
   return (
     <BrowserRouter basename={import.meta.env.BASE_URL}>
       <RoutesProvider paths={RouteConfig}>
         <ToastProvider>
-          <WelcomeRedirect />
           <Suspense fallback={<PageLoader />}>
             <Routes>
               <Route
@@ -180,9 +192,22 @@ export default function App(): JSX.Element {
                 <Route index element={<HomePage />} />
                 <Route path={ROUTE_SEGMENTS.home} element={<HomePage />} />
                 <Route path={ROUTE_SEGMENTS.users} element={<UsersListPage />} />
-                <Route path={`${ROUTE_SEGMENTS.users}/:userId`} element={<UserEditPage />} />
+                <Route
+                  path={`${ROUTE_SEGMENTS.users}/:userId`}
+                  element={
+                    <UserEditPage
+                      renderSessions={(userId) => (
+                        // Its own boundary, so loading the panel doesn't swap the whole console for the page loader.
+                        <Suspense fallback={<PageLoadingAnimation />}>
+                          <SessionsPanel key={userId} filter={{userId}} />
+                        </Suspense>
+                      )}
+                    />
+                  }
+                />
                 <Route path={ROUTE_SEGMENTS.userTypes} element={<UserTypesListPage />} />
                 <Route path={`${ROUTE_SEGMENTS.userTypes}/:id`} element={<ViewUserTypePage />} />
+                <Route path={ROUTE_SEGMENTS.agentTypes} element={<AgentTypesListPage />} />
                 <Route path={`${ROUTE_SEGMENTS.agentTypes}/:id`} element={<ViewAgentTypePage />} />
                 <Route path={ROUTE_SEGMENTS.connections} element={<ConnectionsListPage />} />
                 <Route path={`${ROUTE_SEGMENTS.connections}/:type`} element={<ConnectionDetailPage />} />
@@ -196,12 +221,18 @@ export default function App(): JSX.Element {
                 <Route path={`${ROUTE_SEGMENTS.groups}/:groupId`} element={<GroupEditPage />} />
                 <Route path={ROUTE_SEGMENTS.roles} element={<RolesListPage />} />
                 <Route path={`${ROUTE_SEGMENTS.roles}/:roleId`} element={<RoleEditPage />} />
-                <Route path={ROUTE_SEGMENTS.verifiablePresentations} element={<VerifiablePresentationsListPage />} />
+                <Route
+                  path={ROUTE_SEGMENTS.verifiablePresentations}
+                  element={<VerifiablePresentationsListPage showWalletQr />}
+                />
                 <Route
                   path={`${ROUTE_SEGMENTS.verifiablePresentations}/:vpId`}
                   element={<VerifiablePresentationEditPage />}
                 />
-                <Route path={ROUTE_SEGMENTS.verifiableCredentials} element={<VerifiableCredentialsListPage />} />
+                <Route
+                  path={ROUTE_SEGMENTS.verifiableCredentials}
+                  element={<VerifiableCredentialsListPage showWalletQr />}
+                />
                 <Route
                   path={`${ROUTE_SEGMENTS.verifiableCredentials}/:vcId`}
                   element={<VerifiableCredentialEditPage />}
@@ -209,12 +240,28 @@ export default function App(): JSX.Element {
                 <Route path={ROUTE_SEGMENTS.applications} element={<ApplicationsListPage />} />
                 <Route path={`${ROUTE_SEGMENTS.applications}/:applicationId`} element={<ApplicationEditPage />} />
                 <Route path={ROUTE_SEGMENTS.agents} element={<AgentsListPage />} />
-                <Route path={`${ROUTE_SEGMENTS.agents}/:agentId`} element={<AgentEditPage />} />
+                <Route
+                  path={`${ROUTE_SEGMENTS.agents}/:agentId`}
+                  element={
+                    <AgentEditPage
+                      renderSessions={(agentId) => (
+                        <Suspense fallback={<PageLoadingAnimation />}>
+                          <SessionsPanel key={agentId} filter={{agentId}} />
+                        </Suspense>
+                      )}
+                    />
+                  }
+                />
                 <Route path={ROUTE_SEGMENTS.flows} element={<FlowsListPage />} />
                 <Route path={ROUTE_SEGMENTS.resourceServers} element={<ResourceServersListPage />} />
                 <Route
                   path={`${ROUTE_SEGMENTS.resourceServers}/:resourceServerId`}
                   element={<ResourceServerEditPage />}
+                />
+                <Route path={ROUTE_SEGMENTS.authorizationDetailTypes} element={<AuthorizationDetailTypesListPage />} />
+                <Route
+                  path={`${ROUTE_SEGMENTS.authorizationDetailTypes}/:id`}
+                  element={<AuthorizationDetailTypeEditPage />}
                 />
                 <Route path={ROUTE_SEGMENTS.settings} element={<SettingsPage />} />
               </Route>
@@ -229,10 +276,24 @@ export default function App(): JSX.Element {
               >
                 <Route element={<DashboardLayout />}>
                   <Route index element={<OrganizationUnitsListPage />} />
-                  <Route path=":id" element={<OrganizationUnitEditPage />} />
+                  <Route
+                    path=":id"
+                    element={
+                      <OrganizationUnitEditPage
+                        renderDefaultFlowsSettings={(props) => <OrganizationUnitDefaultFlowsSettings {...props} />}
+                      />
+                    }
+                  />
                 </Route>
                 <Route path="create" element={<FullScreenLayout />}>
-                  <Route index element={<CreateOrganizationUnitPage />} />
+                  <Route
+                    index
+                    element={
+                      <CapabilityGuard resource="ou" action="create">
+                        <CreateOrganizationUnitPage />
+                      </CapabilityGuard>
+                    }
+                  />
                 </Route>
               </Route>
               <Route
@@ -245,7 +306,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<CreateGroupPage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="group" action="create">
+                      <CreateGroupPage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.roles.create()}
@@ -257,7 +325,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<CreateRolePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="role" action="create">
+                      <CreateRolePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.users.add()}
@@ -267,19 +342,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<UserAddPage />} />
-              </Route>
-              <Route
-                path={RouteConfig.users.addCreate()}
-                element={
-                  <ProtectedRoute>
-                    <UserCreateProvider>
-                      <FullScreenLayout />
-                    </UserCreateProvider>
-                  </ProtectedRoute>
-                }
-              >
-                <Route index element={<UserCreatePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="user" action="create">
+                      <UserAddPage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.userTypes.create()}
@@ -291,7 +361,33 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<CreateUserTypePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="usertype" action="create">
+                      <CreateUserTypePage />
+                    </CapabilityGuard>
+                  }
+                />
+              </Route>
+              <Route
+                path={RouteConfig.agentTypes.create()}
+                element={
+                  <ProtectedRoute>
+                    <AgentTypeCreateProvider>
+                      <FullScreenLayout />
+                    </AgentTypeCreateProvider>
+                  </ProtectedRoute>
+                }
+              >
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="agenttype" action="create">
+                      <CreateAgentTypePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.verifiablePresentations.create()}
@@ -301,7 +397,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<VerifiablePresentationCreatePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="vc" action="create">
+                      <VerifiablePresentationCreatePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.verifiableCredentials.create()}
@@ -311,7 +414,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<VerifiableCredentialCreatePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="vc" action="create">
+                      <VerifiableCredentialCreatePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 element={
@@ -323,23 +433,42 @@ export default function App(): JSX.Element {
                 }
               >
                 <Route path={RouteConfig.applications.types()} element={<DashboardLayout />}>
-                  <Route index element={<ApplicationTemplateSelectPage />} />
+                  <Route
+                    index
+                    element={
+                      <CapabilityGuard resource="app" action="create">
+                        <ApplicationTemplateSelectPage />
+                      </CapabilityGuard>
+                    }
+                  />
                 </Route>
                 <Route path={RouteConfig.applications.create()} element={<FullScreenLayout />}>
-                  <Route index element={<ApplicationCreatePage />} />
+                  <Route
+                    index
+                    element={
+                      <CapabilityGuard resource="app" action="create">
+                        <ApplicationCreatePage />
+                      </CapabilityGuard>
+                    }
+                  />
                 </Route>
               </Route>
               <Route
                 path={RouteConfig.agents.create()}
                 element={
                   <ProtectedRoute>
-                    <AgentCreateProvider>
-                      <FullScreenLayout />
-                    </AgentCreateProvider>
+                    <FullScreenLayout />
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<AgentCreatePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="agent" action="create">
+                      <AgentOnboardPage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.resourceServers.create()}
@@ -349,7 +478,31 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<CreateResourceServerPage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="rs" action="create">
+                      <CreateResourceServerPage />
+                    </CapabilityGuard>
+                  }
+                />
+              </Route>
+              <Route
+                path={RouteConfig.authorizationDetailTypes.create()}
+                element={
+                  <ProtectedRoute>
+                    <FullScreenLayout />
+                  </ProtectedRoute>
+                }
+              >
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="authzdetail" action="create">
+                      <CreateAuthorizationDetailTypePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.flows.create()}
@@ -359,7 +512,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<FlowCreatePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="flow" action="create">
+                      <FlowCreatePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.connections.create()}
@@ -369,7 +529,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<ConnectionCreateWizardPage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="connection" action="create">
+                      <ConnectionCreateWizardPage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={`/${ROUTE_SEGMENTS.connections}/:type/configure`}
@@ -379,7 +546,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<ConnectionConfigureWizardPage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="connection" action="create">
+                      <ConnectionConfigureWizardPage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.flows.detail(':flowId')}
@@ -399,7 +573,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<ImportExportPage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard anyOf={IMPORT_OR_EXPORT}>
+                      <ImportExportPage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.export.page()}
@@ -409,7 +590,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<ExportPage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="export" action="create">
+                      <ExportPage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.importConfiguration.upload()}
@@ -419,37 +607,30 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<ImportConfigurationUploadPage />} />
-                <Route path="validate" element={<ImportConfigurationValidatePage />} />
-                <Route path="summary" element={<ImportConfigurationSummaryPage />} />
-              </Route>
-              <Route
-                path={RouteConfig.welcome.root()}
-                element={
-                  <ProtectedRoute>
-                    <FullScreenLayout />
-                  </ProtectedRoute>
-                }
-              >
-                <Route index element={<WelcomePage />} />
-                <Route path="create-project" element={<CreateProjectPage />} />
-                <Route path="import-configuration" element={<ImportConfigurationUploadPage />} />
-                <Route path="import-configuration/validate" element={<ImportConfigurationValidatePage />} />
-                <Route path="import-configuration/summary" element={<ImportConfigurationSummaryPage />} />
-                <Route path="get-started" element={<GetStartedPage />} />
                 <Route
+                  index
                   element={
-                    <ApplicationCreateProvider>
-                      <Outlet />
-                    </ApplicationCreateProvider>
+                    <CapabilityGuard resource="import" action="create">
+                      <ImportConfigurationUploadPage />
+                    </CapabilityGuard>
                   }
-                >
-                  <Route path="get-started/applications/types" element={<ApplicationTemplateSelectPage />} />
-                  <Route path="get-started/applications/create" element={<ApplicationCreatePage />} />
-                </Route>
-                <Route path="tryout/securing-application" element={<TryoutSecuringApplicationPage />} />
-                <Route path="tryout/ai-agents" element={<TryoutSecuringAIAgentsPage />} />
-                <Route path="tryout/mcp" element={<TryoutSecuringMCPPage />} />
+                />
+                <Route
+                  path="validate"
+                  element={
+                    <CapabilityGuard resource="import" action="create">
+                      <ImportConfigurationValidatePage />
+                    </CapabilityGuard>
+                  }
+                />
+                <Route
+                  path="summary"
+                  element={
+                    <CapabilityGuard resource="import" action="create">
+                      <ImportConfigurationSummaryPage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.design.list()}
@@ -469,7 +650,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<ThemeCreatePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="design" action="create">
+                      <ThemeCreatePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={`/${ROUTE_SEGMENTS.design}/themes/:themeId`}
@@ -505,7 +693,14 @@ export default function App(): JSX.Element {
                   </ProtectedRoute>
                 }
               >
-                <Route index element={<TranslationCreatePage />} />
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="i18n" action="create">
+                      <TranslationCreatePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
               <Route
                 path={RouteConfig.translations.list()}
@@ -517,6 +712,35 @@ export default function App(): JSX.Element {
               >
                 <Route index element={<TranslationsListPage />} />
                 <Route path=":language" element={<TranslationsEditPage />} />
+              </Route>
+              <Route
+                path={RouteConfig.notificationTemplates.list()}
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout />
+                  </ProtectedRoute>
+                }
+              >
+                <Route index element={<Navigate to={RouteConfig.notificationTemplates.channel('email')} replace />} />
+                <Route path=":channel" element={<NotificationTemplatesListPage />} />
+                <Route path=":channel/:id" element={<NotificationTemplateEditPage />} />
+              </Route>
+              <Route
+                path={RouteConfig.notificationTemplates.create(':channel' as NotificationChannel)}
+                element={
+                  <ProtectedRoute>
+                    <FullScreenLayout />
+                  </ProtectedRoute>
+                }
+              >
+                <Route
+                  index
+                  element={
+                    <CapabilityGuard resource="notificationtemplate" action="create">
+                      <NotificationTemplateCreatePage />
+                    </CapabilityGuard>
+                  }
+                />
               </Route>
             </Routes>
           </Suspense>

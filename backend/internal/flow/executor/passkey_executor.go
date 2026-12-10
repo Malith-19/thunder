@@ -1,24 +1,10 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -65,7 +51,10 @@ const (
 type passkeyAuthExecutor struct {
 	providers.Executor
 	authnProvider providers.AuthnProviderManager
-	logger        *log.Logger
+	accessGuard   *accessGuard
+	// gateHostname is the relying party ID for a node that sets none.
+	gateHostname string
+	logger       *log.Logger
 }
 
 var _ providers.Executor = (*passkeyAuthExecutor)(nil)
@@ -74,6 +63,8 @@ var _ providers.Executor = (*passkeyAuthExecutor)(nil)
 func newPasskeyAuthExecutor(
 	flowFactory core.FlowFactoryInterface,
 	authnProvider providers.AuthnProviderManager,
+	accessGuard *accessGuard,
+	gateHostname string,
 ) *passkeyAuthExecutor {
 	defaultInputs := []providers.Input{
 		{
@@ -123,7 +114,7 @@ func newPasskeyAuthExecutor(
 				passkeyExecutorModeRegFinish,
 			},
 			SupportedProperties: []providers.ExecutorSupportedProperties{
-				{Property: "relyingPartyId", IsRequired: true, ApplicableModes: []string{
+				{Property: "relyingPartyId", ApplicableModes: []string{
 					passkeyExecutorModeChallenge, passkeyExecutorModeRegStart,
 				}},
 				{Property: "relyingPartyName"},
@@ -135,6 +126,8 @@ func newPasskeyAuthExecutor(
 	return &passkeyAuthExecutor{
 		Executor:      base,
 		authnProvider: authnProvider,
+		accessGuard:   accessGuard,
+		gateHostname:  gateHostname,
 		logger:        logger,
 	}
 }
@@ -185,11 +178,23 @@ func (p *passkeyAuthExecutor) executeChallenge(ctx *providers.NodeContext,
 			log.MaskedString(log.LoggerKeyUserID, userID))
 	}
 
-	// Get relying party ID from node properties or use a default
+	// A refusal that names no hold answers as for a user with no registered passkey.
+	withheld, stated, fault := p.accessGuard.heldAtDispatch(ctx.Context, userID,
+		providers.AuthenticationMethodPasskey, ctx.FlowType, logger)
+	if fault != nil {
+		return nil, fault
+	}
+	if withheld {
+		execResp.Status = providers.ExecFailure
+		execResp.Error = cmp.Or(stated,
+			passkeyStartFailure(passkey.ErrorNoCredentialsFound.ErrorDescription.DefaultValue))
+		return execResp, nil
+	}
+
 	relyingPartyID := p.getRelyingPartyID(ctx)
 	if relyingPartyID == "" {
 		logger.Error(ctx.Context, "Relying party ID not configured")
-		return execResp, errors.New("relying party ID is not configured in node properties")
+		return execResp, errors.New("relying party ID is not configured")
 	}
 
 	// Start passkey authentication (service will detect usernameless flow if userID is empty)
@@ -205,10 +210,7 @@ func (p *passkeyAuthExecutor) executeChallenge(ctx *providers.NodeContext,
 				log.MaskedString(log.LoggerKeyUserID, userID),
 				log.String("error", svcErr.ErrorDescription.DefaultValue))
 			execResp.Status = providers.ExecFailure
-			execResp.Error = tidcommon.CustomServiceError(ErrPasskeyAuthFailed, tidcommon.I18nMessage{
-				Key:          ErrPasskeyAuthFailed.ErrorDescription.Key,
-				DefaultValue: "Failed to start passkey authentication: " + svcErr.ErrorDescription.DefaultValue,
-			})
+			execResp.Error = passkeyStartFailure(svcErr.ErrorDescription.DefaultValue)
 			return execResp, nil
 		}
 		logger.Error(ctx.Context, "Failed to start passkey authentication",
@@ -313,6 +315,15 @@ func (p *passkeyAuthExecutor) validatePasskey(ctx *providers.NodeContext, execRe
 		ctx.Context, nil, credentials, nil, nil, execResp.AuthUser)
 	execResp.AuthUser = authUser
 	if svcErr != nil {
+		// A stated hold re-prompts with its own message.
+		if stated := statedHold(svcErr); stated != nil {
+			logger.Debug(ctx.Context, "Passkey verification refused by a stated hold",
+				log.MaskedString(log.LoggerKeyUserID, userID), log.String("errorCode", stated.Code))
+			execResp.Status = providers.ExecUserInputRequired
+			execResp.Inputs = p.GetRequiredInputs(ctx)
+			execResp.Error = stated
+			return nil
+		}
 		if svcErr.Type == tidcommon.ClientErrorType {
 			logger.Debug(ctx.Context, "Passkey verification failed",
 				log.MaskedString(log.LoggerKeyUserID, userID),
@@ -355,13 +366,11 @@ func (p *passkeyAuthExecutor) executeRegisterStart(ctx *providers.NodeContext,
 	relyingPartyID := p.getRelyingPartyID(ctx)
 	if relyingPartyID == "" {
 		logger.Error(ctx.Context, "Relying party ID not configured")
-		return execResp, errors.New("relying party ID is not configured in node properties")
+		return execResp, errors.New("relying party ID is not configured")
 	}
 
-	relyingPartyName := p.getRelyingPartyName(ctx)
-	if relyingPartyName == "" {
-		relyingPartyName = relyingPartyID // Default to ID if name not specified
-	}
+	// A step that names no relying party shows the application's name in the passkey prompt.
+	relyingPartyName := cmp.Or(p.getRelyingPartyName(ctx), ctx.Application.Name, relyingPartyID)
 
 	// Build registration request
 	regReq := &passkey.PasskeyRegistrationStartRequest{
@@ -377,6 +386,14 @@ func (p *passkeyAuthExecutor) executeRegisterStart(ctx *providers.NodeContext,
 	// Start passkey registration
 	initResponse, svcErr := p.authnProvider.InitiateEnrollment(ctx.Context, passkey.CredentialType, regReq, nil)
 	if svcErr != nil {
+		// A stated hold fails the step with its own error.
+		if stated := statedHold(svcErr); stated != nil {
+			logger.Debug(ctx.Context, "Passkey registration refused by a stated hold",
+				log.MaskedString(log.LoggerKeyUserID, userID), log.String("errorCode", stated.Code))
+			execResp.Status = providers.ExecFailure
+			execResp.Error = stated
+			return execResp, nil
+		}
 		if svcErr.Type == tidcommon.ClientErrorType {
 			logger.Debug(ctx.Context, "Failed to start passkey registration",
 				log.MaskedString(log.LoggerKeyUserID, userID),
@@ -475,6 +492,15 @@ func (p *passkeyAuthExecutor) executeRegisterFinish(ctx *providers.NodeContext,
 		ctx.Context, nil, credentials, nil, nil, execResp.AuthUser)
 	execResp.AuthUser = authUser
 	if svcErr != nil {
+		// A stated hold re-prompts with its own message, as a failed registration does.
+		if stated := statedHold(svcErr); stated != nil {
+			logger.Debug(ctx.Context, "Passkey registration refused by a stated hold",
+				log.String("errorCode", stated.Code))
+			execResp.Status = providers.ExecUserInputRequired
+			execResp.Inputs = allInputs
+			execResp.Error = stated
+			return execResp, nil
+		}
 		if svcErr.Type == tidcommon.ClientErrorType {
 			logger.Debug(ctx.Context, "Passkey registration failed",
 				log.String("error", svcErr.ErrorDescription.DefaultValue))
@@ -504,19 +530,22 @@ func (p *passkeyAuthExecutor) executeRegisterFinish(ctx *providers.NodeContext,
 	return execResp, nil
 }
 
-// getRelyingPartyID retrieves the relying party ID from node properties.
+// passkeyStartFailure is the error for a passkey challenge that could not be started.
+func passkeyStartFailure(description string) *tidcommon.ServiceError {
+	return tidcommon.CustomServiceError(ErrPasskeyAuthFailed, tidcommon.I18nMessage{
+		Key:          ErrPasskeyAuthFailed.ErrorDescription.Key,
+		DefaultValue: "Failed to start passkey authentication: " + description,
+	})
+}
+
+// getRelyingPartyID returns the node's relying party ID, or the host of the gate that serves the
+// sign-in page when the node sets none.
 func (p *passkeyAuthExecutor) getRelyingPartyID(ctx *providers.NodeContext) string {
-	if len(ctx.NodeProperties) == 0 {
-		return ""
+	if rpID, ok := ctx.NodeProperties["relyingPartyId"].(string); ok && rpID != "" {
+		return rpID
 	}
 
-	if rpID, ok := ctx.NodeProperties["relyingPartyId"]; ok {
-		if rpIDStr, valid := rpID.(string); valid && rpIDStr != "" {
-			return rpIDStr
-		}
-	}
-
-	return ""
+	return p.gateHostname
 }
 
 // getRelyingPartyName retrieves the relying party name from node properties.

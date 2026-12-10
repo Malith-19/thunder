@@ -1,26 +1,13 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package ciba implements the OpenID Connect CIBA (Client-Initiated Backchannel Authentication) grant.
 package ciba
 
 import (
 	"time"
+
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
 // CIBARequestState represents the lifecycle state of a CIBA authentication request.
@@ -35,6 +22,8 @@ const (
 	CIBAStateConsumed CIBARequestState = "CONSUMED"
 	// CIBAStateDenied indicates the user denied the authentication request.
 	CIBAStateDenied CIBARequestState = "DENIED"
+	// CIBAStateFailed indicates the authentication flow terminated due to a server-side error.
+	CIBAStateFailed CIBARequestState = "FAILED"
 	// CIBAStateExpired indicates the request expired before completion.
 	CIBAStateExpired CIBARequestState = "EXPIRED"
 )
@@ -43,9 +32,14 @@ const (
 // UserID is empty at creation and populated by MarkAuthenticated once the user completes
 // authentication and the callback verifies the assertion.
 type CIBAAuthRequest struct {
-	AuthReqID        string
-	ClientID         string
-	UserID           string
+	AuthReqID string
+	ClientID  string
+	UserID    string
+	// SubjectID is the resource ID of the entity the user authenticated as, and SubjectCategory its
+	// category, both recorded from the assertion with UserID. UserID is the token subject, which the
+	// application may map to an attribute. Neither is emitted as a claim.
+	SubjectID        string
+	SubjectCategory  string
 	StandardScopes   string
 	AuthorizedScopes string
 	Resources        []string
@@ -53,8 +47,30 @@ type CIBAAuthRequest struct {
 	AttributeCacheID string
 	CompletedACR     string
 	AuthTime         time.Time
+	SessionID        string
+	TokenFamilyID    string
 	LastPolledAt     time.Time
 	ExpiryTime       time.Time
+	// AuthorizedAt is when the request was marked authenticated, which a reused session's AuthTime predates.
+	AuthorizedAt time.Time
+	// AuthorizationDetails holds the requested RFC 9396 details, replaced by the approved ones on authentication.
+	AuthorizationDetails []providers.AuthorizationDetail `json:",omitempty"`
+	// FailureDescription is why a denied request was refused, returned to the client when it polls.
+	FailureDescription string `json:",omitempty"`
+}
+
+// CIBAApproval is what an approving flow assertion records on its CIBA request.
+type CIBAApproval struct {
+	UserID               string
+	SubjectID            string
+	SubjectCategory      string
+	AuthorizedScopes     string
+	AttributeCacheID     string
+	CompletedACR         string
+	SessionID            string
+	TokenFamilyID        string
+	AuthTime             time.Time
+	AuthorizationDetails []providers.AuthorizationDetail
 }
 
 // BackchannelAuthResponse represents the response body for a successful backchannel authentication request.
@@ -81,13 +97,22 @@ type BackchannelAuthRequest struct {
 	ACRValues       string
 	Headers         map[string][]string
 	QueryParams     map[string][]string
+	// AuthorizationDetails is the raw RFC 9396 authorization_details parameter.
+	AuthorizationDetails string
 }
 
 // assertionClaims represents the claims extracted from the flow assertion JWT.
 type assertionClaims struct {
 	userID                string
+	subjectID             string
+	subjectCategory       string
 	attributeCacheID      string
 	completedACR          string
+	sessionID             string
+	tokenFamilyID         string
 	authReqID             string
 	authorizedPermissions string
+	flowErrorType         string
+	// grantedAuthorizationDetails is nil when the assertion carries no decision on them.
+	grantedAuthorizationDetails []providers.AuthorizationDetail
 }

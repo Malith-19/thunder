@@ -9,6 +9,8 @@ import (
 	"time"
 
 	mock "github.com/stretchr/testify/mock"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 )
 
 // NewRevocationServiceInterfaceMock creates a new instance of RevocationServiceInterfaceMock. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
@@ -17,10 +19,19 @@ func NewRevocationServiceInterfaceMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *RevocationServiceInterfaceMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &RevocationServiceInterfaceMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -36,6 +47,131 @@ type RevocationServiceInterfaceMock_Expecter struct {
 
 func (_m *RevocationServiceInterfaceMock) EXPECT() *RevocationServiceInterfaceMock_Expecter {
 	return &RevocationServiceInterfaceMock_Expecter{mock: &_m.Mock}
+}
+
+// IsTokenFamilyRevoked provides a mock function for the type RevocationServiceInterfaceMock
+func (_mock *RevocationServiceInterfaceMock) IsTokenFamilyRevoked(ctx context.Context, tokenFamilyID string) (bool, error) {
+	ret := _mock.Called(ctx, tokenFamilyID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for IsTokenFamilyRevoked")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) (bool, error)); ok {
+		return returnFunc(ctx, tokenFamilyID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string) bool); ok {
+		r0 = returnFunc(ctx, tokenFamilyID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string) error); ok {
+		r1 = returnFunc(ctx, tokenFamilyID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'IsTokenFamilyRevoked'
+type RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call struct {
+	*mock.Call
+}
+
+// IsTokenFamilyRevoked is a helper method to define mock.On call
+//   - ctx context.Context
+//   - tokenFamilyID string
+func (_e *RevocationServiceInterfaceMock_Expecter) IsTokenFamilyRevoked(ctx any, tokenFamilyID any) *RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call {
+	return &RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call{Call: _e.mock.On("IsTokenFamilyRevoked", ctx, tokenFamilyID)}
+}
+
+func (_c *RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call) Run(run func(ctx context.Context, tokenFamilyID string)) *RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 string
+		if args[1] != nil {
+			arg1 = args[1].(string)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call) Return(b bool, err error) *RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call) RunAndReturn(run func(ctx context.Context, tokenFamilyID string) (bool, error)) *RevocationServiceInterfaceMock_IsTokenFamilyRevoked_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RevokeCriteriaBatch provides a mock function for the type RevocationServiceInterfaceMock
+func (_mock *RevocationServiceInterfaceMock) RevokeCriteriaBatch(ctx context.Context, revocations []CriteriaRevocation) *common.ServiceError {
+	ret := _mock.Called(ctx, revocations)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RevokeCriteriaBatch")
+	}
+
+	var r0 *common.ServiceError
+	if returnFunc, ok := ret.Get(0).(func(context.Context, []CriteriaRevocation) *common.ServiceError); ok {
+		r0 = returnFunc(ctx, revocations)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*common.ServiceError)
+		}
+	}
+	return r0
+}
+
+// RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RevokeCriteriaBatch'
+type RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call struct {
+	*mock.Call
+}
+
+// RevokeCriteriaBatch is a helper method to define mock.On call
+//   - ctx context.Context
+//   - revocations []CriteriaRevocation
+func (_e *RevocationServiceInterfaceMock_Expecter) RevokeCriteriaBatch(ctx any, revocations any) *RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call {
+	return &RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call{Call: _e.mock.On("RevokeCriteriaBatch", ctx, revocations)}
+}
+
+func (_c *RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call) Run(run func(ctx context.Context, revocations []CriteriaRevocation)) *RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 []CriteriaRevocation
+		if args[1] != nil {
+			arg1 = args[1].([]CriteriaRevocation)
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call) Return(serviceError *common.ServiceError) *RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call {
+	_c.Call.Return(serviceError)
+	return _c
+}
+
+func (_c *RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call) RunAndReturn(run func(ctx context.Context, revocations []CriteriaRevocation) *common.ServiceError) *RevocationServiceInterfaceMock_RevokeCriteriaBatch_Call {
+	_c.Call.Return(run)
+	return _c
 }
 
 // RevokeRefreshToken provides a mock function for the type RevocationServiceInterfaceMock
@@ -64,7 +200,7 @@ type RevocationServiceInterfaceMock_RevokeRefreshToken_Call struct {
 //   - ctx context.Context
 //   - jti string
 //   - expiryTime time.Time
-func (_e *RevocationServiceInterfaceMock_Expecter) RevokeRefreshToken(ctx interface{}, jti interface{}, expiryTime interface{}) *RevocationServiceInterfaceMock_RevokeRefreshToken_Call {
+func (_e *RevocationServiceInterfaceMock_Expecter) RevokeRefreshToken(ctx any, jti any, expiryTime any) *RevocationServiceInterfaceMock_RevokeRefreshToken_Call {
 	return &RevocationServiceInterfaceMock_RevokeRefreshToken_Call{Call: _e.mock.On("RevokeRefreshToken", ctx, jti, expiryTime)}
 }
 
@@ -102,8 +238,8 @@ func (_c *RevocationServiceInterfaceMock_RevokeRefreshToken_Call) RunAndReturn(r
 }
 
 // RevokeToken provides a mock function for the type RevocationServiceInterfaceMock
-func (_mock *RevocationServiceInterfaceMock) RevokeToken(ctx context.Context, token string, tokenTypeHint string, authenticatedClientID string) (RevokeOutcome, error) {
-	ret := _mock.Called(ctx, token, tokenTypeHint, authenticatedClientID)
+func (_mock *RevocationServiceInterfaceMock) RevokeToken(ctx context.Context, token string, tokenTypeHint string, authenticatedClientID string, appID string, actor audit.Actor) (RevokeOutcome, error) {
+	ret := _mock.Called(ctx, token, tokenTypeHint, authenticatedClientID, appID, actor)
 
 	if len(ret) == 0 {
 		panic("no return value specified for RevokeToken")
@@ -111,16 +247,16 @@ func (_mock *RevocationServiceInterfaceMock) RevokeToken(ctx context.Context, to
 
 	var r0 RevokeOutcome
 	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) (RevokeOutcome, error)); ok {
-		return returnFunc(ctx, token, tokenTypeHint, authenticatedClientID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, string, audit.Actor) (RevokeOutcome, error)); ok {
+		return returnFunc(ctx, token, tokenTypeHint, authenticatedClientID, appID, actor)
 	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string) RevokeOutcome); ok {
-		r0 = returnFunc(ctx, token, tokenTypeHint, authenticatedClientID)
+	if returnFunc, ok := ret.Get(0).(func(context.Context, string, string, string, string, audit.Actor) RevokeOutcome); ok {
+		r0 = returnFunc(ctx, token, tokenTypeHint, authenticatedClientID, appID, actor)
 	} else {
 		r0 = ret.Get(0).(RevokeOutcome)
 	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string) error); ok {
-		r1 = returnFunc(ctx, token, tokenTypeHint, authenticatedClientID)
+	if returnFunc, ok := ret.Get(1).(func(context.Context, string, string, string, string, audit.Actor) error); ok {
+		r1 = returnFunc(ctx, token, tokenTypeHint, authenticatedClientID, appID, actor)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -137,11 +273,13 @@ type RevocationServiceInterfaceMock_RevokeToken_Call struct {
 //   - token string
 //   - tokenTypeHint string
 //   - authenticatedClientID string
-func (_e *RevocationServiceInterfaceMock_Expecter) RevokeToken(ctx interface{}, token interface{}, tokenTypeHint interface{}, authenticatedClientID interface{}) *RevocationServiceInterfaceMock_RevokeToken_Call {
-	return &RevocationServiceInterfaceMock_RevokeToken_Call{Call: _e.mock.On("RevokeToken", ctx, token, tokenTypeHint, authenticatedClientID)}
+//   - appID string
+//   - actor audit.Actor
+func (_e *RevocationServiceInterfaceMock_Expecter) RevokeToken(ctx any, token any, tokenTypeHint any, authenticatedClientID any, appID any, actor any) *RevocationServiceInterfaceMock_RevokeToken_Call {
+	return &RevocationServiceInterfaceMock_RevokeToken_Call{Call: _e.mock.On("RevokeToken", ctx, token, tokenTypeHint, authenticatedClientID, appID, actor)}
 }
 
-func (_c *RevocationServiceInterfaceMock_RevokeToken_Call) Run(run func(ctx context.Context, token string, tokenTypeHint string, authenticatedClientID string)) *RevocationServiceInterfaceMock_RevokeToken_Call {
+func (_c *RevocationServiceInterfaceMock_RevokeToken_Call) Run(run func(ctx context.Context, token string, tokenTypeHint string, authenticatedClientID string, appID string, actor audit.Actor)) *RevocationServiceInterfaceMock_RevokeToken_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 context.Context
 		if args[0] != nil {
@@ -159,11 +297,21 @@ func (_c *RevocationServiceInterfaceMock_RevokeToken_Call) Run(run func(ctx cont
 		if args[3] != nil {
 			arg3 = args[3].(string)
 		}
+		var arg4 string
+		if args[4] != nil {
+			arg4 = args[4].(string)
+		}
+		var arg5 audit.Actor
+		if args[5] != nil {
+			arg5 = args[5].(audit.Actor)
+		}
 		run(
 			arg0,
 			arg1,
 			arg2,
 			arg3,
+			arg4,
+			arg5,
 		)
 	})
 	return _c
@@ -174,7 +322,7 @@ func (_c *RevocationServiceInterfaceMock_RevokeToken_Call) Return(revokeOutcome 
 	return _c
 }
 
-func (_c *RevocationServiceInterfaceMock_RevokeToken_Call) RunAndReturn(run func(ctx context.Context, token string, tokenTypeHint string, authenticatedClientID string) (RevokeOutcome, error)) *RevocationServiceInterfaceMock_RevokeToken_Call {
+func (_c *RevocationServiceInterfaceMock_RevokeToken_Call) RunAndReturn(run func(ctx context.Context, token string, tokenTypeHint string, authenticatedClientID string, appID string, actor audit.Actor) (RevokeOutcome, error)) *RevocationServiceInterfaceMock_RevokeToken_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -205,7 +353,7 @@ type RevocationServiceInterfaceMock_RevokeTokenFamily_Call struct {
 //   - ctx context.Context
 //   - tokenFamilyID string
 //   - reason RevocationReason
-func (_e *RevocationServiceInterfaceMock_Expecter) RevokeTokenFamily(ctx interface{}, tokenFamilyID interface{}, reason interface{}) *RevocationServiceInterfaceMock_RevokeTokenFamily_Call {
+func (_e *RevocationServiceInterfaceMock_Expecter) RevokeTokenFamily(ctx any, tokenFamilyID any, reason any) *RevocationServiceInterfaceMock_RevokeTokenFamily_Call {
 	return &RevocationServiceInterfaceMock_RevokeTokenFamily_Call{Call: _e.mock.On("RevokeTokenFamily", ctx, tokenFamilyID, reason)}
 }
 

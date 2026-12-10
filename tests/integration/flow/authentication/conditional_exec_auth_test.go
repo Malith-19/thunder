@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authentication
 
@@ -24,13 +9,12 @@ import (
 
 	"time"
 
+	"github.com/stretchr/testify/suite"
 	"github.com/thunder-id/thunderid/tests/integration/flow/common"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
-	"github.com/stretchr/testify/suite"
 )
 
 const (
-	conditionalExecMockGooglePort    = 8093
 	conditionalExecNewUserSub        = "conditional-exec-new-user-sub"
 	conditionalExecNewUserEmail      = "newuser@conditional-exec-test.com"
 	conditionalExecExistingUserSub   = "conditional-exec-existing-user-sub"
@@ -67,7 +51,7 @@ var (
 				"condition": map[string]interface{}{
 					"key":    "{{ctx(userEligibleForProvisioning)}}",
 					"value":  "true",
-					"onSkip": "auth_assert",
+					"onSkip": "resolve_ou",
 				},
 				"executor": map[string]interface{}{
 					"name": "OUExecutor",
@@ -80,10 +64,23 @@ var (
 				"condition": map[string]interface{}{
 					"key":    "{{ctx(userEligibleForProvisioning)}}",
 					"value":  "true",
-					"onSkip": "auth_assert",
+					"onSkip": "resolve_ou",
 				},
 				"executor": map[string]interface{}{
 					"name": "ProvisioningExecutor",
+				},
+				"onSuccess": "resolve_ou",
+			},
+			// The application is shared, so an existing user's sign-in decides its OU here. A provisioned
+			// user's OU is the one OU creation set, which the resolver keeps.
+			{
+				"id":   "resolve_ou",
+				"type": "TASK_EXECUTION",
+				"properties": map[string]interface{}{
+					"resolveFrom": "prompt",
+				},
+				"executor": map[string]interface{}{
+					"name": "OUResolverExecutor",
 				},
 				"onSuccess": "auth_assert",
 			},
@@ -111,7 +108,7 @@ var (
 		RedirectURIs:              []string{"http://localhost:3000/callback"},
 		AllowedUserTypes:          []string{"conditional_exec_flow_user"},
 		AssertionConfig: map[string]interface{}{
-			"userAttributes": []string{"userType", "ouId", "ouName", "ouHandle"},
+			"userAttributes": []string{"userTypeHandle", "ouId", "ouName", "ouHandle"},
 		},
 	}
 
@@ -122,7 +119,8 @@ var (
 	}
 
 	conditionalExecEntityType = testutils.UserType{
-		Name:                  "conditional_exec_flow_user",
+		Handle:                "conditional_exec_flow_user",
+		DisplayName:           "Conditional Exec Flow User",
 		AllowSelfRegistration: true,
 		Schema: map[string]interface{}{
 			"username": map[string]interface{}{
@@ -131,9 +129,6 @@ var (
 			"password": map[string]interface{}{
 				"type":       "string",
 				"credential": true,
-			},
-			"sub": map[string]interface{}{
-				"type": "string",
 			},
 			"email": map[string]interface{}{
 				"type": "string",
@@ -187,9 +182,8 @@ func (ts *ConditionalExecAuthFlowTestSuite) SetupSuite() {
 	// Initialize config
 	ts.config = &common.TestSuiteConfig{}
 
-	// Start mock Google server
-	mockGoogleServer, err := testutils.NewMockGoogleOIDCServer(conditionalExecMockGooglePort,
-		"test_google_client", "test_google_secret")
+	// Create mock Google server
+	mockGoogleServer, err := testutils.NewMockGoogleOIDCServer("conditional_exec_google_client", "conditional_exec_google_secret")
 	ts.Require().NoError(err, "Failed to create mock Google server")
 	ts.mockGoogleServer = mockGoogleServer
 
@@ -215,9 +209,6 @@ func (ts *ConditionalExecAuthFlowTestSuite) SetupSuite() {
 		Locale:        "en",
 	})
 
-	err = ts.mockGoogleServer.Start()
-	ts.Require().NoError(err, "Failed to start mock Google server")
-
 	// Create test organization unit
 	ouID, err := testutils.CreateOrganizationUnit(conditionalExecTestOU)
 	ts.Require().NoError(err, "Failed to create test organization unit")
@@ -233,7 +224,6 @@ func (ts *ConditionalExecAuthFlowTestSuite) SetupSuite() {
 	existingUserAttributes := map[string]interface{}{
 		"username":   "existingconditionalexecuser",
 		"password":   "Test@1234",
-		"sub":        conditionalExecExistingUserSub,
 		"email":      conditionalExecExistingUserEmail,
 		"givenName":  "Existing",
 		"familyName": "User",
@@ -242,7 +232,7 @@ func (ts *ConditionalExecAuthFlowTestSuite) SetupSuite() {
 	ts.Require().NoError(err)
 
 	existingUser := testutils.User{
-		Type:       conditionalExecEntityType.Name,
+		Type:       conditionalExecEntityType.Handle,
 		OUID:       conditionalExecPreCreatedOUID,
 		Attributes: json.RawMessage(attributesJSON),
 	}
@@ -258,12 +248,12 @@ func (ts *ConditionalExecAuthFlowTestSuite) SetupSuite() {
 		Properties: []testutils.IDPProperty{
 			{
 				Name:     "client_id",
-				Value:    "test_google_client",
+				Value:    "conditional_exec_google_client",
 				IsSecret: false,
 			},
 			{
 				Name:     "client_secret",
-				Value:    "test_google_secret",
+				Value:    "conditional_exec_google_secret",
 				IsSecret: true,
 			},
 			{
@@ -277,15 +267,35 @@ func (ts *ConditionalExecAuthFlowTestSuite) SetupSuite() {
 				IsSecret: false,
 			},
 		},
+		// Link on email so SetupSuite can record the link below.
+		AttributeConfiguration: &testutils.AttributeConfiguration{
+			AccountLinking: &testutils.AccountLinking{Attributes: []string{"email"}},
+		},
 	}
 
 	idpID, err := testutils.CreateIDP(googleIDP)
 	ts.Require().NoError(err, "Failed to create Google IDP")
 	ts.config.CreatedIdpIDs = append(ts.config.CreatedIdpIDs, idpID)
 
+	// Record the link the federated sign-ins below resolve through.
+	ts.mockGoogleServer.SetAuthorizeFunc(func(email string) (string, error) {
+		return conditionalExecExistingUserEmail, nil
+	})
+	err = common.LinkAccount(common.LinkRequest{
+		Handle:       "conditional-exec-link",
+		ExecutorName: "GoogleOIDCAuthExecutor",
+		IDPID:        idpID,
+		OUID:         conditionalExecPreCreatedOUID,
+		UserType:     conditionalExecEntityType.Handle,
+		Username:     "existingconditionalexecuser",
+		Password:     "Test@1234",
+	})
+	ts.Require().NoError(err, "Failed to record the federated link for the existing user")
+
 	// Update flow definition with created IDP ID
 	nodes := conditionalExecFlow.Nodes.([]map[string]interface{})
 	nodes[1]["properties"].(map[string]interface{})["idpId"] = idpID
+	nodes[4]["properties"].(map[string]interface{})["parentOuId"] = conditionalExecPreCreatedOUID
 	conditionalExecFlow.Nodes = nodes
 
 	// Create flow
@@ -299,6 +309,10 @@ func (ts *ConditionalExecAuthFlowTestSuite) SetupSuite() {
 	appID, err := testutils.CreateApplication(conditionalExecTestApp)
 	ts.Require().NoError(err, "Failed to create test application")
 	conditionalExecTestAppID = appID
+
+	// A new user is provisioned into the OU created during sign-in, below the application's own, so the
+	// application is shared with the units beneath it.
+	ts.Require().NoError(testutils.ShareApplicationWithChildUnits(appID), "Failed to share test application")
 }
 
 func (ts *ConditionalExecAuthFlowTestSuite) TearDownSuite() {
@@ -377,7 +391,8 @@ func (ts *ConditionalExecAuthFlowTestSuite) TestSkipConditionalNodes() {
 
 	// For existing user, flow should complete directly
 	ts.Require().Equal("COMPLETE", flowStep.FlowStatus,
-		"Expected flow status to be COMPLETE (conditional nodes should be skipped for existing user)")
+		"Expected flow status to be COMPLETE (conditional nodes should be skipped for existing user): %+v",
+		flowStep.Error)
 	ts.Require().NotEmpty(flowStep.Assertion, "Assertion token should be present")
 	ts.Nil(flowStep.Error, "Error should be nil")
 
@@ -385,7 +400,7 @@ func (ts *ConditionalExecAuthFlowTestSuite) TestSkipConditionalNodes() {
 	jwtClaims, err := testutils.ValidateJWTAssertionFields(
 		flowStep.Assertion,
 		conditionalExecTestAppID,
-		conditionalExecEntityType.Name,
+		conditionalExecEntityType.Handle,
 		conditionalExecPreCreatedOUID,
 		conditionalExecTestOU.Name,
 		conditionalExecTestOU.Handle,
@@ -437,7 +452,7 @@ func (ts *ConditionalExecAuthFlowTestSuite) TestExecuteConditionalNodes() {
 	ts.Require().NotEmpty(flowStep.Assertion, "Assertion token should be present")
 
 	// Find the created user to get their details
-	user, err := testutils.FindUserByAttribute("sub", conditionalExecNewUserSub)
+	user, err := testutils.GetUserFromAssertion(flowStep.Assertion)
 	ts.Require().NoError(err, "Failed to find created user")
 	ts.Require().NotNil(user, "User should be found after provisioning")
 
@@ -446,7 +461,7 @@ func (ts *ConditionalExecAuthFlowTestSuite) TestExecuteConditionalNodes() {
 	ts.Require().NoError(err, "Failed to decode JWT assertion")
 	ts.Require().NotNil(jwtClaims, "JWT claims should not be nil")
 	ts.Require().Equal(conditionalExecTestAppID, jwtClaims.Aud, "JWT aud should match app ID")
-	ts.Require().Equal(conditionalExecEntityType.Name, jwtClaims.UserType, "JWT userType should match schema")
+	ts.Require().Equal(conditionalExecEntityType.Handle, jwtClaims.UserTypeHandle, "JWT userTypeHandle should match schema")
 	ts.Require().NotEmpty(jwtClaims.OUID, "JWT ouId should not be empty")
 
 	// Verify the created OU

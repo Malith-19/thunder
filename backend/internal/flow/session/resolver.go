@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package session
 
@@ -33,15 +18,19 @@ type Resolver interface {
 }
 
 type resolver struct {
-	store sessionStore
+	store    sessionStore
+	timeouts timeoutsSource
 }
 
-// newResolver creates a Resolver backed by the given session store.
-func newResolver(store sessionStore) Resolver {
-	return &resolver{store: store}
+// newResolver creates a Resolver backed by the given session store, which also holds a session to the
+// timeouts in effect.
+func newResolver(store sessionStore, timeouts timeoutsSource) Resolver {
+	return &resolver{store: store, timeouts: timeouts}
 }
 
-// Resolve implements Resolver.
+// Resolve implements Resolver. A session is live while it is within the deadlines stored with it and
+// within the timeouts in effect now, so a shorter timeout also ends an existing session that has gone
+// past it, while a longer one never stretches a stored deadline.
 func (r *resolver) Resolve(ctx context.Context, handleID string, now time.Time) (*Session, error) {
 	if handleID == "" {
 		return nil, nil
@@ -54,19 +43,49 @@ func (r *resolver) Resolve(ctx context.Context, handleID string, now time.Time) 
 	if s == nil {
 		return nil, nil
 	}
-
-	if s.State != StateActive {
-		return nil, nil
-	}
-	if expired(s.IdleExpiresAt, now) || expired(s.AbsoluteExpiresAt, now) {
+	if _, live := liveDeadline(ctx, s, r.timeouts, now); !live {
 		return nil, nil
 	}
 
 	return s, nil
 }
 
+// liveDeadline reports whether the session is active and within both the deadlines stored with it and the timeouts
+// in effect at now. When it is, it also returns the session's absolute deadline: the stored one or its start plus the
+// absolute timeout, whichever comes first. The timeouts are read only for a session its state and stored deadlines
+// leave live.
+func liveDeadline(ctx context.Context, s *Session, timeouts timeoutsSource, now time.Time) (time.Time, bool) {
+	if !s.live(now) {
+		return time.Time{}, false
+	}
+	current := timeouts.current(ctx)
+	if expiredAfter(s.LastActiveAt, current.Idle, now) || expiredAfter(s.CreatedAt, current.Absolute, now) {
+		return time.Time{}, false
+	}
+	deadline := s.AbsoluteExpiresAt
+	if !s.CreatedAt.IsZero() {
+		if byTimeout := s.CreatedAt.Add(current.Absolute); deadline.IsZero() || byTimeout.Before(deadline) {
+			deadline = byTimeout
+		}
+	}
+	return deadline, true
+}
+
+// endedByExpiry reports whether expiry had already ended the session at now, by its stored deadlines or the timeouts in
+// effect.
+func endedByExpiry(sess Session, timeouts resolvedTimeouts, now time.Time) bool {
+	return expired(sess.IdleExpiresAt, now) || expired(sess.AbsoluteExpiresAt, now) ||
+		expiredAfter(sess.LastActiveAt, timeouts.Idle, now) || expiredAfter(sess.CreatedAt, timeouts.Absolute, now)
+}
+
 // expired reports whether a deadline is set and has been reached at now. A zero deadline
 // means "no deadline" and never expires.
 func expired(deadline, now time.Time) bool {
 	return !deadline.IsZero() && !now.Before(deadline)
+}
+
+// expiredAfter reports whether lifetime has passed since start at now. A zero start is unknown and never
+// expires.
+func expiredAfter(start time.Time, lifetime time.Duration, now time.Time) bool {
+	return !start.IsZero() && expired(start.Add(lifetime), now)
 }

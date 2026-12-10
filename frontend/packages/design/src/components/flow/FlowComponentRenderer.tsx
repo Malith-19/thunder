@@ -1,29 +1,21 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
-import {EmbeddedFlowComponentType, EmbeddedFlowEventType, type ConsentPurpose} from '@thunderid/react';
+import {
+  EmbeddedFlowComponentType,
+  EmbeddedFlowEventType,
+  getConsentValidityInput,
+  isConsentApprovalBlocked,
+  type ConsentPurpose,
+} from '@thunderid/react';
 import type {JSX} from 'react';
-import BlockAdapter from './adapters/BlockAdapter';
+import BlockAdapter, {ResendButtonAdapter} from './adapters/BlockAdapter';
 import ConsentAdapter from './adapters/ConsentAdapter';
 import CopyableTextAdapter from './adapters/CopyableTextAdapter';
 import DividerAdapter from './adapters/DividerAdapter';
 import IconAdapter from './adapters/IconAdapter';
 import ImageAdapter from './adapters/ImageAdapter';
+import KeyValueListAdapter from './adapters/KeyValueListAdapter';
 import QrCodeAdapter from './adapters/QrCodeAdapter';
 import RichTextAdapter from './adapters/RichTextAdapter';
 import StackAdapter from './adapters/StackAdapter';
@@ -32,6 +24,20 @@ import TextAdapter from './adapters/TextAdapter';
 import TimerAdapter from './adapters/TimerAdapter';
 import type {FlowComponent, FlowComponentRendererProps} from '../../models/flow';
 
+type ConsentData = string | ConsentPurpose[] | {purposes: ConsentPurpose[]};
+
+function parseConsentPurposes(consentData: ConsentData): ConsentPurpose[] {
+  try {
+    const parsed = (typeof consentData === 'string' ? JSON.parse(consentData) : consentData) as
+      | ConsentPurpose[]
+      | {purposes?: ConsentPurpose[]}
+      | null;
+    return (Array.isArray(parsed) ? parsed : parsed?.purposes) ?? [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Factory component that maps an embedded flow component to the appropriate adapter.
  *
@@ -39,11 +45,13 @@ import type {FlowComponent, FlowComponentRendererProps} from '../../models/flow'
  * - `TEXT` → {@link TextAdapter}
  * - `RICH_TEXT` → {@link RichTextAdapter}
  * - `IMAGE` → {@link ImageAdapter}
+ * - `KEY_VALUE_LIST` → {@link KeyValueListAdapter}
  * - `ICON` → {@link IconAdapter}
  * - `STACK` → {@link StackAdapter}
  * - `DIVIDER` → {@link DividerAdapter}
  * - `BLOCK` (form or trigger) → {@link BlockAdapter}
  * - `ACTION / TRIGGER` (standalone) → {@link StandaloneTriggerAdapter}
+ * - `RESEND` (standalone) → {@link ResendButtonAdapter}
  *
  * Consumers must wrap their submit/trigger handlers into the normalised
  * `onSubmit(action, inputs)` callback.  Setting a `key` on the rendered
@@ -63,6 +71,10 @@ export default function FlowComponentRenderer({
   onValidate,
   maxImageSize,
   additionalData,
+  renderField,
+  isSubmitDisabled,
+  rendersInputsWithoutSubmit,
+  isAutoFocusDisabled,
 }: FlowComponentRendererProps): JSX.Element | null {
   const comp = component as FlowComponent;
 
@@ -100,6 +112,10 @@ export default function FlowComponentRenderer({
         onBlur={onBlur}
         onSubmit={onSubmit}
         onValidate={onValidate}
+        renderField={renderField}
+        isSubmitDisabled={isSubmitDisabled}
+        rendersInputsWithoutSubmit={rendersInputsWithoutSubmit}
+        isAutoFocusDisabled={isAutoFocusDisabled}
       />
     );
   }
@@ -130,14 +146,21 @@ export default function FlowComponentRenderer({
     const isExpiredOnMount = hasTimer && expiresIn <= 0;
 
     if (hasConsent) {
+      const consentData = additionalData?.['consentPrompt'] as ConsentData;
+      const validityInput = getConsentValidityInput(additionalData);
+      // While an approved authorization detail shows a value that cannot be granted, the approving action
+      // is disabled; denying stays available.
       return (
         <>
           <ConsentAdapter
-            consentData={
-              additionalData?.['consentPrompt'] as string | ConsentPurpose[] | {purposes: ConsentPurpose[]} | undefined
-            }
+            consentData={consentData}
             formValues={values}
             onInputChange={onInputChange}
+            clientIdHost={additionalData?.['clientIdHost'] as string | undefined}
+            redirectUriHost={additionalData?.['redirectUriHost'] as string | undefined}
+            redirectUriLoopback={additionalData?.['redirectUriLoopback'] === 'true'}
+            promptValidityPeriod={validityInput.enabled}
+            maxValidityPeriod={validityInput.maxValidityPeriod}
           />
           <BlockAdapter
             component={component}
@@ -151,6 +174,12 @@ export default function FlowComponentRenderer({
             onBlur={onBlur}
             onSubmit={onSubmit}
             onValidate={onValidate}
+            additionalData={additionalData}
+            approvalBlocked={isConsentApprovalBlocked(parseConsentPurposes(consentData), values)}
+            renderField={renderField}
+            isSubmitDisabled={isSubmitDisabled}
+            rendersInputsWithoutSubmit={rendersInputsWithoutSubmit}
+            isAutoFocusDisabled={isAutoFocusDisabled}
           />
         </>
       );
@@ -169,8 +198,18 @@ export default function FlowComponentRenderer({
         onBlur={onBlur}
         onSubmit={onSubmit}
         onValidate={onValidate}
+        additionalData={additionalData}
+        renderField={renderField}
+        isSubmitDisabled={isSubmitDisabled}
+        rendersInputsWithoutSubmit={rendersInputsWithoutSubmit}
+        isAutoFocusDisabled={isAutoFocusDisabled}
       />
     );
+  }
+
+  // KEY_VALUE_LIST
+  if ((comp.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.KeyValueList) {
+    return <KeyValueListAdapter component={comp} resolve={resolve} additionalData={additionalData} />;
   }
 
   // COPYABLE_TEXT
@@ -181,6 +220,18 @@ export default function FlowComponentRenderer({
   // QR_CODE
   if (comp.type === 'QR_CODE') {
     return <QrCodeAdapter component={comp} additionalData={additionalData} />;
+  }
+
+  // Standalone RESEND (outside of a block, so it dispatches its own action)
+  if (comp.type === 'RESEND') {
+    return (
+      <ResendButtonAdapter
+        component={comp}
+        isLoading={isLoading}
+        resolve={resolve}
+        onClick={() => onSubmit(comp, values)}
+      />
+    );
   }
 
   // Standalone ACTION / TRIGGER (outside of a block)

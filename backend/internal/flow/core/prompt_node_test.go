@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
@@ -109,6 +94,43 @@ func (s *PromptOnlyNodeTestSuite) TestExecuteWithRequiredData() {
 				s.Equal(common.NodeResponseTypeView, resp.Type)
 				s.Len(resp.Inputs, tt.requiredCount)
 			}
+		})
+	}
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteConsumesOnlyTheActionInputs() {
+	tests := []struct {
+		name     string
+		action   string
+		expected []string
+	}{
+		{"the action's inputs", "action_forgot_password", []string{"username"}},
+		{"every input of a larger action", "action_signin", []string{"username", "password"}},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+			node.(PromptNodeInterface).SetPrompts([]common.Prompt{
+				{
+					Inputs: []providers.Input{
+						{Identifier: "username", Required: true},
+						{Identifier: "password", Required: true},
+					},
+					Action: &common.Action{Ref: "action_signin", NextNode: "authenticate"},
+				},
+				{
+					Inputs: []providers.Input{{Identifier: "username", Required: true}},
+					Action: &common.Action{Ref: "action_forgot_password", NextNode: "recovery"},
+				},
+			})
+			ctx := &providers.NodeContext{ExecutionID: "test-flow", CurrentAction: tt.action,
+				UserInputs: map[string]string{"username": "alice", "password": "secret"}}
+
+			resp, err := node.Execute(ctx)
+
+			s.Nil(err)
+			s.Equal(common.NodeStatusComplete, resp.Status)
+			s.Equal(tt.expected, ctx.GetConsumedInputs())
 		})
 	}
 }
@@ -243,6 +265,42 @@ func (s *PromptOnlyNodeTestSuite) TestExecuteWithVerboseModeEnabled() {
 	s.Equal(common.NodeResponseTypeView, resp.Type)
 	s.NotNil(resp.Meta)
 	s.Equal(meta, resp.Meta)
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteLeavesVariablePlaceholdersInMeta() {
+	meta := map[string]interface{}{
+		"components": []interface{}{
+			map[string]interface{}{
+				"type":  "TEXT",
+				"id":    "help",
+				"label": "Trouble signing in? Write to {{var(supportEmail)}}",
+			},
+		},
+	}
+
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+	promptNode := node.(PromptNodeInterface)
+	promptNode.SetMeta(meta)
+	promptNode.SetPrompts([]common.Prompt{
+		{
+			Inputs: []providers.Input{{Identifier: "username", Required: true}},
+			Action: &common.Action{Ref: "submit", NextNode: "next"},
+		},
+	})
+
+	ctx := &providers.NodeContext{
+		ExecutionID: "test-flow",
+		UserInputs:  map[string]string{},
+		RuntimeData: map[string]string{"var.supportEmail": `"help@example.com"`},
+		Verbose:     true,
+	}
+	resp, err := node.Execute(ctx)
+
+	s.Nil(err)
+	s.NotNil(resp)
+	components := resp.Meta.(map[string]interface{})["components"].([]interface{})
+	s.Equal("Trouble signing in? Write to {{var(supportEmail)}}", components[0].(map[string]interface{})["label"],
+		"variables are resolved in executor properties only")
 }
 
 func (s *PromptOnlyNodeTestSuite) TestExecuteWithVerboseModeDisabled() {
@@ -651,6 +709,32 @@ func (s *PromptOnlyNodeTestSuite) TestExecuteWithFailureReason_ClearsUserInputs(
 	s.Equal("A user with this username already exists", resp.Error.Error.DefaultValue)
 	s.NotContains(ctx.UserInputs, "username", "Prompt inputs should be cleared to force re-prompt")
 	s.NotContains(ctx.UserInputs, "password", "Prompt inputs should be cleared to force re-prompt")
+}
+
+// A value refused for an input an executor forwarded is cleared too, so the prompt asks for it again.
+func (s *PromptOnlyNodeTestSuite) TestExecuteWithFailureReason_ClearsForwardedInputs() {
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+	node.(PromptNodeInterface).SetPrompts([]common.Prompt{
+		{Inputs: []providers.Input{}, Action: &common.Action{Ref: "submit", NextNode: "next"}},
+	})
+	forwarded := providers.Input{Identifier: "accessCode", Type: providers.InputTypePassword, Required: true}
+	svcErrJSON, _ := json.Marshal(tidcommon.ServiceError{
+		Error: tidcommon.I18nMessage{DefaultValue: "The value does not meet the requirements"},
+	})
+	ctx := &providers.NodeContext{
+		ExecutionID:   "test-flow",
+		UserInputs:    map[string]string{"accessCode": "short", "unrelated": "kept"},
+		RuntimeData:   map[string]string{"failureReasonJSON": string(svcErrJSON)},
+		ForwardedData: map[string]interface{}{common.ForwardedDataKeyInputs: []providers.Input{forwarded}},
+	}
+
+	resp, err := node.Execute(ctx)
+
+	s.Nil(err)
+	s.Equal(common.NodeStatusIncomplete, resp.Status)
+	s.NotContains(ctx.UserInputs, "accessCode", "the refused forwarded value must be cleared")
+	s.Equal("kept", ctx.UserInputs["unrelated"])
+	s.Contains(resp.Inputs, forwarded, "the forwarded input must be asked for again")
 }
 
 func (s *PromptOnlyNodeTestSuite) TestExecuteWithFailureReason_ClearsCurrentAction() {
@@ -2077,6 +2161,58 @@ func (s *PromptOnlyNodeTestSuite) TestEnrichInputsFromForwardedData_AddsInputNot
 	s.Equal(testEmailAttr, resp.Inputs[0].Identifier)
 }
 
+func (s *PromptOnlyNodeTestSuite) TestEnrichInputsFromForwardedData_ClaimNeverSatisfiesPassword() {
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+
+	ctx := &providers.NodeContext{
+		ExecutionID: "test-flow",
+		UserInputs:  map[string]string{},
+		RuntimeData: externalIdentityData(map[string]interface{}{
+			testEmailAttr: "a@example.com", "password": "chosen-by-idp",
+		}),
+		ForwardedData: map[string]interface{}{
+			common.ForwardedDataKeyInputs: []providers.Input{
+				{Identifier: testEmailAttr, Type: "TEXT_INPUT", Required: true},
+				{Identifier: "password", Type: providers.InputTypePassword, Required: true},
+			},
+		},
+	}
+	resp, err := node.Execute(ctx)
+
+	s.Nil(err)
+	s.NotNil(resp)
+	s.Len(resp.Inputs, 1)
+	s.Equal("password", resp.Inputs[0].Identifier, "a claim must not satisfy a credential input")
+}
+
+// A forwarded input offering options is a choice the user makes, so a claim of the same name never
+// answers it, while a plain input the claim holds is still taken from the claim.
+func (s *PromptOnlyNodeTestSuite) TestEnrichInputsFromForwardedData_ClaimNeverSatisfiesAChoice() {
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+
+	ctx := &providers.NodeContext{
+		ExecutionID: "test-flow",
+		UserInputs:  map[string]string{},
+		RuntimeData: externalIdentityData(map[string]interface{}{
+			testEmailAttr: "a@example.com", "username": "a@example.com",
+		}),
+		ForwardedData: map[string]interface{}{
+			common.ForwardedDataKeyInputs: []providers.Input{
+				{Identifier: testEmailAttr, Type: "TEXT_INPUT", Required: true},
+				{Identifier: "username", Type: providers.InputTypeSelect,
+					Options: []string{"a@example.com", "b@example.com"}},
+			},
+		},
+	}
+	resp, err := node.Execute(ctx)
+
+	s.Nil(err)
+	s.NotNil(resp)
+	s.Require().Len(resp.Inputs, 1)
+	s.Equal("username", resp.Inputs[0].Identifier, "a claim must not answer a choice between options")
+	s.Equal([]string{"a@example.com", "b@example.com"}, resp.Inputs[0].Options)
+}
+
 func (s *PromptOnlyNodeTestSuite) TestEnrichInputsFromForwardedData_DoesNotDuplicateExistingInput() {
 	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
 	pn := node.(PromptNodeInterface)
@@ -2617,6 +2753,115 @@ func (s *PromptOnlyNodeTestSuite) TestSyntheticMeta_PromotionDoesNotMutateShared
 	s.Equal(true, comp["required"], "second execution must still promote required correctly")
 }
 
+func (s *PromptOnlyNodeTestSuite) TestSyntheticMeta_ExistingComponentCarriesTheDefaultAsValue() {
+	original := map[string]interface{}{
+		"components": []interface{}{
+			map[string]interface{}{"id": "input_department", "ref": "department", "type": "TEXT_INPUT"},
+		},
+	}
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+	pn := node.(PromptNodeInterface)
+	pn.SetMeta(original)
+	pn.SetPrompts([]common.Prompt{
+		{
+			Inputs: []providers.Input{{
+				Ref: "input_department", Identifier: "department", Type: providers.InputTypeText,
+				DefaultValue: "Computer Science",
+			}},
+			Action: &common.Action{Ref: "submit", NextNode: "next"},
+		},
+	})
+
+	resp, err := node.Execute(&providers.NodeContext{
+		ExecutionID: "test-flow",
+		UserInputs:  map[string]string{},
+		Verbose:     true,
+	})
+
+	s.Require().Nil(err)
+	metaMap, _ := resp.Meta.(map[string]interface{})
+	comps, _ := metaMap["components"].([]interface{})
+	s.Require().Len(comps, 1)
+	comp, _ := comps[0].(map[string]interface{})
+	s.Equal("Computer Science", comp["value"])
+
+	origComps, _ := original["components"].([]interface{})
+	origComp, _ := origComps[0].(map[string]interface{})
+	s.NotContains(origComp, "value", "the shared node meta must not be mutated")
+}
+
+func (s *PromptOnlyNodeTestSuite) TestSyntheticMeta_DefaultReplacesAStaleComponentValue() {
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+	pn := node.(PromptNodeInterface)
+	pn.SetMeta(map[string]interface{}{
+		"components": []interface{}{
+			map[string]interface{}{"id": "input_department", "ref": "department", "type": "TEXT_INPUT", "value": "Old"},
+		},
+	})
+	pn.SetPrompts([]common.Prompt{
+		{
+			Inputs: []providers.Input{{
+				Ref: "input_department", Identifier: "department", Type: providers.InputTypeText, DefaultValue: "New",
+			}},
+			Action: &common.Action{Ref: "submit", NextNode: "next"},
+		},
+	})
+
+	resp, err := node.Execute(&providers.NodeContext{
+		ExecutionID: "test-flow",
+		UserInputs:  map[string]string{},
+		Verbose:     true,
+	})
+
+	s.Require().Nil(err)
+	metaMap, _ := resp.Meta.(map[string]interface{})
+	comps, _ := metaMap["components"].([]interface{})
+	s.Require().Len(comps, 1)
+	comp, _ := comps[0].(map[string]interface{})
+	s.Equal("New", comp["value"])
+}
+
+// The prompt shown again after a failed validation carries the default value in both the input and the
+// meta, the same way the first prompt does.
+func (s *PromptOnlyNodeTestSuite) TestSyntheticMeta_ReturnsTheDefaultAfterAValidationFailure() {
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+	pn := node.(PromptNodeInterface)
+	pn.SetMeta(map[string]interface{}{
+		"components": []interface{}{
+			map[string]interface{}{"id": "input_department", "ref": "department", "type": "TEXT_INPUT"},
+		},
+	})
+	pn.SetPrompts([]common.Prompt{
+		{
+			Inputs: []providers.Input{{
+				Ref: "input_department", Identifier: "department", Type: providers.InputTypeText,
+				DefaultValue: "Computer Science",
+				Validation: []providers.ValidationRule{
+					{Type: providers.ValidationTypeMinLength, Value: float64(5), Message: "validation.minLength"},
+				},
+			}},
+			Action: &common.Action{Ref: "submit", NextNode: "next"},
+		},
+	})
+
+	resp, err := node.Execute(&providers.NodeContext{
+		ExecutionID:   "test-flow",
+		CurrentAction: "submit",
+		UserInputs:    map[string]string{"department": "CS"},
+		Verbose:       true,
+	})
+
+	s.Require().Nil(err)
+	s.NotEmpty(resp.FieldErrors)
+	s.Require().Len(resp.Inputs, 1)
+	s.Equal("Computer Science", resp.Inputs[0].DefaultValue)
+	metaMap, _ := resp.Meta.(map[string]interface{})
+	comps, _ := metaMap["components"].([]interface{})
+	s.Require().Len(comps, 1)
+	comp, _ := comps[0].(map[string]interface{})
+	s.Equal("Computer Science", comp["value"])
+}
+
 func (s *PromptOnlyNodeTestSuite) TestSyntheticMeta_InsertedInsideBlockBeforeAction() {
 	meta := map[string]interface{}{
 		"components": []interface{}{
@@ -3067,6 +3312,38 @@ func (s *PromptOnlyNodeTestSuite) TestLoginOptionsVariant_SingleACRFilter() {
 		"selected_auth_class must be recorded for the auto-selected ACR")
 }
 
+func (s *PromptOnlyNodeTestSuite) TestLoginOptionsVariant_ConsumesOnlyTheActionInputs() {
+	node := newPromptNode("login-chooser", loginOptionsProps(), false, false)
+	pn := node.(PromptNodeInterface)
+	pn.SetVariant(providers.NodeVariantLoginOptions)
+	pn.SetPrompts([]common.Prompt{
+		{
+			Inputs: []providers.Input{
+				{Identifier: "username", Required: true},
+				{Identifier: "password", Required: true},
+			},
+			Action: &common.Action{Ref: "pwd", NextNode: "pwd-node"},
+		},
+		{
+			Inputs: []providers.Input{{Identifier: "mobile_number", Required: true}},
+			Action: &common.Action{Ref: "otp", NextNode: "otp-node"},
+		},
+	})
+
+	ctx := &providers.NodeContext{
+		ExecutionID:   "test-flow",
+		CurrentAction: "pwd",
+		UserInputs:    map[string]string{"username": "alice", "password": "secret", "mobile_number": "+94771234567"},
+		RuntimeData:   map[string]string{},
+	}
+	resp, err := node.Execute(ctx)
+
+	s.Nil(err)
+	s.Equal(common.NodeStatusComplete, resp.Status)
+	s.Equal("pwd-node", resp.NextNodeID)
+	s.Equal([]string{"username", "password"}, ctx.GetConsumedInputs())
+}
+
 func (s *PromptOnlyNodeTestSuite) TestLoginOptionsVariant_PreferenceOrder() {
 	node := newPromptNode("login-chooser", loginOptionsProps(), false, false)
 	pn := node.(PromptNodeInterface)
@@ -3398,4 +3675,423 @@ func (s *PromptOnlyNodeTestSuite) TestFilteredMeta_FilteredOutActionsDropped() {
 		"single ACR filter must trigger auto-selection and complete the node")
 	s.Equal("otp-node", resp.NextNodeID)
 	s.Nil(resp.Meta, "meta is not returned for a completed (auto-selected) chooser node")
+}
+
+func (s *PromptOnlyNodeTestSuite) TestBuildSyntheticComponentList_SelectCarriesOptions() {
+	node := &promptNode{}
+	inputs := []providers.Input{
+		{
+			Identifier:  "tier",
+			Type:        providers.InputTypeSelect,
+			Required:    true,
+			DisplayName: "Tier",
+			Options:     []string{"Gold", "Platinum", "Bronze"},
+		},
+		{Identifier: "nickname", Type: providers.InputTypeText},
+	}
+
+	synthetic, promotions := node.buildSyntheticComponentList(
+		inputs, map[string]map[string]interface{}{}, map[string]struct{}{})
+
+	s.Empty(promotions)
+	s.Len(synthetic, 2)
+
+	tier, ok := synthetic[0].(map[string]interface{})
+	s.True(ok)
+	s.Equal(providers.InputTypeSelect, tier["type"])
+	s.Equal(true, tier["required"])
+	s.Equal([]string{"Gold", "Platinum", "Bronze"}, tier["options"])
+
+	// Non-select inputs must not gain an options key.
+	nickname, ok := synthetic[1].(map[string]interface{})
+	s.True(ok)
+	_, hasOptions := nickname["options"]
+	s.False(hasOptions)
+}
+
+func (s *PromptOnlyNodeTestSuite) TestBuildSyntheticComponentList_SelectWithoutOptionsOmitsKey() {
+	node := &promptNode{}
+	inputs := []providers.Input{{Identifier: "tier", Type: providers.InputTypeSelect}}
+
+	synthetic, _ := node.buildSyntheticComponentList(
+		inputs, map[string]map[string]interface{}{}, map[string]struct{}{})
+
+	s.Len(synthetic, 1)
+	tier, _ := synthetic[0].(map[string]interface{})
+	_, hasOptions := tier["options"]
+	s.False(hasOptions)
+}
+
+func (s *PromptOnlyNodeTestSuite) TestBuildSyntheticComponentList_KeepsMetaTextInputForSelect() {
+	node := &promptNode{}
+	metaComps := map[string]map[string]interface{}{
+		"tier": {"id": "tier", "ref": "tier", "type": "TEXT_INPUT"},
+	}
+	inputs := []providers.Input{{
+		Identifier: "tier",
+		Type:       providers.InputTypeSelect,
+		Options:    []string{"Gold", "Bronze"},
+	}}
+
+	synthetic, promotions := node.buildSyntheticComponentList(
+		inputs, metaComps, map[string]struct{}{})
+
+	s.Empty(synthetic)
+	s.Empty(promotions)
+}
+
+func (s *PromptOnlyNodeTestSuite) TestBuildSyntheticComponentList_KeepsExistingSelectMeta() {
+	node := &promptNode{}
+	metaComps := map[string]map[string]interface{}{
+		"tier": {"id": "tier", "ref": "tier", "type": "SELECT", "options": []interface{}{}},
+	}
+	inputs := []providers.Input{{
+		Identifier: "tier",
+		Type:       providers.InputTypeSelect,
+		Options:    []string{"Gold"},
+	}}
+
+	_, promotions := node.buildSyntheticComponentList(
+		inputs, metaComps, map[string]struct{}{})
+
+	s.Empty(promotions)
+}
+
+// promptWithInputs builds a prompt node whose single prompt holds the given inputs.
+func promptWithInputs(inputs ...providers.Input) NodeInterface {
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+	node.(PromptNodeInterface).SetPrompts([]common.Prompt{
+		{Inputs: inputs, Action: &common.Action{Ref: "submit", NextNode: "next"}},
+	})
+	return node
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputIsPromptedPrefilledAndNotStored() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	ctx := &providers.NodeContext{ExecutionID: "test-flow", UserInputs: map[string]string{}}
+
+	resp, err := promptWithInputs(department).Execute(ctx)
+
+	s.Nil(err)
+	s.Equal(common.NodeStatusIncomplete, resp.Status)
+	s.Equal(common.NodeResponseTypeView, resp.Type)
+	s.Require().Len(resp.Inputs, 1)
+	s.Equal("department", resp.Inputs[0].Identifier)
+	s.Equal("Computer Science", resp.Inputs[0].DefaultValue)
+	s.NotContains(ctx.UserInputs, "department")
+}
+
+// A page refresh runs the prompt again with nothing submitted, so the input is asked for again with its
+// default.
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputIsPromptedAgainWhenNothingWasSubmitted() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	node := promptWithInputs(department)
+	ctx := &providers.NodeContext{ExecutionID: "test-flow", UserInputs: map[string]string{}}
+
+	for range 2 {
+		resp, err := node.Execute(ctx)
+
+		s.Nil(err)
+		s.Equal(common.NodeStatusIncomplete, resp.Status)
+		s.Require().Len(resp.Inputs, 1)
+		s.Equal("Computer Science", resp.Inputs[0].DefaultValue)
+	}
+	s.NotContains(ctx.UserInputs, "department")
+}
+
+// The only action of the prompt is not selected for the person while an input is still unanswered, on
+// the first run and on a refresh.
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputDoesNotAutoSelectTheAction() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	node := promptWithInputs(department)
+	ctx := &providers.NodeContext{ExecutionID: "test-flow", UserInputs: map[string]string{}}
+
+	for range 2 {
+		resp, err := node.Execute(ctx)
+
+		s.Nil(err)
+		s.Equal(common.NodeStatusIncomplete, resp.Status)
+		s.Empty(ctx.CurrentAction)
+		s.Require().Len(resp.Actions, 1)
+		s.Equal("submit", resp.Actions[0].Ref)
+	}
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputIsAppliedOnSubmit() {
+	cases := []struct {
+		name       string
+		userInputs map[string]string
+	}{
+		{"left out", map[string]string{}},
+		{"submitted empty", map[string]string{"department": ""}},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			department := providers.Input{
+				Identifier: "department", Type: providers.InputTypeText, Required: true,
+				DefaultValue: "Computer Science",
+			}
+			ctx := &providers.NodeContext{ExecutionID: "test-flow", CurrentAction: "submit", UserInputs: tc.userInputs}
+
+			resp, err := promptWithInputs(department).Execute(ctx)
+
+			s.Nil(err)
+			s.Equal(common.NodeStatusComplete, resp.Status)
+			s.Equal("next", resp.NextNodeID)
+			s.Equal("Computer Science", ctx.UserInputs["department"])
+		})
+	}
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputIsAppliedWhenTheActionIsAutoSelected() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	ctx := &providers.NodeContext{ExecutionID: "test-flow", UserInputs: map[string]string{"department": ""}}
+
+	resp, err := promptWithInputs(department).Execute(ctx)
+
+	s.Nil(err)
+	s.Equal(common.NodeStatusComplete, resp.Status)
+	s.Equal("submit", ctx.CurrentAction)
+	s.Equal("Computer Science", ctx.UserInputs["department"])
+}
+
+// Only the inputs of the submitted prompt take their defaults.
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputIsAppliedOnlyForTheSubmittedPrompt() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	faculty := providers.Input{Identifier: "faculty", Type: providers.InputTypeText, DefaultValue: "Engineering"}
+	node := newPromptNode("prompt-1", map[string]interface{}{}, false, false)
+	node.(PromptNodeInterface).SetPrompts([]common.Prompt{
+		{Inputs: []providers.Input{department}, Action: &common.Action{Ref: "first", NextNode: "next"}},
+		{Inputs: []providers.Input{faculty}, Action: &common.Action{Ref: "second", NextNode: "next"}},
+	})
+	ctx := &providers.NodeContext{ExecutionID: "test-flow", CurrentAction: "first", UserInputs: map[string]string{}}
+
+	resp, err := node.Execute(ctx)
+
+	s.Nil(err)
+	s.Equal(common.NodeStatusComplete, resp.Status)
+	s.Equal("Computer Science", ctx.UserInputs["department"])
+	s.NotContains(ctx.UserInputs, "faculty")
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputKeepsSubmittedValue() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	ctx := &providers.NodeContext{
+		ExecutionID:   "test-flow",
+		CurrentAction: "submit",
+		UserInputs:    map[string]string{"department": "Mathematics"},
+	}
+
+	resp, err := promptWithInputs(department).Execute(ctx)
+
+	s.Nil(err)
+	s.Equal(common.NodeStatusComplete, resp.Status)
+	s.Equal("Mathematics", ctx.UserInputs["department"])
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputIsSkippedByALaterPrompt() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	ctx := &providers.NodeContext{ExecutionID: "test-flow", CurrentAction: "submit", UserInputs: map[string]string{}}
+
+	first, err := promptWithInputs(department).Execute(ctx)
+	s.Nil(err)
+	s.Equal(common.NodeStatusComplete, first.Status)
+
+	ctx.CurrentAction = ""
+	second, err := promptWithInputs(department).Execute(ctx)
+
+	s.Nil(err)
+	s.Equal(common.NodeStatusComplete, second.Status)
+	s.Empty(second.Inputs)
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputIsNotPromptedWhenAValueExists() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	cases := []struct {
+		name          string
+		userInputs    map[string]string
+		runtimeData   map[string]string
+		forwardedData map[string]interface{}
+		wantInput     string
+	}{
+		{"submitted value", map[string]string{"department": "Mathematics"}, nil, nil, "Mathematics"},
+		{"runtime value", map[string]string{}, map[string]string{"department": "Mathematics"}, nil, ""},
+		{"forwarded value", map[string]string{}, nil, map[string]interface{}{"department": "Mathematics"}, ""},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			ctx := &providers.NodeContext{
+				ExecutionID:   "test-flow",
+				UserInputs:    tc.userInputs,
+				RuntimeData:   tc.runtimeData,
+				ForwardedData: tc.forwardedData,
+			}
+
+			resp, err := promptWithInputs(department).Execute(ctx)
+
+			s.Nil(err)
+			s.Equal(common.NodeStatusComplete, resp.Status)
+			s.Equal(tc.wantInput, ctx.UserInputs["department"])
+		})
+	}
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteDefaultInputDoesNotReplaceAnExistingValueOnSubmit() {
+	department := providers.Input{
+		Identifier: "department", Type: providers.InputTypeText, DefaultValue: "Computer Science",
+	}
+	cases := []struct {
+		name          string
+		userInputs    map[string]string
+		runtimeData   map[string]string
+		forwardedData map[string]interface{}
+		wantInput     string
+	}{
+		{"submitted value", map[string]string{"department": "Mathematics"}, nil, nil, "Mathematics"},
+		{"runtime value", map[string]string{"department": ""}, map[string]string{"department": "Mathematics"}, nil, ""},
+		{"forwarded value", map[string]string{}, nil, map[string]interface{}{"department": "Mathematics"}, ""},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			ctx := &providers.NodeContext{
+				ExecutionID:   "test-flow",
+				CurrentAction: "submit",
+				UserInputs:    tc.userInputs,
+				RuntimeData:   tc.runtimeData,
+				ForwardedData: tc.forwardedData,
+			}
+
+			resp, err := promptWithInputs(department).Execute(ctx)
+
+			s.Nil(err)
+			s.Equal(common.NodeStatusComplete, resp.Status)
+			s.Equal(tc.wantInput, ctx.UserInputs["department"])
+		})
+	}
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteConstantInputFailsWithServerError() {
+	cases := []struct {
+		name  string
+		input providers.Input
+	}{
+		{"with a default", providers.Input{
+			Identifier: "faculty", Type: providers.InputTypeText, DefaultValue: "Engineering", Constant: true,
+		}},
+		{"without a default", providers.Input{Identifier: "faculty", Type: providers.InputTypeText, Constant: true}},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			ctx := &providers.NodeContext{ExecutionID: "test-flow", UserInputs: map[string]string{}}
+
+			resp, err := promptWithInputs(tc.input).Execute(ctx)
+
+			s.Nil(resp)
+			s.Require().NotNil(err)
+			s.Equal(tidcommon.InternalServerError.Code, err.Code)
+		})
+	}
+}
+
+func (s *PromptOnlyNodeTestSuite) TestExecuteForwardedInputsWithDefaults() {
+	department := func(extra providers.Input) providers.Input {
+		extra.Identifier, extra.Type = "department", providers.InputTypeText
+		return extra
+	}
+	notes := providers.Input{Identifier: "notes", Type: providers.InputTypeText, Required: true}
+	forwarded := func(inputs ...providers.Input) map[string]interface{} {
+		return map[string]interface{}{common.ForwardedDataKeyInputs: inputs}
+	}
+
+	cases := []struct {
+		name          string
+		declared      []providers.Input
+		userInputs    map[string]string
+		runtimeData   map[string]string
+		forwardedData map[string]interface{}
+		wantShown     map[string]string
+		wantStored    string
+	}{
+		{
+			name:          "default is prompted prefilled and the forwarded input only adds its flags",
+			declared:      []providers.Input{department(providers.Input{DefaultValue: "D1"})},
+			userInputs:    map[string]string{},
+			forwardedData: forwarded(department(providers.Input{Required: true})),
+			wantShown:     map[string]string{"department": "D1"},
+			wantStored:    "",
+		},
+		{
+			name:          "existing value keeps the default out and hides the forwarded input",
+			declared:      []providers.Input{department(providers.Input{DefaultValue: "D1"}), notes},
+			userInputs:    map[string]string{"department": "U"},
+			forwardedData: forwarded(department(providers.Input{Required: true})),
+			wantShown:     map[string]string{"notes": ""},
+			wantStored:    "U",
+		},
+		{
+			name:          "a forwarded input is shown as it is, its own default is not applied",
+			declared:      []providers.Input{notes},
+			userInputs:    map[string]string{},
+			forwardedData: forwarded(department(providers.Input{DefaultValue: "D3"})),
+			wantShown:     map[string]string{"notes": "", "department": ""},
+			wantStored:    "",
+		},
+		{
+			name:          "forwarded value keeps the default out",
+			declared:      []providers.Input{department(providers.Input{DefaultValue: "D1"}), notes},
+			userInputs:    map[string]string{},
+			forwardedData: map[string]interface{}{"department": "F"},
+			wantShown:     map[string]string{"notes": ""},
+			wantStored:    "",
+		},
+		{
+			name:        "runtime value keeps the default out",
+			declared:    []providers.Input{department(providers.Input{DefaultValue: "D1"}), notes},
+			userInputs:  map[string]string{},
+			runtimeData: map[string]string{"department": "R"},
+			wantShown:   map[string]string{"notes": ""},
+			wantStored:  "",
+		},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			ctx := &providers.NodeContext{
+				ExecutionID:   "test-flow",
+				UserInputs:    tc.userInputs,
+				RuntimeData:   tc.runtimeData,
+				ForwardedData: tc.forwardedData,
+			}
+
+			resp, err := promptWithInputs(tc.declared...).Execute(ctx)
+
+			s.Nil(err)
+			shown := map[string]string{}
+			for _, input := range resp.Inputs {
+				shown[input.Identifier] = input.DefaultValue
+			}
+			s.Equal(tc.wantShown, shown)
+			s.Equal(tc.wantStored, ctx.UserInputs["department"])
+		})
+	}
 }

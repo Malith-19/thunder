@@ -42,6 +42,7 @@ paths:
                 issuer: "https://server.example.com"
                 authorization_endpoint: "https://server.example.com/oauth2/authorize"
                 token_endpoint: "https://server.example.com/oauth2/token"
+                device_authorization_endpoint: "https://server.example.com/oauth2/device-authorize"
                 jwks_uri: "https://server.example.com/oauth2/jwks"
                 introspection_endpoint: "https://server.example.com/oauth2/introspect"
                 pushed_authorization_request_endpoint: "https://server.example.com/oauth2/par"
@@ -56,6 +57,7 @@ paths:
                   - authorization_code
                   - client_credentials
                   - refresh_token
+                  - urn:ietf:params:oauth:grant-type:device_code
                   - urn:ietf:params:oauth:grant-type:jwt-bearer
                 token_endpoint_auth_methods_supported:
                   - client_secret_basic
@@ -64,6 +66,8 @@ paths:
                 code_challenge_methods_supported:
                   - S256
                 authorization_response_iss_parameter_supported: true
+                authorization_grant_profiles_supported:
+                  - "urn:ietf:params:oauth:grant-profile:id-jag"
 
   /.well-known/openid-configuration:
     get:
@@ -85,6 +89,7 @@ paths:
                 issuer: "https://server.example.com"
                 authorization_endpoint: "https://server.example.com/oauth2/authorize"
                 token_endpoint: "https://server.example.com/oauth2/token"
+                device_authorization_endpoint: "https://server.example.com/oauth2/device-authorize"
                 userinfo_endpoint: "https://server.example.com/oauth2/userinfo"
                 jwks_uri: "https://server.example.com/oauth2/jwks"
                 introspection_endpoint: "https://server.example.com/oauth2/introspect"
@@ -100,6 +105,7 @@ paths:
                   - authorization_code
                   - client_credentials
                   - refresh_token
+                  - urn:ietf:params:oauth:grant-type:device_code
                   - urn:ietf:params:oauth:grant-type:jwt-bearer
                 token_endpoint_auth_methods_supported:
                   - client_secret_basic
@@ -116,6 +122,8 @@ paths:
                   - email_verified
                 claims_parameter_supported: true
                 authorization_response_iss_parameter_supported: true
+                authorization_grant_profiles_supported:
+                  - "urn:ietf:params:oauth:grant-profile:id-jag"
         "500":
           description: Internal server error — metadata could not be generated.
 
@@ -143,6 +151,11 @@ components:
         token_endpoint:
           type: string
           description: URL of the token endpoint.
+        device_authorization_endpoint:
+          type: string
+          description: >-
+            URL of the Device Authorization endpoint (RFC 8628). Present when the Device Code grant
+            is enabled by the server.
         userinfo_endpoint:
           type: string
           description: URL of the UserInfo endpoint.
@@ -187,6 +200,25 @@ components:
         authorization_response_iss_parameter_supported:
           type: boolean
           description: Whether the `iss` parameter is included in authorization responses (RFC 9207).
+        authorization_grant_profiles_supported:
+          type: array
+          items:
+            type: string
+          description: Authorization grant profiles supported, e.g. the ID-JAG profile (`urn:ietf:params:oauth:grant-profile:id-jag`). Present only while the JWT bearer grant is served, that is, it is in `oauth.allowed_grant_types` and `oauth.id_jag.acceptance.enabled` is `true`.
+        client_id_metadata_document_supported:
+          type: boolean
+          description: Whether clients registered from a Client ID Metadata Document are supported. Present only when true.
+        authorization_details_types_supported:
+          type: array
+          items:
+            type: string
+          description: |
+            The RFC 9396 authorization details types the server supports. Omitted when no types are registered.
+        authorization_details_types_endpoint:
+          type: string
+          format: uri
+          description: |
+            ThunderID metadata parameter: the endpoint returning the request view of each supported RFC 9396 authorization details type. Omitted when `oauth.authorization_details.type_metadata_enabled` is `false`.
 
     OIDCProviderMetadata:
       allOf:
@@ -235,6 +267,12 @@ components:
             end_session_endpoint:
               type: string
               description: URL of the end-session (logout) endpoint.
+            backchannel_logout_supported:
+              type: boolean
+              description: Whether ThunderID sends OIDC Back-Channel Logout notifications to clients that registered a backchannel_logout_uri.
+            backchannel_logout_session_supported:
+              type: boolean
+              description: Whether back-channel logout tokens carry the sid claim. Always equal to backchannel_logout_supported, since every logout token carries sid.
             acr_values_supported:
               type: array
               items:

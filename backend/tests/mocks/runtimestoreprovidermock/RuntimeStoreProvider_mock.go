@@ -6,6 +6,7 @@ package runtimestoreprovidermock
 
 import (
 	"context"
+	"time"
 
 	mock "github.com/stretchr/testify/mock"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -17,10 +18,19 @@ func NewRuntimeStoreProviderMock(t interface {
 	mock.TestingT
 	Cleanup(func())
 }) *RuntimeStoreProviderMock {
+	if helper, ok := t.(interface{ Helper() }); ok {
+		helper.Helper()
+	}
+
 	mock := &RuntimeStoreProviderMock{}
 	mock.Mock.Test(t)
 
-	t.Cleanup(func() { mock.AssertExpectations(t) })
+	t.Cleanup(func() {
+		if helper, ok := t.(interface{ Helper() }); ok {
+			helper.Helper()
+		}
+		mock.AssertExpectations(t)
+	})
 
 	return mock
 }
@@ -76,7 +86,7 @@ type RuntimeStoreProviderMock_CompareFieldAndSwap_Call struct {
 //   - field string
 //   - expected string
 //   - newValue []byte
-func (_e *RuntimeStoreProviderMock_Expecter) CompareFieldAndSwap(ctx interface{}, namespace interface{}, key interface{}, field interface{}, expected interface{}, newValue interface{}) *RuntimeStoreProviderMock_CompareFieldAndSwap_Call {
+func (_e *RuntimeStoreProviderMock_Expecter) CompareFieldAndSwap(ctx any, namespace any, key any, field any, expected any, newValue any) *RuntimeStoreProviderMock_CompareFieldAndSwap_Call {
 	return &RuntimeStoreProviderMock_CompareFieldAndSwap_Call{Call: _e.mock.On("CompareFieldAndSwap", ctx, namespace, key, field, expected, newValue)}
 }
 
@@ -128,6 +138,102 @@ func (_c *RuntimeStoreProviderMock_CompareFieldAndSwap_Call) RunAndReturn(run fu
 	return _c
 }
 
+// CompareFieldAndSwapBeforeExpiry provides a mock function for the type RuntimeStoreProviderMock
+func (_mock *RuntimeStoreProviderMock) CompareFieldAndSwapBeforeExpiry(ctx context.Context, namespace providers.RuntimeStoreNamespace, key string, field string, expected string, expiresAt time.Time, newValue []byte) (bool, error) {
+	ret := _mock.Called(ctx, namespace, key, field, expected, expiresAt, newValue)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CompareFieldAndSwapBeforeExpiry")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, providers.RuntimeStoreNamespace, string, string, string, time.Time, []byte) (bool, error)); ok {
+		return returnFunc(ctx, namespace, key, field, expected, expiresAt, newValue)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, providers.RuntimeStoreNamespace, string, string, string, time.Time, []byte) bool); ok {
+		r0 = returnFunc(ctx, namespace, key, field, expected, expiresAt, newValue)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, providers.RuntimeStoreNamespace, string, string, string, time.Time, []byte) error); ok {
+		r1 = returnFunc(ctx, namespace, key, field, expected, expiresAt, newValue)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CompareFieldAndSwapBeforeExpiry'
+type RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call struct {
+	*mock.Call
+}
+
+// CompareFieldAndSwapBeforeExpiry is a helper method to define mock.On call
+//   - ctx context.Context
+//   - namespace providers.RuntimeStoreNamespace
+//   - key string
+//   - field string
+//   - expected string
+//   - expiresAt time.Time
+//   - newValue []byte
+func (_e *RuntimeStoreProviderMock_Expecter) CompareFieldAndSwapBeforeExpiry(ctx any, namespace any, key any, field any, expected any, expiresAt any, newValue any) *RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call {
+	return &RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call{Call: _e.mock.On("CompareFieldAndSwapBeforeExpiry", ctx, namespace, key, field, expected, expiresAt, newValue)}
+}
+
+func (_c *RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call) Run(run func(ctx context.Context, namespace providers.RuntimeStoreNamespace, key string, field string, expected string, expiresAt time.Time, newValue []byte)) *RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 providers.RuntimeStoreNamespace
+		if args[1] != nil {
+			arg1 = args[1].(providers.RuntimeStoreNamespace)
+		}
+		var arg2 string
+		if args[2] != nil {
+			arg2 = args[2].(string)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		var arg4 string
+		if args[4] != nil {
+			arg4 = args[4].(string)
+		}
+		var arg5 time.Time
+		if args[5] != nil {
+			arg5 = args[5].(time.Time)
+		}
+		var arg6 []byte
+		if args[6] != nil {
+			arg6 = args[6].([]byte)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+			arg4,
+			arg5,
+			arg6,
+		)
+	})
+	return _c
+}
+
+func (_c *RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call) Return(b bool, err error) *RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call) RunAndReturn(run func(ctx context.Context, namespace providers.RuntimeStoreNamespace, key string, field string, expected string, expiresAt time.Time, newValue []byte) (bool, error)) *RuntimeStoreProviderMock_CompareFieldAndSwapBeforeExpiry_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Delete provides a mock function for the type RuntimeStoreProviderMock
 func (_mock *RuntimeStoreProviderMock) Delete(ctx context.Context, namespace providers.RuntimeStoreNamespace, key string) error {
 	ret := _mock.Called(ctx, namespace, key)
@@ -154,7 +260,7 @@ type RuntimeStoreProviderMock_Delete_Call struct {
 //   - ctx context.Context
 //   - namespace providers.RuntimeStoreNamespace
 //   - key string
-func (_e *RuntimeStoreProviderMock_Expecter) Delete(ctx interface{}, namespace interface{}, key interface{}) *RuntimeStoreProviderMock_Delete_Call {
+func (_e *RuntimeStoreProviderMock_Expecter) Delete(ctx any, namespace any, key any) *RuntimeStoreProviderMock_Delete_Call {
 	return &RuntimeStoreProviderMock_Delete_Call{Call: _e.mock.On("Delete", ctx, namespace, key)}
 }
 
@@ -218,7 +324,7 @@ type RuntimeStoreProviderMock_ExtendTTL_Call struct {
 //   - namespace providers.RuntimeStoreNamespace
 //   - key string
 //   - ttlSeconds int64
-func (_e *RuntimeStoreProviderMock_Expecter) ExtendTTL(ctx interface{}, namespace interface{}, key interface{}, ttlSeconds interface{}) *RuntimeStoreProviderMock_ExtendTTL_Call {
+func (_e *RuntimeStoreProviderMock_Expecter) ExtendTTL(ctx any, namespace any, key any, ttlSeconds any) *RuntimeStoreProviderMock_ExtendTTL_Call {
 	return &RuntimeStoreProviderMock_ExtendTTL_Call{Call: _e.mock.On("ExtendTTL", ctx, namespace, key, ttlSeconds)}
 }
 
@@ -297,7 +403,7 @@ type RuntimeStoreProviderMock_Get_Call struct {
 //   - ctx context.Context
 //   - namespace providers.RuntimeStoreNamespace
 //   - key string
-func (_e *RuntimeStoreProviderMock_Expecter) Get(ctx interface{}, namespace interface{}, key interface{}) *RuntimeStoreProviderMock_Get_Call {
+func (_e *RuntimeStoreProviderMock_Expecter) Get(ctx any, namespace any, key any) *RuntimeStoreProviderMock_Get_Call {
 	return &RuntimeStoreProviderMock_Get_Call{Call: _e.mock.On("Get", ctx, namespace, key)}
 }
 
@@ -362,7 +468,7 @@ type RuntimeStoreProviderMock_Put_Call struct {
 //   - key string
 //   - value []byte
 //   - ttlSeconds int64
-func (_e *RuntimeStoreProviderMock_Expecter) Put(ctx interface{}, namespace interface{}, key interface{}, value interface{}, ttlSeconds interface{}) *RuntimeStoreProviderMock_Put_Call {
+func (_e *RuntimeStoreProviderMock_Expecter) Put(ctx any, namespace any, key any, value any, ttlSeconds any) *RuntimeStoreProviderMock_Put_Call {
 	return &RuntimeStoreProviderMock_Put_Call{Call: _e.mock.On("Put", ctx, namespace, key, value, ttlSeconds)}
 }
 
@@ -446,7 +552,7 @@ type RuntimeStoreProviderMock_PutIfNotExists_Call struct {
 //   - key string
 //   - value []byte
 //   - ttlSeconds int64
-func (_e *RuntimeStoreProviderMock_Expecter) PutIfNotExists(ctx interface{}, namespace interface{}, key interface{}, value interface{}, ttlSeconds interface{}) *RuntimeStoreProviderMock_PutIfNotExists_Call {
+func (_e *RuntimeStoreProviderMock_Expecter) PutIfNotExists(ctx any, namespace any, key any, value any, ttlSeconds any) *RuntimeStoreProviderMock_PutIfNotExists_Call {
 	return &RuntimeStoreProviderMock_PutIfNotExists_Call{Call: _e.mock.On("PutIfNotExists", ctx, namespace, key, value, ttlSeconds)}
 }
 
@@ -530,7 +636,7 @@ type RuntimeStoreProviderMock_Take_Call struct {
 //   - ctx context.Context
 //   - namespace providers.RuntimeStoreNamespace
 //   - key string
-func (_e *RuntimeStoreProviderMock_Expecter) Take(ctx interface{}, namespace interface{}, key interface{}) *RuntimeStoreProviderMock_Take_Call {
+func (_e *RuntimeStoreProviderMock_Expecter) Take(ctx any, namespace any, key any) *RuntimeStoreProviderMock_Take_Call {
 	return &RuntimeStoreProviderMock_Take_Call{Call: _e.mock.On("Take", ctx, namespace, key)}
 }
 
@@ -594,7 +700,7 @@ type RuntimeStoreProviderMock_Update_Call struct {
 //   - namespace providers.RuntimeStoreNamespace
 //   - key string
 //   - value []byte
-func (_e *RuntimeStoreProviderMock_Expecter) Update(ctx interface{}, namespace interface{}, key interface{}, value interface{}) *RuntimeStoreProviderMock_Update_Call {
+func (_e *RuntimeStoreProviderMock_Expecter) Update(ctx any, namespace any, key any, value any) *RuntimeStoreProviderMock_Update_Call {
 	return &RuntimeStoreProviderMock_Update_Call{Call: _e.mock.On("Update", ctx, namespace, key, value)}
 }
 

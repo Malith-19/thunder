@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package resource
 
@@ -24,21 +9,62 @@ import (
 	"testing"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
+	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
+	"github.com/thunder-id/thunderid/internal/sharing"
+	"github.com/thunder-id/thunderid/internal/system/config"
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/log"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"gopkg.in/yaml.v3"
+
+	"github.com/thunder-id/thunderid/tests/mocks/sharingmock"
 )
+
+func TestProcessResourceServerAuthorizationEngine(t *testing.T) {
+	for _, engineType := range []string{"", providers.AuthorizationEngineTypeRBAC} {
+		t.Run("default_"+engineType, func(t *testing.T) {
+			rs := &providers.ResourceServer{AuthorizationEngine: providers.AuthorizationEngineConfig{
+				Type:       engineType,
+				Properties: providers.AuthorizationEngineProperties{PDPConnectionID: "old-pdp"},
+			}}
+			assert.NoError(t, ProcessResourceServer(rs))
+			assert.Equal(t, providers.AuthorizationEngineTypeRBAC, rs.AuthorizationEngine.Type)
+			assert.Empty(t, rs.AuthorizationEngine.Properties.PDPConnectionID)
+		})
+	}
+	rs := &providers.ResourceServer{AuthorizationEngine: providers.AuthorizationEngineConfig{Type: "invalid"}}
+	assert.Error(t, ProcessResourceServer(rs))
+
+	t.Run("authzen_pdp requires connection ID", func(t *testing.T) {
+		rs := &providers.ResourceServer{AuthorizationEngine: providers.AuthorizationEngineConfig{
+			Type: providers.AuthorizationEngineTypeAuthZENPDP,
+		}}
+		assert.Error(t, ProcessResourceServer(rs))
+	})
+
+	t.Run("authzen_pdp trims connection ID", func(t *testing.T) {
+		rs := &providers.ResourceServer{AuthorizationEngine: providers.AuthorizationEngineConfig{
+			Type: providers.AuthorizationEngineTypeAuthZENPDP,
+			Properties: providers.AuthorizationEngineProperties{
+				PDPConnectionID: " pdp-1 ",
+			},
+		}}
+		assert.NoError(t, ProcessResourceServer(rs))
+		assert.Equal(t, "pdp-1", rs.AuthorizationEngine.Properties.PDPConnectionID)
+	})
+}
 
 // ResourceServerExporterTestSuite tests the resourceServerExporter.
 type ResourceServerExporterTestSuite struct {
 	suite.Suite
 	mockService *ResourceServiceInterfaceMock
+	mockSharing *sharingmock.SharingServiceInterfaceMock
 	exporter    *resourceServerExporter
 	logger      *log.Logger
 }
@@ -49,7 +75,8 @@ func TestResourceServerExporterTestSuite(t *testing.T) {
 
 func (s *ResourceServerExporterTestSuite) SetupTest() {
 	s.mockService = NewResourceServiceInterfaceMock(s.T())
-	s.exporter = newResourceServerExporterForTest(s.mockService)
+	s.mockSharing = sharingmock.NewSharingServiceInterfaceMock(s.T())
+	s.exporter = newResourceServerExporterForTest(s.mockService, s.mockSharing)
 	s.logger = log.GetLogger()
 }
 
@@ -136,7 +163,14 @@ func (s *ResourceServerExporterTestSuite) TestGetResourceByID_Success() {
 		Description: "A test server",
 		Identifier:  "test-server",
 		OUID:        "ou1",
+		ProjectID:   "proj1",
 		Delimiter:   ":",
+		AuthorizationEngine: providers.AuthorizationEngineConfig{
+			Type: providers.AuthorizationEngineTypeAuthZENPDP,
+			Properties: providers.AuthorizationEngineProperties{
+				PDPConnectionID: "pdp-1",
+			},
+		},
 	}
 
 	resources := []providers.Resource{
@@ -165,8 +199,20 @@ func (s *ResourceServerExporterTestSuite) TestGetResourceByID_Success() {
 		},
 	}
 
+	serverActions := &ActionList{
+		TotalResults: 1,
+		Actions: []providers.Action{
+			{ID: "act0", Name: "Read All", Handle: "read_all", Description: "Read everything", Permission: "read_all"},
+		},
+	}
+
 	resourceID := "res1"
 	s.mockService.EXPECT().GetResourceServer(ctx, serverID).Return(server, nil)
+	s.mockSharing.On("ExportPolicies", ctx, ResourceServerSharingType, serverID).
+		Return([]sharing.ReplayablePolicy(nil), nil)
+	s.mockService.EXPECT().
+		GetActionList(ctx, serverID, (*string)(nil), providers.ActionKind(""), serverconst.MaxPageSize, 0).
+		Return(serverActions, nil)
 	s.mockService.EXPECT().GetAllResourceList(ctx, serverID).Return(resources, nil)
 	s.mockService.EXPECT().
 		GetActionList(ctx, serverID, &resourceID, providers.ActionKind(""), serverconst.MaxPageSize, 0).
@@ -178,13 +224,77 @@ func (s *ResourceServerExporterTestSuite) TestGetResourceByID_Success() {
 	assert.Equal(s.T(), "Test Server", name)
 	assert.NotNil(s.T(), result)
 
-	dto, ok := result.(*providers.ResourceServer)
+	dto, ok := resourceServerOf(result)
 	assert.True(s.T(), ok)
 	assert.Equal(s.T(), serverID, dto.ID)
 	assert.Equal(s.T(), "Test Server", dto.Name)
+	assert.Equal(s.T(), server.AuthorizationEngine, dto.AuthorizationEngine)
+	assert.Equal(s.T(), []providers.Action{
+		{Name: "Read All", Handle: "read_all", Description: "Read everything"},
+	}, dto.Actions)
 	assert.Len(s.T(), dto.Resources, 1)
 	assert.Len(s.T(), dto.Resources[0].Actions, 1)
 	assert.Equal(s.T(), providers.ActionKindTool, dto.Resources[0].Actions[0].Kind)
+
+	yamlBytes, marshalErr := yaml.Marshal(dto)
+	assert.NoError(s.T(), marshalErr)
+	assert.Contains(s.T(), string(yamlBytes), "type: authzen_pdp")
+	assert.Contains(s.T(), string(yamlBytes), "pdpConnectionId: pdp-1")
+	assert.Contains(s.T(), string(yamlBytes), "projectId: proj1")
+
+	imported, parseErr := parseToResourceServer(yamlBytes)
+	s.Require().NoError(parseErr)
+	s.Require().NotNil(imported)
+	assert.Equal(s.T(), "proj1", imported.ProjectID)
+	assert.Equal(s.T(), server.AuthorizationEngine, imported.AuthorizationEngine)
+	assert.Equal(s.T(), dto.Actions, imported.Actions)
+}
+
+// TestGetResourceByID_PagesServerActions verifies that every page of the resource server's own
+// actions is exported, and that a server with no resources still exports them.
+func (s *ResourceServerExporterTestSuite) TestGetResourceByID_PagesServerActions() {
+	ctx := context.Background()
+	serverID := testRS1ID
+	server := &providers.ResourceServer{
+		ID: serverID, Name: "Test Server", Identifier: "test-server", OUID: "ou1", Delimiter: ":",
+	}
+
+	s.mockService.EXPECT().GetResourceServer(ctx, serverID).Return(server, nil)
+	s.mockSharing.On("ExportPolicies", ctx, ResourceServerSharingType, serverID).
+		Return([]sharing.ReplayablePolicy(nil), nil)
+	s.mockService.EXPECT().
+		GetActionList(ctx, serverID, (*string)(nil), providers.ActionKind(""), serverconst.MaxPageSize, 0).
+		Return(&ActionList{TotalResults: 2, Actions: []providers.Action{{Name: "Read", Handle: "read"}}}, nil)
+	s.mockService.EXPECT().
+		GetActionList(ctx, serverID, (*string)(nil), providers.ActionKind(""), serverconst.MaxPageSize, 1).
+		Return(&ActionList{TotalResults: 2, Actions: []providers.Action{{Name: "Write", Handle: "write"}}}, nil)
+	s.mockService.EXPECT().GetAllResourceList(ctx, serverID).Return([]providers.Resource{}, nil)
+
+	result, _, err := s.exporter.GetResourceByID(ctx, serverID)
+
+	s.Require().Nil(err)
+	dto, ok := resourceServerOf(result)
+	s.Require().True(ok)
+	assert.Equal(s.T(), []providers.Action{{Name: "Read", Handle: "read"}, {Name: "Write", Handle: "write"}},
+		dto.Actions)
+	assert.Empty(s.T(), dto.Resources)
+}
+
+func (s *ResourceServerExporterTestSuite) TestGetResourceByID_ServerActionsError() {
+	ctx := context.Background()
+	serverID := testRS1ID
+	server := &providers.ResourceServer{ID: serverID, Name: "Test Server", Delimiter: ":"}
+
+	s.mockService.EXPECT().GetResourceServer(ctx, serverID).Return(server, nil)
+	s.mockService.EXPECT().
+		GetActionList(ctx, serverID, (*string)(nil), providers.ActionKind(""), serverconst.MaxPageSize, 0).
+		Return(nil, &tidcommon.InternalServerError)
+
+	result, name, err := s.exporter.GetResourceByID(ctx, serverID)
+
+	assert.Nil(s.T(), result)
+	assert.Equal(s.T(), "", name)
+	assert.Equal(s.T(), &tidcommon.InternalServerError, err)
 }
 
 func (s *ResourceServerExporterTestSuite) TestGetResourceByID_MCPExportImportRoundTrip() {
@@ -223,8 +333,21 @@ func (s *ResourceServerExporterTestSuite) TestGetResourceByID_MCPExportImportRou
 		},
 	}
 
+	serverActions := &ActionList{
+		TotalResults: 1,
+		Actions: []providers.Action{
+			{ID: "act0", Name: "List Bookings", Handle: "list_bookings", Permission: "list_bookings",
+				Kind: providers.ActionKindResource},
+		},
+	}
+
 	resourceID := "res1"
 	s.mockService.EXPECT().GetResourceServer(ctx, serverID).Return(server, nil)
+	s.mockSharing.On("ExportPolicies", ctx, ResourceServerSharingType, serverID).
+		Return([]sharing.ReplayablePolicy(nil), nil)
+	s.mockService.EXPECT().
+		GetActionList(ctx, serverID, (*string)(nil), providers.ActionKind(""), serverconst.MaxPageSize, 0).
+		Return(serverActions, nil)
 	s.mockService.EXPECT().GetAllResourceList(ctx, serverID).Return(resources, nil)
 	s.mockService.EXPECT().
 		GetActionList(ctx, serverID, &resourceID, providers.ActionKind(""), serverconst.MaxPageSize, 0).
@@ -233,7 +356,7 @@ func (s *ResourceServerExporterTestSuite) TestGetResourceByID_MCPExportImportRou
 	result, _, err := s.exporter.GetResourceByID(ctx, serverID)
 	assert.Nil(s.T(), err)
 
-	dto, ok := result.(*providers.ResourceServer)
+	dto, ok := resourceServerOf(result)
 	assert.True(s.T(), ok)
 
 	// Marshal the exported DTO to YAML, then re-import it. This guards the export->import
@@ -241,14 +364,61 @@ func (s *ResourceServerExporterTestSuite) TestGetResourceByID_MCPExportImportRou
 	// accepts the nested action carrying a kind.
 	yamlBytes, marshalErr := yaml.Marshal(dto)
 	assert.NoError(s.T(), marshalErr)
+	assert.NotContains(s.T(), string(yamlBytes), "authorizationEngine:")
 
 	imported, parseErr := parseToResourceServer(yamlBytes)
 	s.Require().NoError(parseErr)
 	s.Require().NotNil(imported)
 	assert.Equal(s.T(), providers.ResourceServerTypeMCP, imported.Type)
+	s.Require().Len(imported.Actions, 1)
+	assert.Equal(s.T(), "list_bookings", imported.Actions[0].Handle)
+	assert.Equal(s.T(), providers.ActionKindResource, imported.Actions[0].Kind)
 	assert.Len(s.T(), imported.Resources, 1)
 	assert.Len(s.T(), imported.Resources[0].Actions, 1)
 	assert.Equal(s.T(), providers.ActionKindTool, imported.Resources[0].Actions[0].Kind)
+}
+
+// TestGetResourceByID_ExportsParentPath verifies that a parent is exported as its full path.
+func (s *ResourceServerExporterTestSuite) TestGetResourceByID_ExportsParentPath() {
+	ctx := context.Background()
+	serverID := "rs1"
+	parent := func(id string) *string { return &id }
+
+	server := &providers.ResourceServer{
+		ID: serverID, Name: "Test Server", Identifier: "test-server", OUID: "ou1", Delimiter: ":",
+	}
+	resources := []providers.Resource{
+		{ID: "app", Name: "App", Handle: "app", Permission: "app"},
+		{ID: "project", Name: "Project", Handle: "project", Parent: parent("app"), Permission: "app:project"},
+		{ID: "pm", Name: "Member", Handle: "member", Parent: parent("project"), Permission: "app:project:member"},
+		{ID: "team", Name: "Team", Handle: "team", Parent: parent("app"), Permission: "app:team"},
+		{ID: "tm", Name: "Member", Handle: "member", Parent: parent("team"), Permission: "app:team:member"},
+		{ID: "lead", Name: "Lead", Handle: "lead", Parent: parent("tm"), Permission: "app:team:member:lead"},
+	}
+
+	s.mockService.EXPECT().GetResourceServer(ctx, serverID).Return(server, nil)
+	s.mockSharing.On("ExportPolicies", ctx, ResourceServerSharingType, serverID).
+		Return([]sharing.ReplayablePolicy(nil), nil)
+	s.mockService.EXPECT().GetAllResourceList(ctx, serverID).Return(resources, nil)
+	s.mockService.EXPECT().
+		GetActionList(ctx, serverID, mock.Anything, providers.ActionKind(""), serverconst.MaxPageSize, 0).
+		Return(&ActionList{}, nil)
+
+	result, _, err := s.exporter.GetResourceByID(ctx, serverID)
+
+	assert.Nil(s.T(), err)
+	dto, ok := resourceServerOf(result)
+	assert.True(s.T(), ok)
+	parents := make([]string, len(dto.Resources))
+	for i, res := range dto.Resources {
+		parents[i] = res.ParentHandle
+	}
+	assert.Equal(s.T(), []string{"", "app", "app:project", "app", "app:team", "app:team:member"}, parents)
+
+	assert.NoError(s.T(), ProcessResourceServer(dto))
+	for i, res := range dto.Resources {
+		assert.Equal(s.T(), resources[i].Permission, res.Permission)
+	}
 }
 
 func (s *ResourceServerExporterTestSuite) TestGetResourceByID_ServerNotFound() {
@@ -305,7 +475,11 @@ func (s *ResourceServerExporterTestSuite) TestValidateResource_EmptyName() {
 func (s *ResourceServerExporterTestSuite) TestGetResourceRules() {
 	rules := s.exporter.GetResourceRules()
 
-	assert.Nil(s.T(), rules)
+	s.Require().NotNil(rules)
+	assert.Equal(s.T(), []string{"Identifier"}, rules.Variables)
+	assert.Empty(s.T(), rules.SecretVariables)
+	assert.Empty(s.T(), rules.ArrayVariables)
+	assert.Empty(s.T(), rules.DynamicPropertyFields)
 }
 
 func TestParseToResourceServer(t *testing.T) {
@@ -535,7 +709,7 @@ ouId: "ou1"
 	result, err := parser(yamlData)
 
 	assert.NoError(t, err)
-	rs, ok := result.(*providers.ResourceServer)
+	rs, ok := resourceServerOf(result)
 	assert.True(t, ok)
 	assert.Equal(t, providers.ResourceServerTypeMCP, rs.Type)
 }
@@ -557,53 +731,257 @@ ouId: "ou1"
 	assert.Contains(t, err.Error(), "invalid type")
 }
 
-func TestBuildPermissionString(t *testing.T) {
-	resourceHandleMap := map[string]*providers.Resource{
-		"users": {
-			Handle:       "users",
-			Parent:       nil,
-			ParentHandle: "",
-		},
-		"profile": {
-			Handle:       "profile",
-			Parent:       nil,
-			ParentHandle: "users",
-		},
+// processResourceServerYAML parses and processes a resource server with the given resources.
+func processResourceServerYAML(t *testing.T, delimiter, resources string) (*providers.ResourceServer, error) {
+	t.Helper()
+	data := "id: rs1\nname: Test Server\nidentifier: api\nouId: ou1\n"
+	if delimiter != "" {
+		data += "delimiter: \"" + delimiter + "\"\n"
 	}
+	rs, err := parseToResourceServer([]byte(data + "resources:\n" + resources))
+	if err != nil {
+		t.Fatalf("failed to parse resource server: %v", err)
+	}
+	return rs, ProcessResourceServer(rs)
+}
 
+// TestProcessResourceServer_ResolvesParents verifies parent resolution by bare handle and by full path.
+func TestProcessResourceServer_ResolvesParents(t *testing.T) {
 	tests := []struct {
-		name      string
-		resource  *providers.Resource
-		delimiter string
-		expected  string
+		name        string
+		delimiter   string
+		resources   string
+		permissions []string
+		parents     []string
 	}{
 		{
-			name: "root resource",
-			resource: &providers.Resource{
-				Handle:       "users",
-				ParentHandle: "",
-			},
-			delimiter: ":",
-			expected:  "users",
+			name: "handle repeated under different parents",
+			resources: `
+  - { name: App, handle: app }
+  - { name: Project, handle: project, parent: app }
+  - { name: Member, handle: member, parent: project, actions: [{ name: Read, handle: read }] }
+  - { name: Team, handle: team, parent: app }
+  - { name: Member, handle: member, parent: team, actions: [{ name: Read, handle: read }] }
+`,
+			permissions: []string{"app", "app:project", "app:project:member", "app:team", "app:team:member"},
+			parents:     []string{"", "app", "app:project", "app", "app:team"},
 		},
 		{
-			name: "nested resource",
-			resource: &providers.Resource{
-				Handle:       "profile",
-				ParentHandle: "users",
-			},
-			delimiter: ":",
-			expected:  "users:profile",
+			name: "full path names a parent whose handle repeats",
+			resources: `
+  - { name: Product A, handle: product-a }
+  - { name: Org A, handle: org, parent: product-a }
+  - { name: Product B, handle: product-b }
+  - { name: Org B, handle: org, parent: product-b }
+  - { name: Billing, handle: billing, parent: "product-b:org" }
+`,
+			permissions: []string{"product-a", "product-a:org", "product-b", "product-b:org", "product-b:org:billing"},
+			parents:     []string{"", "product-a", "", "product-b", "product-b:org"},
+		},
+		{
+			name: "children declared before their parents",
+			resources: `
+  - { name: Lead, handle: lead, parent: "app:team:member" }
+  - { name: Member, handle: member, parent: "app:team" }
+  - { name: Team, handle: team, parent: app }
+  - { name: App, handle: app }
+`,
+			permissions: []string{"app:team:member:lead", "app:team:member", "app:team", "app"},
+			parents:     []string{"app:team:member", "app:team", "app", ""},
+		},
+		{
+			name:      "path uses the resource server delimiter",
+			delimiter: "/",
+			resources: `
+  - { name: App, handle: app }
+  - { name: Team, handle: team, parent: app }
+  - { name: Member, handle: member, parent: "app/team" }
+`,
+			permissions: []string{"app", "app/team", "app/team/member"},
+			parents:     []string{"", "app", "app/team"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := buildPermissionString(tt.resource, resourceHandleMap, tt.delimiter)
+			rs, err := processResourceServerYAML(t, tt.delimiter, tt.resources)
+
 			assert.NoError(t, err)
-			assert.Equal(t, tt.expected, result)
+			for i, res := range rs.Resources {
+				assert.Equal(t, tt.permissions[i], res.Permission)
+				assert.Equal(t, tt.parents[i], res.ParentHandle)
+				for _, action := range res.Actions {
+					assert.Equal(t, res.Permission+rs.Delimiter+action.Handle, action.Permission)
+				}
+			}
 		})
 	}
+}
+
+// TestProcessResourceServer_RejectsInvalidParents verifies that unresolvable parents are rejected.
+func TestProcessResourceServer_RejectsInvalidParents(t *testing.T) {
+	tests := []struct {
+		name      string
+		resources string
+		errSubstr string
+	}{
+		{
+			name: "bare handle shared at different depths",
+			resources: `
+  - { name: Product A, handle: product-a }
+  - { name: Org A, handle: org, parent: product-a }
+  - { name: Product B, handle: product-b }
+  - { name: X, handle: x, parent: product-b }
+  - { name: Org B, handle: org, parent: "product-b:x" }
+  - { name: Billing, handle: billing, parent: org }
+`,
+			errSubstr: "parent resource handle 'org' is ambiguous for resource 'billing'",
+		},
+		{
+			name: "bare handle shared by a top-level and a nested resource",
+			resources: `
+  - { name: Member, handle: member }
+  - { name: App, handle: app }
+  - { name: App Member, handle: member, parent: app }
+  - { name: Child, handle: child, parent: member }
+`,
+			errSubstr: "parent resource handle 'member' is ambiguous for resource 'child'",
+		},
+		{
+			name: "same handle under the same parent",
+			resources: `
+  - { name: App, handle: app }
+  - { name: Member, handle: member, parent: app }
+  - { name: Member Again, handle: member, parent: app }
+`,
+			errSubstr: "duplicate resource handle 'member' found under parent 'app'",
+		},
+		{
+			name: "duplicate handle also used as a parent",
+			resources: `
+  - { name: A, handle: a }
+  - { name: A Again, handle: a }
+  - { name: C, handle: c, parent: a }
+`,
+			errSubstr: "duplicate resource handle 'a' found at the top level",
+		},
+		{
+			name: "duplicate handle under one parent named in different forms",
+			resources: `
+  - { name: X, handle: x }
+  - { name: A, handle: a, parent: x }
+  - { name: A Again, handle: a, parent: "x" }
+  - { name: C, handle: c, parent: a }
+`,
+			errSubstr: "duplicate resource handle 'a' found under parent 'x'",
+		},
+		{
+			name: "missing bare parent",
+			resources: `
+  - { name: Child, handle: child, parent: missing }
+`,
+			errSubstr: "parent resource handle 'missing' not found for resource 'child'",
+		},
+		{
+			name: "path naming no resource",
+			resources: `
+  - { name: App, handle: app }
+  - { name: X, handle: x }
+  - { name: Project, handle: project, parent: app }
+  - { name: Member, handle: member, parent: "x:project" }
+`,
+			errSubstr: "parent resource path 'x:project' not found for resource 'member'",
+		},
+		{
+			name: "cycle",
+			resources: `
+  - { name: A, handle: a, parent: b }
+  - { name: B, handle: b, parent: a }
+`,
+			errSubstr: "circular parent reference detected",
+		},
+		{
+			name: "path into a cycle reports the cycle",
+			resources: `
+  - { name: C, handle: c, parent: "a:b" }
+  - { name: A, handle: a, parent: b }
+  - { name: B, handle: b, parent: a }
+`,
+			errSubstr: "circular parent reference detected",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := processResourceServerYAML(t, "", tt.resources)
+
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errSubstr)
+		})
+	}
+}
+
+// TestProcessResourceServer_ValidatesHandlesAndDelimiter verifies the REST API's delimiter and handle
+// rules.
+func TestProcessResourceServer_ValidatesHandlesAndDelimiter(t *testing.T) {
+	tests := []struct {
+		name      string
+		delimiter string
+		resources string
+		errSubstr string
+	}{
+		{
+			name:      "resource handle holding the delimiter",
+			resources: "  - { name: AB, handle: \"a:b\" }\n",
+			errSubstr: "invalid handle 'a:b' for resource 'AB'",
+		},
+		{
+			name:      "action handle holding the delimiter",
+			delimiter: "/",
+			resources: "  - { name: App, handle: app, actions: [{ name: Read, handle: \"read/all\" }] }\n",
+			errSubstr: "invalid handle 'read/all' for action 'Read'",
+		},
+		{
+			name:      "handle with an invalid character",
+			resources: "  - { name: App, handle: \"my app\" }\n",
+			errSubstr: "invalid handle 'my app' for resource 'App'",
+		},
+		{
+			name:      "invalid delimiter",
+			delimiter: "::",
+			resources: "  - { name: App, handle: app }\n",
+			errSubstr: "invalid delimiter '::'",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := processResourceServerYAML(t, tt.delimiter, tt.resources)
+
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errSubstr)
+		})
+	}
+}
+
+// TestProcessResourceServer_DefaultsToConfiguredDelimiter verifies that a missing delimiter takes the
+// configured default.
+func TestProcessResourceServer_DefaultsToConfiguredDelimiter(t *testing.T) {
+	config.ResetServerRuntime()
+	err := config.InitializeServerRuntime("/tmp/test", &config.Config{
+		Resource: engineconfig.ResourceConfig{DefaultDelimiter: "/"},
+	})
+	assert.NoError(t, err)
+	defer config.ResetServerRuntime()
+
+	rs, err := processResourceServerYAML(t, "", `
+  - { name: App, handle: app }
+  - { name: Team, handle: team, parent: app }
+`)
+
+	assert.NoError(t, err)
+	assert.Equal(t, "/", rs.Delimiter)
+	assert.Equal(t, "app/team", rs.Resources[1].Permission)
 }
 
 func TestProcessResourceServer_SetsPermissionsAndDelimiter(t *testing.T) {
@@ -779,35 +1157,91 @@ func TestProcessResourceServer_NonMCPSkipsPermissionCollisionCheck(t *testing.T)
 	assert.NoError(t, err)
 }
 
-func TestProcessResource_SetsPermissions(t *testing.T) {
-	root := &providers.Resource{Handle: "root"}
-	resource := &providers.Resource{
-		Handle:       "child",
-		ParentHandle: "root",
-		Actions: []providers.Action{
-			{Name: "Read", Handle: "read"},
-		},
-	}
-	resourceHandleMap := map[string]*providers.Resource{
-		"root":  root,
-		"child": resource,
-	}
+func TestProcessResourceServer_ServerActions(t *testing.T) {
+	t.Run("an action of the resource server has its handle as its permission", func(t *testing.T) {
+		rs := &providers.ResourceServer{
+			ID: "rs1", Name: "Test Server", OUID: "ou1",
+			Actions:   []providers.Action{{Name: "Read All", Handle: "read_all"}},
+			Resources: []providers.Resource{{Name: "Users", Handle: "users"}},
+		}
 
-	err := processResource(resource, resourceHandleMap, ":")
+		assert.NoError(t, ProcessResourceServer(rs))
+		assert.Equal(t, "read_all", rs.Actions[0].Permission)
+		assert.Equal(t, "users", rs.Resources[0].Permission)
+	})
 
-	assert.NoError(t, err)
-	assert.Equal(t, "root:child", resource.Permission)
-	assert.Equal(t, "root:child:read", resource.Actions[0].Permission)
+	t.Run("an action handle holding the delimiter is refused", func(t *testing.T) {
+		rs := &providers.ResourceServer{
+			ID: "rs1", Name: "Test Server", OUID: "ou1",
+			Actions: []providers.Action{{Name: "Read All", Handle: "read:all"}},
+		}
+
+		err := ProcessResourceServer(rs)
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid handle 'read:all' for action 'Read All'")
+	})
+
+	t.Run("an MCP action sharing a top-level group's permission is refused", func(t *testing.T) {
+		rs := &providers.ResourceServer{
+			ID: "rs-mcp", Name: "Booking MCP", OUID: "ou1", Type: providers.ResourceServerTypeMCP,
+			Actions:   []providers.Action{{Name: "Ops Tool", Handle: "ops", Kind: providers.ActionKindTool}},
+			Resources: []providers.Resource{{Name: "Ops", Handle: "ops"}},
+		}
+
+		err := ProcessResourceServer(rs)
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "duplicate permission 'ops' derived for handles 'ops' and 'ops'")
+	})
+
+	t.Run("two MCP actions of the resource server with one handle are refused", func(t *testing.T) {
+		rs := &providers.ResourceServer{
+			ID: "rs-mcp", Name: "Booking MCP", OUID: "ou1", Type: providers.ResourceServerTypeMCP,
+			Actions: []providers.Action{
+				{Name: "Search", Handle: "search", Kind: providers.ActionKindTool},
+				{Name: "Search Again", Handle: "search", Kind: providers.ActionKindTool},
+			},
+		}
+
+		err := ProcessResourceServer(rs)
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "duplicate permission 'search'")
+	})
 }
 
-func TestProcessResource_MissingParent(t *testing.T) {
-	resource := &providers.Resource{Handle: "child", ParentHandle: "missing"}
-	resourceHandleMap := map[string]*providers.Resource{}
+func TestParseToResourceServer_ServerActionKinds(t *testing.T) {
+	t.Run("an MCP action of the resource server defaults to the tool kind", func(t *testing.T) {
+		dto, err := parseToResourceServer([]byte(`
+id: "rs1"
+name: "Test Server"
+type: "MCP"
+ouId: "ou1"
+actions:
+  - { name: "Search", handle: "search" }
+  - { name: "Docs", handle: "docs", kind: "resource" }
+`))
 
-	err := processResource(resource, resourceHandleMap, ":")
+		require.NoError(t, err)
+		assert.Equal(t, providers.ActionKindTool, dto.Actions[0].Kind)
+		assert.Equal(t, providers.ActionKindResource, dto.Actions[1].Kind)
+	})
 
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "parent resource handle")
+	t.Run("an action of the resource server with an invalid kind is refused", func(t *testing.T) {
+		dto, err := parseToResourceServer([]byte(`
+id: "rs1"
+name: "Test Server"
+type: "MCP"
+ouId: "ou1"
+actions:
+  - { name: "Prompt", handle: "prompt", kind: "prompt" }
+`))
+
+		assert.Error(t, err)
+		assert.Nil(t, dto)
+		assert.Contains(t, err.Error(), `action "prompt" in resource server 'Test Server' has invalid kind "prompt"`)
+	})
 }
 
 func TestParseAndValidateResourceServerWrapper_Success(t *testing.T) {
@@ -831,7 +1265,7 @@ resources:
 	result, err := parser(yamlData)
 
 	assert.NoError(t, err)
-	rs, ok := result.(*providers.ResourceServer)
+	rs, ok := resourceServerOf(result)
 	assert.True(t, ok)
 	assert.Equal(t, "users", rs.Resources[0].Permission)
 	assert.Equal(t, "users:read", rs.Resources[0].Actions[0].Permission)
@@ -887,7 +1321,7 @@ resources:
 	result, err := parser(yamlData)
 
 	assert.NoError(t, err)
-	rs, ok := result.(*providers.ResourceServer)
+	rs, ok := resourceServerOf(result)
 	assert.True(t, ok)
 	assert.Equal(t, "ops:deploy", rs.Resources[0].Actions[0].Permission)
 	assert.Equal(t, "ops:status", rs.Resources[0].Actions[1].Permission)
@@ -929,6 +1363,67 @@ func TestValidateResourceServerWrapper_EmptyIdentifier(t *testing.T) {
 	assert.Contains(t, err.Error(), "identifier cannot be empty")
 }
 
+func TestValidateResourceServerWrapper_ProjectWithoutOU(t *testing.T) {
+	fileStore := newResourceStoreInterfaceMock(t)
+
+	err := validateResourceServerWrapper(&providers.ResourceServer{
+		ID: "rs1", Name: "Server", Identifier: "server", ProjectID: "proj1",
+	}, fileStore, nil, nil)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "ou_id or ou_handle is required")
+}
+
+func TestValidateResourceServerWrapper_NoProjectNoOU(t *testing.T) {
+	fileStore := newResourceStoreInterfaceMock(t)
+
+	err := validateResourceServerWrapper(&providers.ResourceServer{
+		ID: "rs1", Name: "Server", Identifier: "server",
+	}, fileStore, nil, nil)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "ou_id or ou_handle is required")
+}
+
+func TestValidateResourceServerWrapper_InvalidMCPIdentifier(t *testing.T) {
+	fileStore := newResourceStoreInterfaceMock(t)
+
+	err := validateResourceServerWrapper(&providers.ResourceServer{
+		ID: "rs1", Name: "Server", Identifier: "my-mcp-server", Type: providers.ResourceServerTypeMCP, OUID: "ou1",
+	}, fileStore, nil, nil)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "must be an http or https URL")
+}
+
+func TestValidateResourceServerWrapper_MCPWithURIIdentifier(t *testing.T) {
+	fileStore := newResourceStoreInterfaceMock(t)
+	fileStore.On("GetResourceServer", mock.Anything, "rs1").
+		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	fileStore.On("CheckResourceServerIdentifierExists", mock.Anything, mock.Anything).Return(false, nil)
+
+	err := validateResourceServerWrapper(&providers.ResourceServer{
+		ID: "rs1", Name: "Server", Identifier: "https://mcp.example.com/mcp",
+		Type: providers.ResourceServerTypeMCP, OUID: "ou1",
+	}, fileStore, nil, nil)
+
+	assert.NoError(t, err)
+}
+
+func TestValidateResourceServerWrapper_MCPIdentifierReferenceOnControlPlane(t *testing.T) {
+	fileStore := newResourceStoreInterfaceMock(t)
+	fileStore.On("GetResourceServer", mock.Anything, "rs1").
+		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	fileStore.On("CheckResourceServerIdentifierExists", mock.Anything, mock.Anything).Return(false, nil)
+
+	err := validateResourceServerWrapper(&providers.ResourceServer{
+		ID: "rs1", Name: "Server", Identifier: "var:RESOURCE_SERVER_SERVER_IDENTIFIER",
+		Type: providers.ResourceServerTypeMCP, OUID: "ou1",
+	}, fileStore, nil, &resourceService{keepsReferences: true})
+
+	assert.NoError(t, err)
+}
+
 func TestValidateResourceServerWrapper_DuplicateInFileStore(t *testing.T) {
 	fileStore := newResourceStoreInterfaceMock(t)
 	fileStore.On("GetResourceServer", mock.Anything, "rs1").Return(providers.ResourceServer{ID: "rs1"}, nil)
@@ -958,6 +1453,7 @@ func TestValidateResourceServerWrapper_DuplicateInDBStore(t *testing.T) {
 	dbStore := newResourceStoreInterfaceMock(t)
 	fileStore.On("GetResourceServer", mock.Anything, "rs1").
 		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	fileStore.On("CheckResourceServerIdentifierExists", mock.Anything, mock.Anything).Return(false, nil)
 	dbStore.On("GetResourceServer", mock.Anything, "rs1").Return(providers.ResourceServer{ID: "rs1"}, nil)
 
 	err := validateResourceServerWrapper(
@@ -973,6 +1469,7 @@ func TestValidateResourceServerWrapper_DBStoreError(t *testing.T) {
 	dbStore := newResourceStoreInterfaceMock(t)
 	fileStore.On("GetResourceServer", mock.Anything, "rs1").
 		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	fileStore.On("CheckResourceServerIdentifierExists", mock.Anything, mock.Anything).Return(false, nil)
 	dbStore.On("GetResourceServer", mock.Anything, "rs1").Return(providers.ResourceServer{}, errors.New("db error"))
 
 	err := validateResourceServerWrapper(
@@ -983,10 +1480,44 @@ func TestValidateResourceServerWrapper_DBStoreError(t *testing.T) {
 	assert.Contains(t, err.Error(), "database store")
 }
 
+func TestValidateResourceServerWrapper_EquivalentIdentifierInFileStore(t *testing.T) {
+	fileStore := newResourceStoreInterfaceMock(t)
+	fileStore.On("GetResourceServer", mock.Anything, "rs1").
+		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	fileStore.On("CheckResourceServerIdentifierExists", mock.Anything, "https://API.example.com").Return(true, nil)
+
+	err := validateResourceServerWrapper(
+		&providers.ResourceServer{ID: "rs1", Name: "Server", Identifier: "https://API.example.com", OUID: "ou1"},
+		fileStore, nil, nil)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate resource server identifier")
+}
+
+func TestValidateResourceServerWrapper_EquivalentIdentifierInDBStore(t *testing.T) {
+	fileStore := newResourceStoreInterfaceMock(t)
+	dbStore := newResourceStoreInterfaceMock(t)
+	fileStore.On("GetResourceServer", mock.Anything, "rs1").
+		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	fileStore.On("CheckResourceServerIdentifierExists", mock.Anything, "https://API.example.com").Return(false, nil)
+	dbStore.On("GetResourceServer", mock.Anything, "rs1").
+		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	dbStore.On("CheckResourceServerIdentifierExists", mock.Anything, "https://API.example.com").Return(true, nil)
+
+	err := validateResourceServerWrapper(
+		&providers.ResourceServer{ID: "rs1", Name: "Server", Identifier: "https://API.example.com", OUID: "ou1"},
+		fileStore, dbStore, nil)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate resource server identifier")
+	assert.Contains(t, err.Error(), "database store")
+}
+
 func TestValidateResourceServerWrapper_Success(t *testing.T) {
 	fileStore := newResourceStoreInterfaceMock(t)
 	fileStore.On("GetResourceServer", mock.Anything, "rs1").
 		Return(providers.ResourceServer{}, errResourceServerNotFound)
+	fileStore.On("CheckResourceServerIdentifierExists", mock.Anything, mock.Anything).Return(false, nil)
 
 	err := validateResourceServerWrapper(
 		&providers.ResourceServer{ID: "rs1", Name: "Server", Identifier: "test-server", OUID: "ou1"},
@@ -1013,4 +1544,61 @@ func TestLoadDeclarativeResources_InvalidStoreType(t *testing.T) {
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid store type")
+}
+
+func (s *ResourceServerExporterTestSuite) TestGetResourceByID_CarriesSharingPolicies() {
+	ctx := context.Background()
+	serverID := testRS1ID
+	server := &providers.ResourceServer{
+		ID: serverID, Name: "Test Server", Identifier: "test-server", OUID: "ou1", Delimiter: ":",
+	}
+	policy := sharing.PolicyRequest{
+		ID: "to-children", ChildUnits: &sharing.ChildUnitsRequest{Mode: sharing.ChildUnitsAll},
+	}
+
+	s.mockService.EXPECT().GetResourceServer(ctx, serverID).Return(server, nil)
+	s.mockService.EXPECT().
+		GetActionList(ctx, serverID, (*string)(nil), providers.ActionKind(""), serverconst.MaxPageSize, 0).
+		Return(&ActionList{}, nil)
+	s.mockService.EXPECT().GetAllResourceList(ctx, serverID).Return([]providers.Resource{}, nil)
+	s.mockSharing.On("ExportPolicies", ctx, ResourceServerSharingType, serverID).
+		Return([]sharing.ReplayablePolicy{{InitiatingOUID: "ou1", Request: policy}}, nil)
+
+	result, _, err := s.exporter.GetResourceByID(ctx, serverID)
+
+	s.Require().Nil(err)
+	exported, ok := result.(*resourceServerDeclarativeResource)
+	s.Require().True(ok)
+	s.Equal([]sharing.PolicyRequest{policy}, exported.SharingPolicies)
+	s.Equal(serverID, s.exporter.GetResourceID(result))
+
+	yamlBytes, marshalErr := yaml.Marshal(exported)
+	s.Require().NoError(marshalErr)
+	s.Contains(string(yamlBytes), "sharingPolicies:")
+	s.Contains(string(yamlBytes), "identifier: test-server")
+
+	s.mockService.On("ResolveResourceServerOUHandle", mock.Anything, mock.Anything).Return(nil)
+	declared, parseErr := makeResourceServerSharingParser(s.mockService)(yamlBytes)
+	s.Require().NoError(parseErr)
+	s.Equal([]sharing.PolicyRequest{policy}, declared.Policies)
+}
+
+func (s *ResourceServerExporterTestSuite) TestGetResourceByID_SharingExportError() {
+	ctx := context.Background()
+	serverID := testRS1ID
+	server := &providers.ResourceServer{ID: serverID, Name: "Test Server", Identifier: "test-server", OUID: "ou1"}
+
+	s.mockService.EXPECT().GetResourceServer(ctx, serverID).Return(server, nil)
+	s.mockService.EXPECT().
+		GetActionList(ctx, serverID, (*string)(nil), providers.ActionKind(""), serverconst.MaxPageSize, 0).
+		Return(&ActionList{}, nil)
+	s.mockService.EXPECT().GetAllResourceList(ctx, serverID).Return([]providers.Resource{}, nil)
+	s.mockSharing.On("ExportPolicies", ctx, ResourceServerSharingType, serverID).
+		Return(nil, &tidcommon.InternalServerError)
+
+	result, _, err := s.exporter.GetResourceByID(ctx, serverID)
+
+	s.Nil(result)
+	s.Require().NotNil(err)
+	s.Equal(tidcommon.InternalServerError.Code, err.Code)
 }

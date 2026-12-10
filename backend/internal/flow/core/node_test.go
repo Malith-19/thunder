@@ -1,26 +1,12 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
 import (
 	"testing"
 
+	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	"github.com/stretchr/testify/suite"
@@ -123,4 +109,32 @@ func (s *NodeTestSuite) TestInputsAndProperties() {
 	inputs := []providers.Input{{Identifier: "i1", Required: true}}
 	execNode.SetInputs(inputs)
 	s.Equal(inputs, execNode.GetInputs())
+}
+
+// A claim named after flow control state can neither select nor skip a node, while the same state set
+// in runtime data still decides the condition.
+func (s *NodeTestSuite) TestShouldExecuteIgnoresExternalClaims() {
+	tests := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{"ProvisioningEligibility", common.RuntimeKeyUserEligibleForProvisioning, "true"},
+		{"EntityState", common.RuntimeKeyEntityState, "exists"},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			node := newTaskExecutionNode("n1", nil, false, false)
+			node.SetCondition(&NodeCondition{Key: "{{ctx(" + tt.key + ")}}", Value: tt.value})
+
+			ctx := &providers.NodeContext{
+				RuntimeData: externalIdentityData(map[string]interface{}{tt.key: tt.value}),
+				UserInputs:  map[string]string{},
+			}
+			s.False(node.ShouldExecute(ctx), "a claim satisfied the condition")
+
+			ctx.RuntimeData[tt.key] = tt.value
+			s.True(node.ShouldExecute(ctx), "runtime data no longer satisfies the condition")
+		})
+	}
 }

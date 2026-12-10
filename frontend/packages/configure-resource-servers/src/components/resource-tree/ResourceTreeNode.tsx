@@ -1,23 +1,9 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {useToast} from '@thunderid/contexts';
 import {useLogger} from '@thunderid/logger/react';
+import {getErrorMessage} from '@thunderid/utils';
 import {
   Box,
   CircularProgress,
@@ -42,7 +28,7 @@ import {
   Wrench,
   Zap,
 } from '@wso2/oxygen-ui-icons-react';
-import {useState, type JSX} from 'react';
+import {useCallback, useState, type JSX} from 'react';
 import {useTranslation} from 'react-i18next';
 import type {AddNodeMode} from './AddNodeDialog';
 import type {SelectedNode} from './ResourceTree';
@@ -61,6 +47,7 @@ interface ResourceTreeNodeProps {
   selectedNodeId: string | null;
   onSelect: (node: SelectedNode) => void;
   onAddChild: (mode: AddNodeMode, parentResourceId: string, parentPermission: string) => void;
+  readOnly?: boolean;
 }
 
 export function ResourceNode({
@@ -71,6 +58,7 @@ export function ResourceNode({
   selectedNodeId,
   onSelect,
   onAddChild,
+  readOnly = false,
 }: ResourceTreeNodeProps): JSX.Element {
   const {t} = useTranslation();
   const {showToast} = useToast();
@@ -181,7 +169,7 @@ export function ResourceNode({
           )}
         </Box>
 
-        {(isSelected || hovered || Boolean(addMenuAnchor)) && (
+        {!readOnly && (isSelected || hovered || Boolean(addMenuAnchor)) && (
           <Box sx={{display: 'flex', gap: 0.25, flexShrink: 0}} onClick={(e) => e.stopPropagation()}>
             <Tooltip title={t('resourceServers:tree.add', 'Add')}>
               <IconButton
@@ -252,6 +240,7 @@ export function ResourceNode({
             parentResourceId={node.id}
             selectedNodeId={selectedNodeId}
             onSelect={onSelect}
+            readOnly={readOnly}
           />
         ))}
         {children.map((child) => (
@@ -264,6 +253,7 @@ export function ResourceNode({
             selectedNodeId={selectedNodeId}
             onSelect={onSelect}
             onAddChild={onAddChild}
+            readOnly={readOnly}
           />
         ))}
       </Collapse>
@@ -279,6 +269,7 @@ interface ActionNodeProps {
   selectedNodeId: string | null;
   onSelect: (node: SelectedNode) => void;
   breadcrumb?: string[];
+  readOnly?: boolean;
 }
 
 export function ActionNode({
@@ -289,6 +280,7 @@ export function ActionNode({
   selectedNodeId,
   onSelect,
   breadcrumb = [],
+  readOnly = false,
 }: ActionNodeProps): JSX.Element {
   const {t} = useTranslation();
   const {showToast} = useToast();
@@ -296,6 +288,15 @@ export function ActionNode({
   const [hovered, setHovered] = useState(false);
 
   const deleteAction = useDeleteAction(resourceServerId, parentResourceId);
+
+  // Resolves an error through the `resourceServers` catalog. `t` defaults to the `common`
+  // namespace, so this forwards explicit `ns:` prefixes unchanged and prefixes bare keys with
+  // `resourceServers:`, per getErrorMessage's namespace-resolution contract.
+  const tForErrors = useCallback(
+    (key: string, options?: Record<string, unknown>): string =>
+      t(key.includes(':') ? key : `resourceServers:${key}`, options),
+    [t],
+  );
   const isSelected = selectedNodeId === action.id;
   const nodeType: SelectedNode['type'] = parentResourceId ? 'resource-action' : 'server-action';
   const [copiedPermission, setCopiedPermission] = useState(false);
@@ -323,7 +324,7 @@ export function ActionNode({
       onSuccess: () => showToast(resolveDeleteSuccessToast(), 'success'),
       onError: (err: Error) => {
         logger.error('Failed to delete action', {error: err});
-        showToast(t('resourceServers:tree.deleteAction.error', 'Failed to delete action.'), 'error');
+        showToast(getErrorMessage(err, tForErrors, 'tree.deleteAction.error', 'Failed to delete action.'), 'error');
       },
     });
   };
@@ -383,7 +384,7 @@ export function ActionNode({
         )}
       </Box>
 
-      {(isSelected || hovered) && (
+      {!readOnly && (isSelected || hovered) && (
         <Box sx={{display: 'flex', flexShrink: 0}} onClick={(e) => e.stopPropagation()}>
           <Tooltip title={t('common:delete', 'Delete')}>
             <IconButton

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
@@ -30,7 +15,7 @@ import (
 )
 
 func getDefaultRequiredScope() string {
-	return security.GetSystemRootPermission()
+	return security.GetSystemPermissions().AdministrationFlow
 }
 
 // permissionValidator validates that the request has the required permission/scope to access the next node.
@@ -90,7 +75,7 @@ func (e *permissionValidator) Execute(ctx *providers.NodeContext) (*providers.Ex
 	// Check if any of the required permissions are satisfied, using hierarchical
 	// scope matching (e.g. a "system" permission satisfies a "system:user" requirement).
 	if !slices.ContainsFunc(requiredScopes, func(reqScope string) bool {
-		return security.HasSufficientPermission(userPermissions, reqScope)
+		return security.HasSufficientSystemPermission(userPermissions, reqScope)
 	}) {
 		logger.Debug(ctx.Context, "Request lacks required scope",
 			log.Any("requiredScopes", requiredScopes))

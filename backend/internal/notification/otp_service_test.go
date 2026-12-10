@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package notification
 
@@ -33,11 +18,14 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/thunder-id/thunderid/internal/notification/common"
+	notificationconfig "github.com/thunder-id/thunderid/internal/notification/config"
 	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/cryptolib"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/tests/mocks/jose/jwtmock"
 )
+
+func boolPtr(b bool) *bool { return &b }
 
 // buildTestJWT builds a minimal JWT whose payload encodes the given otpSessionData.
 // The header and signature are synthetic; VerifyJWT is mocked so no real crypto is needed.
@@ -60,42 +48,19 @@ func TestOTPServiceTestSuite(t *testing.T) {
 	suite.Run(t, new(OTPServiceTestSuite))
 }
 
-func (suite *OTPServiceTestSuite) SetupSuite() {
-	testConfig := &config.Config{
-		JWT: engineconfig.JWTConfig{
-			Issuer:         "test-issuer",
-			ValidityPeriod: 3600,
-		},
-		Crypto: config.CryptoConfig{
-			Encryption: engineconfig.EncryptionConfig{
-				Key: "0579f866ac7c9273580d0ff163fa01a7b2401a7ff3ddc3e3b14ae3136fa6025e",
-			},
-		},
-		Notification: config.NotificationConfig{
-			OTP: config.OTPConfig{
-				Length:                6,
-				UseNumericOnly:        true,
-				ValidityPeriodSeconds: 120,
-			},
-		},
-	}
-	err := config.InitializeServerRuntime("", testConfig)
-	if err != nil {
-		suite.T().Fatalf("Failed to initialize server runtime: %v", err)
-	}
-}
-
 func (suite *OTPServiceTestSuite) SetupTest() {
-	config.GetServerRuntime().Config.Notification.OTP = config.OTPConfig{
-		Length:                6,
-		UseNumericOnly:        true,
-		ValidityPeriodSeconds: 120,
-	}
 	suite.mockJWTService = jwtmock.NewJWTServiceInterfaceMock(suite.T())
-
 	suite.service = &otpService{
 		logger:     log.GetLogger().With(log.String(log.LoggerKeyComponentName, "OTPService")),
 		jwtService: suite.mockJWTService,
+		cfg: notificationconfig.Config{
+			JWT: engineconfig.JWTConfig{Issuer: "test-issuer"},
+			OTP: config.OTPConfig{
+				Length:                6,
+				UseNumericOnly:        boolPtr(true),
+				ValidityPeriodSeconds: 120,
+			},
+		},
 	}
 }
 
@@ -251,7 +216,7 @@ func (suite *OTPServiceTestSuite) TestVerifyOTP_Success() {
 	testToken := buildTestJWT(sessionData)
 
 	suite.mockJWTService.On("VerifyJWT",
-		mock.Anything, testToken, otpSessionAudience, mock.Anything,
+		mock.Anything, testToken, otpSessionAudience, "test-issuer",
 	).Return((*tidcommon.ServiceError)(nil)).Once()
 
 	req := common.VerifyOTPDTO{SessionToken: testToken, OTPCode: "123456"}
@@ -274,7 +239,7 @@ func (suite *OTPServiceTestSuite) TestVerifyOTP_IncorrectOTP() {
 	testToken := buildTestJWT(sessionData)
 
 	suite.mockJWTService.On("VerifyJWT",
-		mock.Anything, testToken, otpSessionAudience, mock.Anything,
+		mock.Anything, testToken, otpSessionAudience, "test-issuer",
 	).Return((*tidcommon.ServiceError)(nil)).Once()
 
 	req := common.VerifyOTPDTO{SessionToken: testToken, OTPCode: "000000"}
@@ -295,7 +260,7 @@ func (suite *OTPServiceTestSuite) TestVerifyOTP_ExpiredOTP() {
 	testToken := buildTestJWT(sessionData)
 
 	suite.mockJWTService.On("VerifyJWT",
-		mock.Anything, testToken, otpSessionAudience, mock.Anything,
+		mock.Anything, testToken, otpSessionAudience, "test-issuer",
 	).Return((*tidcommon.ServiceError)(nil)).Once()
 
 	req := common.VerifyOTPDTO{SessionToken: testToken, OTPCode: "123456"}
@@ -303,7 +268,8 @@ func (suite *OTPServiceTestSuite) TestVerifyOTP_ExpiredOTP() {
 
 	suite.Nil(err)
 	suite.NotNil(res)
-	suite.Equal(common.OTPVerifyStatusInvalid, res.Status)
+	suite.Equal(common.OTPVerifyStatusExpired, res.Status)
+	suite.Equal("+15559876543", res.Recipient)
 }
 
 func (suite *OTPServiceTestSuite) TestVerifyOTP_InvalidSessionToken() {
@@ -340,7 +306,7 @@ func (suite *OTPServiceTestSuite) TestVerifyOTP_MalformedJWTPayload() {
 }
 
 func (suite *OTPServiceTestSuite) TestNewOTPService_Constructor() {
-	svc := newOTPService(suite.mockJWTService)
+	svc := newOTPService(suite.mockJWTService, suite.service.cfg)
 	suite.NotNil(svc)
 }
 
@@ -350,7 +316,7 @@ func (suite *OTPServiceTestSuite) TestResolveOTPConfig_NilOverride() {
 	cfg := suite.service.resolveOTPConfig(nil)
 
 	suite.Equal(6, cfg.Length)
-	suite.True(cfg.UseNumericOnly)
+	suite.True(cfg.UsesNumericOnly())
 	suite.Equal(120, cfg.ValidityPeriodSeconds)
 }
 
@@ -400,5 +366,5 @@ func (suite *OTPServiceTestSuite) TestResolveOTPConfig_UseNumericOnly() {
 	numericOnly := false
 	cfg := suite.service.resolveOTPConfig(&common.OTPConfig{UseNumericOnly: &numericOnly})
 
-	suite.False(cfg.UseNumericOnly)
+	suite.False(cfg.UsesNumericOnly())
 }

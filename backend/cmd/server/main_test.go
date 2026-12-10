@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package main
 
@@ -25,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -36,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,7 +34,13 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/constants"
+	sysContext "github.com/thunder-id/thunderid/internal/system/context"
+	"github.com/thunder-id/thunderid/internal/system/cryptolib"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/revocationcache"
+	"github.com/thunder-id/thunderid/internal/system/security"
 	"github.com/thunder-id/thunderid/tests/mocks/jose/jwtmock"
 )
 
@@ -71,10 +64,13 @@ func (suite *CreateSecurityMiddlewareTestSuite) SetupTest() {
 
 // TestCreateSecurityMiddleware_MultipleInvocations tests that multiple calls work correctly
 func (suite *CreateSecurityMiddlewareTestSuite) TestCreateSecurityMiddleware_MultipleInvocations() {
+	// An empty config leaves server.security.rest.audience unset, the REST gate's default.
+	cfg := &config.Config{}
+
 	// Execute multiple times
-	handler1 := createSecurityMiddleware(context.Background(), suite.logger, suite.mux, suite.mockJWTService, nil)
-	handler2 := createSecurityMiddleware(context.Background(), suite.logger, suite.mux, suite.mockJWTService, nil)
-	handler3 := createSecurityMiddleware(context.Background(), suite.logger, suite.mux, suite.mockJWTService, nil)
+	handler1 := createSecurityMiddleware(context.Background(), suite.logger, cfg, suite.mux, suite.mockJWTService, nil)
+	handler2 := createSecurityMiddleware(context.Background(), suite.logger, cfg, suite.mux, suite.mockJWTService, nil)
+	handler3 := createSecurityMiddleware(context.Background(), suite.logger, cfg, suite.mux, suite.mockJWTService, nil)
 
 	// Assert - each call should return a new handler instance
 	assert.NotNil(suite.T(), handler1)
@@ -90,6 +86,7 @@ func TestCreateHTTPServer_WithHTTPOnly(t *testing.T) {
 			Hostname: "localhost",
 			Port:     0,
 			HTTPOnly: true,
+			Timeouts: engineconfig.ServerTimeouts{ReadHeaderSeconds: 7, WriteSeconds: 180, IdleSeconds: 90},
 		},
 	}
 
@@ -98,9 +95,22 @@ func TestCreateHTTPServer_WithHTTPOnly(t *testing.T) {
 
 	assert.Equal(t, "localhost:0", server.Addr)
 	assert.NotNil(t, server.Handler)
-	assert.NotZero(t, server.ReadHeaderTimeout)
-	assert.NotZero(t, server.WriteTimeout)
-	assert.NotZero(t, server.IdleTimeout)
+	// The timeouts are the configured ones, so a slow route such as an apply can be given room.
+	assert.Equal(t, 7*time.Second, server.ReadHeaderTimeout)
+	assert.Equal(t, 180*time.Second, server.WriteTimeout)
+	assert.Equal(t, 90*time.Second, server.IdleTimeout)
+}
+
+// A configuration built without default.json still gets a server with every timeout set, so the header
+// read keeps its guard against slow clients.
+func TestCreateHTTPServer_UnsetTimeoutsFallBackToTheShippedOnes(t *testing.T) {
+	cfg := &config.Config{Server: engineconfig.ServerConfig{Hostname: "localhost", HTTPOnly: true}}
+
+	server := createHTTPServer(context.Background(), log.GetLogger(), cfg, http.NewServeMux(), nil, nil)
+
+	assert.Equal(t, 10*time.Second, server.ReadHeaderTimeout)
+	assert.Equal(t, 10*time.Second, server.WriteTimeout)
+	assert.Equal(t, 120*time.Second, server.IdleTimeout)
 }
 
 func TestCreateListener_Success(t *testing.T) {
@@ -459,6 +469,39 @@ func TestCreateStaticFileHandler_CacheHeaders(t *testing.T) {
 	})
 }
 
+func TestCreateStaticFileHandler_CSPNonce(t *testing.T) {
+	logger := log.GetLogger()
+	tmpDir := t.TempDir()
+
+	requireWriteFile(t, filepath.Join(tmpDir, "index.html"),
+		[]byte(`<meta property="csp-nonce" content="__CSP_NONCE__" />`))
+
+	handler, err := createStaticFileHandler("/app/", tmpDir, logger)
+	require.NoError(t, err)
+
+	t.Run("substitutes the placeholder with the request's nonce", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/app/", nil)
+		req = req.WithContext(sysContext.WithCSPNonce(req.Context(), "abc123"))
+		rr := httptest.NewRecorder()
+
+		handler.ServeHTTP(rr, req)
+
+		assert.Equal(t, http.StatusOK, rr.Code)
+		assert.Equal(t, `<meta property="csp-nonce" content="abc123" />`, rr.Body.String())
+		assert.NotContains(t, rr.Body.String(), constants.CSPNoncePlaceholder)
+		assert.Equal(t, constants.ContentTypeHTML, rr.Header().Get(constants.ContentTypeHeaderName))
+	})
+
+	t.Run("leaves the placeholder empty when no nonce is in context", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/app/", nil)
+		rr := httptest.NewRecorder()
+
+		handler.ServeHTTP(rr, req)
+
+		assert.Equal(t, `<meta property="csp-nonce" content="" />`, rr.Body.String())
+	})
+}
+
 func TestRegisterStaticFileHandlers(t *testing.T) {
 	logger := log.GetLogger()
 	tmpDir := t.TempDir()
@@ -670,4 +713,147 @@ func TestAccessLogExcludePaths(t *testing.T) {
 	// and silently disable all access logging.
 	assert.Equal(t, []string{"/gate/", "/console/", "/health/"},
 		accessLogExcludePaths([]string{"", "/health/", "/"}))
+}
+
+// testAuditAPIKey is the management API key the audit test presents.
+const testAuditAPIKey = "pat-0123456789abcdef"
+
+// auditLines sends standard output to a pipe until the returned function is called, which returns the
+// audit lines written to it.
+func auditLines(t *testing.T) func() []string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	original := os.Stdout
+	os.Stdout = writer
+	t.Cleanup(func() { os.Stdout = original })
+	return func() []string {
+		os.Stdout = original
+		require.NoError(t, writer.Close())
+		written, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		var lines []string
+		for _, line := range strings.Split(string(written), "\n") {
+			if strings.HasPrefix(line, `{"log_type":"AUDIT",`) {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+}
+
+// Each change a service publishes while serving a request, through the whole request chain, writes one
+// audit line with the actor the security layer verified, the trace ID of the response, and the peer
+// address and user agent when the peer is public. With audit off it writes none.
+func TestCreateHTTPServer_AuditsTheEventAServicePublishes(t *testing.T) {
+	published := []struct{ event, targetType string }{
+		{audit.EventUserCreate, audit.TargetTypeUser},
+		{audit.EventApplicationCreate, audit.TargetTypeApplication},
+	}
+	cases := []struct {
+		name       string
+		enabled    bool
+		remoteAddr string
+		wantClient map[string]string
+	}{
+		{
+			name: "a public peer keeps its address and user agent", enabled: true, remoteAddr: "8.8.8.8:52814",
+			wantClient: map[string]string{"address": "8.8.8.8", "user_agent": "audit-test/1.0"},
+		},
+		{name: "a private peer has no client", enabled: true, remoteAddr: "10.0.0.5:52814"},
+		{name: "a loopback peer has no client", enabled: true, remoteAddr: "127.0.0.1:52814"},
+		{name: "audit off", enabled: false, remoteAddr: "8.8.8.8:52814"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enabled := tc.enabled
+			cfg := &config.Config{
+				Server: engineconfig.ServerConfig{
+					Hostname: "localhost",
+					HTTPOnly: true,
+					SecurityConfig: engineconfig.SecurityConfig{
+						ManagementAPIKeyHash: cryptolib.HashToken(testAuditAPIKey),
+					},
+				},
+				Audit: config.AuditConfig{Enabled: &enabled},
+			}
+			config.ResetServerRuntime()
+			require.NoError(t, config.InitializeServerRuntime("", cfg))
+			t.Cleanup(config.ResetServerRuntime)
+			security.InitDataPlanePermissions("")
+			enforcer, _, err := revocationcache.Initialize(revocationcache.Config{})
+			require.NoError(t, err)
+
+			read := auditLines(t)
+			bus, stopper := initEventBus(context.Background(), log.GetLogger(), cfg)
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /import/managed", func(w http.ResponseWriter, r *http.Request) {
+				ctx := r.Context()
+				for _, p := range published {
+					target := audit.Ref{Type: p.targetType, ID: "id-1"}
+					payload := audit.NewPayload(ctx, target, audit.ActionCreate, audit.OutcomeSucceeded)
+					eventbus.TryPublish(ctx, bus, eventbus.NewEvent(ctx, p.event).With(payload.WithSubject(target)))
+				}
+				w.WriteHeader(http.StatusOK)
+			})
+			server := createHTTPServer(context.Background(), log.GetLogger(), cfg, mux, nil, enforcer)
+
+			request := httptest.NewRequest(http.MethodPost, "/import/managed", nil)
+			request.RemoteAddr = tc.remoteAddr
+			request.Header.Set("User-Agent", "audit-test/1.0")
+			request.Header.Set(constants.APIKeyHeaderName, testAuditAPIKey)
+			response := httptest.NewRecorder()
+			server.Handler.ServeHTTP(response, request)
+			stopper.Stop()
+
+			require.Equal(t, http.StatusOK, response.Code)
+			lines := read()
+			if !enabled {
+				assert.Empty(t, lines)
+				return
+			}
+			require.Len(t, lines, len(published))
+			for i, p := range published {
+				var line struct {
+					Event   string            `json:"event"`
+					TraceID string            `json:"trace_id"`
+					Actor   map[string]string `json:"actor"`
+					Target  map[string]string `json:"target"`
+					Client  map[string]string `json:"client"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(lines[i]), &line))
+				assert.Equal(t, p.event, line.Event)
+				assert.Equal(t, p.targetType, line.Target["type"])
+				assert.Equal(t, response.Header().Get(constants.CorrelationIDHeaderName), line.TraceID)
+				assert.Equal(t, map[string]string{"type": "system", "id": "management-api-key"}, line.Actor)
+				assert.Equal(t, tc.wantClient, line.Client)
+				if tc.wantClient == nil {
+					assert.NotContains(t, lines[i], `"client"`, "a line without a client has no client key")
+				}
+			}
+		})
+	}
+}
+
+// The server runs as a Data Plane, so it enforces the Data Plane's permissions: the deployment-wide system
+// root and the org tree.
+func TestInitSystemPermissions_UsesTheDataPlaneSet(t *testing.T) {
+	t.Cleanup(func() { security.InitControlPlanePermissions("") })
+	for prefix, want := range map[string]struct{ root, org string }{
+		"":     {"system", "org"},
+		"mgmt": {"mgmt:system", "mgmt:org"},
+	} {
+		t.Run("prefix="+prefix, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Server.SecurityConfig.SystemPermissionPrefix = prefix
+
+			initSystemPermissions(cfg)
+
+			p := security.GetSystemPermissions()
+			assert.Equal(t, want.root, p.Root)
+			assert.Equal(t, want.org, p.Org)
+			assert.Equal(t, want.org+":user:view", p.UserView)
+			assert.Equal(t, want.org, p.AdministrationFlow)
+		})
+	}
 }

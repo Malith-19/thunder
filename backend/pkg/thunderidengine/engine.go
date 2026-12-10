@@ -1,33 +1,23 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package thunderidengine provides the core engine for the Thunder ID platform.
 package thunderidengine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/thunder-id/thunderid/internal/agentmgtprovider"
 	"github.com/thunder-id/thunderid/internal/attributecache"
 	"github.com/thunder-id/thunderid/internal/authn/assert"
+	"github.com/thunder-id/thunderid/internal/authnprovider/federatedsync"
 	authnprovidermgr "github.com/thunder-id/thunderid/internal/authnprovider/manager"
+	authzdetailexec "github.com/thunder-id/thunderid/internal/authzdetail/exec"
 	flowconfig "github.com/thunder-id/thunderid/internal/flow/config"
 	"github.com/thunder-id/thunderid/internal/flow/core"
 	"github.com/thunder-id/thunderid/internal/flow/executor"
@@ -37,11 +27,17 @@ import (
 	"github.com/thunder-id/thunderid/internal/flow/interceptor"
 	"github.com/thunder-id/thunderid/internal/oauth"
 	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/deviceauth"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/dpop"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/jti"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/revocation"
+	"github.com/thunder-id/thunderid/internal/oauth/oauth2/tokenservice"
 	"github.com/thunder-id/thunderid/internal/runtimestore"
 	"github.com/thunder-id/thunderid/internal/system/cache"
 	systemconfig "github.com/thunder-id/thunderid/internal/system/config"
+	"github.com/thunder-id/thunderid/internal/system/cors"
+	"github.com/thunder-id/thunderid/internal/system/eventbus"
+	httpservice "github.com/thunder-id/thunderid/internal/system/http"
 	"github.com/thunder-id/thunderid/internal/system/jose"
 	joseconfig "github.com/thunder-id/thunderid/internal/system/jose/config"
 	"github.com/thunder-id/thunderid/internal/system/jose/jwe"
@@ -49,7 +45,8 @@ import (
 	"github.com/thunder-id/thunderid/internal/system/kmprovider"
 	"github.com/thunder-id/thunderid/internal/system/kmprovider/defaultkm/pki"
 	"github.com/thunder-id/thunderid/internal/system/log"
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/config"
+	"github.com/thunder-id/thunderid/internal/usermgtprovider"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	engineconfig "github.com/thunder-id/thunderid/pkg/thunderidengine/config"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
@@ -74,6 +71,23 @@ func New(mux *http.ServeMux, opts ...Option) *Engine {
 		logger.Fatal(ctx, "Engine context is missing required fields", log.Error(err))
 	}
 
+	// Apply the logging configuration before any service is initialized, so the engine's
+	// own boot logging is emitted at the configured level and format.
+	if engineCtx.logConfig.Level != "" {
+		if err := logger.SetLevel(engineCtx.logConfig.Level); err != nil {
+			logger.Fatal(ctx, "invalid log level in LogConfig", log.Error(err))
+		}
+	}
+	if engineCtx.logConfig.Format != "" {
+		// SetFormat rather than Configure: the engine owns the format but not where the
+		// records go. A host application may have configured console and file output
+		// already, and Configure would replace it with a console-only sink and close the
+		// host's file writer.
+		if err := logger.SetFormat(engineCtx.logConfig.Format); err != nil {
+			logger.Fatal(ctx, "failed to configure logger", log.Error(err))
+		}
+	}
+
 	// Initialize the cache manager.
 	engineCtx.cacheManager = cache.Initialize(engineCtx.cacheConfig, engineCtx.serverConfig.Identifier)
 
@@ -83,6 +97,7 @@ func New(mux *http.ServeMux, opts ...Option) *Engine {
 			Keys:       engineCtx.keyConfigs,
 			Encryption: engineCtx.encryptionConfig,
 		},
+		AttributeCache: engineCtx.attributeCacheConfig,
 	}
 
 	err = systemconfig.InitializeServerRuntime(engineCtx.serverHome, &sysConfig)
@@ -91,7 +106,7 @@ func New(mux *http.ServeMux, opts ...Option) *Engine {
 	}
 
 	if engineCtx.runtimeCryptoSvc == nil {
-		logger.Debug(ctx, "runtimeCryptoSvc is not set, Starting to Initialize ThunderID defaultkm")
+		logger.Debug(ctx, "runtimeCryptoSvc is not set, Starting to Initialize the default key manager")
 		// Load the server's private key for signing JWTs.
 		pkiService, err := pki.Initialize()
 		if err != nil {
@@ -103,9 +118,17 @@ func New(mux *http.ServeMux, opts ...Option) *Engine {
 		}
 	}
 
+	// Calls to destinations an administrator configures, such as identity providers' JWKS, HTTP request
+	// steps and authorization details processors, go through clients from this factory, which refuse
+	// private addresses unless the server config passed with WithServerConfig allows them. Calls to
+	// destinations a client names, such as its JWKS URI, go through strictOutboundClients, which always
+	// refuse them.
+	outboundClients := httpservice.Initialize(engineCtx.serverConfig.AllowPrivateAddresses)
+	strictOutboundClients := httpservice.Initialize(false)
+
 	// Initialize JOSE services for JWT and JWE handling.
 	engineCtx.jwtService, engineCtx.jweService, err = jose.Initialize(
-		engineCtx.runtimeCryptoSvc, engineCtx.joseConfig())
+		engineCtx.runtimeCryptoSvc, engineCtx.joseConfig(), outboundClients, strictOutboundClients)
 	if err != nil {
 		logger.Fatal(ctx, "Failed to initialize JOSE services", log.Error(err))
 	}
@@ -118,43 +141,101 @@ func New(mux *http.ServeMux, opts ...Option) *Engine {
 		}
 	}
 
-	engineCtx.attributeCacheService = attributecache.Initialize(engineCtx.runtimeStoreProvider)
+	engineCtx.attributeCacheService = attributecache.Initialize(engineCtx.runtimeStoreProvider,
+		engineCtx.runtimeCryptoSvc, systemconfig.GetServerRuntime().Config.AttributeCache.Encryption.Enabled)
 	engineCtx.authAssertGen = assert.Initialize()
 
+	// The engine subscribes nothing to its event bus, so the audit events of its services are dropped
+	// unwritten, no worker starts and the bus needs no stopping.
+	auditBus, _, _ := eventbus.Initialize()
+
+	// The engine stores no accounts, so a federated sign-in's mapping goes to the session only.
 	authnProviderManager, err := authnprovidermgr.Initialize(
-		engineCtx.defaultAuthnProvider, engineCtx.customAuthnProviders)
+		engineCtx.defaultAuthnProvider, engineCtx.customAuthnProviders, auditBus,
+		federatedsync.Initialize(engineCtx.idpProvider, nil, nil, nil, nil))
 	if err != nil {
 		logger.Fatal(ctx, "Failed to initialize authn provider manager", log.Error(err))
 	}
 
 	// Initialize flow metadata service
 	_ = flowmeta.Initialize(mux, engineCtx.actorProvider, engineCtx.ouProvider,
-		engineCtx.designResolveProvider, engineCtx.i18nProvider)
+		engineCtx.designResolveProvider, engineCtx.i18nProvider, nil)
 
 	// Initialize flow core services.
 	flowConfig := flowconfig.Config{
-		Flow: engineCtx.flowConfig,
+		Flow:         engineCtx.flowConfig,
+		TokenLeeway:  time.Duration(engineCtx.jwtConfig.Leeway) * time.Second,
+		GateHostname: engineCtx.gateClientConfig.Hostname,
 	}
 	flowFactory, graphCache := core.Initialize(engineCtx.cacheManager)
 	engineCtx.flowFactory = flowFactory
+	if engineCtx.userMgtProvider == nil {
+		engineCtx.userMgtProvider = usermgtprovider.NewDisabledUserMgtProvider()
+	}
+	if engineCtx.agentMgtProvider == nil {
+		engineCtx.agentMgtProvider = agentmgtprovider.NewDisabledAgentMgtProvider()
+	}
+	if engineCtx.identityGovernance == nil {
+		logger.Debug(ctx, "No identity governance provider is set, so account suspensions and locks are not enforced")
+	}
+	oauthSettings := engineCtx.oauthConfig
+	oauthConfig := oauthconfig.Config{
+		DeploymentID:               engineCtx.serverConfig.Identifier,
+		RuntimeTransientDBType:     engineCtx.runtimeTransientDBType,
+		BaseURL:                    engineconfig.GetServerURL(&engineCtx.serverConfig),
+		JWT:                        engineCtx.jwtConfig,
+		OAuth:                      oauthSettings,
+		GateClient:                 engineCtx.gateClientConfig,
+		EnableOUQualifiedEndpoints: engineCtx.serverConfig.EnableOUQualifiedEndpoints,
+	}
+	// With no SSO session store there is no session termination to deliver, so back-channel logout is
+	// off: no dispatcher is built and discovery does not advertise it.
+	backchannelOff := false
+	oauthConfig.OAuth.Logout.Backchannel.Enabled = &backchannelOff
+
+	if engineCtx.authorizationDetailTypes == nil {
+		logger.Debug(ctx,
+			"No authorization details type provider is set, so every requested authorization detail is refused")
+	}
+	if engineCtx.authzDetailProvider == nil {
+		engineCtx.authzDetailProvider = authzdetailexec.Initialize(engineCtx.authorizationDetailTypes,
+			engineCtx.oauthConfig.AuthorizationDetails.ProcessorTimeoutOrDefault(), outboundClients)
+	}
 	execDeps := executor.ExecutorDependencies{
-		FlowFactory:       engineCtx.flowFactory,
-		AttributeCacheSvc: engineCtx.attributeCacheService,
-		AuthZService:      engineCtx.authzProvider,
-		ConsentEnforcer:   engineCtx.consentProvider,
-		AuthnProvider:     authnProviderManager,
-		JWTService:        engineCtx.jwtService,
-		AuthAssertGen:     engineCtx.authAssertGen,
-		ResourceService:   engineCtx.resourceProvider,
+		FlowFactory:           engineCtx.flowFactory,
+		AttributeCacheSvc:     engineCtx.attributeCacheService,
+		AuthZService:          engineCtx.authzProvider,
+		ConsentEnforcer:       engineCtx.consentProvider,
+		AuthnProvider:         authnProviderManager,
+		OUService:             engineCtx.ouProvider,
+		IDPService:            engineCtx.idpProvider,
+		JWTService:            engineCtx.jwtService,
+		AuthAssertGen:         engineCtx.authAssertGen,
+		ResourceService:       engineCtx.resourceProvider,
+		UserMgtProvider:       engineCtx.userMgtProvider,
+		AgentMgtProvider:      engineCtx.agentMgtProvider,
+		ObservabilitySvc:      engineCtx.observabilitySvc,
+		IdentityGovernance:    engineCtx.identityGovernance,
+		AttributeVerification: engineCtx.attributeVerification,
+		DeviceCodeVerifier:    deviceauth.NewUserCodeVerifier(engineCtx.runtimeStoreProvider),
+		ArtifactLifetime: func(client *providers.OAuthClient) time.Duration {
+			return tokenservice.ArtifactLifetime(oauthConfig, client)
+		},
+		AuthzDetailProvider: engineCtx.authzDetailProvider,
+		OutboundClients:     outboundClients,
 	}
 	interceptorDeps := interceptor.InterceptorDependencies{
 		FlowFactory:    engineCtx.flowFactory,
 		CaptchaService: engineCtx.captchaValidationProvider,
 	}
 
-	engineCtx.execRegistry, err = executor.Initialize(execDeps, flowConfig.Flow)
+	engineCtx.execRegistry, err = executor.Initialize(execDeps, flowConfig)
 	if err != nil {
 		logger.Fatal(ctx, "Failed to register flow executors", log.Error(err))
+	}
+	err = executor.SetActorProvider(engineCtx.execRegistry, engineCtx.actorProvider)
+	if err != nil {
+		logger.Fatal(ctx, "Failed to inject the actor provider into the flow executors", log.Error(err))
 	}
 	err = engineCtx.applyCustomExecutors()
 	if err != nil {
@@ -169,50 +250,49 @@ func New(mux *http.ServeMux, opts ...Option) *Engine {
 	engineCtx.graphBuilder = graphbuilder.Initialize(engineCtx.flowFactory, engineCtx.execRegistry,
 		engineCtx.interceptorRegistry, graphCache)
 
-	engineCtx.flowExecService, err = flowexec.Initialize(mux, engineCtx.flowProvider, engineCtx.actorProvider,
-		engineCtx.execRegistry, engineCtx.interceptorRegistry, engineCtx.observabilitySvc,
+	engineCtx.flowExecService, err = flowexec.Initialize(mux, nil, engineCtx.flowProvider, engineCtx.actorProvider,
+		engineCtx.ouProvider, engineCtx.execRegistry, engineCtx.interceptorRegistry, engineCtx.observabilitySvc,
 		engineCtx.runtimeCryptoSvc, engineCtx.attestationProvider, engineCtx.graphBuilder,
-		engineCtx.runtimeStoreProvider, engineCtx.transactioner, nil, flowConfig)
+		engineCtx.jwtService, engineCtx.runtimeStoreProvider, engineCtx.transactioner, nil, nil, nil,
+		engineCtx.identityGovernance, nil, nil, engineCtx.permissionProvider, flowConfig)
 	if err != nil {
 		logger.Fatal(ctx, "Failed to initialize flow execution service", log.Error(err))
 	}
 
-	oauthConfig := oauthconfig.Config{
-		DeploymentID:           engineCtx.serverConfig.Identifier,
-		RuntimeTransientDBType: engineCtx.runtimeTransientDBType,
-		BaseURL:                config.GetServerURL(&engineCtx.serverConfig),
-		JWT:                    engineCtx.jwtConfig,
-		OAuth:                  engineCtx.oauthConfig,
-		GateClient:             engineCtx.gateClientConfig,
+	engineCtx.dpopVerifier = dpop.Initialize(oauthConfig, jti.Initialize(engineCtx.runtimeStoreProvider),
+		engineCtx.runtimeCryptoSvc)
+	revocationEnforcer, revocationService, err := revocation.Initialize(oauthConfig, engineCtx.jwtService,
+		engineCtx.observabilitySvc)
+	if err != nil {
+		logger.Fatal(ctx, "Failed to initialize revocation service", log.Error(err))
 	}
 
-	engineCtx.dpopVerifier = dpop.Initialize(oauthConfig, jti.Initialize(engineCtx.runtimeStoreProvider))
+	// CORS origins come from the engine's static OriginConfig; unlike the full server there is no
+	// server-config store to back a dynamic matcher. An empty config leaves CORS disabled (matcher
+	// reset to nil, so every cross-origin request to the routes registered below is denied). The
+	// matcher is global, so it must be reset explicitly rather than left as whatever a previous
+	// engine installed.
+	originReader, err := buildOriginReader(engineCtx.originConfig)
+	if err != nil {
+		logger.Fatal(ctx, "Invalid origin configuration", log.Error(err))
+	}
+	cors.InitializeDynamicMatcher(originReader)
 
 	// The embedded engine has no server-config store, so no default resource server is available: the
 	// resource provider is passed undecorated. Implicit no-resource requests that carry permission
 	// scopes are rejected (the provider resolves no server for an empty identifier); OIDC-only or
 	// scopeless requests do not need resource-server binding.
-	err = oauth.Initialize(mux, engineCtx.actorProvider, authnProviderManager, engineCtx.jwtService,
+	_, _, err = oauth.Initialize(mux, engineCtx.actorProvider, authnProviderManager, engineCtx.jwtService,
 		engineCtx.jweService, engineCtx.flowExecService, engineCtx.observabilitySvc, engineCtx.runtimeCryptoSvc,
 		engineCtx.ouProvider, engineCtx.attributeCacheService, engineCtx.authzProvider, engineCtx.resourceProvider,
 		engineCtx.i18nProvider, engineCtx.idpProvider, engineCtx.dpopVerifier, engineCtx.runtimeStoreProvider,
-		engineCtx.transactioner, oauthConfig)
+		engineCtx.transactioner, revocationEnforcer, revocationService,
+		// The embedded engine has no SSO session store or SSO handle transport, so prompt=none keeps
+		// answering login_required rather than consulting a session.
+		nil, nil, engineCtx.flowProvider, engineCtx.identityGovernance, engineCtx.authzDetailProvider,
+		engineCtx.authorizationDetailTypes, oauthConfig, auditBus, outboundClients, strictOutboundClients)
 	if err != nil {
 		logger.Fatal(ctx, "Failed to initialize OAuth services", log.Error(err))
-	}
-
-	if engineCtx.logConfig.Level != "" {
-		if err := logger.SetLevel(engineCtx.logConfig.Level); err != nil {
-			logger.Fatal(ctx, "invalid log level in LogConfig", log.Error(err))
-		}
-	}
-	if engineCtx.logConfig.Format != "" {
-		if err := logger.Configure(log.OutputOptions{
-			ConsoleEnabled: true,
-			Format:         engineCtx.logConfig.Format,
-		}); err != nil {
-			logger.Fatal(ctx, "failed to configure logger", log.Error(err))
-		}
 	}
 
 	return &Engine{
@@ -291,11 +371,49 @@ func (e *engineContext) applyCustomExecutors() error {
 	return nil
 }
 
+// buildOriginReader validates cfg and, if it carries any allowed origins, returns a
+// cors.ServerConfigReader that serves them as a static read-only layer with no writable layer.
+// An empty cfg returns a nil reader and no error: the caller then leaves the CORS dynamic matcher
+// uninstalled, which denies every cross-origin request.
+func buildOriginReader(cfg engineconfig.OriginConfig) (cors.ServerConfigReader, error) {
+	if len(cfg.AllowedOrigins) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("thunderidengine: failed to encode origin configuration: %w", err)
+	}
+	decoded, err := cors.OriginHandler{}.Decode(raw)
+	if err != nil {
+		return nil, fmt.Errorf("thunderidengine: invalid origin configuration: %w", err)
+	}
+	if err := (cors.OriginHandler{}).Validate(context.Background(), decoded, nil, nil); err != nil {
+		return nil, fmt.Errorf("thunderidengine: invalid origin configuration: %w", err)
+	}
+	return staticOriginReader{config: decoded.(cors.OriginConfig)}, nil
+}
+
+// staticOriginReader implements cors.ServerConfigReader over a fixed origin list supplied via
+// WithOriginConfig. It has no writable layer: origins can only change by restarting the engine
+// with a new OriginConfig.
+type staticOriginReader struct {
+	config cors.OriginConfig
+}
+
+// GetReadOnlyConfig returns the engine's static origin configuration.
+func (r staticOriginReader) GetReadOnlyConfig(_ context.Context, _ string) (any, *common.ServiceError) {
+	return r.config, nil
+}
+
+// GetWritableConfig returns an empty configuration: staticOriginReader has no writable layer.
+func (r staticOriginReader) GetWritableConfig(_ context.Context, _ string) (any, *common.ServiceError) {
+	return cors.OriginConfig{}, nil
+}
+
 type engineContext struct {
 	cacheManager          cache.CacheManagerInterface
 	jwtService            jwt.JWTServiceInterface
 	jweService            jwe.JWEServiceInterface
-	runtimeCryptoSvc      kmprovider.RuntimeCryptoProvider
 	flowFactory           core.FlowFactoryInterface
 	execRegistry          executor.ExecutorRegistryInterface
 	interceptorRegistry   interceptor.InterceptorRegistryInterface
@@ -317,8 +435,12 @@ type engineContext struct {
 	keyConfigs             []engineconfig.KeyConfig
 	encryptionConfig       engineconfig.EncryptionConfig
 	logConfig              engineconfig.LogConfig
+	attributeCacheConfig   engineconfig.AttributeCacheConfig
+	originConfig           engineconfig.OriginConfig
 
 	actorProvider             providers.ActorProvider
+	userMgtProvider           providers.UserMgtProvider
+	agentMgtProvider          providers.AgentMgtProvider
 	defaultAuthnProvider      providers.AuthnProviderInterface
 	customAuthnProviders      map[string]providers.CustomAuthnProvider
 	resourceProvider          providers.ResourceServerProvider
@@ -328,14 +450,20 @@ type engineContext struct {
 	i18nProvider              providers.I18nProvider
 	idpProvider               providers.IDPProvider
 	consentProvider           providers.ConsentProvider
+	authorizationDetailTypes  providers.AuthorizationDetailTypeProvider
+	authzDetailProvider       providers.AuthorizationDetailProvider
 	customExecutors           map[string]providers.Executor
 	observabilitySvc          providers.ObservabilityProvider
 	authzProvider             providers.AuthorizationProvider
 	attestationProvider       providers.AttestationProvider
 	captchaValidationProvider providers.CaptchaValidationProvider
+	identityGovernance        providers.IdentityGovernanceProvider
+	attributeVerification     providers.AttributeVerificationProvider
+	permissionProvider        providers.PermissionProvider
 
 	transactioner        providers.Transactioner
 	runtimeStoreProvider providers.RuntimeStoreProvider
+	runtimeCryptoSvc     kmprovider.RuntimeCryptoProvider
 }
 
 // Option configures engine initialization.
@@ -360,6 +488,19 @@ func WithKeyConfigs(keyConfigs []engineconfig.KeyConfig) Option {
 // WithEncryptionConfig supplies the encryption configs.
 func WithEncryptionConfig(encryptionConfig engineconfig.EncryptionConfig) Option {
 	return func(c *engineContext) { c.encryptionConfig = encryptionConfig }
+}
+
+// WithAttributeCacheConfig supplies the attribute cache configuration.
+func WithAttributeCacheConfig(config engineconfig.AttributeCacheConfig) Option {
+	return func(c *engineContext) { c.attributeCacheConfig = config }
+}
+
+// WithOriginConfig supplies the allowed cross-origin origins for the engine's CORS-enabled
+// endpoints (well-known discovery, JWKS, token, userinfo, and the rest of the OAuth surface).
+// Omitting this option leaves CORS disabled: no cross-origin request is allowed to read a
+// response from those endpoints.
+func WithOriginConfig(config engineconfig.OriginConfig) Option {
+	return func(c *engineContext) { c.originConfig = config }
 }
 
 // WithServerConfig supplies the server configuration.
@@ -402,6 +543,20 @@ func WithActorProvider(provider providers.ActorProvider) Option {
 	return func(c *engineContext) { c.actorProvider = provider }
 }
 
+// WithUserMgtProvider supplies the user management provider. Omitting it leaves user provisioning
+// disabled: runtime capabilities that provision users then fail with ErrorUserProvisioningDisabled
+// rather than the engine refusing to start.
+func WithUserMgtProvider(provider providers.UserMgtProvider) Option {
+	return func(c *engineContext) { c.userMgtProvider = provider }
+}
+
+// WithAgentMgtProvider supplies the agent management provider. Omitting it leaves agent provisioning
+// disabled: runtime capabilities that provision agents then fail with ErrorAgentProvisioningDisabled
+// rather than the engine refusing to start.
+func WithAgentMgtProvider(provider providers.AgentMgtProvider) Option {
+	return func(c *engineContext) { c.agentMgtProvider = provider }
+}
+
 // WithDefaultAuthnProvider supplies the default authentication provider.
 func WithDefaultAuthnProvider(provider providers.AuthnProviderInterface) Option {
 	return func(c *engineContext) { c.defaultAuthnProvider = provider }
@@ -437,9 +592,34 @@ func WithFlowProvider(provider providers.FlowProvider) Option {
 	return func(c *engineContext) { c.flowProvider = provider }
 }
 
+// WithAttributeVerificationProvider supplies the attribute verification provider. Without it, a flow
+// node that verifies a contact attribute fails.
+func WithAttributeVerificationProvider(provider providers.AttributeVerificationProvider) Option {
+	return func(c *engineContext) { c.attributeVerification = provider }
+}
+
+// WithPermissionProvider supplies the permission provider. Without it, a flow step that continues
+// without a token, as the caller who started the flow, is refused.
+func WithPermissionProvider(provider providers.PermissionProvider) Option {
+	return func(c *engineContext) { c.permissionProvider = provider }
+}
+
 // WithI18nProvider supplies the i18n provider.
 func WithI18nProvider(provider providers.I18nProvider) Option {
 	return func(c *engineContext) { c.i18nProvider = provider }
+}
+
+// WithAuthorizationDetailTypeProvider supplies the authorization details type registry. Without it,
+// requests carrying authorization_details are refused.
+func WithAuthorizationDetailTypeProvider(provider providers.AuthorizationDetailTypeProvider) Option {
+	return func(c *engineContext) { c.authorizationDetailTypes = provider }
+}
+
+// WithAuthorizationDetailProvider replaces the authorization details runtime: validation, preparation, processing,
+// refresh filtering and token-endpoint narrowing. A replacement must refuse types without a processor on
+// client_credentials (RAR-1024), return only requested, admitted details, and narrow only within field policies.
+func WithAuthorizationDetailProvider(provider providers.AuthorizationDetailProvider) Option {
+	return func(c *engineContext) { c.authzDetailProvider = provider }
 }
 
 // WithIDPProvider supplies the IDP provider.
@@ -486,6 +666,12 @@ func WithLogConfig(config engineconfig.LogConfig) Option {
 	}
 }
 
+// WithIdentityGovernanceProvider supplies optional identity governance.
+// Omitting this option or passing nil disables governance checks and lifecycle operations.
+func WithIdentityGovernanceProvider(provider providers.IdentityGovernanceProvider) Option {
+	return func(c *engineContext) { c.identityGovernance = provider }
+}
+
 // WithAttestationProvider supplies the Attestation provider.
 func WithAttestationProvider(provider providers.AttestationProvider) Option {
 	return func(c *engineContext) { c.attestationProvider = provider }
@@ -499,4 +685,9 @@ func WithTransactioner(provider providers.Transactioner) Option {
 // WithCaptchaValidationProvider supplies the CaptchaValidationProvider.
 func WithCaptchaValidationProvider(provider providers.CaptchaValidationProvider) Option {
 	return func(c *engineContext) { c.captchaValidationProvider = provider }
+}
+
+// WithRuntimeCryptoProvider supplies the RuntimeCryptoProvider.
+func WithRuntimeCryptoProvider(provider kmprovider.RuntimeCryptoProvider) Option {
+	return func(c *engineContext) { c.runtimeCryptoSvc = provider }
 }

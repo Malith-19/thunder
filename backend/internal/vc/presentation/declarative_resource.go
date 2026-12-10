@@ -1,26 +1,13 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package presentation
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/log"
@@ -85,6 +72,7 @@ func (e *definitionExporter) GetResourceByID(ctx context.Context, id string) (
 		return nil, "", err
 	}
 	dto.OUHandle = ""
+	dto.EnforceTrustedIssuer = true
 	return dto, dto.Handle, nil
 }
 
@@ -106,47 +94,62 @@ func (e *definitionExporter) ValidateResource(ctx context.Context,
 }
 
 // GetResourceRules returns the parameterization rules for presentation definitions.
-// The claim/value constraint blobs (ClaimValues) and the trusted-authority list are
-// the free-form, deployment-specific fields treated as dynamic property fields and
-// array variables respectively.
+// The claim/value constraint blob (ClaimValues) is the free-form, deployment-specific
+// field treated as a dynamic property field.
 func (e *definitionExporter) GetResourceRules() *declarativeresource.ResourceRules {
 	return &declarativeresource.ResourceRules{
-		ArrayVariables:        []string{"TrustedAuthorities"},
 		DynamicPropertyFields: []string{"ClaimValues"},
 	}
+}
+
+// ViewResource shows an exported presentation definition as a read of it returns it.
+func (e *definitionExporter) ViewResource(_ context.Context, document *yaml.Node) (interface{}, error) {
+	return declarativeresource.DecodeView(document, func(dto *PresentationDefinitionDTO) (interface{}, error) {
+		return toResponse(*dto), nil
+	})
 }
 
 // definitionRequestWithID is the YAML shape of a declarative presentation
 // definition: the management request body plus the stable resource ID. The
 // claim sets, claim/value constraints and trust fields mirror the JSON request.
 type definitionRequestWithID struct {
-	ID                   string              `yaml:"id"`
-	Handle               string              `yaml:"handle"`
-	Name                 string              `yaml:"name"`
-	Description          string              `yaml:"description"`
-	VCT                  string              `yaml:"vct"`
-	Format               string              `yaml:"format"`
-	RequestedClaims      []string            `yaml:"requestedClaims"`
-	MandatoryClaims      []string            `yaml:"mandatoryClaims"`
-	OptionalClaims       []string            `yaml:"optionalClaims"`
-	ClaimValues          map[string][]string `yaml:"claimValues"`
-	EnforceTrustedIssuer *bool               `yaml:"enforceTrustedIssuer"`
-	TrustedAuthorities   []string            `yaml:"trustedAuthorities"`
+	ID                 string              `yaml:"id"`
+	Handle             string              `yaml:"handle"`
+	OUID               string              `yaml:"ouId"`
+	OUHandle           string              `yaml:"ouHandle"`
+	ProjectID          string              `yaml:"projectId"`
+	Name               string              `yaml:"name"`
+	Description        string              `yaml:"description"`
+	VCT                string              `yaml:"vct"`
+	Format             string              `yaml:"format"`
+	RequestedClaims    []string            `yaml:"requestedClaims"`
+	MandatoryClaims    []string            `yaml:"mandatoryClaims"`
+	OptionalClaims     []string            `yaml:"optionalClaims"`
+	ClaimValues        map[string][]string `yaml:"claimValues"`
+	TrustedAuthorities []TrustedAuthority  `yaml:"trustedAuthorities"`
+	SubjectClaim       string              `yaml:"subjectClaim"`
 }
 
-// loadDeclarativeResources loads declarative presentation-definition resources from files.
-func loadDeclarativeResources(store declarativeresource.Storer) error {
+// loadDeclarativeResources loads declarative presentation-definition resources from YAML files
+// into the file store. The dbStore parameter is optional and is used only for duplicate checking
+// in composite mode. The service parameter resolves ouHandle to ouId.
+func loadDeclarativeResources(
+	fileStore *definitionFileBasedStore, dbStore definitionStoreInterface,
+	service presentationDefinitionDeclarativeService,
+) error {
 	resourceConfig := declarativeresource.ResourceConfig{
-		ResourceType:  "PresentationDefinition",
+		ResourceType:  paramTypePresentationDefinition,
 		DirectoryName: "presentation_definitions",
 		Parser:        parseToDefinitionDTOWrapper,
-		Validator:     validateDefinitionWrapper,
+		Validator: func(dto interface{}) error {
+			return validateDefinitionWrapper(dto, fileStore, dbStore, service)
+		},
 		IDExtractor: func(dto interface{}) string {
 			return dto.(*PresentationDefinitionDTO).ID
 		},
 	}
 
-	loader := declarativeresource.NewResourceLoader(resourceConfig, store)
+	loader := declarativeresource.NewResourceLoader(resourceConfig, &definitionStorer{store: fileStore})
 	if err := loader.LoadResources(); err != nil {
 		return fmt.Errorf("failed to load presentation definition resources: %w", err)
 	}
@@ -172,23 +175,31 @@ func parseToDefinitionDTO(data []byte) (*PresentationDefinitionDTO, error) {
 // applying the same field mapping the management API uses in requestToDTO.
 func buildDefinitionDTOFromRequest(req definitionRequestWithID) *PresentationDefinitionDTO {
 	return &PresentationDefinitionDTO{
-		ID:                   req.ID,
-		Handle:               req.Handle,
-		Name:                 req.Name,
-		Description:          req.Description,
-		VCT:                  req.VCT,
-		Format:               req.Format,
-		RequestedClaims:      req.RequestedClaims,
-		MandatoryClaims:      req.MandatoryClaims,
-		OptionalClaims:       req.OptionalClaims,
-		ClaimValues:          req.ClaimValues,
-		EnforceTrustedIssuer: req.EnforceTrustedIssuer,
-		TrustedAuthorities:   req.TrustedAuthorities,
+		ID:                 req.ID,
+		Handle:             req.Handle,
+		OUID:               req.OUID,
+		OUHandle:           req.OUHandle,
+		ProjectID:          req.ProjectID,
+		Name:               req.Name,
+		Description:        req.Description,
+		VCT:                req.VCT,
+		Format:             req.Format,
+		RequestedClaims:    req.RequestedClaims,
+		MandatoryClaims:    req.MandatoryClaims,
+		OptionalClaims:     req.OptionalClaims,
+		ClaimValues:        req.ClaimValues,
+		TrustedAuthorities: req.TrustedAuthorities,
+		SubjectClaim:       req.SubjectClaim,
 	}
 }
 
-// validateDefinitionWrapper wraps validateDefinition to match ResourceConfig.Validator signature.
-func validateDefinitionWrapper(dto interface{}) error {
+// validateDefinitionWrapper validates a declarative presentation definition: it must carry an ID,
+// pass the same field validation the management API applies, resolve to an existing organization
+// unit, and not reuse an ID or handle already claimed by another file.
+func validateDefinitionWrapper(
+	dto interface{}, fileStore *definitionFileBasedStore, dbStore definitionStoreInterface,
+	service presentationDefinitionDeclarativeService,
+) error {
 	def, ok := dto.(*PresentationDefinitionDTO)
 	if !ok {
 		return fmt.Errorf("invalid type: expected *PresentationDefinitionDTO")
@@ -198,6 +209,66 @@ func validateDefinitionWrapper(dto interface{}) error {
 	}
 	if svcErr := validateDefinition(def); svcErr != nil {
 		return fmt.Errorf("validation failed: %s", svcErr.Error.DefaultValue)
+	}
+	if service != nil {
+		if svcErr := service.ResolvePresentationDefinitionOUHandle(context.Background(), def); svcErr != nil {
+			if svcErr.Code == ErrorDefinitionProjectRequired.Code {
+				return fmt.Errorf("presentation definition '%s' is missing the required projectId", def.Handle)
+			}
+			if def.ProjectID != "" && def.OUID == "" && strings.TrimSpace(def.OUHandle) == "" {
+				return fmt.Errorf("failed to place presentation definition '%s' in the system organization unit",
+					def.Handle)
+			}
+			if def.OUID != "" {
+				return fmt.Errorf("organization unit '%s' does not exist for presentation definition '%s'",
+					def.OUID, def.Handle)
+			}
+			return fmt.Errorf("organization unit with handle %q not found for presentation definition '%s'",
+				def.OUHandle, def.Handle)
+		}
+	}
+	if strings.TrimSpace(def.OUID) == "" {
+		return fmt.Errorf("ouId or ouHandle is required for presentation definition '%s'", def.Handle)
+	}
+	return checkDuplicateDefinition(context.Background(), def, fileStore, dbStore)
+}
+
+// checkDuplicateDefinition rejects a definition whose ID or handle another declarative file already
+// claimed, which would otherwise silently overwrite or shadow the earlier one.
+func checkDuplicateDefinition(
+	ctx context.Context, def *PresentationDefinitionDTO,
+	fileStore *definitionFileBasedStore, dbStore definitionStoreInterface,
+) error {
+	if fileStore != nil {
+		if _, err := fileStore.GetPresentationDefinitionByID(ctx, def.ID); err == nil {
+			return fmt.Errorf(
+				"duplicate presentation definition ID '%s': definition already exists in declarative resources",
+				def.ID)
+		}
+		if _, err := fileStore.GetPresentationDefinitionByHandle(ctx, def.Handle); err == nil {
+			return fmt.Errorf(
+				"duplicate presentation definition handle '%s': handle already used in declarative resources",
+				def.Handle)
+		}
+	}
+	if dbStore != nil {
+		_, err := dbStore.GetPresentationDefinitionByID(ctx, def.ID)
+		if err == nil {
+			return fmt.Errorf(
+				"duplicate presentation definition ID '%s': definition already exists in the database store",
+				def.ID)
+		} else if !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("failed to check for duplicate presentation definition ID '%s': %w", def.ID, err)
+		}
+		_, err = dbStore.GetPresentationDefinitionByHandle(ctx, def.Handle)
+		if err == nil {
+			return fmt.Errorf(
+				"duplicate presentation definition handle '%s': handle already used in the database store",
+				def.Handle)
+		} else if !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf(
+				"failed to check for duplicate presentation definition handle '%s': %w", def.Handle, err)
+		}
 	}
 	return nil
 }

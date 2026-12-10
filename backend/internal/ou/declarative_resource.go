@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ou
 
@@ -22,8 +7,6 @@ import (
 	"context"
 	"fmt"
 	"testing"
-
-	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
@@ -88,22 +71,26 @@ func (e *ouExporter) GetAllResourceIDs(ctx context.Context) ([]string, *tidcommo
 		}
 	}
 
-	// Also get all child OUs recursively (only mutable ones)
-	allIDs := make(map[string]bool)
+	// Also get all child OUs recursively (only mutable ones). The IDs keep the order they are found
+	// in, each parent before its children, so the same OUs always export in the same order; an
+	// export named by its content, as a configuration version is, changes only when they do.
+	seen := make(map[string]bool)
+	result := make([]string, 0, len(ids))
+	add := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			result = append(result, id)
+		}
+	}
 	for _, id := range ids {
-		allIDs[id] = true
+		add(id)
 		childIDs, err := e.getAllChildIDs(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		for _, childID := range childIDs {
-			allIDs[childID] = true
+			add(childID)
 		}
-	}
-
-	result := make([]string, 0, len(allIDs))
-	for id := range allIDs {
-		result = append(result, id)
 	}
 
 	return result, nil
@@ -146,7 +133,7 @@ func (e *ouExporter) GetResourceByID(
 func (e *ouExporter) ValidateResource(ctx context.Context,
 	resource interface{}, id string, logger *log.Logger,
 ) (string, *declarativeresource.ExportError) {
-	ou, ok := resource.(*providers.OrganizationUnit)
+	ou, ok := resource.(*OrganizationUnit)
 	if !ok {
 		return "", declarativeresource.CreateTypeError(resourceTypeOU, id)
 	}
@@ -157,6 +144,14 @@ func (e *ouExporter) ValidateResource(ctx context.Context,
 	}
 
 	return ou.Name, nil
+}
+
+// ViewResource shows an exported organization unit as a read of it returns it. Its children, users
+// and groups are resources of their own, so an organization unit has no parts.
+func (e *ouExporter) ViewResource(_ context.Context, document *yaml.Node) (interface{}, error) {
+	return declarativeresource.DecodeView(document, func(ou *OrganizationUnit) (interface{}, error) {
+		return *ou, nil
+	})
 }
 
 // GetResourceRules returns the parameterization rules for organization units.
@@ -170,7 +165,10 @@ func (e *ouExporter) GetResourceRules() *declarativeresource.ResourceRules {
 
 // loadDeclarativeResources loads immutable organization unit resources from files.
 // The dbStore parameter is optional (can be nil) and is used for duplicate checking in composite mode.
-func loadDeclarativeResources(fileStore organizationUnitStoreInterface, dbStore organizationUnitStoreInterface) error {
+// requireProject refuses a declared organization unit, other than the system one, that names no project.
+func loadDeclarativeResources(
+	fileStore organizationUnitStoreInterface, dbStore organizationUnitStoreInterface, requireProject bool,
+) error {
 	// Type assert to get the file-based store for resource loading
 	store, ok := fileStore.(*fileBasedStore)
 	if !ok {
@@ -182,10 +180,10 @@ func loadDeclarativeResources(fileStore organizationUnitStoreInterface, dbStore 
 		DirectoryName: "organization_units",
 		Parser:        parseToOUWrapper,
 		Validator: func(data interface{}) error {
-			return validateOUWrapper(data, store, dbStore)
+			return validateOUWrapper(data, store, dbStore, requireProject)
 		},
 		IDExtractor: func(data interface{}) string {
-			return data.(*providers.OrganizationUnit).ID
+			return data.(*OrganizationUnit).ID
 		},
 	}
 
@@ -194,6 +192,40 @@ func loadDeclarativeResources(fileStore organizationUnitStoreInterface, dbStore 
 		return fmt.Errorf("failed to load organization unit resources: %w", err)
 	}
 
+	if requireProject {
+		return validateDeclaredOUPlacement(store, dbStore)
+	}
+	return nil
+}
+
+// validateDeclaredOUPlacement checks, once every file is loaded, that each declared organization unit in a project
+// has its parent in the same project or under the system organization unit, as the API requires. The parent may
+// be declared in another file or held by the database store. Whether the project exists is not checked here:
+// declarative organization units load before the projects do.
+func validateDeclaredOUPlacement(fileStore *fileBasedStore, dbStore organizationUnitStoreInterface) error {
+	ctx := context.Background()
+	list, err := fileStore.GenericFileBasedStore.List()
+	if err != nil {
+		return fmt.Errorf("failed to list declared organization units: %w", err)
+	}
+	for _, item := range list {
+		ou, ok := item.Data.(*OrganizationUnit)
+		if !ok || ou.Parent == nil || ou.ProjectID == "" {
+			continue
+		}
+		parent, err := fileStore.GetOrganizationUnit(ctx, *ou.Parent)
+		if err != nil && dbStore != nil {
+			parent, err = dbStore.GetOrganizationUnit(ctx, *ou.Parent)
+		}
+		if err != nil {
+			// A parent that exists nowhere is not a placement question.
+			continue
+		}
+		if parent.ProjectID != ou.ProjectID && parent.ID != configuredSystemOUID() {
+			return fmt.Errorf("organization unit '%s' in project '%s' has its parent '%s' in another project",
+				ou.ID, ou.ProjectID, parent.ID)
+		}
+	}
 	return nil
 }
 
@@ -202,9 +234,9 @@ func parseToOUWrapper(data []byte) (interface{}, error) {
 	return parseToOU(data)
 }
 
-// parseToOU parses YAML data to providers.OrganizationUnit.
-func parseToOU(data []byte) (*providers.OrganizationUnit, error) {
-	var ou providers.OrganizationUnit
+// parseToOU parses YAML data to OrganizationUnit.
+func parseToOU(data []byte) (*OrganizationUnit, error) {
+	var ou OrganizationUnit
 	err := yaml.Unmarshal(data, &ou)
 	if err != nil {
 		return nil, err
@@ -217,10 +249,12 @@ func parseToOU(data []byte) (*providers.OrganizationUnit, error) {
 // Checks for duplicate IDs in both the file store and optionally the database store.
 // In declarative mode, dbStore is nil and only file store is checked.
 // In composite mode, both stores are checked to prevent conflicts.
-func validateOUWrapper(data interface{}, fileStore *fileBasedStore, dbStore organizationUnitStoreInterface) error {
-	ou, ok := data.(*providers.OrganizationUnit)
+func validateOUWrapper(
+	data interface{}, fileStore *fileBasedStore, dbStore organizationUnitStoreInterface, requireProject bool,
+) error {
+	ou, ok := data.(*OrganizationUnit)
 	if !ok {
-		return fmt.Errorf("invalid type: expected *providers.OrganizationUnit")
+		return fmt.Errorf("invalid type: expected *OrganizationUnit")
 	}
 
 	if ou.ID == "" {
@@ -233,6 +267,17 @@ func validateOUWrapper(data interface{}, fileStore *fileBasedStore, dbStore orga
 
 	if ou.Handle == "" {
 		return fmt.Errorf("organization unit handle is required")
+	}
+
+	// Where projects are served, an organization unit file names its project, except the system organization
+	// unit, which belongs to no project. The project is not checked here: declarative organization units load
+	// before the projects do.
+	if ou.ID == configuredSystemOUID() {
+		if ou.ProjectID != "" {
+			return fmt.Errorf("the system organization unit '%s' cannot name a projectId", ou.ID)
+		}
+	} else if requireProject && ou.ProjectID == "" {
+		return fmt.Errorf("organization unit '%s' must name its projectId", ou.ID)
 	}
 
 	// Check for duplicate ID in the file store

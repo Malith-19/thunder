@@ -1,34 +1,22 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {EmbeddedFlowComponentType, EmbeddedFlowEventType, type EmbeddedFlowComponent} from '@thunderid/react';
 import {cn} from '@thunderid/utils';
 import {Box, Button} from '@wso2/oxygen-ui';
-import type {JSX} from 'react';
+import {Fragment, type JSX} from 'react';
 import {useTranslation} from 'react-i18next';
+import CheckboxAdapter from './CheckboxAdapter';
+import DateTimeInputAdapter from './DateTimeInputAdapter';
 import DividerAdapter from './DividerAdapter';
 import OtpInputAdapter from './OtpInputAdapter';
 import PasswordInputAdapter from './PasswordInputAdapter';
 import RichTextAdapter from './RichTextAdapter';
 import SelectAdapter from './SelectAdapter';
 import StackContainer from './StackContainer';
+import SubmitButtonAdapter from './SubmitButtonAdapter';
 import TextInputAdapter from './TextInputAdapter';
-import type {FlowComponent, FlowFieldProps} from '../../../models/flow';
+import type {FlowComponent, FlowFieldProps, RenderFlowField} from '../../../models/flow';
 import getIntegrationIcon from '../../../utils/getIntegrationIcon';
 
 interface BlockContext {
@@ -42,66 +30,50 @@ interface BlockContext {
   onSubmit: (action: EmbeddedFlowComponent, inputs: Record<string, string>) => void;
   onValidate?: (components: EmbeddedFlowComponent[]) => boolean;
   passwordAutoComplete?: 'current-password' | 'new-password';
+  /** Additional step data from the flow response */
+  additionalData?: Record<string, unknown>;
   blockComponents?: EmbeddedFlowComponent[];
   /** When true, non-primary submit buttons use onClick instead of form submit */
   hasMultipleSubmits?: boolean;
   /** ID of the primary submit action that stays as type="submit" */
   primarySubmitId?: string;
+  /** When true, the approving (primary) submit action is disabled while other actions stay available */
+  approvalBlocked?: boolean;
+  /** Renders field types the shared adapters do not cover. Returning `undefined` leaves the field to them. */
+  renderField?: RenderFlowField;
+  /** Disables the submit buttons and the Enter key without disabling the inputs */
+  isSubmitDisabled?: boolean;
+  /** Draws the inputs of a block that has no submit action. Off by default, where such a block shows nothing. */
+  rendersInputsWithoutSubmit?: boolean;
+  /** Stops the inputs from taking focus when they mount */
+  isAutoFocusDisabled?: boolean;
 }
 
-interface SubmitButtonAdapterProps {
-  component: FlowComponent;
-  isLoading: boolean;
-  resolve: (template: string | undefined) => string | undefined;
-  /** When provided, the button fires its own action via onClick instead of form submit */
-  onClick?: () => void;
-}
-
-function SubmitButtonAdapter({
-  component,
-  isLoading,
-  resolve,
-  onClick = undefined,
-}: SubmitButtonAdapterProps): JSX.Element {
-  const {t} = useTranslation();
-
-  return (
-    <Button
-      id={component.id}
-      type={onClick ? 'button' : 'submit'}
-      fullWidth
-      className={cn(
-        'Flow--submitButton',
-        'Button--root',
-        component.variant === 'PRIMARY' ? 'Button--primary' : 'Button--outlined',
-      )}
-      variant={component.variant === 'PRIMARY' ? 'contained' : 'outlined'}
-      disabled={isLoading}
-      onClick={onClick}
-      sx={{mt: 2}}
-    >
-      {t(resolve(component.label)!)}
-    </Button>
-  );
+// The primary submit action approves a consent prompt; any other submit action denies it.
+function isApprovalAction(component: EmbeddedFlowComponent): boolean {
+  return (component as FlowComponent).variant?.toUpperCase() === 'PRIMARY';
 }
 
 interface ResendButtonAdapterProps {
   component: FlowComponent;
   isLoading: boolean;
   resolve: (template: string | undefined) => string | undefined;
+  /** Fires the resend action directly, bypassing the form's field validation */
+  onClick: () => void;
 }
 
-function ResendButtonAdapter({component, isLoading, resolve}: ResendButtonAdapterProps): JSX.Element {
+export function ResendButtonAdapter({component, isLoading, resolve, onClick}: ResendButtonAdapterProps): JSX.Element {
   const {t} = useTranslation();
 
   return (
     <Button
       id={component.id}
-      type="submit"
+      type="button"
       fullWidth
       className={cn('Flow--resendButton', 'Button--root')}
       variant="text"
       disabled={isLoading}
+      onClick={onClick}
       sx={{mt: 1}}
     >
       {t(resolve(component.label)!)}
@@ -170,10 +142,18 @@ function flattenThroughStacks(components: EmbeddedFlowComponent[]): EmbeddedFlow
   );
 }
 
+function isSubmitAction(component: EmbeddedFlowComponent | undefined): boolean {
+  return (
+    (component?.type as EmbeddedFlowComponentType | undefined) === EmbeddedFlowComponentType.Action &&
+    component?.eventType === EmbeddedFlowEventType.Submit
+  );
+}
+
 function renderFormSubComponent(
   subComponent: EmbeddedFlowComponent,
   compIndex: number,
   ctx: BlockContext,
+  siblings: EmbeddedFlowComponent[] = ctx.blockComponents ?? [],
 ): JSX.Element | null {
   const sub = subComponent as FlowComponent;
 
@@ -183,7 +163,7 @@ function renderFormSubComponent(
     return (
       <StackContainer key={sub.id ?? compIndex} component={sub}>
         {(sub.components ?? []).map((nested: EmbeddedFlowComponent, nestedIndex: number) =>
-          renderFormSubComponent(nested, nestedIndex, ctx),
+          renderFormSubComponent(nested, nestedIndex, ctx, []),
         )}
       </StackContainer>
     );
@@ -197,15 +177,28 @@ function renderFormSubComponent(
     resolve: ctx.resolve,
     onInputChange: ctx.onInputChange,
     onBlur: ctx.onBlur,
+    additionalData: ctx.additionalData,
+    isAutoFocusDisabled: ctx.isAutoFocusDisabled,
   };
+
+  const customField = ctx.renderField?.(sub, fieldProps);
+
+  if (customField !== undefined) {
+    return <Fragment key={sub.id ?? compIndex}>{customField}</Fragment>;
+  }
 
   if (
     (sub.type as EmbeddedFlowComponentType) === EmbeddedFlowComponentType.TextInput ||
     sub.type === 'TEXT_INPUT' ||
     sub.type === 'EMAIL_INPUT' ||
-    sub.type === 'PHONE_INPUT'
+    sub.type === 'PHONE_INPUT' ||
+    sub.type === 'NUMBER_INPUT'
   ) {
     return <TextInputAdapter key={sub.id ?? compIndex} {...fieldProps} />;
+  }
+
+  if (sub.type === 'DATE_TIME_INPUT') {
+    return <DateTimeInputAdapter key={sub.id ?? compIndex} {...fieldProps} />;
   }
 
   if (
@@ -229,8 +222,20 @@ function renderFormSubComponent(
     return <SelectAdapter key={sub.id ?? compIndex} {...fieldProps} />;
   }
 
+  if (sub.type === 'BOOLEAN_INPUT') {
+    return <CheckboxAdapter key={sub.id ?? compIndex} {...fieldProps} />;
+  }
+
   if (sub.type === 'RICH_TEXT') {
-    return <RichTextAdapter key={sub.id ?? compIndex} component={sub} resolve={ctx.resolve} />;
+    return (
+      <RichTextAdapter
+        key={sub.id ?? compIndex}
+        component={sub}
+        resolve={ctx.resolve}
+        values={ctx.values}
+        onSubmit={ctx.onSubmit}
+      />
+    );
   }
 
   if (
@@ -241,8 +246,11 @@ function renderFormSubComponent(
       <SubmitButtonAdapter
         key={sub.id ?? compIndex}
         component={sub}
-        isLoading={ctx.isLoading}
+        disabled={
+          ctx.isLoading || ctx.isSubmitDisabled === true || (ctx.approvalBlocked === true && isApprovalAction(sub))
+        }
         resolve={ctx.resolve}
+        followsSubmit={isSubmitAction(siblings[compIndex - 1])}
         onClick={
           ctx.hasMultipleSubmits && sub.id !== ctx.primarySubmitId
             ? () => {
@@ -257,7 +265,13 @@ function renderFormSubComponent(
 
   if (sub.type === 'RESEND' && sub.eventType === EmbeddedFlowEventType.Submit) {
     return (
-      <ResendButtonAdapter key={sub.id ?? compIndex} component={sub} isLoading={ctx.isLoading} resolve={ctx.resolve} />
+      <ResendButtonAdapter
+        key={sub.id ?? compIndex}
+        component={sub}
+        isLoading={ctx.isLoading}
+        resolve={ctx.resolve}
+        onClick={() => ctx.onSubmit(sub, ctx.values)}
+      />
     );
   }
 
@@ -309,8 +323,11 @@ function FormBlockAdapter({component, index, ...ctx}: FormBlockAdapterProps): JS
 
   const handleSubmit = (event: React.FormEvent) => {
     event.preventDefault();
+    if (ctx.isSubmitDisabled) return;
     if (ctx.onValidate && !ctx.onValidate(blockComponents)) return;
-    if (primarySubmit) ctx.onSubmit(primarySubmit, ctx.values);
+    if (primarySubmit && !(ctx.approvalBlocked && isApprovalAction(primarySubmit))) {
+      ctx.onSubmit(primarySubmit, ctx.values);
+    }
   };
 
   return (
@@ -374,6 +391,17 @@ function TriggerBlockAdapter({component, index, ...ctx}: TriggerBlockAdapterProp
             />
           );
         }
+        if (sub.type === 'RICH_TEXT') {
+          return (
+            <RichTextAdapter
+              key={sub.id ?? actionIndex}
+              component={sub}
+              resolve={ctx.resolve}
+              values={ctx.values}
+              onSubmit={ctx.onSubmit}
+            />
+          );
+        }
         if (sub.type === 'DIVIDER') {
           return <DividerAdapter key={sub.id ?? actionIndex} component={sub} resolve={ctx.resolve} />;
         }
@@ -414,7 +442,13 @@ export default function BlockAdapter({
       c.eventType === EmbeddedFlowEventType.Trigger,
   );
 
-  if (hasSubmit)
+  // When asked to, a block that holds inputs is drawn as a form even without a submit action: the trigger block
+  // draws actions alone, so its inputs would otherwise never be shown.
+  const drawsInputs =
+    ctx.rendersInputsWithoutSubmit === true &&
+    flattenedComponents.some((c) => typeof c.ref === 'string' && !!c.ref && c.type !== 'ACTION' && c.type !== 'RESEND');
+
+  if (hasSubmit || drawsInputs)
     return (
       <FormBlockAdapter
         component={component}

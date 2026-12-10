@@ -1,35 +1,24 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package importexport
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
+	"gopkg.in/yaml.v3"
 )
 
 type exportRequest struct {
@@ -39,40 +28,10 @@ type exportRequest struct {
 	Themes            []string `json:"themes,omitempty"`
 	Layouts           []string `json:"layouts,omitempty"`
 	ServerConfigs     []string `json:"serverConfigs,omitempty"`
-}
+	Connections       []string `json:"connections,omitempty"`
+	ResourceServers   []string `json:"resourceServers,omitempty"`
 
-type importRequest struct {
-	Content string                 `json:"content"`
-	DryRun  bool                   `json:"dryRun,omitempty"`
-	Options importOptions          `json:"options"`
-	Vars    map[string]interface{} `json:"variables,omitempty"`
-}
-
-type importOptions struct {
-	Upsert          bool   `json:"upsert"`
-	ContinueOnError bool   `json:"continueOnError"`
-	Target          string `json:"target"`
-}
-
-type importResponse struct {
-	Summary importSummary `json:"summary"`
-	Results []importItem  `json:"results"`
-}
-
-type importSummary struct {
-	TotalDocuments int `json:"totalDocuments"`
-	Imported       int `json:"imported"`
-	Failed         int `json:"failed"`
-}
-
-type importItem struct {
-	ResourceType string `json:"resourceType"`
-	ResourceID   string `json:"resourceId,omitempty"`
-	ResourceName string `json:"resourceName,omitempty"`
-	Operation    string `json:"operation,omitempty"`
-	Status       string `json:"status"`
-	Code         string `json:"code,omitempty"`
-	Message      string `json:"message,omitempty"`
+	PresentationDefinitions []string `json:"presentationDefinitions,omitempty"`
 }
 
 type createThemeRequest struct {
@@ -138,13 +97,13 @@ func (suite *ImportExportFreshPackSuite) TestServerConfigExportImportRoundTrip()
 	suite.putServerConfigCORS(`[]`)
 	suite.Require().NotContains(suite.getServerConfigCORS(), origin)
 
-	importResp, err := suite.importResources(importRequest{
+	importResp, err := suite.importResources(testutils.ImportRequest{
 		Content: exported,
-		Options: importOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
+		Options: testutils.ImportOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
 	})
 	suite.Require().NoError(err)
 
-	var serverConfigResult *importItem
+	var serverConfigResult *testutils.ImportItem
 	for i := range importResp.Results {
 		if importResp.Results[i].ResourceType == "server_config" {
 			serverConfigResult = &importResp.Results[i]
@@ -161,17 +120,145 @@ func (suite *ImportExportFreshPackSuite) TestServerConfigExportImportRoundTrip()
 	suite.putServerConfigCORS(`[]`)
 }
 
-func (suite *ImportExportFreshPackSuite) putServerConfigCORS(allowedOrigins string) {
-	body := `{"allowedOrigins":` + allowedOrigins + `}`
-	req, err := http.NewRequest(http.MethodPut,
-		testutils.TestServerURL+"/server-config/cors", bytes.NewReader([]byte(body)))
+// TestAccountAccessExportImportRoundTrip exports the accountAccess section, clears its writable layer,
+// imports the export and checks the effective policy is the one exported, the lock email templates
+// included. The field set is inert, since last-login recording is off by default.
+func (suite *ImportExportFreshPackSuite) TestAccountAccessExportImportRoundTrip() {
+	const section = "accountAccess"
+	original, err := testutils.GetWritableServerConfig(section)
 	suite.Require().NoError(err)
-	req.Header.Set("Content-Type", "application/json")
+	defer func() {
+		suite.Require().NoError(testutils.PutWritableServerConfig(section, original))
+	}()
+
+	suite.Require().NoError(testutils.PutWritableServerConfig(section,
+		[]byte(`{"user":{"lastLoginResolutionSeconds":1234,"notifications":{"onLock":{"email":{"templates":{`+
+			`"temporary":"authentication-method-locked","permanent":"authentication-method-locked-permanent",`+
+			`"methods":{"otp":{"temporary":"account-locked"}}}}}}}}`)))
+	exportedPolicy := suite.getMergedServerConfig(section)
+	written := decodeAccountAccess(suite.T(), exportedPolicy)
+	suite.Require().Equal(1234, written.User.LastLoginResolutionSeconds)
+	suite.Require().Equal("authentication-method-locked", written.User.Notifications.OnLock.Email.Templates.Temporary)
+	suite.Require().Equal("account-locked",
+		written.User.Notifications.OnLock.Email.Templates.Methods["otp"].Temporary)
+
+	exported, err := suite.exportResources(exportRequest{ServerConfigs: []string{section}})
+	suite.Require().NoError(err)
+	suite.Require().Equal(written, suite.exportedServerConfig(exported, section),
+		"the export must carry the effective policy")
+
+	suite.Require().NoError(testutils.PutWritableServerConfig(section, []byte(`{}`)))
+	cleared := decodeAccountAccess(suite.T(), suite.getMergedServerConfig(section))
+	suite.Require().NotEqual(1234, cleared.User.LastLoginResolutionSeconds)
+	suite.Require().Empty(cleared.User.Notifications.OnLock.Email.Templates.Temporary)
+
+	importResp, err := suite.importResources(testutils.ImportRequest{
+		Content: exported,
+		Options: testutils.ImportOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Require().Len(importResp.Results, 1)
+	suite.Equal("server_config", importResp.Results[0].ResourceType)
+	suite.Equal("success", importResp.Results[0].Status, importResp.Results[0].Message)
+
+	suite.JSONEq(string(exportedPolicy), string(suite.getMergedServerConfig(section)))
+}
+
+func (suite *ImportExportFreshPackSuite) TestApplicationImportReportsIgnoredState() {
+	result, err := suite.importResources(testutils.ImportRequest{
+		Content: fmt.Sprintf(`resource_type: application
+name: Ignored state import %d
+type: custom
+ouHandle: default
+state: SUSPENDED
+`, time.Now().UnixNano()),
+		Options: testutils.ImportOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Require().Len(result.Results, 1)
+	item := result.Results[0]
+	suite.Require().Equal("success", item.Status, item.Message)
+	suite.T().Cleanup(func() {
+		suite.NoError(testutils.DeleteApplication(item.ResourceID))
+	})
+	suite.Contains(item.Message, "State in the document was ignored")
+	suite.Contains(item.Message, "a new identity starts ACTIVE")
+}
+
+// accountAccessPolicy is the part of the accountAccess policy the round trip sets.
+type accountAccessPolicy struct {
+	User struct {
+		LastLoginResolutionSeconds int `json:"lastLoginResolutionSeconds"`
+		Notifications              struct {
+			OnLock struct {
+				Email struct {
+					Templates struct {
+						Temporary string `json:"temporary"`
+						Permanent string `json:"permanent"`
+						Methods   map[string]struct {
+							Temporary string `json:"temporary"`
+						} `json:"methods"`
+					} `json:"templates"`
+				} `json:"email"`
+			} `json:"onLock"`
+		} `json:"notifications"`
+	} `json:"user"`
+}
+
+// decodeAccountAccess reads the accountAccess fields the round trip sets from a JSON value.
+func decodeAccountAccess(t *testing.T, raw []byte) accountAccessPolicy {
+	t.Helper()
+	var policy accountAccessPolicy
+	require.NoError(t, json.Unmarshal(raw, &policy), "unreadable accountAccess value: %s", string(raw))
+	return policy
+}
+
+// exportedServerConfig finds the named server-config document in an export and reads its value.
+func (suite *ImportExportFreshPackSuite) exportedServerConfig(exported, name string) accountAccessPolicy {
+	decoder := yaml.NewDecoder(strings.NewReader(exported))
+	for {
+		var document map[string]interface{}
+		err := decoder.Decode(&document)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		suite.Require().NoError(err, "unreadable export: %s", exported)
+		if document["name"] != name {
+			continue
+		}
+		value, err := json.Marshal(document["value"])
+		suite.Require().NoError(err)
+		return decodeAccountAccess(suite.T(), value)
+	}
+	suite.FailNow("the export carries no server config named "+name, exported)
+	return accountAccessPolicy{}
+}
+
+// getMergedServerConfig returns the effective value of a server-config section.
+func (suite *ImportExportFreshPackSuite) getMergedServerConfig(section string) json.RawMessage {
+	req, err := http.NewRequest(http.MethodGet, testutils.TestServerURL+"/server-config/"+section, nil)
+	suite.Require().NoError(err)
 
 	resp, err := testutils.GetHTTPClient().Do(req)
 	suite.Require().NoError(err)
 	defer resp.Body.Close()
-	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+
+	body, err := io.ReadAll(resp.Body)
+	suite.Require().NoError(err)
+	suite.Require().Equal(http.StatusOK, resp.StatusCode, string(body))
+
+	var layers struct {
+		Merged json.RawMessage `json:"merged"`
+	}
+	suite.Require().NoError(json.Unmarshal(body, &layers))
+	return layers.Merged
+}
+
+// putServerConfigCORS sets the cors writable layer through an import with the management API key, the
+// only way a data plane takes server configuration.
+func (suite *ImportExportFreshPackSuite) putServerConfigCORS(allowedOrigins string) {
+	suite.Require().NoError(testutils.PutWritableServerConfig("cors",
+		[]byte(`{"allowedOrigins":`+allowedOrigins+`}`)))
 }
 
 func (suite *ImportExportFreshPackSuite) getServerConfigCORS() string {
@@ -200,13 +287,13 @@ func (suite *ImportExportFreshPackSuite) TestDefaultResourceServerExportImportRo
 	suite.putServerConfigDefaultResourceServer("")
 	suite.Require().NotContains(suite.getServerConfigDefaultResourceServer(), resourceServerID)
 
-	importResp, err := suite.importResources(importRequest{
+	importResp, err := suite.importResources(testutils.ImportRequest{
 		Content: exported,
-		Options: importOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
+		Options: testutils.ImportOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
 	})
 	suite.Require().NoError(err)
 
-	var serverConfigResult *importItem
+	var serverConfigResult *testutils.ImportItem
 	for i := range importResp.Results {
 		if importResp.Results[i].ResourceType == "server_config" {
 			serverConfigResult = &importResp.Results[i]
@@ -221,17 +308,11 @@ func (suite *ImportExportFreshPackSuite) TestDefaultResourceServerExportImportRo
 	suite.putServerConfigDefaultResourceServer("")
 }
 
+// putServerConfigDefaultResourceServer sets the defaultResourceServer writable layer through an import
+// with the management API key, the only way a data plane takes server configuration.
 func (suite *ImportExportFreshPackSuite) putServerConfigDefaultResourceServer(resourceServerID string) {
-	body := `{"resourceServerId":"` + resourceServerID + `"}`
-	req, err := http.NewRequest(http.MethodPut,
-		testutils.TestServerURL+"/server-config/defaultResourceServer", bytes.NewReader([]byte(body)))
-	suite.Require().NoError(err)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := testutils.GetHTTPClient().Do(req)
-	suite.Require().NoError(err)
-	defer resp.Body.Close()
-	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+	suite.Require().NoError(testutils.PutWritableServerConfig("defaultResourceServer",
+		[]byte(`{"resourceServerId":"`+resourceServerID+`"}`)))
 }
 
 func (suite *ImportExportFreshPackSuite) getServerConfigDefaultResourceServer() string {
@@ -272,6 +353,15 @@ func (suite *ImportExportFreshPackSuite) TestExportImportAcrossFreshPack() {
 				"type": "TASK_EXECUTION",
 				"executor": map[string]interface{}{
 					"name": "AuthAssertExecutor",
+					"inputs": []map[string]interface{}{
+						{
+							"identifier":   "locale",
+							"type":         "TEXT_INPUT",
+							"required":     false,
+							"defaultValue": "en-US",
+							"constant":     true,
+						},
+					},
 				},
 				"onSuccess": "end",
 			},
@@ -333,10 +423,10 @@ func (suite *ImportExportFreshPackSuite) TestExportImportAcrossFreshPack() {
 	suite.assertNotFound("/design/themes/" + themeID)
 	suite.assertNotFound("/design/layouts/" + layoutID)
 
-	importResp, err := suite.importResources(importRequest{
+	importResp, err := suite.importResources(testutils.ImportRequest{
 		Content: yamlContent,
 		DryRun:  false,
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          false,
 			ContinueOnError: true,
 			Target:          "runtime",
@@ -375,9 +465,310 @@ func (suite *ImportExportFreshPackSuite) TestExportImportAcrossFreshPack() {
 	suite.True(seenTypes["flow"])
 	suite.True(seenTypes["theme"])
 	suite.True(seenTypes["layout"])
+
+	expectedInputs := []map[string]interface{}{{
+		"identifier":   "locale",
+		"type":         "TEXT_INPUT",
+		"required":     false,
+		"defaultValue": "en-US",
+		"constant":     true,
+	}}
+	for _, result := range importResp.Results {
+		if result.ResourceType == "flow" {
+			suite.Equal(expectedInputs, suite.flowExecutorInputs(result.ResourceID, "auth_assert"),
+				"the imported flow must keep the input default and constant")
+		}
+	}
+}
+
+// TestPresentationDefinitionTrustedAuthorityRoundTrip exports a presentation definition that pins
+// a trusted issuer certificate, deletes it, imports the export, and verifies a credential from that
+// issuer against the restored definition: the certificate survives export and import.
+func (suite *ImportExportFreshPackSuite) TestPresentationDefinitionTrustedAuthorityRoundTrip() {
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	ouID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "import-vp-trust-ou-" + suffix,
+		Name:   "Import VP Trust OU " + suffix,
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		if err := testutils.DeleteOrganizationUnit(ouID); err != nil {
+			suite.T().Logf("failed to delete VP trust import OU %s: %v", ouID, err)
+		}
+	}()
+
+	wallet, err := testutils.NewVPWallet()
+	suite.Require().NoError(err)
+	handle := "import_vp_trust_" + suffix
+	id, err := testutils.CreatePresentationDefinition(testutils.PresentationDefinition{
+		Handle:          handle,
+		OUID:            ouID,
+		VCT:             "https://credentials.thunderid.local/ImportTrustedPresentation",
+		Format:          "dc+sd-jwt",
+		RequestedClaims: []string{"given_name", "family_name"},
+		MandatoryClaims: []string{"given_name"},
+		TrustedAuthorities: []testutils.TrustedAuthority{
+			{Name: "wallet-issuer", Certificate: wallet.IssuerCertificatePEM()},
+		},
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		if err := testutils.DeletePresentationDefinition(id); err != nil {
+			suite.T().Logf("failed to delete presentation definition %s: %v", id, err)
+		}
+	}()
+
+	exported, err := suite.exportResources(exportRequest{PresentationDefinitions: []string{id}})
+	suite.Require().NoError(err)
+	suite.Contains(exported, "wallet-issuer")
+	suite.Contains(exported, "BEGIN CERTIFICATE", "the export must carry the trusted authority certificate")
+
+	suite.Require().NoError(testutils.DeletePresentationDefinition(id))
+	suite.assertNotFound("/openid4vp/presentation-definitions/" + id)
+
+	response, err := suite.importResources(testutils.ImportRequest{
+		Content: exported,
+		Options: testutils.ImportOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Require().Equalf(1, response.Summary.Imported, "import results: %+v", response.Results)
+	suite.assertFound("/openid4vp/presentation-definitions/" + id)
+
+	result, err := testutils.RunVPVerification(handle, wallet,
+		map[string]any{"given_name": "Ada", "family_name": "Lovelace"})
+	suite.Require().NoError(err)
+	suite.Equalf("COMPLETED", result.Status.Status, "error=%q", result.Status.Error)
+}
+
+// TestImportVCResourcesResolveOUHandle verifies runtime imports resolve a full
+// ouHandle path before calling the VC management services.
+func (suite *ImportExportFreshPackSuite) TestImportVCResourcesResolveOUHandle() {
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	ouID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "import-vc-ou-" + suffix,
+		Name:   "Import VC OU " + suffix,
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		if err := testutils.DeleteOrganizationUnit(ouID); err != nil {
+			suite.T().Logf("failed to delete VC import OU %s: %v", ouID, err)
+		}
+	}()
+
+	credentialID := "import-vci-" + suffix
+	presentationID := "import-vp-" + suffix
+	validContent := fmt.Sprintf(`resource_type: credential_configuration
+id: %s
+handle: import-vci-%s
+ouId: %s
+vct: https://credentials.thunderid.local/ImportCredential
+---
+resource_type: presentation_definition
+id: %s
+handle: import-vp-%s
+ouId: %s
+vct: https://credentials.thunderid.local/ImportPresentation
+`, credentialID, suffix, ouID, presentationID, suffix, ouID) + testutils.TrustedAuthoritiesYAML
+
+	response, err := suite.importResources(testutils.ImportRequest{
+		Content: validContent,
+		Options: testutils.ImportOptions{Upsert: false, ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		if err := testutils.DeleteCredentialConfiguration(credentialID); err != nil {
+			suite.T().Logf("failed to delete imported credential configuration %s: %v", credentialID, err)
+		}
+		if err := testutils.DeletePresentationDefinition(presentationID); err != nil {
+			suite.T().Logf("failed to delete imported presentation definition %s: %v", presentationID, err)
+		}
+	}()
+	suite.Equal(2, response.Summary.Imported)
+	suite.Equal(0, response.Summary.Failed)
+	suite.Len(response.Results, 2)
+	for _, result := range response.Results {
+		suite.Equal("success", result.Status)
+		suite.Equal("create", result.Operation)
+	}
+	suite.assertFound("/openid4vci/credential-configurations/" + credentialID)
+	suite.assertFound("/openid4vp/presentation-definitions/" + presentationID)
+
+	takenIDContent := fmt.Sprintf(`resource_type: credential_configuration
+id: %s
+handle: import-vci-taken-id-%s
+ouId: %s
+vct: https://credentials.thunderid.local/ImportCredential
+---
+resource_type: presentation_definition
+id: %s
+handle: import-vp-taken-id-%s
+ouId: %s
+vct: https://credentials.thunderid.local/ImportPresentation
+`, credentialID, suffix, ouID, presentationID, suffix, ouID) + testutils.TrustedAuthoritiesYAML
+	response, err = suite.importResources(testutils.ImportRequest{
+		Content: takenIDContent,
+		Options: testutils.ImportOptions{Upsert: false, ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Equal(0, response.Summary.Imported)
+	suite.Equal(2, response.Summary.Failed)
+	codes := make([]string, 0, len(response.Results))
+	for _, result := range response.Results {
+		suite.Equal("failed", result.Status)
+		codes = append(codes, result.Code)
+	}
+	suite.ElementsMatch([]string{"VCI-2012", "VP-2017"}, codes)
+
+	// The IDs of the declarative fixtures under resources/declarative_resources, which the composite
+	// stores load: the database must not take an ID a declarative item holds.
+	declaredIDContent := fmt.Sprintf(`resource_type: credential_configuration
+id: decl-credential-config-1
+handle: import-vci-declared-id-%s
+ouId: %s
+vct: https://credentials.thunderid.local/ImportCredential
+---
+resource_type: presentation_definition
+id: decl-presentation-def-1
+handle: import-vp-declared-id-%s
+ouId: %s
+vct: https://credentials.thunderid.local/ImportPresentation
+`, suffix, ouID, suffix, ouID) + testutils.TrustedAuthoritiesYAML
+	response, err = suite.importResources(testutils.ImportRequest{
+		Content: declaredIDContent,
+		Options: testutils.ImportOptions{Upsert: false, ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Equal(0, response.Summary.Imported)
+	suite.Equal(2, response.Summary.Failed)
+	codes = codes[:0]
+	for _, result := range response.Results {
+		suite.Equal("failed", result.Status)
+		codes = append(codes, result.Code)
+	}
+	suite.ElementsMatch([]string{"VCI-2012", "VP-2017"}, codes)
+
+	updatedContent := fmt.Sprintf(`resource_type: credential_configuration
+id: %s
+handle: import-vci-%s
+ouId: %s
+name: Updated imported credential
+vct: https://credentials.thunderid.local/ImportCredential
+---
+resource_type: presentation_definition
+id: %s
+handle: import-vp-%s
+ouId: %s
+name: Updated imported presentation
+vct: https://credentials.thunderid.local/ImportPresentation
+`, credentialID, suffix, ouID, presentationID, suffix, ouID) + testutils.TrustedAuthoritiesYAML
+	response, err = suite.importResources(testutils.ImportRequest{
+		Content: updatedContent,
+		Options: testutils.ImportOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Equal(2, response.Summary.Imported)
+	suite.Equal(0, response.Summary.Failed)
+	for _, result := range response.Results {
+		suite.Equal("success", result.Status)
+		suite.Equal("update", result.Operation)
+	}
+
+	handleContent := fmt.Sprintf(`resource_type: credential_configuration
+id: %s
+handle: import-vci-with-handle-%s
+ouHandle: import-vc-ou-%s
+vct: https://credentials.thunderid.local/ImportCredential
+---
+resource_type: presentation_definition
+id: %s
+handle: import-vp-with-handle-%s
+ouHandle: import-vc-ou-%s
+vct: https://credentials.thunderid.local/ImportPresentation
+`, credentialID, suffix, suffix, presentationID, suffix, suffix) + testutils.TrustedAuthoritiesYAML
+
+	response, err = suite.importResources(testutils.ImportRequest{
+		Content: handleContent,
+		Options: testutils.ImportOptions{Upsert: true, ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Equal(2, response.Summary.Imported)
+	suite.Equal(0, response.Summary.Failed)
+	suite.Len(response.Results, 2)
+	for _, result := range response.Results {
+		suite.Equal("success", result.Status)
+		suite.Equal("update", result.Operation)
+	}
+}
+
+func (suite *ImportExportFreshPackSuite) TestImportVCResourcesRejectInvalidOUHandle() {
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	content := fmt.Sprintf(`resource_type: credential_configuration
+id: vci-invalid-ou-%s
+handle: import_vci_invalid_ou_%s
+ouHandle: missing-import-ou-%s
+vct: urn:import:invalid-ou
+---
+resource_type: presentation_definition
+id: vp-invalid-ou-%s
+handle: import_vp_invalid_ou_%s
+ouHandle: missing-import-ou-%s
+vct: urn:import:invalid-ou
+`, suffix, suffix, suffix, suffix, suffix, suffix) + testutils.TrustedAuthoritiesYAML
+
+	response, err := suite.importResources(testutils.ImportRequest{
+		Content: content,
+		Options: testutils.ImportOptions{ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Equal(0, response.Summary.Imported)
+	suite.Equal(2, response.Summary.Failed)
+	suite.Len(response.Results, 2)
+	for _, result := range response.Results {
+		suite.Equal("failed", result.Status)
+		suite.NotEmpty(result.Code)
+	}
+}
+
+// TestImportPresentationDefinitionWithoutTrustedAuthorities verifies an imported presentation definition
+// that trusts no issuer certificate is refused with VP-2016, like one created through the API.
+func (suite *ImportExportFreshPackSuite) TestImportPresentationDefinitionWithoutTrustedAuthorities() {
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	ouID, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "import-vp-untrusted-ou-" + suffix,
+		Name:   "Import VP Untrusted OU " + suffix,
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		if err := testutils.DeleteOrganizationUnit(ouID); err != nil {
+			suite.T().Logf("failed to delete VP import OU %s: %v", ouID, err)
+		}
+	}()
+
+	presentationID := "import-vp-untrusted-" + suffix
+	response, err := suite.importResources(testutils.ImportRequest{
+		Content: fmt.Sprintf(`resource_type: presentation_definition
+id: %s
+handle: import-vp-untrusted-%s
+ouId: %s
+vct: https://credentials.thunderid.local/ImportPresentation
+`, presentationID, suffix, ouID),
+		Options: testutils.ImportOptions{ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Equal(0, response.Summary.Imported)
+	suite.Equal(1, response.Summary.Failed)
+	suite.Require().Len(response.Results, 1)
+	suite.Equal("failed", response.Results[0].Status)
+	suite.Equal("VP-2016", response.Results[0].Code)
+	suite.assertNotFound("/openid4vp/presentation-definitions/" + presentationID)
 }
 
 func (suite *ImportExportFreshPackSuite) exportResources(reqBody exportRequest) (string, error) {
+	return postExport(reqBody)
+}
+
+// postExport sends an export request to the server and returns the exported YAML.
+func postExport(reqBody exportRequest) (string, error) {
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal export request: %w", err)
@@ -435,7 +826,13 @@ func (suite *ImportExportFreshPackSuite) exportResources(reqBody exportRequest) 
 	return "", fmt.Errorf("export response does not contain resources or files")
 }
 
-func (suite *ImportExportFreshPackSuite) importResources(reqBody importRequest) (*importResponse, error) {
+func (suite *ImportExportFreshPackSuite) importResources(
+	reqBody testutils.ImportRequest) (*testutils.ImportResponse, error) {
+	return postImport(reqBody)
+}
+
+// postImport sends an import request to the server and returns the parsed report.
+func postImport(reqBody testutils.ImportRequest) (*testutils.ImportResponse, error) {
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal import request: %w", err)
@@ -451,7 +848,9 @@ func (suite *ImportExportFreshPackSuite) importResources(reqBody importRequest) 
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := testutils.GetHTTPClient().Do(req)
+	// A deployment pipeline imports into a data plane with the management API key, which is what lets
+	// the import create root organization units.
+	resp, err := testutils.GetManagementAPIKeyHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send import request: %w", err)
 	}
@@ -466,7 +865,7 @@ func (suite *ImportExportFreshPackSuite) importResources(reqBody importRequest) 
 		return nil, fmt.Errorf("import request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
-	var parsed importResponse
+	var parsed testutils.ImportResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("failed to parse import response: %w", err)
 	}
@@ -474,84 +873,16 @@ func (suite *ImportExportFreshPackSuite) importResources(reqBody importRequest) 
 	return &parsed, nil
 }
 
+// createTheme imports a theme with the management API key, the only way a data plane takes one, and
+// returns its id.
 func (suite *ImportExportFreshPackSuite) createTheme(request createThemeRequest) (string, error) {
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal theme request: %w", err)
-	}
-
-	req, err := http.NewRequest(http.MethodPost, testutils.TestServerURL+"/design/themes", bytes.NewReader(payload))
-	if err != nil {
-		return "", fmt.Errorf("failed to create theme request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := testutils.GetHTTPClient().Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to send theme request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read theme response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("theme creation failed with status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var created map[string]interface{}
-	if err := json.Unmarshal(body, &created); err != nil {
-		return "", fmt.Errorf("failed to parse theme response: %w", err)
-	}
-
-	themeID, _ := created["id"].(string)
-	if themeID == "" {
-		return "", fmt.Errorf("theme response does not contain id")
-	}
-
-	return themeID, nil
+	return testutils.ImportResource("theme", request, false)
 }
 
+// createLayout imports a layout with the management API key, the only way a data plane takes one, and
+// returns its id.
 func (suite *ImportExportFreshPackSuite) createLayout(request createLayoutRequest) (string, error) {
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal layout request: %w", err)
-	}
-
-	req, err := http.NewRequest(http.MethodPost, testutils.TestServerURL+"/design/layouts", bytes.NewReader(payload))
-	if err != nil {
-		return "", fmt.Errorf("failed to create layout request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := testutils.GetHTTPClient().Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to send layout request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to read layout response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("layout creation failed with status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var created map[string]interface{}
-	if err := json.Unmarshal(body, &created); err != nil {
-		return "", fmt.Errorf("failed to parse layout response: %w", err)
-	}
-
-	layoutID, _ := created["id"].(string)
-	if layoutID == "" {
-		return "", fmt.Errorf("layout response does not contain id")
-	}
-
-	return layoutID, nil
+	return testutils.ImportResource("layout", request, false)
 }
 
 func (suite *ImportExportFreshPackSuite) assertFound(path string) {
@@ -576,6 +907,34 @@ func (suite *ImportExportFreshPackSuite) assertNotFound(path string) {
 	suite.Equal(http.StatusNotFound, resp.StatusCode, "expected resource to be absent at %s", path)
 }
 
+// flowExecutorInputs returns the inputs of a flow node's executor, as the flow API reports them.
+func (suite *ImportExportFreshPackSuite) flowExecutorInputs(flowID, nodeID string) []map[string]interface{} {
+	req, err := http.NewRequest(http.MethodGet, testutils.TestServerURL+"/flows/"+flowID, nil)
+	suite.Require().NoError(err)
+
+	resp, err := testutils.GetHTTPClient().Do(req)
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+
+	var flow struct {
+		Nodes []struct {
+			ID       string `json:"id"`
+			Executor *struct {
+				Inputs []map[string]interface{} `json:"inputs"`
+			} `json:"executor"`
+		} `json:"nodes"`
+	}
+	suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&flow))
+
+	for _, node := range flow.Nodes {
+		if node.ID == nodeID && node.Executor != nil {
+			return node.Executor.Inputs
+		}
+	}
+	return nil
+}
+
 func (suite *ImportExportFreshPackSuite) resetToFreshPack() error {
 	testutils.StopServer()
 
@@ -596,6 +955,75 @@ func (suite *ImportExportFreshPackSuite) resetToFreshPack() error {
 	}
 
 	return nil
+}
+
+// TestImportVCResourcesPreferOUID verifies an explicit ouId wins when an
+// import document also contains an ouHandle.
+func (suite *ImportExportFreshPackSuite) TestImportVCResourcesPreferOUID() {
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	firstOU, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "import-vc-primary-ou-" + suffix,
+		Name:   "Import VC Primary OU " + suffix,
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		if err := testutils.DeleteOrganizationUnit(firstOU); err != nil {
+			suite.T().Logf("failed to delete primary VC import OU %s: %v", firstOU, err)
+		}
+	}()
+
+	secondOU, err := testutils.CreateOrganizationUnit(testutils.OrganizationUnit{
+		Handle: "import-vc-secondary-ou-" + suffix,
+		Name:   "Import VC Secondary OU " + suffix,
+	})
+	suite.Require().NoError(err)
+	defer func() {
+		if err := testutils.DeleteOrganizationUnit(secondOU); err != nil {
+			suite.T().Logf("failed to delete secondary VC import OU %s: %v", secondOU, err)
+		}
+	}()
+
+	credentialID := "vci-prefer-" + suffix
+	presentationID := "vp-prefer-" + suffix
+	content := fmt.Sprintf(`resource_type: credential_configuration
+id: %s
+handle: import_vci_prefer_id_%s
+ouId: %s
+ouHandle: import-vc-secondary-ou-%s
+format: dc+sd-jwt
+vct: urn:import:prefer-id
+claims:
+  - name: email
+---
+resource_type: presentation_definition
+id: %s
+handle: import_vp_prefer_id_%s
+ouId: %s
+ouHandle: import-vc-secondary-ou-%s
+format: dc+sd-jwt
+vct: urn:import:prefer-id
+requestedClaims:
+  - email
+`, credentialID, suffix, firstOU, suffix, presentationID, suffix, firstOU, suffix) + testutils.TrustedAuthoritiesYAML
+
+	response, err := suite.importResources(testutils.ImportRequest{
+		Content: content,
+		Options: testutils.ImportOptions{ContinueOnError: true, Target: "runtime"},
+	})
+	suite.Require().NoError(err)
+	suite.Equal(2, response.Summary.Imported)
+	suite.Equal(0, response.Summary.Failed)
+
+	suite.assertFound("/openid4vci/credential-configurations/" + credentialID)
+	suite.assertFound("/openid4vp/presentation-definitions/" + presentationID)
+	defer func() {
+		if err := testutils.DeleteCredentialConfiguration(credentialID); err != nil {
+			suite.T().Logf("failed to delete imported credential configuration %s: %v", credentialID, err)
+		}
+		if err := testutils.DeletePresentationDefinition(presentationID); err != nil {
+			suite.T().Logf("failed to delete imported presentation definition %s: %v", presentationID, err)
+		}
+	}()
 }
 
 // groupRoleExportRequest is a superset export request that includes groups and roles.
@@ -643,8 +1071,9 @@ func (s *GroupRoleResourceImportExportSuite) SetupSuite() {
 	s.ouID = ouID
 
 	userTypeID, err := testutils.CreateUserType(testutils.UserType{
-		Name: "grr-person-" + s.handleSuffix,
-		OUID: s.ouID,
+		Handle:      "grr-person-" + s.handleSuffix,
+		DisplayName: "Grr Person",
+		OUID:        s.ouID,
 		Schema: map[string]interface{}{
 			"email": map[string]interface{}{
 				"type": "string",
@@ -768,9 +1197,9 @@ members:
     type: user
 `, groupName, s.ouID, s.userID)
 
-	resp, err := s.importResources(importRequest{
+	resp, err := s.importResources(testutils.ImportRequest{
 		Content: yamlContent,
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          false,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -808,9 +1237,9 @@ description: Imported group without members
 ouId: %s
 `, groupName, s.ouID)
 
-	resp, err := s.importResources(importRequest{
+	resp, err := s.importResources(testutils.ImportRequest{
 		Content: yamlContent,
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          false,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -853,9 +1282,9 @@ members:
     type: user
 `, groupID, s.handleSuffix, s.ouID, s.userID)
 
-	resp, err := s.importResources(importRequest{
+	resp, err := s.importResources(testutils.ImportRequest{
 		Content: yamlContent,
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          true,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -901,9 +1330,9 @@ assignments:
     type: group
 `, roleName, s.ouID, groupID)
 
-	resp, err := s.importResources(importRequest{
+	resp, err := s.importResources(testutils.ImportRequest{
 		Content: yamlContent,
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          false,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -963,9 +1392,9 @@ assignments:
     type: group
 `, roleID, s.handleSuffix, s.ouID, groupID)
 
-	resp, err := s.importResources(importRequest{
+	resp, err := s.importResources(testutils.ImportRequest{
 		Content: yamlContent,
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          true,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -1006,9 +1435,9 @@ ouId: %s
 permissions: []
 `, roleName, s.ouID)
 
-	resp, err := s.importResources(importRequest{
+	resp, err := s.importResources(testutils.ImportRequest{
 		Content: yamlContent,
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          false,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -1059,9 +1488,9 @@ resources:
 `, s.handleSuffix, identifier, s.ouID,
 		s.handleSuffix, s.handleSuffix, s.handleSuffix)
 
-	resp, err := s.importResources(importRequest{
+	resp, err := s.importResources(testutils.ImportRequest{
 		Content: yamlContent,
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          false,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -1100,6 +1529,40 @@ resources:
 	s.Equal("child-"+s.handleSuffix, childResource.Handle)
 }
 
+// TestImportMCPResourceServerRequiresURLIdentifier imports an MCP resource server whose identifier is
+// not an http or https URL, which the import rejects, and then the same server with a URL identifier.
+func (s *GroupRoleResourceImportExportSuite) TestImportMCPResourceServerRequiresURLIdentifier() {
+	buildYAML := func(identifier string) string {
+		return fmt.Sprintf(`resource_type: resource_server
+name: Import MCP Server %s
+identifier: %s
+type: MCP
+ouId: %s
+delimiter: ":"
+`, s.handleSuffix, identifier, s.ouID)
+	}
+	options := testutils.ImportOptions{ContinueOnError: true, Target: "runtime"}
+
+	resp, err := s.importResources(testutils.ImportRequest{Content: buildYAML("my-mcp-server"), Options: options})
+	s.Require().NoError(err)
+	s.Equal(0, resp.Summary.Imported)
+	s.Equal(1, resp.Summary.Failed)
+	s.Require().Len(resp.Results, 1)
+	s.Equal("failed", resp.Results[0].Status)
+	s.Equal("RES-1024", resp.Results[0].Code)
+
+	resp, err = s.importResources(testutils.ImportRequest{
+		Content: buildYAML("https://import-mcp-" + s.handleSuffix + ".example.com/mcp"),
+		Options: options,
+	})
+	s.Require().NoError(err)
+	s.Equal(1, resp.Summary.Imported)
+	s.Equal(0, resp.Summary.Failed)
+	s.Require().Len(resp.Results, 1)
+	s.NotEmpty(resp.Results[0].ResourceID)
+	_ = testutils.DeleteResourceServer(resp.Results[0].ResourceID)
+}
+
 // TestImportResourceServerUpsertNestedResources re-imports a resource server that
 // already exists (upsert path). The nested resources also already exist so conflict
 // recovery must use the scoped parent ID when looking up the existing child resource.
@@ -1134,9 +1597,9 @@ resources:
 	}
 
 	// First import — creates the resource server and resources (no id in YAML).
-	resp, err := s.importResources(importRequest{
+	resp, err := s.importResources(testutils.ImportRequest{
 		Content: buildYAML(""),
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          false,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -1149,9 +1612,9 @@ resources:
 	defer testutils.DeleteResourceServer(rsID)
 
 	// Second import (upsert) — include the ID so the upsert path triggers an update.
-	resp2, err := s.importResources(importRequest{
+	resp2, err := s.importResources(testutils.ImportRequest{
 		Content: buildYAML(rsID),
-		Options: importOptions{
+		Options: testutils.ImportOptions{
 			Upsert:          true,
 			ContinueOnError: false,
 			Target:          "runtime",
@@ -1177,7 +1640,7 @@ resources:
 	s.Equal("Upsert Child", children[0].Name)
 }
 
-func (s *GroupRoleResourceImportExportSuite) importResources(reqBody importRequest) (*importResponse, error) {
+func (s *GroupRoleResourceImportExportSuite) importResources(reqBody testutils.ImportRequest) (*testutils.ImportResponse, error) {
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal import request: %w", err)
@@ -1189,7 +1652,9 @@ func (s *GroupRoleResourceImportExportSuite) importResources(reqBody importReque
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := testutils.GetHTTPClient().Do(req)
+	// A deployment pipeline imports into a data plane with the management API key, which is what lets
+	// the import create root organization units.
+	resp, err := testutils.GetManagementAPIKeyHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send import request: %w", err)
 	}
@@ -1204,7 +1669,7 @@ func (s *GroupRoleResourceImportExportSuite) importResources(reqBody importReque
 		return nil, fmt.Errorf("import request failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
-	var parsed importResponse
+	var parsed testutils.ImportResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("failed to parse import response: %w", err)
 	}

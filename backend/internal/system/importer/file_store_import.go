@@ -1,24 +1,10 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package importer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -30,23 +16,25 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/thunder-id/thunderid/internal/system/config"
+	"github.com/thunder-id/thunderid/internal/system/log"
 )
 
 var fileStoreDirectoryByResourceType = map[string]string{
-	resourceTypeApplication:      "applications",
-	resourceTypeConnection:       "connections",
-	resourceTypeFlow:             "flows",
-	resourceTypeOrganizationUnit: "organization_units",
-	resourceTypeEntityType:       "user_types",
-	resourceTypeRole:             "roles",
-	resourceTypeResourceServer:   "resource_servers",
-	resourceTypeTheme:            "themes",
-	resourceTypeLayout:           "layouts",
-	resourceTypeUser:             "users",
-	resourceTypeTranslation:      "translations",
+	resourceTypeApplication:             "applications",
+	resourceTypeConnection:              "connections",
+	resourceTypeFlow:                    "flows",
+	resourceTypeOrganizationUnit:        "organization_units",
+	resourceTypeEntityType:              "user_types",
+	resourceTypeRole:                    "roles",
+	resourceTypeResourceServer:          "resource_servers",
+	resourceTypeAuthorizationDetailType: "authorization_detail_types",
+	resourceTypeTheme:                   "themes",
+	resourceTypeLayout:                  "layouts",
+	resourceTypeUser:                    "users",
+	resourceTypeTranslation:             "translations",
 }
 
-func deleteFileBackedResource(resourceType, resourceKey string) (string, *tidcommon.ServiceError) {
+func deleteFileBackedResource(ctx context.Context, resourceType, resourceKey string) (string, *tidcommon.ServiceError) {
 	directory, ok := fileStoreDirectoryByResourceType[resourceType]
 	if !ok {
 		return "", tidcommon.CustomServiceError(
@@ -60,8 +48,8 @@ func deleteFileBackedResource(resourceType, resourceKey string) (string, *tidcom
 
 	serverHome, err := getThunderHome()
 	if err != nil {
-		return "", tidcommon.CustomServiceError(tidcommon.InternalServerError,
-			tidcommon.I18nMessage{Key: "error.import.dynamic", DefaultValue: err.Error()})
+		log.GetLogger().Error(ctx, "Failed to resolve the server home", log.Error(err))
+		return "", &tidcommon.InternalServerError
 	}
 
 	targetDir := filepath.Join(serverHome, "config", "resources", directory)
@@ -73,8 +61,8 @@ func deleteFileBackedResource(resourceType, resourceKey string) (string, *tidcom
 					Key: "error.import.delete.dirNotFound", DefaultValue: "resource directory not found",
 				})
 		}
-		return "", tidcommon.CustomServiceError(tidcommon.InternalServerError,
-			tidcommon.I18nMessage{Key: "error.import.dynamic", DefaultValue: readErr.Error()})
+		log.GetLogger().Error(ctx, "Failed to read the resource directory", log.Error(readErr))
+		return "", &tidcommon.InternalServerError
 	}
 
 	for _, entry := range entries {
@@ -90,16 +78,16 @@ func deleteFileBackedResource(resourceType, resourceKey string) (string, *tidcom
 		filePath := filepath.Join(targetDir, entry.Name())
 		matches, matchErr := fileMatchesResourceKey(filePath, resourceType, resourceKey)
 		if matchErr != nil {
-			return "", tidcommon.CustomServiceError(tidcommon.InternalServerError,
-				tidcommon.I18nMessage{Key: "error.import.dynamic", DefaultValue: matchErr.Error()})
+			log.GetLogger().Error(ctx, "Failed to read a resource file", log.Error(matchErr))
+			return "", &tidcommon.InternalServerError
 		}
 		if !matches {
 			continue
 		}
 
 		if removeErr := os.Remove(filePath); removeErr != nil {
-			return "", tidcommon.CustomServiceError(tidcommon.InternalServerError,
-				tidcommon.I18nMessage{Key: "error.import.dynamic", DefaultValue: removeErr.Error()})
+			log.GetLogger().Error(ctx, "Failed to remove a resource file", log.Error(removeErr))
+			return "", &tidcommon.InternalServerError
 		}
 		return entry.Name(), nil
 	}
@@ -189,13 +177,13 @@ func documentMatchesKey(doc parsedDocument, resourceKey string) bool {
 func getThunderHome() (serverHome string, err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			err = fmt.Errorf("Server runtime is not initialized")
+			err = fmt.Errorf("server runtime is not initialized")
 		}
 	}()
 
 	runtime := config.GetServerRuntime()
 	if runtime == nil || strings.TrimSpace(runtime.ServerHome) == "" {
-		return "", fmt.Errorf("Server runtime is not initialized")
+		return "", fmt.Errorf("server runtime is not initialized")
 	}
 
 	return runtime.ServerHome, nil

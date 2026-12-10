@@ -1,26 +1,12 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package group
 
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
@@ -30,6 +16,7 @@ import (
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/utils"
 )
 
 const (
@@ -65,7 +52,7 @@ func (e *groupExporter) GetAllResourceIDs(ctx context.Context) ([]string, *tidco
 	var ids []string
 
 	for {
-		groups, err := e.service.GetGroupList(ctx, limit, offset, false)
+		groups, err := e.service.GetGroupList(ctx, limit, offset, nil, false)
 		if err != nil {
 			return nil, err
 		}
@@ -102,6 +89,7 @@ func (e *groupExporter) GetResourceByID(
 		Name:        grp.Name,
 		Description: grp.Description,
 		OUID:        grp.OUID,
+		ProjectID:   grp.ProjectID,
 		Members:     members,
 	}
 
@@ -157,6 +145,44 @@ func (e *groupExporter) getAllGroupMembers(
 	return members, nil
 }
 
+// groupMembersPart names the collection a group's API serves at /groups/{id}/members.
+const groupMembersPart = "members"
+
+// ViewResource shows an exported group as a read of it returns it. A group read carries no members,
+// which its part shows instead.
+func (e *groupExporter) ViewResource(_ context.Context, document *yaml.Node) (interface{}, error) {
+	return declarativeresource.DecodeView(document, func(exported *groupDeclarativeResource) (
+		interface{}, error) {
+		return &Group{
+			ID:          exported.ID,
+			Name:        exported.Name,
+			Description: exported.Description,
+			OUID:        exported.OUID,
+			ProjectID:   exported.ProjectID,
+		}, nil
+	})
+}
+
+// ViewResourceParts shows a group's one part, "members", as a single page holding every member the
+// export carries.
+func (e *groupExporter) ViewResourceParts(_ context.Context, document *yaml.Node) (
+	map[string]interface{}, error) {
+	return declarativeresource.DecodeView(document, func(exported *groupDeclarativeResource) (
+		map[string]interface{}, error) {
+		members := exported.Members
+		if members == nil {
+			members = []Member{}
+		}
+		return map[string]interface{}{groupMembersPart: &MemberListResponse{
+			TotalResults: len(members),
+			StartIndex:   1,
+			Count:        len(members),
+			Members:      members,
+			Links:        []utils.Link{},
+		}}, nil
+	})
+}
+
 // GetResourceRules returns the parameterization rules for groups.
 func (e *groupExporter) GetResourceRules() *declarativeresource.ResourceRules {
 	return &declarativeresource.ResourceRules{
@@ -172,21 +198,24 @@ type groupDeclarativeResource struct {
 	Description string   `yaml:"description,omitempty"`
 	OUID        string   `yaml:"ouId,omitempty"`
 	OUHandle    string   `yaml:"ouHandle,omitempty"`
+	ProjectID   string   `yaml:"projectId,omitempty"`
 	Members     []Member `yaml:"members,omitempty"`
 }
 
 // loadDeclarativeResources loads immutable group resources from YAML files into the file store.
 // The dbStore parameter is optional and is used only for duplicate checking in composite mode.
 // The ouService parameter is optional and is used to resolve ou_handle to ou_id.
+// The service parameter is optional and is used to check members against the group's organization unit.
 func loadDeclarativeResources(
 	fileStore *fileBasedGroupStore, dbStore groupStoreInterface, ouService oupkg.OrganizationUnitServiceInterface,
+	service *groupService,
 ) error {
 	resourceConfig := declarativeresource.ResourceConfig{
 		ResourceType:  "Group",
 		DirectoryName: "groups",
 		Parser:        parseToGroupWrapper,
 		Validator: func(data interface{}) error {
-			return validateGroupWrapper(data, fileStore, dbStore, ouService)
+			return validateGroupWrapper(data, fileStore, dbStore, ouService, service)
 		},
 		IDExtractor: func(data interface{}) string {
 			if v, ok := data.(*groupDeclarativeResource); ok {
@@ -232,12 +261,15 @@ func parseToGroup(data []byte) (*groupDeclarativeResource, error) {
 }
 
 // validateGroupWrapper validates a parsed group and checks for duplicate IDs.
-// When ouService is provided, OU handles are resolved before validation runs.
+// When ouService is provided, OU handles are resolved before validation runs. When service is
+// provided, members already loaded are checked against the group's organization unit, the same
+// rule the API applies.
 func validateGroupWrapper(
 	data interface{},
 	fileStore *fileBasedGroupStore,
 	dbStore groupStoreInterface,
 	ouService oupkg.OrganizationUnitServiceInterface,
+	service *groupService,
 ) error {
 	grp, ok := data.(*groupDeclarativeResource)
 	if !ok {
@@ -260,6 +292,19 @@ func validateGroupWrapper(
 
 	if grp.OUID == "" {
 		return fmt.Errorf("ouId or ouHandle is required for group '%s'", grp.Name)
+	}
+
+	if service != nil && len(grp.Members) > 0 {
+		entityIDs, groupIDs := splitMemberIDs(grp.Members)
+		// Declarative resource loading runs during startup, outside any request.
+		unavailableIDs, err := service.findMembersNotAvailableInOU(context.Background(), grp.OUID, entityIDs, groupIDs)
+		if err != nil {
+			return fmt.Errorf("failed to check members of group '%s': %w", grp.Name, err)
+		}
+		if len(unavailableIDs) > 0 {
+			return fmt.Errorf("group '%s' has members its organization unit neither owns nor has shared "+
+				"with it: %s", grp.Name, strings.Join(unavailableIDs, ", "))
+		}
 	}
 
 	if fileStore != nil {

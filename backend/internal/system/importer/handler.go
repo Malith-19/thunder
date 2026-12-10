@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package importer
 
@@ -24,8 +9,10 @@ import (
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 
+	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/error/apierror"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/security"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
@@ -42,6 +29,31 @@ func newImportHandler(service ImportServiceInterface) *importHandler {
 }
 
 func (ih *importHandler) HandleImportRequest(w http.ResponseWriter, r *http.Request) {
+	ih.handleImport(w, r, false)
+}
+
+// HandleManagedImportRequest serves the import a control plane deploys through. It runs the same
+// import, and what it writes becomes read only here. Only the management API key may call it.
+func (ih *importHandler) HandleManagedImportRequest(w http.ResponseWriter, r *http.Request) {
+	if !security.IsManagementAPIKey(r.Context()) {
+		errResp := apierror.ErrorResponse{
+			Code:        ErrorManagedImportNotAllowed.Code,
+			Message:     ErrorManagedImportNotAllowed.Error,
+			Description: ErrorManagedImportNotAllowed.ErrorDescription,
+		}
+		sysutils.WriteErrorResponse(r.Context(), w, http.StatusForbidden, errResp)
+		return
+	}
+	ih.handleImport(w, r, true)
+}
+
+func (ih *importHandler) handleImport(w http.ResponseWriter, r *http.Request, managed bool) {
+	// An import writes every resource it carries, which can take longer than the server's write
+	// timeout allows any request.
+	if err := sysutils.ExtendWriteDeadline(w, config.GetServerRuntime().Config.Import.Timeout()); err != nil {
+		ih.logger.Warn(r.Context(),
+			"Could not extend the write deadline of an import; the server's write timeout applies", log.Error(err))
+	}
 	importRequest, err := sysutils.DecodeJSONBody[ImportRequest](r)
 	if err != nil {
 		errResp := apierror.ErrorResponse{
@@ -52,6 +64,7 @@ func (ih *importHandler) HandleImportRequest(w http.ResponseWriter, r *http.Requ
 		sysutils.WriteErrorResponse(r.Context(), w, http.StatusBadRequest, errResp)
 		return
 	}
+	importRequest.Managed = managed
 
 	importResponse, svcErr := ih.service.ImportResources(r.Context(), importRequest)
 	if svcErr != nil {

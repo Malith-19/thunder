@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {render, screen} from '@testing-library/react';
 import {describe, it, expect, vi, beforeEach} from 'vitest';
@@ -53,6 +38,12 @@ vi.mock('@thunderid/contexts', () => ({
   }),
 }));
 
+vi.mock('@thunderid/components', () => ({
+  ServerCapabilitiesProvider: ({children}: {children: React.ReactNode}) => (
+    <div data-testid="capabilities-provider">{children}</div>
+  ),
+}));
+
 vi.mock('@thunderid/react', () => ({
   ThunderIDProvider: ({
     children,
@@ -65,7 +56,9 @@ vi.mock('@thunderid/react', () => ({
     signInOptions,
     preferences,
     sendCookiesInRequests,
+    sendIdTokenInLogoutRequest,
     discovery,
+    endpoints,
     /* eslint-enable react/require-default-props */
   }: {
     children: React.ReactNode;
@@ -77,7 +70,9 @@ vi.mock('@thunderid/react', () => ({
     signInOptions?: Record<string, string>;
     preferences?: Record<string, unknown>;
     sendCookiesInRequests?: boolean;
+    sendIdTokenInLogoutRequest?: boolean;
     discovery?: Record<string, unknown>;
+    endpoints?: Record<string, string>;
   }) => {
     capturedProviderProps = {
       baseUrl,
@@ -88,7 +83,9 @@ vi.mock('@thunderid/react', () => ({
       signInOptions,
       preferences,
       sendCookiesInRequests,
+      sendIdTokenInLogoutRequest,
       discovery,
+      endpoints,
     };
     return (
       <div
@@ -146,6 +143,11 @@ describe('withConfig (console)', () => {
 
     render(<WithConfigComponent />);
     expect(screen.getByTestId('thunderid-provider')).toBeInTheDocument();
+  });
+
+  it('reads the capabilities for every page beneath it', () => {
+    render(<WithConfigComponent />);
+    expect(screen.getByTestId('capabilities-provider')).toContainElement(screen.getByTestId('mock-child'));
   });
 
   it('passes baseUrl from getTrustedIssuerUrl to ThunderIDProvider', () => {
@@ -366,6 +368,64 @@ describe('withConfig (console)', () => {
 
       render(<WithConfigComponent />);
       expect(capturedProviderProps.sendCookiesInRequests).toBe(false);
+    });
+  });
+
+  // --- resource server endpoints ---
+
+  describe('resource server endpoints', () => {
+    it('points the management collections at the resource server when trusted_issuer is configured', () => {
+      mockConfig.trusted_issuer = {hostname: 'localhost', port: 8090, http_only: true};
+      mockGetServerUrl.mockReturnValue('http://localhost:9443/');
+      mockGetTrustedIssuerUrl.mockReturnValue('http://localhost:8090');
+      mockGetTrustedIssuerClientId.mockReturnValue('FEDERATED_CONSOLE');
+      mockGetClientUrl.mockReturnValue('http://localhost:9443/console');
+
+      render(<WithConfigComponent />);
+      expect(capturedProviderProps.endpoints).toEqual({
+        flowExecute: 'http://localhost:9443/flow/execute',
+        flowMeta: 'http://localhost:9443/flow/meta',
+        usersMe: 'http://localhost:9443/users/me',
+        agents: 'http://localhost:9443/agents',
+        applications: 'http://localhost:9443/applications',
+        users: 'http://localhost:9443/users',
+        flows: 'http://localhost:9443/flows',
+        userTypes: 'http://localhost:9443/user-types',
+      });
+    });
+
+    it('does not set endpoints when trusted_issuer is not configured', () => {
+      mockGetServerUrl.mockReturnValue('https://server.example.com');
+      mockGetClientUrl.mockReturnValue('https://client.example.com');
+
+      render(<WithConfigComponent />);
+      expect(capturedProviderProps.endpoints).toBeUndefined();
+    });
+
+    it('lets config.sdk.endpoints override a single endpoint and keeps the rest', () => {
+      mockConfig.trusted_issuer = {hostname: 'localhost', port: 8090, http_only: true};
+      mockConfig.sdk = {endpoints: {flows: 'https://flows.example.com/flows'}};
+      mockGetServerUrl.mockReturnValue('http://localhost:9443');
+      mockGetTrustedIssuerUrl.mockReturnValue('http://localhost:8090');
+      mockGetTrustedIssuerClientId.mockReturnValue('FEDERATED_CONSOLE');
+      mockGetClientUrl.mockReturnValue('http://localhost:9443/console');
+
+      render(<WithConfigComponent />);
+      expect(capturedProviderProps.endpoints).toMatchObject({
+        flows: 'https://flows.example.com/flows',
+        userTypes: 'http://localhost:9443/user-types',
+      });
+    });
+  });
+
+  // --- RP-initiated logout ---
+
+  describe('rp-initiated logout', () => {
+    it('sets sendIdTokenInLogoutRequest=false so the ID token stays out of the sign-out URL', () => {
+      mockGetClientUrl.mockReturnValue('https://client.example.com');
+
+      render(<WithConfigComponent />);
+      expect(capturedProviderProps.sendIdTokenInLogoutRequest).toBe(false);
     });
   });
 

@@ -1,24 +1,23 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
-import {PageLoadingAnimation, SettingsCard, UnsavedChangesBar} from '@thunderid/components';
-import {useToast} from '@thunderid/contexts';
+import {
+  DocumentTitle,
+  PageLoadingAnimation,
+  QueryErrorNotice,
+  SettingsCard,
+  UnsavedChangesBar,
+} from '@thunderid/components';
+import {OrganizationAccessSettings, useOrganizationAccess} from '@thunderid/configure-resource-sharing';
+import {
+  useCapabilitiesContext,
+  useHiddenResources,
+  useProjectScope,
+  useRecordAccess,
+  useToast,
+} from '@thunderid/contexts';
 import {useLogger} from '@thunderid/logger/react';
+import {getErrorMessage, isEqualIgnoringEmpty} from '@thunderid/utils';
 import {
   Alert,
   Box,
@@ -35,7 +34,7 @@ import {
   Typography,
 } from '@wso2/oxygen-ui';
 import {ArrowLeft, Edit} from '@wso2/oxygen-ui-icons-react';
-import {useState, type JSX, type SyntheticEvent} from 'react';
+import {useCallback, useEffect, useMemo, useState, type JSX, type SyntheticEvent} from 'react';
 import {useTranslation} from 'react-i18next';
 import {Link, useNavigate, useParams, useSearchParams} from 'react-router';
 import useGetDefaultResourceServer from '../api/useGetDefaultResourceServer';
@@ -47,6 +46,16 @@ import ResourceServerDeleteDialog from '../components/ResourceServerDeleteDialog
 import SetDefaultResourceServerDialog from '../components/SetDefaultResourceServerDialog';
 import {getResourceServerTypeLabel} from '../config/resource-server-types';
 import useResourceServerRoutes from '../hooks/useResourceServerRoutes';
+import {AuthorizationEngines, isDefaultEligibleType, type AuthorizationEngine} from '../models/resource-server';
+import {isValidMcpServerIdentifier} from '../utils/isValidMcpServerIdentifier';
+
+interface EditedFields {
+  name: string;
+  description: string;
+  identifier: string;
+  authorizationEngine: AuthorizationEngine;
+  pdpConnectionId: string;
+}
 
 interface TabPanelProps {
   children?: React.ReactNode;
@@ -59,6 +68,8 @@ function TabPanel({children = undefined, value, index}: TabPanelProps): JSX.Elem
     <Box
       role="tabpanel"
       hidden={value !== index}
+      id={`resource-server-tabpanel-${index}`}
+      aria-labelledby={`resource-server-tab-${index}`}
       sx={{pt: 3, height: value === index ? 'auto' : 0, overflow: 'hidden'}}
     >
       {value === index && children}
@@ -67,61 +78,133 @@ function TabPanel({children = undefined, value, index}: TabPanelProps): JSX.Elem
 }
 
 const TAB_RESOURCES = 0;
-const TAB_ADVANCED = 1;
+const TAB_ORGANIZATION_ACCESS = 1;
+const TAB_ADVANCED = 2;
 
+/**
+ * A resource server's page. Its body is keyed by the resource server in the URL, so moving to another resource
+ * server starts it afresh: unsaved edits and an Organization Access draft belong to the server they were made for.
+ */
 export default function ResourceServerEditPage(): JSX.Element {
   const {resourceServerId} = useParams<{resourceServerId: string}>();
+  return <ResourceServerEdit key={resourceServerId} resourceServerId={resourceServerId} />;
+}
+
+function ResourceServerEdit({resourceServerId}: {resourceServerId: string | undefined}): JSX.Element {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const routes = useResourceServerRoutes();
   const {t} = useTranslation();
+  const {can} = useCapabilitiesContext();
   const {showToast} = useToast();
   const logger = useLogger('ResourceServerEditPage');
 
   const {data: resourceServer, isLoading, error, refetch} = useGetResourceServer(resourceServerId ?? '');
+  const {readOnly: isReadOnly, canDelete} = useRecordAccess('rs', resourceServer);
   const {data: defaultConfig, isLoading: isDefaultLoading, error: defaultError} = useGetDefaultResourceServer();
   const updateRs = useUpdateResourceServer();
+  const {projectId} = useProjectScope();
+  // Inside a project, a resource server of another project is not shown: the page returns to the list.
+  const isOtherProject = Boolean(projectId && resourceServer && resourceServer.projectId !== projectId);
+  // A hidden resource server is not shown either: a deep link goes to the list instead.
+  const {isHiddenResourceServer} = useHiddenResources();
+  const isHidden = isHiddenResourceServer(resourceServer?.identifier);
+  useEffect(() => {
+    if (isOtherProject || isHidden) void navigate(routes.list(), {replace: true});
+  }, [isOtherProject, isHidden, navigate, routes]);
+
+  // Resolves an error through the `resourceServers` catalog. `t` defaults to the `common`
+  // namespace, so this forwards explicit `ns:` prefixes unchanged and prefixes bare keys with
+  // `resourceServers:`, per getErrorMessage's namespace-resolution contract.
+  const tForErrors = useCallback(
+    (key: string, options?: Record<string, unknown>): string =>
+      t(key.includes(':') ? key : `resourceServers:${key}`, options),
+    [t],
+  );
 
   const initialTab = searchParams.get('tab') === 'advanced' ? TAB_ADVANCED : TAB_RESOURCES;
   const [activeTab, setActiveTab] = useState(initialTab);
+  // The sharing policies load once the Organization Access tab is first opened, then stay loaded for the visit.
+  const [accessTabOpened, setAccessTabOpened] = useState(false);
+  // Held here rather than in its tab, because inactive tabs unmount and the draft must survive them.
+  const organizationAccess = useOrganizationAccess({
+    resourcePath: `resource-servers/${resourceServerId}`,
+    enabled: Boolean(resourceServerId) && accessTabOpened,
+    wordingNamespace: 'resourceServers',
+  });
 
-  const [editedFields, setEditedFields] = useState<Partial<{name: string; description: string; identifier: string}>>(
-    {},
-  );
+  const [editedFields, setEditedFields] = useState<Partial<EditedFields>>({});
   const [isEditingName, setIsEditingName] = useState(false);
   const [isEditingDescription, setIsEditingDescription] = useState(false);
   const [tempName, setTempName] = useState('');
   const [tempDescription, setTempDescription] = useState('');
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [defaultDialogOpen, setDefaultDialogOpen] = useState(false);
+  // One flag over the whole save (resource server update, then access save), so the Organization Access tab stays
+  // locked until the access draft is cleared: an edit made in between would be cleared without being saved.
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handleTabChange = (_e: SyntheticEvent, newValue: number): void => {
     setActiveTab(newValue);
+    if (newValue === TAB_ORGANIZATION_ACCESS) setAccessTabOpened(true);
   };
 
-  const handleFieldChange = (field: 'name' | 'description' | 'identifier', value: string): void => {
-    if (!resourceServer) return;
-    const original =
-      field === 'name'
-        ? resourceServer.name
-        : field === 'description'
-          ? (resourceServer.description ?? '')
-          : (resourceServer.identifier ?? '');
-    if (value === original) {
-      setEditedFields((prev) => {
-        const next = {...prev};
-        delete next[field];
-        return next;
-      });
-    } else {
-      setEditedFields((prev) => ({...prev, [field]: value}));
+  const handleFieldChange = <Field extends keyof EditedFields>(field: Field, value: EditedFields[Field]): void => {
+    if (updateRs.isError) {
+      updateRs.reset(); // a save error is stale once the form changes
     }
+    setEditedFields((prev) => ({...prev, [field]: value}));
   };
 
-  const hasChanges = Object.keys(editedFields).length > 0;
+  // Compare each edited field against its saved value, ignoring empty/null differences and
+  // surrounding whitespace, so typing a value back to its original clears the unsaved bar.
+  const hasFieldChanges = useMemo(() => {
+    const norm = (v: unknown): unknown => (typeof v === 'string' ? v.trim() : v);
+    const originalOf: Record<string, unknown> = {
+      name: resourceServer?.name,
+      description: resourceServer?.description,
+      identifier: resourceServer?.identifier,
+      authorizationEngine: resourceServer?.authorizationEngine?.type ?? AuthorizationEngines.RBAC,
+      pdpConnectionId: resourceServer?.authorizationEngine?.properties?.pdpConnectionId,
+    };
+    return Object.entries(editedFields).some(
+      ([key, value]) => !isEqualIgnoringEmpty(norm(value), norm(originalOf[key])),
+    );
+  }, [editedFields, resourceServer]);
+  const hasChanges = hasFieldChanges || organizationAccess.hasChanges;
+
+  // An MCP identifier must be an http or https URL. Like the backend, only check a value the user changed,
+  // so a saved identifier from before the rule keeps the server editable.
+  const editedIdentifier = editedFields.identifier?.trim() ?? '';
+  const isIdentifierInvalid =
+    resourceServer?.type === 'MCP' &&
+    editedIdentifier.length > 0 &&
+    editedIdentifier !== (resourceServer.identifier ?? '').trim() &&
+    !isValidMcpServerIdentifier(editedIdentifier);
+
+  const saveOrganizationAccess = (): void => {
+    if (!organizationAccess.hasChanges) {
+      setIsSubmitting(false);
+      return;
+    }
+    organizationAccess
+      .save()
+      .catch((err: unknown) => {
+        logger.error("Failed to update the resource server's organization access", {error: err});
+      })
+      .finally(() => setIsSubmitting(false));
+  };
 
   const handleSave = (): void => {
-    if (!resourceServer) return;
+    if (!resourceServer || isSubmitting) return;
+
+    // The resource server is saved first, so a refused organization access change leaves its own settings saved
+    // and only the access draft waiting to be retried. A refused update stops the save before the access is touched.
+    if (!hasFieldChanges) {
+      setIsSubmitting(true);
+      saveOrganizationAccess();
+      return;
+    }
 
     const nextIdentifier =
       'identifier' in editedFields ? (editedFields.identifier ?? '').trim() : (resourceServer.identifier ?? '').trim();
@@ -130,6 +213,14 @@ export default function ResourceServerEditPage(): JSX.Element {
       return;
     }
 
+    const authorizationEngineType =
+      editedFields.authorizationEngine ?? resourceServer.authorizationEngine?.type ?? AuthorizationEngines.RBAC;
+    const pdpConnectionId =
+      'pdpConnectionId' in editedFields
+        ? editedFields.pdpConnectionId
+        : resourceServer.authorizationEngine?.properties?.pdpConnectionId;
+
+    setIsSubmitting(true);
     updateRs.mutate(
       {
         id: resourceServer.id,
@@ -143,16 +234,21 @@ export default function ResourceServerEditPage(): JSX.Element {
               : (resourceServer.description ?? null),
           identifier: 'identifier' in editedFields ? nextIdentifier : resourceServer.identifier,
           ouId: resourceServer.ouId,
+          authorizationEngine: {
+            type: authorizationEngineType,
+            ...(authorizationEngineType === AuthorizationEngines.AUTHZEN_PDP ? {properties: {pdpConnectionId}} : {}),
+          },
         },
       },
       {
         onSuccess: () => {
           setEditedFields({});
           void refetch();
+          saveOrganizationAccess();
         },
         onError: (err: Error) => {
+          setIsSubmitting(false);
           logger.error('Failed to update resource server', {error: err});
-          showToast(t('resourceServers:edit.saveError', 'Failed to save changes.'), 'error');
         },
       },
     );
@@ -160,15 +256,52 @@ export default function ResourceServerEditPage(): JSX.Element {
 
   const listUrl = routes.list();
 
-  if (isLoading) {
-    return <PageLoadingAnimation />;
+  const resourceTypeTitle = t('resourceServers:listing.title', 'Resource servers');
+
+  if (isLoading || isOtherProject || isHidden) {
+    return (
+      <>
+        <DocumentTitle title={resourceTypeTitle} />
+        <PageLoadingAnimation />
+      </>
+    );
   }
 
-  if (error || !resourceServer) {
+  if (error) {
     return (
       <PageContent>
-        <Alert severity="error" sx={{mb: 2}}>
-          {error?.message ?? t('resourceServers:edit.notFound', 'Resource server not found.')}
+        <DocumentTitle title={resourceTypeTitle} />
+        <QueryErrorNotice
+          error={error}
+          t={tForErrors}
+          variant="block"
+          title={t('resourceServers:edit.errorTitle', 'Failed to load resource server')}
+          onRetry={() => void refetch()}
+          action={
+            <Button
+              onClick={() => {
+                (async (): Promise<void> => {
+                  await navigate(listUrl);
+                })().catch((err: unknown) => {
+                  logger.error('Failed to navigate back', {error: err});
+                });
+              }}
+              startIcon={<ArrowLeft size={16} />}
+            >
+              {t('resourceServers:edit.back', 'Back to resource servers')}
+            </Button>
+          }
+        />
+      </PageContent>
+    );
+  }
+
+  if (!resourceServer) {
+    return (
+      <PageContent>
+        <DocumentTitle title={resourceTypeTitle} />
+        <Alert severity="warning" sx={{mb: 2}}>
+          {t('resourceServers:edit.notFound', 'Resource server not found.')}
         </Alert>
         <Button
           startIcon={<ArrowLeft size={16} />}
@@ -193,9 +326,13 @@ export default function ResourceServerEditPage(): JSX.Element {
   // A declarative (read-only) default is locked; the backend rejects any write, so the
   // action can never succeed and must not be offered.
   const isDefaultLocked = isDefaultReady && Boolean(defaultConfig?.readOnly?.resourceServerId);
+  // Only API and custom servers are eligible, as in the list menu and the creation wizard. The badge
+  // above is deliberately not gated on this, so a default set outside the console still shows up.
+  const isDefaultEligible = isDefaultEligibleType(resourceServer.type);
 
   return (
     <PageContent>
+      <DocumentTitle title={resourceServer.name} />
       {resourceServer.isReadOnly && (
         <Alert severity="info" sx={{mb: 2}}>
           {t('common:messages.readOnlyResource', 'This resource is read-only and cannot be modified.')}
@@ -233,7 +370,7 @@ export default function ResourceServerEditPage(): JSX.Element {
             ) : (
               <>
                 <Typography variant="h3">{editedFields.name ?? resourceServer.name}</Typography>
-                {!resourceServer.isReadOnly && (
+                {!isReadOnly && (
                   <IconButton
                     size="small"
                     onClick={() => {
@@ -263,7 +400,7 @@ export default function ResourceServerEditPage(): JSX.Element {
                 />
               </Tooltip>
             )}
-            {isDefaultReady && !isDefault && !isDefaultLocked && (
+            {isDefaultReady && !isDefault && !isDefaultLocked && isDefaultEligible && can('serverconfig', 'update') && (
               <Button variant="contained" size="small" onClick={() => setDefaultDialogOpen(true)}>
                 {t('resourceServers:actions.setAsDefault', 'Set as default')}
               </Button>
@@ -280,20 +417,12 @@ export default function ResourceServerEditPage(): JSX.Element {
                 value={tempDescription}
                 onChange={(e) => setTempDescription(e.target.value)}
                 onBlur={() => {
-                  const trimmedDescription = tempDescription.trim();
-                  const currentValue = editedFields.description ?? resourceServer.description ?? '';
-                  if (trimmedDescription !== currentValue) {
-                    handleFieldChange('description', trimmedDescription);
-                  }
+                  handleFieldChange('description', tempDescription.trim());
                   setIsEditingDescription(false);
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && e.ctrlKey) {
-                    const trimmedDescription = tempDescription.trim();
-                    const currentValue = editedFields.description ?? resourceServer.description ?? '';
-                    if (trimmedDescription !== currentValue) {
-                      handleFieldChange('description', trimmedDescription);
-                    }
+                    handleFieldChange('description', tempDescription.trim());
                     setIsEditingDescription(false);
                   } else if (e.key === 'Escape') {
                     setIsEditingDescription(false);
@@ -310,7 +439,7 @@ export default function ResourceServerEditPage(): JSX.Element {
                     resourceServer.description ??
                     t('resourceServers:edit.noDescription', 'No description')}
                 </Typography>
-                {!resourceServer.isReadOnly && (
+                {!isReadOnly && (
                   <IconButton
                     size="small"
                     onClick={() => {
@@ -333,8 +462,12 @@ export default function ResourceServerEditPage(): JSX.Element {
               variant="outlined"
               sx={{fontSize: '0.7rem'}}
             />
-            {resourceServer.isReadOnly && (
-              <Chip label={t('resourceServers:edit.systemResourceServer', 'System')} size="small" color="default" />
+            {resourceServer.isOwnedByOU === false ? (
+              <Chip label={t('resourceServers:edit.sharedResourceServer', 'Shared')} size="small" variant="outlined" />
+            ) : (
+              resourceServer.isReadOnly && (
+                <Chip label={t('resourceServers:edit.systemResourceServer', 'System')} size="small" color="default" />
+              )
             )}
           </Box>
         </PageTitle.SubHeader>
@@ -356,9 +489,15 @@ export default function ResourceServerEditPage(): JSX.Element {
           sx={{textTransform: 'none'}}
         />
         <Tab
-          label={t('resourceServers:edit.tab.advanced', 'Advanced Settings')}
+          label={t('resourceServers:edit.tab.organizationAccess', 'Organization Access')}
           id="resource-server-tab-1"
           aria-controls="resource-server-tabpanel-1"
+          sx={{textTransform: 'none'}}
+        />
+        <Tab
+          label={t('resourceServers:edit.tab.advanced', 'Advanced')}
+          id="resource-server-tab-2"
+          aria-controls="resource-server-tabpanel-2"
           sx={{textTransform: 'none'}}
         />
       </Tabs>
@@ -372,10 +511,38 @@ export default function ResourceServerEditPage(): JSX.Element {
             }}
           />
         </Box>
+      </TabPanel>
 
-        {!resourceServer.isReadOnly && (
+      <TabPanel value={activeTab} index={TAB_ORGANIZATION_ACCESS}>
+        <OrganizationAccessSettings
+          access={organizationAccess}
+          ownerOuId={resourceServer.ouId}
+          resourceName={resourceServer.name}
+          readOnly={isReadOnly || isSubmitting}
+          errorNamespace="resourceServers"
+        />
+      </TabPanel>
+
+      <TabPanel value={activeTab} index={TAB_ADVANCED}>
+        <AdvancedTab
+          key={resourceServer.id}
+          resourceServer={resourceServer}
+          identifier={editedFields.identifier ?? resourceServer.identifier ?? ''}
+          authorizationEngine={
+            editedFields.authorizationEngine ?? resourceServer.authorizationEngine?.type ?? AuthorizationEngines.RBAC
+          }
+          pdpConnectionId={
+            editedFields.pdpConnectionId ?? resourceServer.authorizationEngine?.properties?.pdpConnectionId ?? ''
+          }
+          isIdentifierInvalid={isIdentifierInvalid}
+          onIdentifierChange={(v) => handleFieldChange('identifier', v)}
+          onAuthorizationEngineChange={(v) => handleFieldChange('authorizationEngine', v)}
+          onPDPConnectionChange={(v) => handleFieldChange('pdpConnectionId', v)}
+        />
+
+        {canDelete && (
           <SettingsCard
-            title={t('resourceServers:edit.dangerZone.title', 'Danger Zone')}
+            title={t('resourceServers:edit.dangerZone.title', 'Danger zone')}
             description={
               resourceServer.type === 'MCP'
                 ? t('resourceServers:edit.dangerZone.descriptionMcp', 'Irreversible actions for this MCP server.')
@@ -421,24 +588,35 @@ export default function ResourceServerEditPage(): JSX.Element {
         />
       </TabPanel>
 
-      <TabPanel value={activeTab} index={TAB_ADVANCED}>
-        <AdvancedTab
-          key={resourceServer.id}
-          resourceServer={resourceServer}
-          identifier={editedFields.identifier ?? resourceServer.identifier ?? ''}
-          onIdentifierChange={(v) => handleFieldChange('identifier', v)}
-        />
-      </TabPanel>
-
-      {hasChanges && (
+      {(hasChanges || isSubmitting) && (
         <UnsavedChangesBar
           message={t('resourceServers:edit.unsavedChanges', 'You have unsaved changes.')}
           resetLabel={t('common:actions.reset', 'Reset')}
           saveLabel={t('common:save', 'Save')}
           savingLabel={t('common:saving', 'Saving…')}
-          isSaving={updateRs.isPending}
-          saveDisabled={resourceServer.isReadOnly}
-          onReset={() => setEditedFields({})}
+          isSaving={isSubmitting || updateRs.isPending || organizationAccess.isSaving}
+          resetDisabled={isSubmitting || updateRs.isPending || organizationAccess.isSaving}
+          saveDisabled={isReadOnly || isIdentifierInvalid}
+          error={
+            (updateRs.error
+              ? getErrorMessage(updateRs.error, tForErrors, 'edit.saveError', 'Failed to save changes.')
+              : undefined) ??
+            (organizationAccess.saveError
+              ? getErrorMessage(
+                  organizationAccess.saveError,
+                  tForErrors,
+                  'edit.organizationAccess.saveError',
+                  'Failed to update organization access. Please try again.',
+                )
+              : undefined)
+          }
+          onReset={() => {
+            if (updateRs.isError) {
+              updateRs.reset(); // a save error is stale once the form resets
+            }
+            setEditedFields({});
+            organizationAccess.reset();
+          }}
           onSave={handleSave}
         />
       )}

@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package ciba
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -29,8 +15,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	authzdetailcommon "github.com/thunder-id/thunderid/internal/authzdetail/common"
 	flowcm "github.com/thunder-id/thunderid/internal/flow/common"
+	"github.com/thunder-id/thunderid/internal/flow/executor"
 	"github.com/thunder-id/thunderid/internal/flow/flowexec"
+	"github.com/thunder-id/thunderid/internal/flow/session"
 	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
 	oauth2const "github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/resourceindicators"
@@ -71,6 +60,8 @@ type cibaService struct {
 	jwtService      jwt.JWTServiceInterface
 	inboundClient   providers.ActorProvider
 	resourceService providers.ResourceServerProvider
+	governance      providers.IdentityGovernanceProvider
+	authzDetails    providers.AuthorizationDetailProvider
 	logger          *log.Logger
 }
 
@@ -81,6 +72,8 @@ func newCIBAService(
 	jwtService jwt.JWTServiceInterface,
 	actorProvider providers.ActorProvider,
 	resourceService providers.ResourceServerProvider,
+	governance providers.IdentityGovernanceProvider,
+	authzDetails providers.AuthorizationDetailProvider,
 	cfg oauthconfig.Config,
 ) CIBAServiceInterface {
 	return &cibaService{
@@ -90,6 +83,8 @@ func newCIBAService(
 		jwtService:      jwtService,
 		inboundClient:   actorProvider,
 		resourceService: resourceService,
+		governance:      governance,
+		authzDetails:    authzDetails,
 		logger:          log.GetLogger().With(log.String(log.LoggerKeyComponentName, "CIBAService")),
 	}
 }
@@ -122,15 +117,28 @@ func (s *cibaService) InitiateBackchannelAuth(
 
 	expiresIn := resolveExpiresIn(request.RequestedExpiry)
 
+	requestedDetails, encodedDetails, errResp, err := oauth2utils.PrepareAuthorizationDetails(
+		ctx, s.authzDetails, json.RawMessage(request.AuthorizationDetails))
+	if errResp != nil {
+		return nil, &CIBAError{Code: errResp.Error, Message: errResp.ErrorDescription}
+	}
+	if err != nil {
+		s.logger.Error(ctx, "Failed to encode authorization details", log.Error(err))
+		return nil, &CIBAError{
+			Code:    oauth2const.ErrorServerError,
+			Message: "Failed to process backchannel authentication request",
+		}
+	}
+
 	// Separate OIDC (standard) and permission scopes — mirrors the authorization_code path exactly.
 	// auth code uses SeparateOIDCAndNonOIDCScopes + ResolveAndDownscope; no scopeValidator needed.
 	oidcScopes, permissionScopes := oauth2utils.SeparateOIDCAndNonOIDCScopes(request.Scope, oauthApp.ScopeClaims)
 
 	// Bind the request to a single target resource server before consent, mirroring authorization_code.
-	// OIDC-only (no resource, no permission scopes) stays unbound; a permission-bearing request resolves
-	// an explicit resource or the configured default, rejecting with invalid_target when none applies.
+	// OIDC-only (no resource, permission scopes or authorization details) stays unbound; any other request
+	// resolves an explicit resource or the configured default, rejecting with invalid_target when none applies.
 	targetRS, rsErr := resourceindicators.ResolveAudienceBinding(
-		ctx, s.resourceService, request.Resources, permissionScopes)
+		ctx, s.resourceService, request.Resources, permissionScopes, len(requestedDetails) > 0)
 	if rsErr != nil {
 		return nil, &CIBAError{Code: rsErr.Error, Message: rsErr.ErrorDescription}
 	}
@@ -147,7 +155,8 @@ func (s *cibaService) InitiateBackchannelAuth(
 		effectiveResources = []string{targetRS.Identifier}
 		resourceServerIdentifier = targetRS.Identifier
 	}
-	cacheTTL := strconv.FormatInt(s.resolveUserAttributesCacheTTL(oauthApp), 10)
+	cacheTTL := strconv.FormatInt(
+		tokenservice.ResolveUserAttributesCacheTTL(s.cfg, oauthApp, oauth2const.CIBAMaxExpiresInSeconds), 10)
 
 	// authReqID is injected into runtime data for two reasons:
 	//   a) auth_assert_executor binds it as the authorization_request_id claim in the assertion JWT,
@@ -159,8 +168,11 @@ func (s *cibaService) InitiateBackchannelAuth(
 		bindingMessage = defaultBindingMessage(authReqID)
 	}
 
+	// The user approves on another device, so the session records this client rather than that one.
+	client := session.ClientInfoFrom(ctx)
 	runtimeData := map[string]string{
 		flowcm.RuntimeKeyAuthorizationRequestID:      authReqID,
+		flowcm.RuntimeKeyCallbackType:                string(providers.GrantTypeCIBA),
 		flowcm.RuntimeKeyClientID:                    oauthApp.ClientID,
 		flowcm.RuntimeKeyRequestedPermissions:        utils.StringifyStringArray(permissionScopes, " "),
 		flowcm.RuntimeKeyResourceServerIdentifier:    resourceServerIdentifier,
@@ -170,9 +182,14 @@ func (s *cibaService) InitiateBackchannelAuth(
 		flowcm.RuntimeKeyUserAttributesCacheTTLSeconds: cacheTTL,
 		flowcm.RuntimeKeyBindingMessage:                bindingMessage,
 		flowcm.RuntimeKeyForceConsentReprompt:          "true",
+		flowcm.RuntimeKeyInitiatorClientIP:             client.IP,
+		flowcm.RuntimeKeyInitiatorUserAgent:            client.UserAgent,
 	}
 	if request.ACRValues != "" {
 		runtimeData[flowcm.RuntimeKeyRequestedAuthClasses] = request.ACRValues
+	}
+	if len(requestedDetails) > 0 {
+		runtimeData[flowcm.RuntimeKeyRequestedAuthorizationDetails] = encodedDetails
 	}
 
 	loginHint := request.LoginHint
@@ -194,7 +211,7 @@ func (s *cibaService) InitiateBackchannelAuth(
 		},
 		InitiatorRequest: &providers.InitiatorRequest{
 			Headers:     utils.FilterSensitiveHeaders(request.Headers),
-			QueryParams: request.QueryParams,
+			QueryParams: utils.FilterSensitiveQueryParams(request.QueryParams),
 		},
 	})
 	if flowErr != nil {
@@ -207,7 +224,7 @@ func (s *cibaService) InitiateBackchannelAuth(
 	}
 
 	if flowStep.Status == providers.FlowStatusError {
-		return nil, mapFlowErrorToCIBAError(flowStep.Error.Error.DefaultValue)
+		return nil, mapFlowErrorToCIBAError(flowStep.Error.Code)
 	}
 
 	now := time.Now()
@@ -218,6 +235,8 @@ func (s *cibaService) InitiateBackchannelAuth(
 		Resources:      effectiveResources,
 		State:          CIBAStatePending,
 		ExpiryTime:     now.Add(time.Duration(expiresIn) * time.Second),
+
+		AuthorizationDetails: requestedDetails,
 	}
 	if storeErr := s.store.Add(ctx, cibaRequest); storeErr != nil {
 		s.logger.Error(ctx, "Failed to store CIBA authentication request", log.Error(storeErr))
@@ -234,10 +253,13 @@ func (s *cibaService) InitiateBackchannelAuth(
 	}, nil
 }
 
-// HandleCallback verifies the flow assertion, enforces the sub binding, and marks the request authenticated.
-func (s *cibaService) HandleCallback(ctx context.Context, authReqID, assertion string) *CIBAError {
+// loadPendingRequestForCallback loads the request a flow callback refers to and verifies the assertion
+// against it: the request must exist, still be pending and unexpired, and the assertion must carry a
+// valid signature for the owning client's audience. Shared by the success and failure callbacks.
+func (s *cibaService) loadPendingRequestForCallback(
+	ctx context.Context, authReqID, assertion string) (*CIBAAuthRequest, *CIBAError) {
 	if authReqID == "" || assertion == "" {
-		return &CIBAError{
+		return nil, &CIBAError{
 			Code:    oauth2const.ErrorInvalidRequest,
 			Message: "auth_req_id and assertion are required",
 		}
@@ -246,26 +268,26 @@ func (s *cibaService) HandleCallback(ctx context.Context, authReqID, assertion s
 	record, err := s.store.GetByID(ctx, authReqID)
 	if err != nil {
 		if errors.Is(err, ErrCIBARequestNotFound) {
-			return &CIBAError{
+			return nil, &CIBAError{
 				Code:    oauth2const.ErrorInvalidRequest,
 				Message: "Invalid auth_req_id",
 			}
 		}
 		s.logger.Error(ctx, "Failed to retrieve CIBA authentication request", log.Error(err))
-		return &CIBAError{
+		return nil, &CIBAError{
 			Code:    oauth2const.ErrorServerError,
 			Message: "Failed to process backchannel authentication callback",
 		}
 	}
 
 	if record.State != CIBAStatePending {
-		return &CIBAError{
+		return nil, &CIBAError{
 			Code:    oauth2const.ErrorInvalidRequest,
 			Message: "Backchannel authentication request is not pending",
 		}
 	}
 	if record.ExpiryTime.Before(time.Now()) {
-		return &CIBAError{
+		return nil, &CIBAError{
 			Code:    oauth2const.ErrorExpiredToken,
 			Message: "Backchannel authentication request has expired",
 		}
@@ -273,15 +295,34 @@ func (s *cibaService) HandleCallback(ctx context.Context, authReqID, assertion s
 
 	// Resolve the owning client to obtain the expected audience (the app entity ID used as the
 	// assertion `aud`) for defense-in-depth audience validation during signature verification.
-	expectedAud := s.resolveExpectedAudience(ctx, record.ClientID)
+	expectedAud, cibaErr := s.resolveExpectedAudience(ctx, record.ClientID)
+	if cibaErr != nil {
+		if cibaErr.Code == oauth2const.ErrorServerError {
+			s.failUncheckedRequest(ctx, authReqID, assertion)
+		}
+		return nil, cibaErr
+	}
 
 	if verifyErr := s.jwtService.VerifyJWT(ctx, assertion, expectedAud, ""); verifyErr != nil {
 		s.logger.Debug(ctx, "Assertion verification failed",
 			log.String("error", verifyErr.Error.DefaultValue))
-		return &CIBAError{
+		return nil, &CIBAError{
 			Code:    oauth2const.ErrorInvalidRequest,
 			Message: "Invalid assertion signature",
 		}
+	}
+
+	return record, nil
+}
+
+// HandleCallback verifies the flow assertion and applies its outcome to the request. The assertion is
+// either an authentication assertion from a completed flow or a signed error assertion minted when the
+// flow terminated in failure; only the latter carries the flow error type claim, so that claim selects
+// the branch.
+func (s *cibaService) HandleCallback(ctx context.Context, authReqID, assertion string) *CIBAError {
+	record, cibaErr := s.loadPendingRequestForCallback(ctx, authReqID, assertion)
+	if cibaErr != nil {
+		return cibaErr
 	}
 
 	claims, authTime, decodeErr := decodeAttributesFromAssertion(assertion)
@@ -292,6 +333,21 @@ func (s *cibaService) HandleCallback(ctx context.Context, authReqID, assertion s
 			Message: "Failed to process backchannel authentication callback",
 		}
 	}
+
+	if claims.flowErrorType != "" {
+		// Cannot fail: the same assertion decoded successfully above.
+		errClaims, _ := oauth2utils.DecodeFlowErrorAssertionClaims(assertion)
+		return s.handleFailedCallback(ctx, record, errClaims)
+	}
+
+	return s.handleSuccessCallback(ctx, record, claims, authTime)
+}
+
+// handleSuccessCallback enforces the sub binding of a verified authentication assertion and marks the
+// request authenticated.
+func (s *cibaService) handleSuccessCallback(ctx context.Context, record *CIBAAuthRequest,
+	claims assertionClaims, authTime time.Time) *CIBAError {
+	authReqID := record.AuthReqID
 
 	// Bind the assertion to this specific CIBA request. The auth_req_id is threaded through the
 	// flow runtime data into the assertion as the authorization_request_id claim; requiring it to
@@ -330,8 +386,42 @@ func (s *cibaService) HandleCallback(ctx context.Context, authReqID, assertion s
 		append(utils.ParseStringArray(record.StandardScopes, " "), permissionScopeList...),
 		" ")
 
-	if markErr := s.store.MarkAuthenticated(ctx, authReqID, claims.userID, authorizedScopes,
-		claims.attributeCacheID, claims.completedACR, authTime); markErr != nil {
+	// A flow that did not decide on the requested details is denied rather than issuing unapproved ones.
+	var grantedDetails []providers.AuthorizationDetail
+	if len(record.AuthorizationDetails) > 0 {
+		if claims.grantedAuthorizationDetails == nil {
+			s.logger.Debug(ctx, "The flow did not record a decision on the authorization details")
+			const description = "Authorization details were not approved"
+			if err := s.store.MarkFailed(ctx, authReqID, CIBAStateDenied, description); err != nil {
+				s.logger.Error(ctx, "Failed to deny CIBA authentication request", log.Error(err))
+			}
+			return &CIBAError{Code: oauth2const.ErrorAccessDenied, Message: description}
+		}
+		grantedDetails = claims.grantedAuthorizationDetails
+	}
+
+	binding, err := tokenservice.ResolveBinding(providers.GrantTypeCIBA,
+		tokenservice.SessionBinding{SessionID: claims.sessionID, TokenFamilyID: claims.tokenFamilyID})
+	if err != nil {
+		s.logger.Error(ctx, "Failed to resolve the CIBA grant's binding", log.Error(err))
+		return &CIBAError{
+			Code:    oauth2const.ErrorServerError,
+			Message: "Failed to process backchannel authentication callback",
+		}
+	}
+
+	if markErr := s.store.MarkAuthenticated(ctx, authReqID, &CIBAApproval{
+		UserID:               claims.userID,
+		SubjectID:            claims.subjectID,
+		SubjectCategory:      claims.subjectCategory,
+		AuthorizedScopes:     authorizedScopes,
+		AttributeCacheID:     claims.attributeCacheID,
+		CompletedACR:         claims.completedACR,
+		SessionID:            binding.SessionID,
+		TokenFamilyID:        binding.TokenFamilyID,
+		AuthTime:             authTime,
+		AuthorizationDetails: grantedDetails,
+	}); markErr != nil {
 		s.logger.Error(ctx, "Failed to mark CIBA authentication request as authenticated",
 			log.Error(markErr))
 		return &CIBAError{
@@ -343,27 +433,117 @@ func (s *cibaService) HandleCallback(ctx context.Context, authReqID, assertion s
 	return nil
 }
 
-// resolveExpectedAudience resolves the app entity ID for the given client ID, which the flow uses
-// as the assertion `aud`. It returns an empty string (skipping the audience check) on lookup
-// failure; the authorization_request_id binding remains the primary protection in that case.
-func (s *cibaService) resolveExpectedAudience(ctx context.Context, clientID string) string {
-	app, svcErr := s.inboundClient.GetOAuthClientByClientID(ctx, clientID)
-	if svcErr != nil {
-		s.logger.Warn(ctx, "Failed to resolve client for audience validation; skipping audience check",
-			log.String("error", svcErr.Error.DefaultValue))
-		return ""
+// handleFailedCallback marks the request DENIED (end-user failure) or FAILED (server-side failure) for
+// a verified error assertion, so the polling token endpoint returns access_denied or a 500. It returns
+// nil once the state transition succeeds; the *CIBAError return only reports whether the callback op
+// itself succeeded.
+func (s *cibaService) handleFailedCallback(
+	ctx context.Context, record *CIBAAuthRequest, claims oauth2utils.FlowErrorAssertionClaims) *CIBAError {
+	authReqID := record.AuthReqID
+
+	// Bind the assertion to this specific CIBA request (same protection as the success callback).
+	if claims.AuthorizationRequestID != record.AuthReqID {
+		s.logger.Debug(ctx, "Error assertion is not bound to the backchannel authentication request",
+			log.MaskedString("auth_req_id", authReqID))
+		return &CIBAError{
+			Code:    oauth2const.ErrorInvalidRequest,
+			Message: "Error assertion does not match the backchannel authentication request",
+		}
 	}
-	if app == nil {
-		return ""
+
+	targetState := CIBAStateFailed
+	if claims.ErrorType == flowcm.FlowErrorTypeEndUser {
+		targetState = CIBAStateDenied
+	} else if !s.cfg.OAuth.SendServerErrorsToClientEnabled() {
+		// The deployment opts out of reporting server errors. There is no error page to fall back
+		// to here, so the request is left pending for the polling client to time out on.
+		s.logger.Debug(ctx, "Not failing backchannel authentication request on a server error",
+			log.String("flowErrorType", claims.ErrorType))
+		return nil
 	}
-	return app.ID
+	s.logger.Debug(ctx, "Failing backchannel authentication request",
+		log.String("state", string(targetState)),
+		log.String("flowErrorType", claims.ErrorType),
+		log.String("flowErrorDescription", claims.Description))
+	if err := s.store.MarkFailed(ctx, authReqID, targetState, ""); err != nil {
+		if errors.Is(err, ErrCIBARequestNotPending) {
+			s.logger.Debug(ctx, "Backchannel authentication request left the pending state before it could be failed")
+			return &CIBAError{
+				Code:    oauth2const.ErrorInvalidRequest,
+				Message: "Backchannel authentication request is not pending",
+			}
+		}
+		s.logger.Error(ctx, "Failed to update CIBA authentication request state",
+			log.String("state", string(targetState)), log.Error(err))
+		return &CIBAError{
+			Code:    oauth2const.ErrorServerError,
+			Message: "Failed to process backchannel authentication callback",
+		}
+	}
+	return nil
 }
 
-// mapFlowErrorToCIBAError maps a flow failure reason to the appropriate CIBA error.
-// User-not-found and ambiguous-user failures map to unknown_user_id per CIBA Core 1.0 §7.3.
-func mapFlowErrorToCIBAError(failureReason string) *CIBAError {
-	switch failureReason {
-	case "User not found", "User identity is ambiguous":
+// failUncheckedRequest marks a pending request FAILED when its client could not be resolved or its
+// access could not be checked, so the polling client stops waiting. The assertion must still verify,
+// without the audience, and be bound to the request. A deployment that does not report server errors
+// leaves the request pending, as handleFailedCallback does.
+func (s *cibaService) failUncheckedRequest(ctx context.Context, authReqID, assertion string) {
+	if !s.cfg.OAuth.SendServerErrorsToClientEnabled() {
+		return
+	}
+	if verifyErr := s.jwtService.VerifyJWT(ctx, assertion, "", ""); verifyErr != nil {
+		return
+	}
+	claims, _, decodeErr := decodeAttributesFromAssertion(assertion)
+	if decodeErr != nil || claims.authReqID != authReqID {
+		return
+	}
+	s.logger.Debug(ctx, "Failing backchannel authentication request; its client could not be checked",
+		log.MaskedString("auth_req_id", authReqID))
+	if err := s.UpdateState(ctx, authReqID, CIBAStateFailed); err != nil {
+		s.logger.Error(ctx, "Failed to update CIBA authentication request state",
+			log.String("state", string(CIBAStateFailed)), log.Error(err))
+	}
+}
+
+// resolveExpectedAudience resolves the app entity ID for the given client ID, which the flow uses
+// as the assertion `aud`. It returns an empty string (skipping the audience check) when the client no
+// longer exists; the authorization_request_id binding remains the primary protection in that case. A
+// failed lookup or a held client refuses the callback.
+func (s *cibaService) resolveExpectedAudience(ctx context.Context, clientID string) (string, *CIBAError) {
+	app, svcErr := s.inboundClient.GetOAuthClientByClientID(ctx, clientID)
+	if svcErr != nil {
+		return "", &CIBAError{
+			Code:    oauth2const.ErrorServerError,
+			Message: "Failed to process backchannel authentication callback",
+		}
+	}
+	if app == nil {
+		return "", nil
+	}
+
+	held, svcErr := oauth2utils.IsClientHeld(ctx, s.governance, app)
+	if svcErr != nil {
+		return "", &CIBAError{
+			Code:    oauth2const.ErrorServerError,
+			Message: "Failed to process backchannel authentication callback",
+		}
+	}
+	if held {
+		s.logger.Debug(ctx, "Refusing a backchannel authentication callback for an unavailable application")
+		return "", &CIBAError{
+			Code:    oauth2const.ErrorUnauthorizedClient,
+			Message: "This application is currently unavailable",
+		}
+	}
+	return app.ID, nil
+}
+
+// mapFlowErrorToCIBAError maps a flow failure to the appropriate CIBA error.
+// Not-found and ambiguous-identity failures map to unknown_user_id per CIBA Core 1.0 §7.3.
+func mapFlowErrorToCIBAError(failureCode string) *CIBAError {
+	switch failureCode {
+	case executor.ErrEntityNotFound.Code, executor.ErrAmbiguousEntityIdentity.Code:
 		return &CIBAError{
 			Code:    oauth2const.ErrorUnknownUserID,
 			Message: "Unable to resolve the user for the provided login_hint",
@@ -378,9 +558,22 @@ func mapFlowErrorToCIBAError(failureReason string) *CIBAError {
 
 // validateIDTokenHint decodes and validates the id_token_hint, returning the subject claim on success.
 func (s *cibaService) validateIDTokenHint(ctx context.Context, idTokenHint string) (string, *CIBAError) {
+	// A hint must carry the generic JWT type ID tokens use, which keeps out access, refresh and logout tokens.
+	header, err := jwt.DecodeJWTHeader(idTokenHint)
+	if err != nil {
+		return "", &CIBAError{Code: oauth2const.ErrorInvalidRequest, Message: "id_token_hint is not a valid JWT"}
+	}
+	if typ, _ := header["typ"].(string); typ != jwt.TokenTypeJWT {
+		return "", &CIBAError{Code: oauth2const.ErrorInvalidRequest, Message: "id_token_hint is not an ID token"}
+	}
 	payload, err := jwt.DecodeJWTPayload(idTokenHint)
 	if err != nil {
 		return "", &CIBAError{Code: oauth2const.ErrorInvalidRequest, Message: "id_token_hint is not a valid JWT"}
+	}
+	// Refresh tokens minted before rt+jwt share the generic type with ID tokens; this claim marks them.
+	// TODO: Remove on the next major version, once no pre-rt+jwt refresh token can still be valid.
+	if _, isRefreshToken := payload[oauth2const.ClaimAccessTokenSubject]; isRefreshToken {
+		return "", &CIBAError{Code: oauth2const.ErrorInvalidRequest, Message: "id_token_hint is not an ID token"}
 	}
 
 	configuredIssuer := s.cfg.JWT.Issuer
@@ -505,23 +698,6 @@ func defaultBindingMessage(authReqID string) string {
 	return "An authentication request has been initiated on your behalf. Code: " + code + ". Please review and confirm."
 }
 
-// resolveUserAttributesCacheTTL determines the TTL for caching user attributes during the flow.
-// It mirrors the authorization code path: the largest of the access and refresh token (if allowed)
-// validity periods is the base, plus the CIBA request lifetime to cover the poll window, plus a
-// fixed buffer. Setting this in the flow runtime data is what makes the auth assertion cache the
-// resolved attributes and emit the aci claim (consumed by the CIBA callback).
-func (s *cibaService) resolveUserAttributesCacheTTL(app *providers.OAuthClient) int64 {
-	maxTTL := tokenservice.ResolveTokenConfig(
-		s.cfg, app, tokenservice.TokenTypeAccess, app.UserAccessTokenConfig().ValidityPeriodOrZero()).ValidityPeriod
-	if app.IsAllowedGrantType(providers.GrantTypeRefreshToken) {
-		refreshTTL := tokenservice.ResolveTokenConfig(s.cfg, app, tokenservice.TokenTypeRefresh, 0).ValidityPeriod
-		if refreshTTL > maxTTL {
-			maxTTL = refreshTTL
-		}
-	}
-	return maxTTL + oauth2const.CIBAMaxExpiresInSeconds + oauth2const.AttributeCacheTTLBufferSeconds
-}
-
 // GetByAuthReqID retrieves a CIBA authentication request by ID. Used by the grant handler at the
 // token endpoint to check request state without exposing the store directly.
 func (s *cibaService) GetByAuthReqID(ctx context.Context, authReqID string) (*CIBAAuthRequest, error) {
@@ -553,8 +729,15 @@ func decodeAttributesFromAssertion(assertion string) (assertionClaims, time.Time
 
 	claims := assertionClaims{
 		userID:           base.UserID,
+		subjectID:        base.SubjectID,
 		attributeCacheID: base.AttributeCacheID,
 		completedACR:     base.CompletedACR,
+		sessionID:        base.SessionID,
+		tokenFamilyID:    base.TokenFamilyID,
+	}
+
+	if v, ok := payload[oauth2const.ClaimSubjectType].(string); ok {
+		claims.subjectCategory = v
 	}
 
 	if v, ok := payload[oauth2const.ClaimAuthorizationRequestID]; ok {
@@ -567,6 +750,23 @@ func decodeAttributesFromAssertion(assertion string) (assertionClaims, time.Time
 
 	if v, ok := payload["authorized_permissions"].(string); ok {
 		claims.authorizedPermissions = v
+	}
+
+	// Read from the claim's JSON text so numbers are kept exactly.
+	grantedClaim, hasGranted, err := jwt.DecodeJWTClaim(assertion, oauth2const.ClaimGrantedAuthorizationDetails)
+	if err != nil {
+		return assertionClaims{}, time.Time{}, err
+	}
+	if hasGranted {
+		granted, err := authzdetailcommon.GrantedFromClaim(grantedClaim)
+		if err != nil {
+			return assertionClaims{}, time.Time{}, err
+		}
+		claims.grantedAuthorizationDetails = granted
+	}
+
+	if v, ok := payload[flowcm.ClaimFlowErrorType].(string); ok {
+		claims.flowErrorType = v
 	}
 
 	return claims, base.AuthTime, nil

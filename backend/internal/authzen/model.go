@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authzen
 
@@ -53,9 +38,37 @@ type AccessEvaluationResponse struct {
 	Context  map[string]interface{} `json:"context,omitempty"`
 }
 
-// AccessEvaluationsRequest represents a batched AuthZEN access evaluations request.
+// AccessEvaluationsRequest represents a batched AuthZEN access evaluations request. The top-level
+// subject, action, resource and context are defaults; an evaluation that carries its own replaces
+// the default for that evaluation.
 type AccessEvaluationsRequest struct {
-	Evaluations []AccessEvaluationRequest `json:"evaluations"`
+	Subject     Subject                 `json:"subject,omitzero"`
+	Action      Action                  `json:"action,omitzero"`
+	Resource    Resource                `json:"resource,omitzero"`
+	Context     map[string]interface{}  `json:"context,omitempty"`
+	Evaluations []AccessEvaluationsItem `json:"evaluations"`
+	Options     EvaluationsOptions      `json:"options,omitzero"`
+}
+
+// AccessEvaluationsItem is one evaluation of a batched request. A member it leaves out is nil and
+// takes the request's top-level default; a member it sends, even an empty one, is used as sent.
+type AccessEvaluationsItem struct {
+	Subject  *Subject               `json:"subject,omitempty"`
+	Resource *Resource              `json:"resource,omitempty"`
+	Action   *Action                `json:"action,omitempty"`
+	Context  map[string]interface{} `json:"context,omitempty"`
+}
+
+// Values of the evaluations_semantic batch option.
+const (
+	evaluationsSemanticExecuteAll          = "execute_all"
+	evaluationsSemanticDenyOnFirstDeny     = "deny_on_first_deny"
+	evaluationsSemanticPermitOnFirstPermit = "permit_on_first_permit"
+)
+
+// EvaluationsOptions holds the options of a batched access evaluations request.
+type EvaluationsOptions struct {
+	EvaluationsSemantic string `json:"evaluations_semantic,omitempty"`
 }
 
 // AccessEvaluationsResponse represents a batched AuthZEN access evaluations response.

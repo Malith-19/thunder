@@ -6,9 +6,9 @@ persona: iam
 description: Deploy to a Kubernetes cluster using Helm, with PostgreSQL for production and SQLite for single-node setups.
 ---
 
-import {NextSteps, NextStepsCard} from '../../../src/components/NextSteps';
-import {K8sArchDiagram} from '../../../src/components/K8sArchDiagram';
-import RepoLink from '../../../src/components/RepoLink';
+import {NextSteps, NextStepsCard} from '@site/src/components/NextSteps';
+import {K8sArchDiagram} from '@site/src/components/K8sArchDiagram';
+import RepoLink from '@site/src/components/RepoLink';
 
 # Deploy <ProductName /> on Kubernetes
 
@@ -277,20 +277,24 @@ configuration:
   database:
     config:
       type: sqlite
-      sqlitePath: database/configdb.db
-      sqliteOptions: "_journal_mode=WAL&_busy_timeout=5000&_pragma=foreign_keys(1)"
+      sqlite:
+        path: database/configdb.db
+        options: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
     runtime_transient:
       type: sqlite
-      sqlitePath: database/runtime_transient.db
-      sqliteOptions: "_journal_mode=WAL&_busy_timeout=5000&_pragma=foreign_keys(1)"
+      sqlite:
+        path: database/runtime_transient.db
+        options: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
     entity:
       type: sqlite
-      sqlitePath: database/entitydb.db
-      sqliteOptions: "_journal_mode=WAL&_busy_timeout=5000&_pragma=foreign_keys(1)"
+      sqlite:
+        path: database/entitydb.db
+        options: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
     runtime_persistent:
       type: sqlite
-      sqlitePath: database/runtime_persistent.db
-      sqliteOptions: "_journal_mode=WAL&_busy_timeout=5000&_pragma=foreign_keys(1)"
+      sqlite:
+        path: database/runtime_persistent.db
+        options: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 ```
 
 SQLite database files are stored inside the pod by default. To persist data across restarts and rescheduling, enable a PersistentVolumeClaim in the Helm values:
@@ -304,6 +308,128 @@ persistence:
 ```
 
 Set `replicaCount: 1` when using SQLite: multiple replicas writing to the same SQLite files will corrupt the database.
+
+## Application Configuration
+
+The `configuration` block in your values file becomes the server's `deployment.yaml`. Any setting you omit keeps its built-in default. For the full setting reference, see [Configuration](../../configuration). The sections below cover the settings most Kubernetes deployments set.
+
+### Email
+
+After the deployment is running, configure an email provider and select it on each email step in your flows. See [Configure an Email Provider](../../../guides/notifications/email-providers).
+
+:::warning
+If you are upgrading from an earlier chart version, note your `configuration.email.smtp` values, then remove `configuration.email` from your values file before you upgrade. The chart does not render while `configuration.email.smtp.host` is set. After the upgrade, create an email provider from the values you noted. The chart also no longer creates the `smtp-password` Secret key or injects `SMTP_PASSWORD`. For a setting-by-setting mapping, see [Migrate From `email.smtp`](../../../guides/notifications/email-providers#migrate-from-emailsmtp).
+:::
+
+### Logging
+
+<ProductName /> writes logs to the console (stdout), where your cluster log collector reads them from the pod. Change the level under `configuration.log`:
+
+```yaml
+configuration:
+  log:
+    level: debug
+```
+
+To emit structured logs for a collector, set the format to `json`. The format applies to every output, so console logs become JSON without enabling file output:
+
+```yaml
+configuration:
+  log:
+    level: info
+    output:
+      file:
+        format: json
+```
+
+Each record then carries `time`, `level`, and `msg`, plus the fields for that record:
+
+```json
+{"time":"2026-01-15T06:34:35.496711511Z","level":"INFO","msg":"ThunderID Server started","startup_time":"200.978709ms"}
+{"time":"2026-01-15T06:34:37.179445303Z","level":"INFO","msg":"10.244.0.1 - - [15/Jan/2026:06:34:37 +0000] GET /health/readiness HTTP/1.1 200 167 0 a8616cbe-a820-410e-8517-6ebfbfed16d6","trace_id":"a8616cbe-a820-410e-8517-6ebfbfed16d6"}
+```
+
+Access log records hold the full request line in `msg` as preformatted text. The method, status, and latency are not separate fields, so a collector cannot filter on them without parsing `msg`.
+
+File output stays off by default. The container root filesystem is read-only, and the only writable path is `/tmp`, which the chart mounts as an `emptyDir` volume. Point `path` there to enable file output without changing the security context:
+
+```yaml
+configuration:
+  log:
+    output:
+      console:
+        enabled: true
+      file:
+        enabled: true
+        path: /tmp/logs
+        rotation:
+          maxBackups: 5
+```
+
+An `emptyDir` volume lives and dies with the pod, so these files disappear on restart or rescheduling. Keep console output enabled and collect logs from the pod for anything you need to retain. To write elsewhere, set `deployment.securityContext.readOnlyRootFilesystem` to `false`.
+
+:::warning
+Enabling file output with a `path` the container cannot create stops the server from starting. The pod enters `CrashLoopBackOff` and logs `rollingfile: failed to create directory`.
+:::
+
+### Deployment Identifier
+
+<ProductName /> scopes every record it stores to a deployment identifier. Set `configuration.server.identifier` to give each deployment its own scope when several of them share one database:
+
+```yaml
+configuration:
+  server:
+    identifier: eu-production
+```
+
+When you leave it empty, the server uses `default-deployment`.
+
+### Account Lock Policy
+
+Set the deployment's automatic account lock policy under `configuration.accountAccess`, in camelCase, with one block for `user` and one for `agent`. The chart's `values.yaml` carries the product defaults, so override only the keys you need:
+
+```yaml
+configuration:
+  accountAccess:
+    user:
+      default:
+        threshold: 3
+        lockDurationsSeconds: [600, 3600]
+      notifications:
+        onLock:
+          email:
+            enabled: false
+```
+
+This value is the base of the `accountAccess` section. A change made later through the Console or the API is stored as a separate layer over it. For every key and its default, see [Account Access](../../configuration#account-access).
+
+### Resource Store Modes
+
+Set a storage mode per resource type so <ProductName /> reads mounted declarative resources at startup. Use `configuration.stores`:
+
+```yaml
+declarativeResources:
+  enabled: true
+  configMap:
+    name: declarative-resources
+
+configuration:
+  stores:
+    application: composite
+    identity_provider: composite
+```
+
+Each mode is `mutable`, `declarative`, or `composite`. Helm rejects any other value at install time. The supported keys are `user`, `group`, `role`, `theme`, `layout`, `translation`, `agent`, `user_type`, `organization_unit`, `identity_provider`, `application`, `server_config`, and `resource`.
+
+The `flow`, `openid4vp`, and `openid4vci` resources take their mode on their own section instead:
+
+```yaml
+configuration:
+  flow:
+    store: composite
+```
+
+A mode you leave unset follows `declarativeResources.enabled`. For what each mode means and how <ProductName /> resolves resource files, see [Declarative Resources](../../configuration#declarative-resources).
 
 ## Cryptographic Material
 

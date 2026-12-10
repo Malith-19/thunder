@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package serverconfig
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -130,4 +116,17 @@ func (suite *CacheBackedStoreTestSuite) TestUpsertServerConfig_CacheDeleteError_
 
 func (suite *CacheBackedStoreTestSuite) TestNewCachedBackStore() {
 	assert.NotNil(suite.T(), newCachedBackStore(suite.mockInner, suite.mockCache))
+}
+
+// A conditional write drops the cached layer whether or not it wrote, so a lost write reads the database
+// next.
+func (suite *CacheBackedStoreTestSuite) TestReplaceServerConfigIf_InvalidatesKey() {
+	cfg := ServerConfig{Name: ConfigNameCORS, Value: corsValue}
+	suite.mockInner.EXPECT().ReplaceServerConfigIf(mock.Anything, cfg, json.RawMessage(nil)).Return(false, nil)
+	suite.mockCache.EXPECT().Delete(mock.Anything, corsCacheKey).Return(nil)
+
+	written, err := suite.cached.ReplaceServerConfigIf(suite.ctx, cfg, nil)
+
+	assert.NoError(suite.T(), err)
+	assert.False(suite.T(), written)
 }

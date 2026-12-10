@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authn
 
@@ -25,6 +10,7 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/authn/assert"
 	"github.com/thunder-id/thunderid/internal/authn/common"
+	authnconfig "github.com/thunder-id/thunderid/internal/authn/config"
 	"github.com/thunder-id/thunderid/internal/authn/github"
 	"github.com/thunder-id/thunderid/internal/authn/google"
 	"github.com/thunder-id/thunderid/internal/authn/magiclink"
@@ -33,17 +19,19 @@ import (
 	"github.com/thunder-id/thunderid/internal/authn/oidc"
 	"github.com/thunder-id/thunderid/internal/authn/otp"
 	"github.com/thunder-id/thunderid/internal/authn/reactsdk"
+	"github.com/thunder-id/thunderid/internal/entitytype"
+	"github.com/thunder-id/thunderid/internal/identitygovernance"
 	"github.com/thunder-id/thunderid/internal/idp"
 	"github.com/thunder-id/thunderid/internal/notification"
+	"github.com/thunder-id/thunderid/internal/notificationtemplate"
 	"github.com/thunder-id/thunderid/internal/system/jose/jwt"
 	"github.com/thunder-id/thunderid/internal/system/middleware"
-	"github.com/thunder-id/thunderid/internal/system/template"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
-// Initialize initializes the authentication service and registers its routes. It also creates the
-// Direct Auth Secret guard used to gate the Direct API endpoints and returns it so callers that own
-// other Direct API endpoints (e.g. authzen) can reuse the same guard.
+// Initialize initializes the authentication service and, when cfg.DirectAPIEnabled is set, registers
+// the Direct API routes. It also creates the Direct Auth Secret guard used to gate the Direct API endpoints
+// and returns it so callers that own other Direct API endpoints (e.g. authzen) can reuse the same guard.
 func Initialize(
 	mux *http.ServeMux,
 	mcpServer *mcp.Server,
@@ -53,13 +41,15 @@ func Initialize(
 	authAssertGen assert.AuthAssertGeneratorInterface,
 	otpSvc otp.OTPAuthnServiceInterface,
 	notifSenderSvc notification.NotificationSenderServiceInterface,
-	templateSvc template.TemplateServiceInterface,
+	templateRenderer notificationtemplate.TemplateRendererInterface,
 	magicLinkSvc magiclink.MagicLinkAuthnServiceInterface,
 	oauthSvc oauth.OAuthAuthnServiceInterface,
 	oidcSvc oidc.OIDCAuthnServiceInterface,
 	googleSvc google.GoogleOIDCAuthnServiceInterface,
 	githubSvc github.GithubOAuthAuthnServiceInterface,
-	directAuthSecret string,
+	entityTypeSvc entitytype.EntityTypeServiceInterface,
+	governance identitygovernance.IdentityGovernanceServiceInterface,
+	cfg authnconfig.Config,
 ) (AuthenticationServiceInterface, DirectAuthGuardInterface) {
 	common.RegisterAuthenticator(common.AuthenticatorMeta{
 		Name:    common.AuthenticatorCredentials,
@@ -109,23 +99,27 @@ func Initialize(
 		authnProvider,
 		otpSvc,
 		notifSenderSvc,
-		templateSvc,
+		templateRenderer,
 		magicLinkSvc,
 		oauthSvc,
 		oidcSvc,
 		googleSvc,
 		githubSvc,
+		entityTypeSvc,
+		governance,
 	)
 
-	directAuthGuard := newDirectAuthGuard(directAuthSecret)
+	directAuthGuard := newDirectAuthGuard(cfg.DirectAuthSecret)
 
-	authnHandler := newAuthenticationHandler(authnService)
-	registerRoutes(mux, authnHandler, directAuthGuard)
+	if cfg.DirectAPIEnabled {
+		authnHandler := newAuthenticationHandler(authnService)
+		registerRoutes(mux, authnHandler, directAuthGuard)
+	}
 
 	// Register MCP tools
 	if mcpServer != nil {
-		reactsdk.RegisterTools(mcpServer)
-		nextjssdk.RegisterTools(mcpServer)
+		reactsdk.RegisterTools(mcpServer, cfg.ProductName)
+		nextjssdk.RegisterTools(mcpServer, cfg.ProductName)
 	}
 
 	return authnService, directAuthGuard

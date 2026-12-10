@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package providers
 
@@ -38,6 +23,12 @@ func (suite *ConstantsTestSuite) TestNodeVariant_String() {
 	assert.Equal(suite.T(), "CUSTOM", NodeVariant("CUSTOM").String())
 }
 
+func (suite *ConstantsTestSuite) TestAgentKind_IsValid() {
+	assert.True(suite.T(), AgentKindPersonalAssistant.IsValid())
+	assert.True(suite.T(), AgentKind("").IsValid(), "the empty kind is an ordinary agent")
+	assert.False(suite.T(), AgentKind("personal_assistant").IsValid())
+}
+
 func (suite *ConstantsTestSuite) TestGrantType_IsValid() {
 	valid := []GrantType{
 		GrantTypeAuthorizationCode,
@@ -45,6 +36,7 @@ func (suite *ConstantsTestSuite) TestGrantType_IsValid() {
 		GrantTypeRefreshToken,
 		GrantTypeTokenExchange,
 		GrantTypeCIBA,
+		GrantTypeDeviceCode,
 	}
 	for _, gt := range valid {
 		assert.True(suite.T(), gt.IsValid(), "expected %q to be valid", gt)
@@ -56,6 +48,7 @@ func (suite *ConstantsTestSuite) TestGrantType_IsValid() {
 func (suite *ConstantsTestSuite) TestGrantType_IssuesRefreshToken() {
 	assert.True(suite.T(), GrantTypeAuthorizationCode.IssuesRefreshToken())
 	assert.True(suite.T(), GrantTypeCIBA.IssuesRefreshToken())
+	assert.True(suite.T(), GrantTypeDeviceCode.IssuesRefreshToken())
 	assert.False(suite.T(), GrantTypeClientCredentials.IssuesRefreshToken())
 	assert.False(suite.T(), GrantTypeRefreshToken.IssuesRefreshToken())
 	assert.False(suite.T(), GrantTypeTokenExchange.IssuesRefreshToken())
@@ -65,6 +58,7 @@ func (suite *ConstantsTestSuite) TestGrantType_IssuesRefreshToken() {
 func (suite *ConstantsTestSuite) TestAnyIssuesRefreshToken() {
 	assert.True(suite.T(), AnyIssuesRefreshToken([]string{"client_credentials", "authorization_code"}))
 	assert.True(suite.T(), AnyIssuesRefreshToken([]string{string(GrantTypeCIBA)}))
+	assert.True(suite.T(), AnyIssuesRefreshToken([]string{string(GrantTypeDeviceCode)}))
 	assert.False(suite.T(), AnyIssuesRefreshToken([]string{"client_credentials", "refresh_token"}))
 	assert.False(suite.T(), AnyIssuesRefreshToken([]string{}))
 }
@@ -106,4 +100,17 @@ func (suite *ConstantsTestSuite) TestResourceServerType_IsValid() {
 	assert.True(suite.T(), ResourceServerTypeCustom.IsValid())
 	assert.False(suite.T(), ResourceServerType("UNKNOWN").IsValid())
 	assert.False(suite.T(), ResourceServerType("").IsValid())
+}
+
+// The selection inputs are rendering hints the client fills from a managed resource, so the engine
+// has to recognize them before a flow can declare one.
+func (suite *ConstantsTestSuite) TestValidInputTypes_AcceptsTheSelectionInputs() {
+	for _, inputType := range []string{
+		InputTypeUserSelect, InputTypeOUSelect, InputTypeAuthFlowSelect, InputTypeUserTypeSelect,
+	} {
+		assert.True(suite.T(), ValidInputTypes[inputType], inputType)
+	}
+	assert.Equal(suite.T(), "AUTH_FLOW_SELECT", InputTypeAuthFlowSelect)
+	assert.Equal(suite.T(), "USER_TYPE_SELECT", InputTypeUserTypeSelect)
+	assert.False(suite.T(), ValidInputTypes["FLOW_SELECT"])
 }

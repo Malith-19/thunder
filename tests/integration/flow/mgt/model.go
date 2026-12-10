@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package mgt
 
@@ -23,6 +8,7 @@ type FlowDefinition struct {
 	Handle   string           `json:"handle,omitempty"`
 	FlowType string           `json:"flowType"`
 	Nodes    []NodeDefinition `json:"nodes"`
+	OUID     string           `json:"ouId,omitempty"`
 }
 
 type CompleteFlowDefinition struct {
@@ -32,11 +18,13 @@ type CompleteFlowDefinition struct {
 	FlowType      string           `json:"flowType"`
 	ActiveVersion int              `json:"activeVersion"`
 	Nodes         []NodeDefinition `json:"nodes"`
+	OUID          string           `json:"ouId,omitempty"`
 	CreatedAt     string           `json:"createdAt"`
 	UpdatedAt     string           `json:"updatedAt"`
 }
 
 type BasicFlowDefinition struct {
+	OUID          string `json:"ouId,omitempty"`
 	ID            string `json:"id"`
 	FlowType      string `json:"flowType"`
 	Name          string `json:"name"`
@@ -101,30 +89,45 @@ type NodePosition struct {
 }
 
 type NodeDefinition struct {
-	ID         string                    `json:"id"`
-	Type       string                    `json:"type"`
-	Layout     *NodeLayout               `json:"layout,omitempty"`
-	Meta       interface{}               `json:"meta,omitempty"`
-	Inputs     []InputDefinition         `json:"inputs,omitempty"`
-	Actions    []ActionDefinition        `json:"actions,omitempty"`
-	Properties map[string]interface{}    `json:"properties,omitempty"`
-	Executor   *ExecutorDefinition       `json:"executor,omitempty"`
-	Flow       *FlowReferenceDefinition  `json:"flow,omitempty"`
-	OnSuccess  string                    `json:"onSuccess,omitempty"`
-	OnFailure  string                    `json:"onFailure,omitempty"`
-	OnSkip     string                    `json:"onSkip,omitempty"`
-	Condition  *ConditionDefinition      `json:"condition,omitempty"`
+	ID         string                   `json:"id"`
+	Type       string                   `json:"type"`
+	Layout     *NodeLayout              `json:"layout,omitempty"`
+	Meta       interface{}              `json:"meta,omitempty"`
+	Inputs     []InputDefinition        `json:"inputs,omitempty"`
+	Prompts    []PromptDefinition       `json:"prompts,omitempty"`
+	Actions    []ActionDefinition       `json:"actions,omitempty"`
+	Properties map[string]interface{}   `json:"properties,omitempty"`
+	Executor   *ExecutorDefinition      `json:"executor,omitempty"`
+	Flow       *FlowReferenceDefinition `json:"flow,omitempty"`
+	OnSuccess  string                   `json:"onSuccess,omitempty"`
+	OnFailure  string                   `json:"onFailure,omitempty"`
+	OnSkip     string                   `json:"onSkip,omitempty"`
+	Condition  *ConditionDefinition     `json:"condition,omitempty"`
 }
 
 type FlowReferenceDefinition struct {
 	Ref string `json:"ref"`
 }
 
+type ValidationRuleDefinition struct {
+	Type  string      `json:"type"`
+	Value interface{} `json:"value"`
+}
+
 type InputDefinition struct {
-	Ref        string `json:"ref,omitempty"`
-	Type       string `json:"type"`
-	Identifier string `json:"identifier"`
-	Required   bool   `json:"required"`
+	Ref          string                     `json:"ref,omitempty"`
+	Type         string                     `json:"type"`
+	Identifier   string                     `json:"identifier"`
+	Required     bool                       `json:"required"`
+	DefaultValue string                     `json:"defaultValue,omitempty"`
+	Constant     bool                       `json:"constant,omitempty"`
+	OneTimeUse   bool                       `json:"oneTimeUse,omitempty"`
+	Validation   []ValidationRuleDefinition `json:"validation,omitempty"`
+}
+
+type PromptDefinition struct {
+	Inputs []InputDefinition `json:"inputs,omitempty"`
+	Action *ActionDefinition `json:"action,omitempty"`
 }
 
 type ActionDefinition struct {
@@ -133,7 +136,8 @@ type ActionDefinition struct {
 }
 
 type ExecutorDefinition struct {
-	Name string `json:"name"`
+	Name   string            `json:"name"`
+	Inputs []InputDefinition `json:"inputs,omitempty"`
 }
 
 type ConditionDefinition struct {

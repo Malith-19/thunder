@@ -1,0 +1,54 @@
+{
+  "id": "wallet",
+  "type": "mobile",
+  "displayName": "Digital Wallet",
+  "description": "OpenID4VCI wallet that requests verifiable credentials",
+  "quickstarts": [
+    {
+      "label": "iOS",
+      "docsUrl": "{{applications.templates.ios.docs}}",
+      "promptUrl": "{{applications.templates.ios.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "Android",
+      "docsUrl": "{{applications.templates.android.docs}}",
+      "promptUrl": "{{applications.templates.android.llmPrompt.redirectBased}}"
+    },
+    {
+      "label": "Flutter",
+      "docsUrl": "{{applications.templates.flutter.docs}}",
+      "promptUrl": "{{applications.templates.flutter.llmPrompt.redirectBased}}"
+    }
+  ],
+  "creationFlow": {
+    "steps": ["ORGANIZATION_UNIT", "DETAILS", "SECURITY", "DESIGN", "CONFIGURE", "COMPLETE"],
+    "previewSteps": ["DETAILS", "SECURITY", "DESIGN"]
+  },
+  "defaults": {
+    "name": "Digital Wallet",
+    "inboundAuthConfig": [
+      {
+        "type": "oauth2",
+        "config": {
+          "grantTypes": ["authorization_code", "refresh_token"],
+          "responseTypes": ["code"],
+          "redirectUris": [],
+          "pkceRequired": true,
+          "tokenEndpointAuthMethod": "none",
+          "publicClient": true
+        }
+      }
+    ],
+    "allowedUserTypes": []
+  },
+  "fieldConstraints": {
+    "oauth2": {
+      "publicClient": {"readOnly": true, "value": true},
+      "pkceRequired": {"readOnly": true, "value": true},
+      "tokenEndpointAuthMethod": {"readOnly": true, "value": "none"}
+    }
+  },
+  "capabilities": {
+    "attestation": true
+  }
+}

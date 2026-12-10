@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entitytype
 
@@ -32,9 +17,8 @@ const (
 	TypeCategoryAgent TypeCategory = "agent"
 )
 
-// DefaultAgentTypeName is the only agent type name allowed; agent types are restricted
-// to a single 'default' schema.
-const DefaultAgentTypeName = "default"
+// DefaultAgentTypeHandle is the handle of the agent type that setup creates in the default organization unit.
+const DefaultAgentTypeHandle = "default"
 
 // IsValid reports whether the category is one of the known fixed values.
 func (c TypeCategory) IsValid() bool {
@@ -48,19 +32,24 @@ func (c TypeCategory) IsValid() bool {
 // SystemAttributes holds system-level metadata for an entity type.
 // Stored as a JSON column for extensibility — new fields can be added without DB migrations.
 type SystemAttributes struct {
-	Display string `json:"display,omitempty" yaml:"display,omitempty"`
+	Display       string `json:"display,omitempty" yaml:"display,omitempty"`
+	PrimaryEmail  string `json:"primaryEmail,omitempty" yaml:"primaryEmail,omitempty"`
+	PrimaryMobile string `json:"primaryMobile,omitempty" yaml:"primaryMobile,omitempty"`
 }
 
 // EntityType represents an entity-type schema definition.
 type EntityType struct {
 	ID                    string            `json:"id,omitempty" yaml:"id,omitempty"`
 	Category              TypeCategory      `json:"-" yaml:"category,omitempty"`
-	Name                  string            `json:"name,omitempty" yaml:"name"`
+	Handle                string            `json:"handle,omitempty" yaml:"handle"`
+	DisplayName           string            `json:"displayName,omitempty" yaml:"displayName"`
 	OUID                  string            `json:"ouId" yaml:"ouId"`
 	OUHandle              string            `json:"ouHandle,omitempty" yaml:"-"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration" yaml:"allowSelfRegistration,omitempty"`
 	SystemAttributes      *SystemAttributes `json:"systemAttributes,omitempty" yaml:"systemAttributes,omitempty"`
 	Schema                json.RawMessage   `json:"schema,omitempty" yaml:"schema"`
+	// IsReadOnly marks a type a control plane deployed. It is never exported.
+	IsReadOnly bool `json:"isReadOnly" yaml:"-"`
 }
 
 // EntityTypeListItem represents a simplified entity type for listing operations.
@@ -68,7 +57,8 @@ type EntityType struct {
 type EntityTypeListItem struct {
 	ID                    string            `json:"id,omitempty"`
 	Category              TypeCategory      `json:"-"`
-	Name                  string            `json:"name,omitempty"`
+	Handle                string            `json:"handle,omitempty"`
+	DisplayName           string            `json:"displayName,omitempty"`
 	OUID                  string            `json:"ouId"`
 	OUHandle              string            `json:"ouHandle,omitempty"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration"`
@@ -93,7 +83,8 @@ type EntityTypeListResponse struct {
 
 // CreateEntityTypeRequest represents the request body for creating an entity type.
 type CreateEntityTypeRequest struct {
-	Name                  string            `json:"name" native:"required,min=3,max=100"`
+	Handle                string            `json:"handle" native:"required,min=1,max=100"`
+	DisplayName           string            `json:"displayName" native:"required,min=1"`
 	OUID                  string            `json:"ouId" native:"required"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration,omitempty"`
 	SystemAttributes      *SystemAttributes `json:"systemAttributes,omitempty"`
@@ -104,7 +95,8 @@ type CreateEntityTypeRequest struct {
 // including an optional ID.
 type CreateEntityTypeRequestWithID struct {
 	ID                    string            `json:"id,omitempty" yaml:"id,omitempty"`
-	Name                  string            `json:"name" native:"required,min=3,max=100"`
+	Handle                string            `json:"handle" native:"required,min=1,max=100"`
+	DisplayName           string            `json:"displayName" native:"required,min=1"`
 	OUID                  string            `json:"ouId" native:"required"`
 	OUHandle              string            `json:"ouHandle,omitempty"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration,omitempty"`
@@ -114,7 +106,8 @@ type CreateEntityTypeRequestWithID struct {
 
 // UpdateEntityTypeRequest represents the request body for updating an entity type.
 type UpdateEntityTypeRequest struct {
-	Name                  string            `json:"name" native:"required,min=3,max=100"`
+	Handle                string            `json:"handle,omitempty"`
+	DisplayName           string            `json:"displayName" native:"required,min=1"`
 	OUID                  string            `json:"ouId" native:"required"`
 	OUHandle              string            `json:"ouHandle,omitempty"`
 	AllowSelfRegistration bool              `json:"allowSelfRegistration,omitempty"`
@@ -127,7 +120,8 @@ type UpdateEntityTypeRequest struct {
 type EntityTypeRequestWithID struct {
 	ID                    string            `yaml:"id"`
 	Category              TypeCategory      `yaml:"category,omitempty"`
-	Name                  string            `yaml:"name"`
+	Handle                string            `yaml:"handle"`
+	DisplayName           string            `yaml:"displayName"`
 	OUID                  string            `yaml:"ouId,omitempty"`
 	OUHandle              string            `yaml:"ouHandle,omitempty"`
 	AllowSelfRegistration bool              `yaml:"allowSelfRegistration,omitempty"`

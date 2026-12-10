@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package consent
 
@@ -25,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thunder-id/thunderid/internal/system/config"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
@@ -41,8 +26,14 @@ type consentStoreInterface interface {
 
 // consentStore is the default database-backed implementation of consentStoreInterface.
 type consentStore struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
+}
+
+// scope returns the deployment id this request acts for. The id is put on the context at the
+// edge, so a request scopes by what it names; a context that never passed through the edge,
+// such as a start-up task or a background job, falls back to the configured identifier.
+func (s *consentStore) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // newConsentStore creates a new consentStore along with a transactioner that callers can use to
@@ -57,8 +48,7 @@ func newConsentStore() (consentStoreInterface, providers.Transactioner, error) {
 	}
 
 	return &consentStore{
-		dbProvider:   dbProvider,
-		deploymentID: config.GetServerRuntime().Config.Server.Identifier,
+		dbProvider: dbProvider,
 	}, transactioner, nil
 }
 
@@ -73,6 +63,10 @@ func (s *consentStore) CreateConsent(ctx context.Context, consent *Consent) erro
 	if err != nil {
 		return err
 	}
+	properties, err := marshalProperties(consent.Properties)
+	if err != nil {
+		return err
+	}
 
 	now := time.Now().UTC()
 	_, err = dbClient.ExecuteContext(
@@ -83,7 +77,8 @@ func (s *consentStore) CreateConsent(ctx context.Context, consent *Consent) erro
 		string(consent.Status),
 		unixToNullableTime(consent.ValidityTime),
 		purposes,
-		s.deploymentID,
+		properties,
+		s.scope(ctx),
 		now,
 		now,
 	)
@@ -101,7 +96,7 @@ func (s *consentStore) GetConsent(ctx context.Context, id string) (*Consent, err
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	results, err := dbClient.QueryContext(ctx, QueryGetConsentByID, id, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, QueryGetConsentByID, id, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -135,6 +130,10 @@ func (s *consentStore) UpdateConsent(ctx context.Context, consent *Consent) erro
 	if err != nil {
 		return err
 	}
+	properties, err := marshalProperties(consent.Properties)
+	if err != nil {
+		return err
+	}
 
 	rowsAffected, err := dbClient.ExecuteContext(
 		ctx,
@@ -143,8 +142,9 @@ func (s *consentStore) UpdateConsent(ctx context.Context, consent *Consent) erro
 		string(consent.Status),
 		unixToNullableTime(consent.ValidityTime),
 		purposes,
+		properties,
 		time.Now().UTC(),
-		s.deploymentID,
+		s.scope(ctx),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to update consent: %w", err)
@@ -155,7 +155,7 @@ func (s *consentStore) UpdateConsent(ctx context.Context, consent *Consent) erro
 	}
 
 	if _, err := dbClient.ExecuteContext(
-		ctx, QueryDeleteConsentAuthorizations, consent.ID, s.deploymentID); err != nil {
+		ctx, QueryDeleteConsentAuthorizations, consent.ID, s.scope(ctx)); err != nil {
 		return fmt.Errorf("failed to delete consent authorizations: %w", err)
 	}
 
@@ -169,7 +169,7 @@ func (s *consentStore) SearchConsents(ctx context.Context, filters ConsentFilter
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	query, args := buildSearchConsentsQuery(filters, s.deploymentID)
+	query, args := buildSearchConsentsQuery(filters, s.scope(ctx))
 	results, err := dbClient.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute search query: %w", err)
@@ -209,7 +209,7 @@ func (s *consentStore) insertAuthorizations(
 		return nil
 	}
 
-	query, args := buildInsertConsentAuthorizationsQuery(consentID, authorizations, s.deploymentID)
+	query, args := buildInsertConsentAuthorizationsQuery(consentID, authorizations, s.scope(ctx))
 	if _, err := dbClient.ExecuteContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("failed to create consent authorizations: %w", err)
 	}
@@ -221,7 +221,7 @@ func (s *consentStore) insertAuthorizations(
 func (s *consentStore) getAuthorizations(
 	ctx context.Context, dbClient provider.DBClientInterface, consentIDs []string,
 ) (map[string][]ConsentAuthorization, error) {
-	query, args := buildGetConsentAuthorizationsQuery(consentIDs, s.deploymentID)
+	query, args := buildGetConsentAuthorizationsQuery(consentIDs, s.scope(ctx))
 	results, err := dbClient.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get consent authorizations: %w", err)
@@ -274,6 +274,7 @@ func buildConsentFromResultRow(row map[string]interface{}) (*Consent, error) {
 		Status:       ConsentStatus(status),
 		ValidityTime: validityTime,
 		Purposes:     purposes,
+		Properties:   unmarshalProperties(row["properties"]),
 	}, nil
 }
 
@@ -343,6 +344,40 @@ func unmarshalPurposes(value interface{}) ([]ConsentPurposeItem, error) {
 	}
 
 	return purposes, nil
+}
+
+// marshalProperties encodes the properties for the PROPERTIES column, or NULL when none is set.
+func marshalProperties(properties ConsentProperties) (interface{}, error) {
+	if properties == (ConsentProperties{}) {
+		return nil, nil
+	}
+	data, err := json.Marshal(properties)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal consent properties: %w", err)
+	}
+	return string(data), nil
+}
+
+// unmarshalProperties decodes the PROPERTIES column. NULL, from a consent recorded before the column existed,
+// and a value that cannot be read both decode to empty properties: they are kept for audit only, so they must
+// not stop the consent from being used.
+func unmarshalProperties(value interface{}) ConsentProperties {
+	var raw string
+	switch v := value.(type) {
+	case string:
+		raw = v
+	case []byte:
+		raw = string(v)
+	}
+
+	var properties ConsentProperties
+	if strings.TrimSpace(raw) == "" {
+		return properties
+	}
+	if err := json.Unmarshal([]byte(raw), &properties); err != nil {
+		return ConsentProperties{}
+	}
+	return properties
 }
 
 // parseStringColumn extracts a string column value from a database result row.

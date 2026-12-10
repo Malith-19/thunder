@@ -1,26 +1,12 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package entitytype
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -30,6 +16,7 @@ import (
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	declarativeresource "github.com/thunder-id/thunderid/internal/system/declarative_resource"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/utils"
 
 	"gopkg.in/yaml.v3"
 )
@@ -37,58 +24,79 @@ import (
 const (
 	resourceTypeEntityType = "user_type"
 	paramTypEntityType     = "EntityType"
+	resourceTypeAgentType  = "agent_type"
+	paramTypeAgentType     = "AgentType"
 )
 
 // entityTypeExporter implements declarative_resource.ResourceExporter for entity types.
 type entityTypeExporter struct {
-	service EntityTypeServiceInterface
+	service  EntityTypeServiceInterface
+	category TypeCategory
 }
 
-// newEntityTypeExporter creates a new entity type exporter.
-func newEntityTypeExporter(service EntityTypeServiceInterface) *entityTypeExporter {
-	return &entityTypeExporter{service: service}
+// newEntityTypeExporter creates a new entity type exporter for the given category.
+func newEntityTypeExporter(service EntityTypeServiceInterface, category TypeCategory) *entityTypeExporter {
+	return &entityTypeExporter{service: service, category: category}
 }
 
 // NewEntityTypeExporterForTest creates a new entity type exporter for testing purposes.
-func NewEntityTypeExporterForTest(service EntityTypeServiceInterface) *entityTypeExporter {
-	return newEntityTypeExporter(service)
+func NewEntityTypeExporterForTest(service EntityTypeServiceInterface, category TypeCategory) *entityTypeExporter {
+	return newEntityTypeExporter(service, category)
 }
 
 // GetResourceType returns the resource type for entity types.
 func (e *entityTypeExporter) GetResourceType() string {
+	if e.category == TypeCategoryAgent {
+		return resourceTypeAgentType
+	}
 	return resourceTypeEntityType
 }
 
 // GetParameterizerType returns the parameterizer type for entity types.
 func (e *entityTypeExporter) GetParameterizerType() string {
+	if e.category == TypeCategoryAgent {
+		return paramTypeAgentType
+	}
 	return paramTypEntityType
 }
 
-// GetAllResourceIDs retrieves all user-category entity type IDs.
+// GetAllResourceIDs retrieves all entity type IDs for the exporter's category.
 // In composite mode, this excludes declarative (YAML-based) entity types.
 func (e *entityTypeExporter) GetAllResourceIDs(ctx context.Context) ([]string, *tidcommon.ServiceError) {
-	response, err := e.service.GetEntityTypeList(ctx, TypeCategoryUser, serverconst.MaxPageSize, 0, false)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, 0, len(response.Types))
-	for _, schema := range response.Types {
-		if !schema.IsReadOnly {
-			ids = append(ids, schema.ID)
+	offset := 0
+	limit := serverconst.MaxPageSize
+	ids := []string{}
+
+	for {
+		response, err := e.service.GetEntityTypeList(ctx, e.category, limit, offset, false)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, schema := range response.Types {
+			if !schema.IsReadOnly {
+				ids = append(ids, schema.ID)
+			}
+		}
+
+		offset += len(response.Types)
+		if len(response.Types) == 0 {
+			break
 		}
 	}
+
 	return ids, nil
 }
 
-// GetResourceByID retrieves a user-category entity type by its ID.
+// GetResourceByID retrieves an entity type of the exporter's category by its ID.
 func (e *entityTypeExporter) GetResourceByID(ctx context.Context, id string) (
 	interface{}, string, *tidcommon.ServiceError,
 ) {
-	schema, err := e.service.GetEntityType(ctx, TypeCategoryUser, id, false)
+	schema, err := e.service.GetEntityType(ctx, e.category, id, false)
 	if err != nil {
 		return nil, "", err
 	}
-	return schema, schema.Name, nil
+	return schema, schema.DisplayName, nil
 }
 
 // ValidateResource validates a entity type resource.
@@ -97,11 +105,11 @@ func (e *entityTypeExporter) ValidateResource(ctx context.Context,
 ) (string, *declarativeresource.ExportError) {
 	schema, ok := resource.(*EntityType)
 	if !ok {
-		return "", declarativeresource.CreateTypeError(resourceTypeEntityType, id)
+		return "", declarativeresource.CreateTypeError(e.GetResourceType(), id)
 	}
 
 	err := declarativeresource.ValidateResourceName(ctx,
-		schema.Name, resourceTypeEntityType, id, "SCHEMA_VALIDATION_ERROR", logger,
+		schema.DisplayName, e.GetResourceType(), id, "SCHEMA_VALIDATION_ERROR", logger,
 	)
 	if err != nil {
 		return "", err
@@ -109,10 +117,41 @@ func (e *entityTypeExporter) ValidateResource(ctx context.Context,
 
 	if len(schema.Schema) == 0 {
 		logger.Warn(ctx, "Entity type has no schema definition",
-			log.String("schemaID", id), log.String("name", schema.Name))
+			log.String("schemaID", id), log.String("handle", schema.Handle))
 	}
 
-	return schema.Name, nil
+	return schema.DisplayName, nil
+}
+
+// ViewResource shows an exported entity type as a read of it returns it. The export writes the
+// schema as a JSON string, which the read returns as the JSON itself.
+func (e *entityTypeExporter) ViewResource(_ context.Context, document *yaml.Node) (interface{}, error) {
+	return declarativeresource.DecodeView(document, func(exported *EntityTypeRequestWithID) (
+		interface{}, error) {
+		var schema json.RawMessage
+		var err error
+		switch v := exported.Schema.(type) {
+		case nil:
+		case string:
+			schema = json.RawMessage(v)
+		default:
+			schema, err = json.Marshal(v)
+		}
+		if schema != nil && !json.Valid(schema) {
+			return nil, fmt.Errorf("schema field contains invalid JSON")
+		}
+
+		return &EntityType{
+			ID:                    exported.ID,
+			Category:              e.category,
+			Handle:                exported.Handle,
+			DisplayName:           exported.DisplayName,
+			OUID:                  exported.OUID,
+			AllowSelfRegistration: exported.AllowSelfRegistration,
+			SystemAttributes:      exported.SystemAttributes,
+			Schema:                schema,
+		}, err
+	})
 }
 
 // GetResourceRules returns the parameterization rules for entity types.
@@ -127,12 +166,14 @@ func (e *entityTypeExporter) GetResourceRules() *declarativeresource.ResourceRul
 func loadDeclarativeResources(
 	entityTypeStore entityTypeStoreInterface, service EntityTypeServiceInterface) error {
 	var fileStore entityTypeStoreInterface
+	var dbStore entityTypeStoreInterface
 
 	// Determine store type and extract file store
 	switch store := entityTypeStore.(type) {
 	case *compositeEntityTypeStore:
-		// Composite mode: extract file store from composite
+		// Composite mode: extract file and DB stores from composite
 		fileStore = store.fileStore
+		dbStore = store.dbStore
 	case *entityTypeFileBasedStore:
 		// Declarative-only mode: only file store available
 		fileStore = store
@@ -159,6 +200,88 @@ func loadDeclarativeResources(
 	loader := declarativeresource.NewResourceLoader(resourceConfig, fileBasedStore)
 	if err := loader.LoadResources(); err != nil {
 		return fmt.Errorf("failed to load entity type resources: %w", err)
+	}
+
+	if err := validateUniqueDeclarativeHandles(fileBasedStore, dbStore); err != nil {
+		return err
+	}
+	return validateOneDeclarativeAgentTypePerOU(fileBasedStore, dbStore)
+}
+
+// validateUniqueDeclarativeHandles ensures no two declarative entity types of the same category share
+// a handle. In composite mode, it also ensures the handle is not used by an entity type in the DB store.
+func validateUniqueDeclarativeHandles(
+	fileBasedStore *entityTypeFileBasedStore, dbStore entityTypeStoreInterface) error {
+	list, err := fileBasedStore.GenericFileBasedStore.List()
+	if err != nil {
+		return fmt.Errorf("failed to list entity type resources: %w", err)
+	}
+
+	seen := make(map[string]string, len(list))
+	for _, item := range list {
+		entityType, ok := item.Data.(*EntityType)
+		if !ok {
+			continue
+		}
+		key := string(entityType.Category) + ":" + entityType.Handle
+		if existingID, exists := seen[key]; exists {
+			return fmt.Errorf("duplicate entity type handle %q in declarative resources (ids %s and %s)",
+				entityType.Handle, existingID, entityType.ID)
+		}
+		seen[key] = entityType.ID
+
+		if dbStore == nil {
+			continue
+		}
+		_, err := dbStore.GetEntityTypeByHandle(context.Background(), entityType.Category, entityType.Handle)
+		if err == nil {
+			return fmt.Errorf("duplicate entity type handle %q: handle already used in the database store",
+				entityType.Handle)
+		}
+		if !errors.Is(err, ErrEntityTypeNotFound) {
+			return fmt.Errorf("failed to check for duplicate entity type handle %q: %w", entityType.Handle, err)
+		}
+	}
+
+	return nil
+}
+
+// validateOneDeclarativeAgentTypePerOU ensures no two declarative agent types belong to the same
+// organization unit. In composite mode, it also ensures the organization unit has no agent type in the DB
+// store.
+func validateOneDeclarativeAgentTypePerOU(
+	fileBasedStore *entityTypeFileBasedStore, dbStore entityTypeStoreInterface) error {
+	list, err := fileBasedStore.GenericFileBasedStore.List()
+	if err != nil {
+		return fmt.Errorf("failed to list entity type resources: %w", err)
+	}
+
+	seen := make(map[string]string, len(list))
+	for _, item := range list {
+		entityType, ok := item.Data.(*EntityType)
+		if !ok || entityType.Category != TypeCategoryAgent {
+			continue
+		}
+		if existingHandle, exists := seen[entityType.OUID]; exists {
+			return fmt.Errorf("agent types %q and %q in declarative resources belong to the same "+
+				"organization unit: an organization unit can have only one agent type",
+				existingHandle, entityType.Handle)
+		}
+		seen[entityType.OUID] = entityType.Handle
+
+		if dbStore == nil {
+			continue
+		}
+		existing, err := dbStore.GetEntityTypeListByOUIDs(
+			context.Background(), TypeCategoryAgent, []string{entityType.OUID}, 1, 0)
+		if err != nil {
+			return fmt.Errorf("failed to check the organization unit of agent type %q: %w", entityType.Handle, err)
+		}
+		if len(existing) > 0 {
+			return fmt.Errorf("agent type %q belongs to an organization unit that already has agent type %q "+
+				"in the database store: an organization unit can have only one agent type",
+				entityType.Handle, existing[0].Handle)
+		}
 	}
 
 	return nil
@@ -204,7 +327,8 @@ func parseToEntityTypeDTO(data []byte) (*EntityType, error) {
 	schemaDTO := &EntityType{
 		ID:                    schemaRequest.ID,
 		Category:              category,
-		Name:                  schemaRequest.Name,
+		Handle:                schemaRequest.Handle,
+		DisplayName:           schemaRequest.DisplayName,
 		OUID:                  schemaRequest.OUID,
 		OUHandle:              schemaRequest.OUHandle,
 		AllowSelfRegistration: schemaRequest.AllowSelfRegistration,
@@ -226,7 +350,7 @@ func validateEntityTypeWrapper(service EntityTypeServiceInterface) func(interfac
 		if service != nil {
 			if svcErr := service.ResolveEntityTypeHandles(context.Background(), schemaDTO); svcErr != nil {
 				return fmt.Errorf("organization unit with handle %q not found for entity type '%s'",
-					schemaDTO.OUHandle, schemaDTO.Name)
+					schemaDTO.OUHandle, schemaDTO.Handle)
 			}
 		}
 		return validateEntityType(schemaDTO)
@@ -234,8 +358,13 @@ func validateEntityTypeWrapper(service EntityTypeServiceInterface) func(interfac
 }
 
 func validateEntityType(schemaDTO *EntityType) error {
-	if strings.TrimSpace(schemaDTO.Name) == "" {
-		return fmt.Errorf("entity type name is required")
+	if !utils.IsValidHandle(schemaDTO.Handle) {
+		return fmt.Errorf("entity type handle %q is invalid: it must contain only lowercase letters, "+
+			"numbers, hyphens and underscores, and start and end with a letter or a number", schemaDTO.Handle)
+	}
+
+	if strings.TrimSpace(schemaDTO.DisplayName) == "" {
+		return fmt.Errorf("display name is required for entity type '%s'", schemaDTO.Handle)
 	}
 
 	if strings.TrimSpace(schemaDTO.ID) == "" {
@@ -243,23 +372,26 @@ func validateEntityType(schemaDTO *EntityType) error {
 	}
 
 	if strings.TrimSpace(schemaDTO.OUID) == "" {
-		return fmt.Errorf("ouId or ouHandle is required for entity type '%s'", schemaDTO.Name)
+		return fmt.Errorf("ouId or ouHandle is required for entity type '%s'", schemaDTO.Handle)
 	}
 
 	// Validate schema definition is present and valid.
 	if len(schemaDTO.Schema) == 0 {
-		return fmt.Errorf("schema definition is required for entity type '%s'", schemaDTO.Name)
+		return fmt.Errorf("schema definition is required for entity type '%s'", schemaDTO.Handle)
 	}
 
 	compiledSchema, compileErr := model.CompileSchema(schemaDTO.Schema)
 	if compileErr != nil {
-		return fmt.Errorf("invalid schema for entity type '%s': %w", schemaDTO.Name, compileErr)
+		return fmt.Errorf("invalid schema for entity type '%s': %w", schemaDTO.Handle, compileErr)
 	}
 
-	if svcErr := validateSystemAttributes(compiledSchema, schemaDTO.SystemAttributes); svcErr != nil {
+	systemAttrs, svcErr := validateSystemAttributes(
+		schemaDTO.Category, compiledSchema, schemaDTO.SystemAttributes)
+	if svcErr != nil {
 		return fmt.Errorf("invalid system attributes for entity type '%s': %s",
-			schemaDTO.Name, svcErr.ErrorDescription)
+			schemaDTO.Handle, svcErr.ErrorDescription)
 	}
+	schemaDTO.SystemAttributes = systemAttrs
 
 	return nil
 }

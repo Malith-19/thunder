@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package cryptolib
 
@@ -1150,6 +1135,48 @@ func (suite *HashServiceTestSuite) TestUnsupportedAlgorithmVerify_Failure() {
 	ok, err := hashService.Verify([]byte("password"), badCred)
 	assert.Error(suite.T(), err)
 	assert.False(suite.T(), ok)
+}
+
+func (suite *HashServiceTestSuite) TestVerifyAfterAlgorithmChange() {
+	configs := map[CredAlgorithm]HashConfig{
+		SHA256: {Algorithm: SHA256, SaltSize: defaultSaltSize},
+		PBKDF2: {
+			Algorithm: PBKDF2, SaltSize: defaultSaltSize,
+			Iterations: defaultPBKDF2Iterations, KeySize: defaultPBKDF2KeySize,
+		},
+		ARGON2ID: {
+			Algorithm: ARGON2ID, SaltSize: defaultSaltSize, Memory: defaultArgon2idMemory,
+			Iterations: defaultArgon2idIterations, Parallelism: defaultArgon2idParallelism,
+			KeySize: defaultArgon2idKeySize,
+		},
+	}
+
+	for storedAlgo, storedCfg := range configs {
+		oldService, err := Initialize(storedCfg)
+		require.NoError(suite.T(), err)
+		storedCred, err := oldService.Generate(suite.input)
+		require.NoError(suite.T(), err)
+		require.Equal(suite.T(), storedAlgo, storedCred.Algorithm)
+
+		for activeAlgo, activeCfg := range configs {
+			suite.T().Run(string(storedAlgo)+"_verified_by_"+string(activeAlgo), func(t *testing.T) {
+				newService, err := Initialize(activeCfg)
+				require.NoError(t, err)
+
+				ok, err := newService.Verify(suite.input, storedCred)
+				assert.NoError(t, err)
+				assert.True(t, ok)
+
+				ok, err = newService.Verify([]byte("wrongPassword"), storedCred)
+				assert.NoError(t, err)
+				assert.False(t, ok)
+
+				newCred, err := newService.Generate(suite.input)
+				require.NoError(t, err)
+				assert.Equal(t, activeAlgo, newCred.Algorithm)
+			})
+		}
+	}
 }
 
 type InitTestSuite struct {

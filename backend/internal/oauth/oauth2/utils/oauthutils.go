@@ -1,35 +1,83 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 // Package utils provides utility functions for OAuth2 operations.
 package utils
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/model"
+	"github.com/thunder-id/thunderid/internal/system/eventbus/audit"
 	"github.com/thunder-id/thunderid/internal/system/utils"
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
+	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
+
+// maxDeviceSessions bounds how many posted SSO sessions a grant keeps, so a caller cannot inflate the grant
+// and the device secret.
+const maxDeviceSessions = 10
+
+// maxDeviceSessionFieldLength bounds each field of a posted SSO session a grant keeps. Real flow identifiers
+// and session handles are far shorter.
+const maxDeviceSessionFieldLength = 128
+
+// ValidateAuthorizationDetails validates a request's authorization_details, mapping a refusal to an OAuth error.
+func ValidateAuthorizationDetails(ctx context.Context,
+	authzDetails providers.AuthorizationDetailProvider,
+	raw string) (json.RawMessage, *model.ErrorResponse) {
+	details, svcErr := authzDetails.ValidateAuthorizationDetails(ctx, raw)
+	if svcErr != nil {
+		return nil, AuthorizationDetailsErrorResponse(svcErr)
+	}
+	return details, nil
+}
+
+// PrepareAuthorizationDetails prepares a request's validated authorization_details for a flow and encodes them
+// for its runtime data. A refusal is mapped to an OAuth error; a failure to encode is returned as an error.
+// Absent details yield no details and an empty encoding.
+func PrepareAuthorizationDetails(ctx context.Context,
+	authzDetails providers.AuthorizationDetailProvider,
+	raw json.RawMessage) ([]providers.AuthorizationDetail, string, *model.ErrorResponse, error) {
+	if len(raw) == 0 {
+		return nil, "", nil, nil
+	}
+	details, svcErr := authzDetails.PrepareAuthorizationDetails(ctx, raw)
+	if svcErr != nil {
+		return nil, "", AuthorizationDetailsErrorResponse(svcErr), nil
+	}
+	encoded, err := json.Marshal(details)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return details, string(encoded), nil, nil
+}
+
+// AuthorizationDetailsErrorResponse maps an authorization details error to an OAuth error response.
+func AuthorizationDetailsErrorResponse(svcErr *tidcommon.ServiceError) *model.ErrorResponse {
+	if svcErr.Type != tidcommon.ClientErrorType {
+		return &model.ErrorResponse{
+			Error:            constants.ErrorServerError,
+			ErrorDescription: "Failed to process authorization details",
+		}
+	}
+	description := SanitizeErrorDescription(svcErr.ErrorDescription.String())
+	if description == "" {
+		description = SanitizeErrorDescription(svcErr.Error.String())
+	}
+	return &model.ErrorResponse{
+		Error:            constants.ErrorInvalidAuthorizationDetails,
+		ErrorDescription: description,
+	}
+}
 
 // GetURIWithQueryParams constructs a URI with the given query parameters.
 // It validates the error code and error description according to the spec.
@@ -43,23 +91,45 @@ func GetURIWithQueryParams(uri string, queryParams map[string]string) (string, e
 	return utils.GetURIWithQueryParams(uri, queryParams)
 }
 
+// allowedErrorParamChars matches the character set permitted for the error and error_description
+// parameters: %x20-21 / %x23-5B / %x5D-7E.
+var allowedErrorParamChars = regexp.MustCompile(`^[\x20-\x21\x23-\x5B\x5D-\x7E]*$`)
+
+// maxErrorDescriptionLength bounds the error description carried in a client redirect.
+const maxErrorDescriptionLength = 256
+
 // validateErrorParams validates the error code and error description parameters.
 func validateErrorParams(err, desc string) error {
-	// Define a regex pattern for the allowed character set: %x20-21 / %x23-5B / %x5D-7E
-	allowedCharPattern := `^[\x20-\x21\x23-\x5B\x5D-\x7E]*$`
-	allowedCharRegex := regexp.MustCompile(allowedCharPattern)
-
 	// Validate the error code.
-	if err != "" && !allowedCharRegex.MatchString(err) {
+	if err != "" && !allowedErrorParamChars.MatchString(err) {
 		return fmt.Errorf("invalid error code: %s", err)
 	}
 
 	// Validate the error description.
-	if desc != "" && !allowedCharRegex.MatchString(desc) {
+	if desc != "" && !allowedErrorParamChars.MatchString(desc) {
 		return fmt.Errorf("invalid error description: %s", desc)
 	}
 
 	return nil
+}
+
+// SanitizeErrorDescription drops characters the spec disallows in an error description and truncates
+// the result, so a description sourced from a flow error cannot make the client redirect unbuildable.
+// It returns "" when nothing usable remains, letting the caller fall back to its own message.
+func SanitizeErrorDescription(desc string) string {
+	sanitized := strings.Map(func(r rune) rune {
+		if allowedErrorParamChars.MatchString(string(r)) {
+			return r
+		}
+		return -1
+	}, desc)
+
+	sanitized = strings.TrimSpace(sanitized)
+	if len(sanitized) > maxErrorDescriptionLength {
+		sanitized = strings.TrimSpace(sanitized[:maxErrorDescriptionLength])
+	}
+
+	return sanitized
 }
 
 const (
@@ -133,17 +203,17 @@ func GenerateAuthorizationCode() (string, error) {
 }
 
 // SeparateOIDCAndNonOIDCScopes separates the given scopes into OIDC and non-OIDC scopes.
-// A scope is treated as OIDC if it is a standard OIDC scope or is present in the app's
-// custom scope_claims mapping.
+// A scope is OIDC if it is a standard OIDC scope or the app's scope-to-claims mapping defines it.
+// Anything else is a permission scope for the resource servers.
 func SeparateOIDCAndNonOIDCScopes(scopes string, scopeClaimsMapping map[string][]string) ([]string, []string) {
 	scopeSlice := utils.ParseStringArray(scopes, " ")
 	var oidcScopes []string
 	var nonOidcScopes []string
 
 	for _, scp := range scopeSlice {
+		_, isMapped := scopeClaimsMapping[scp]
 		_, isStandard := constants.StandardOIDCScopes[scp]
-		_, isCustomOIDC := scopeClaimsMapping[scp]
-		if isStandard || isCustomOIDC {
+		if isMapped || isStandard {
 			oidcScopes = append(oidcScopes, scp)
 		} else {
 			nonOidcScopes = append(nonOidcScopes, scp)
@@ -152,40 +222,33 @@ func SeparateOIDCAndNonOIDCScopes(scopes string, scopeClaimsMapping map[string][
 	return oidcScopes, nonOidcScopes
 }
 
-// FilterOIDCScopesByAllowedScopes filters requested OIDC scopes against the application's active scopes.
-func FilterOIDCScopesByAllowedScopes(oidcScopes []string, allowedScopes []string) []string {
-	if allowedScopes == nil {
-		return oidcScopes
+// ResolveScopeClaims returns the claims a scope releases. The app's mapping wins where it defines
+// the scope, so mapping it to a shorter list narrows what it releases; a standard OIDC scope the
+// app leaves unmapped falls back to its standard claims. Returns nil for an unmapped custom scope,
+// which therefore releases nothing.
+func ResolveScopeClaims(scope string, scopeClaimsMapping map[string][]string) []string {
+	if claims, ok := scopeClaimsMapping[scope]; ok {
+		return claims
 	}
-
-	allowedScopeSet := make(map[string]struct{}, len(allowedScopes))
-	for _, scope := range allowedScopes {
-		allowedScopeSet[scope] = struct{}{}
+	if standard, ok := constants.StandardOIDCScopes[scope]; ok {
+		return standard.Claims
 	}
-
-	filteredScopes := make([]string, 0, len(oidcScopes))
-	for _, scope := range oidcScopes {
-		if _, ok := allowedScopeSet[scope]; ok {
-			filteredScopes = append(filteredScopes, scope)
-		}
-	}
-	return filteredScopes
+	return nil
 }
 
-// ResolveEffectiveScopeClaims returns the scope-to-claims mapping as it is applied at runtime: the
-// standard OIDC defaults from StandardOIDCScopes, with any per-scope overrides from the stored mapping
-// applied on top and any custom scopes carried through.
-func ResolveEffectiveScopeClaims(stored map[string][]string) map[string][]string {
-	effective := make(map[string][]string, len(constants.StandardOIDCScopes)+len(stored))
+// DefaultScopeClaims returns the standard OIDC scope-to-claims mapping a client starts with when
+// created without one. openid and device_sso are left out: neither releases user attributes.
+func DefaultScopeClaims() map[string][]string {
+	defaults := make(map[string][]string, len(constants.StandardOIDCScopes))
 	for scope, def := range constants.StandardOIDCScopes {
+		if scope == constants.ScopeOpenID || scope == constants.ScopeDeviceSSO {
+			continue
+		}
 		claims := make([]string, len(def.Claims))
 		copy(claims, def.Claims)
-		effective[scope] = claims
+		defaults[scope] = claims
 	}
-	for scope, claims := range stored {
-		effective[scope] = claims
-	}
-	return effective
+	return defaults
 }
 
 // ParseClaimsRequest parses the claims parameter JSON string into a ClaimsRequest struct.
@@ -255,4 +318,89 @@ func SerializeClaimsRequest(cr *model.ClaimsRequest) (string, error) {
 	}
 
 	return string(data), nil
+}
+
+// EnsureClientSubTypeAttribute selects the sub_type claim in a client's own access token attribute
+// list, returning the updated token config. Called at client creation only, so a claim removed later
+// stays removed. Selection alone enables the claim; the builder supplies its value.
+func EnsureClientSubTypeAttribute(token *providers.OAuthTokenConfig) *providers.OAuthTokenConfig {
+	if token == nil {
+		token = &providers.OAuthTokenConfig{}
+	}
+	if token.AccessToken == nil {
+		token.AccessToken = &providers.AccessTokenConfig{}
+	}
+	if token.AccessToken.ClientConfig == nil {
+		token.AccessToken.ClientConfig = &providers.AccessTokenSubConfig{}
+	}
+
+	clientConfig := token.AccessToken.ClientConfig
+	if !slices.Contains(clientConfig.Attributes, constants.ClaimSubType) {
+		clientConfig.Attributes = append(clientConfig.Attributes, constants.ClaimSubType)
+	}
+	return token
+}
+
+// IsClientHeld reports whether governance holds the client's entity at the application plane. With no
+// governance, client or entity ID the client is not held. A governance fault is a server error.
+func IsClientHeld(ctx context.Context, governance providers.IdentityGovernanceProvider,
+	client *providers.OAuthClient) (bool, *tidcommon.ServiceError) {
+	if governance == nil || client == nil || client.ID == "" {
+		return false, nil
+	}
+	decision, svcErr := governance.EvaluateAccess(ctx, client.ID, providers.AccessPlaneApplication, "")
+	if svcErr != nil {
+		return false, &tidcommon.InternalServerError
+	}
+	return !decision.Admitted, nil
+}
+
+// AuditOutcome maps the OAuth error code a request was refused with to its audit outcome: a refusal of
+// the client or of what it asked for is denied, any other error failed, and the code is the reason. A
+// refusal without a code is answered as a server error, so it is recorded as one.
+func AuditOutcome(errorCode string) audit.Outcome {
+	switch errorCode {
+	case constants.ErrorInvalidClient, constants.ErrorUnauthorizedClient, constants.ErrorAccessDenied,
+		constants.ErrorInvalidScope:
+		return audit.OutcomeDenied(errorCode)
+	case "":
+		return audit.OutcomeFailed(constants.ErrorServerError)
+	default:
+		return audit.OutcomeFailed(errorCode)
+	}
+}
+
+// AuditClientActor returns the audit actor of an authenticated OAuth client, identified by the ID of the
+// application or agent it belongs to, never by its client ID: an agent when its entity category says
+// so, an application otherwise. A request without an authenticated client is anonymous.
+func AuditClientActor(client *providers.OAuthClient) audit.Actor {
+	switch {
+	case client == nil:
+		return audit.Actor{Type: audit.ActorTypeAnonymous}
+	case client.EntityCategory == providers.EntityCategoryAgent:
+		return audit.Actor{Type: audit.ActorTypeAgent, ID: client.ID}
+	default:
+		return audit.Actor{Type: audit.ActorTypeApplication, ID: client.ID}
+	}
+}
+
+// KeepDeviceSessions returns the posted SSO sessions a grant keeps for its device secret, none unless the
+// granted scopes include device_sso. An entry with a missing or over-long field is left out rather than failing
+// the sign-in, which does not need it. They are not looked up here: the token exchange that presents them runs
+// the flow on them and checks they are the subject's.
+func KeepDeviceSessions(scopes []string, sessionData []model.SessionData) []model.SessionData {
+	if !slices.Contains(scopes, constants.ScopeDeviceSSO) {
+		return nil
+	}
+	var kept []model.SessionData
+	for _, entry := range sessionData {
+		if len(kept) == maxDeviceSessions {
+			break
+		}
+		fieldLengths := []int{len(entry.FlowIdentifier), len(entry.SessionHandle)}
+		if slices.Min(fieldLengths) > 0 && slices.Max(fieldLengths) <= maxDeviceSessionFieldLength {
+			kept = append(kept, entry)
+		}
+	}
+	return kept
 }

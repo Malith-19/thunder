@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025-2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package application
 
@@ -22,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
+	"strconv"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -29,8 +16,12 @@ import (
 	inboundmodel "github.com/thunder-id/thunderid/internal/inboundclient/model"
 
 	"github.com/thunder-id/thunderid/internal/application/model"
+	"github.com/thunder-id/thunderid/internal/sharing"
+	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/internal/system/error/apierror"
+	"github.com/thunder-id/thunderid/internal/system/filter"
 	"github.com/thunder-id/thunderid/internal/system/log"
+	"github.com/thunder-id/thunderid/internal/system/sysauthz"
 	sysutils "github.com/thunder-id/thunderid/internal/system/utils"
 )
 
@@ -68,10 +59,13 @@ func (ah *applicationHandler) HandleApplicationPostRequest(w http.ResponseWriter
 
 	appDTO := model.ApplicationDTO{
 		OUID:        appRequest.OUID,
+		ProjectID:   appRequest.ProjectID,
 		Name:        appRequest.Name,
 		Description: appRequest.Description,
 		InboundAuthProfile: providers.InboundAuthProfile{
 			AuthFlowID:                appRequest.AuthFlowID,
+			DeviceGrantFlowHandle:     appRequest.DeviceGrantFlowHandle,
+			DeviceGrantFlowID:         appRequest.DeviceGrantFlowID,
 			RegistrationFlowID:        appRequest.RegistrationFlowID,
 			IsRegistrationFlowEnabled: appRequest.IsRegistrationFlowEnabled,
 			RecoveryFlowID:            appRequest.RecoveryFlowID,
@@ -80,9 +74,10 @@ func (ah *applicationHandler) HandleApplicationPostRequest(w http.ResponseWriter
 			ThemeID:                   appRequest.ThemeID,
 			LayoutID:                  appRequest.LayoutID,
 			Assertion:                 appRequest.Assertion,
-			AllowedUserTypes:          appRequest.AllowedUserTypes,
-			PasskeyAllowedOrigins:     appRequest.PasskeyAllowedOrigins,
 			LoginConsent:              appRequest.LoginConsent,
+			AllowedUserTypes:          appRequest.AllowedUserTypes,
+			AllowedAgentTypes:         appRequest.AllowedAgentTypes,
+			PasskeyAllowedOrigins:     appRequest.PasskeyAllowedOrigins,
 			Attestation:               appRequest.Attestation,
 		},
 		Type:       appRequest.Type,
@@ -104,36 +99,7 @@ func (ah *applicationHandler) HandleApplicationPostRequest(w http.ResponseWriter
 		return
 	}
 
-	returnApp := model.ApplicationCompleteResponse{
-		ID:          createdAppDTO.ID,
-		OUID:        createdAppDTO.OUID,
-		Name:        createdAppDTO.Name,
-		Description: createdAppDTO.Description,
-		InboundAuthProfile: providers.InboundAuthProfile{
-			AuthFlowID:                createdAppDTO.AuthFlowID,
-			RegistrationFlowID:        createdAppDTO.RegistrationFlowID,
-			IsRegistrationFlowEnabled: createdAppDTO.IsRegistrationFlowEnabled,
-			RecoveryFlowID:            createdAppDTO.RecoveryFlowID,
-			IsRecoveryFlowEnabled:     createdAppDTO.IsRecoveryFlowEnabled,
-			SignOutFlowID:             createdAppDTO.SignOutFlowID,
-			ThemeID:                   createdAppDTO.ThemeID,
-			LayoutID:                  createdAppDTO.LayoutID,
-			Assertion:                 createdAppDTO.Assertion,
-			AllowedUserTypes:          createdAppDTO.AllowedUserTypes,
-			PasskeyAllowedOrigins:     createdAppDTO.PasskeyAllowedOrigins,
-			LoginConsent:              createdAppDTO.LoginConsent,
-			Attestation:               createdAppDTO.Attestation,
-		},
-		Type:       createdAppDTO.Type,
-		Template:   createdAppDTO.Template,
-		FlowSecret: createdAppDTO.FlowSecret,
-		URL:        createdAppDTO.URL,
-		LogoURL:    createdAppDTO.LogoURL,
-		TosURI:     createdAppDTO.TosURI,
-		PolicyURI:  createdAppDTO.PolicyURI,
-		Contacts:   createdAppDTO.Contacts,
-		Metadata:   createdAppDTO.Metadata,
-	}
+	returnApp := applicationCompleteResponseFromDTO(createdAppDTO, true)
 
 	// TODO: Need to refactor when supporting other/multiple inbound auth types.
 	if len(createdAppDTO.InboundAuthConfig) > 0 {
@@ -155,7 +121,20 @@ func (ah *applicationHandler) HandleApplicationPostRequest(w http.ResponseWriter
 // HandleApplicationListRequest handles the application request.
 func (ah *applicationHandler) HandleApplicationListRequest(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	listResponse, svcErr := ah.service.GetApplicationList(ctx)
+	query := r.URL.Query()
+	filters, err := filter.ParseEqualityFilterParam(query)
+	if err != nil {
+		ah.handleError(ctx, w, r, &ErrorInvalidFilter)
+		return
+	}
+
+	var listResponse *model.ApplicationListResponse
+	var svcErr *tidcommon.ServiceError
+	if query.Has(projectIDQueryParam) {
+		listResponse, svcErr = ah.service.GetApplicationListByProject(ctx, query.Get(projectIDQueryParam), filters)
+	} else {
+		listResponse, svcErr = ah.service.GetApplicationList(ctx, filters)
+	}
 	if svcErr != nil {
 		ah.handleError(ctx, w, r, svcErr)
 		return
@@ -167,7 +146,6 @@ func (ah *applicationHandler) HandleApplicationListRequest(w http.ResponseWriter
 // HandleApplicationGetRequest handles the application request.
 func (ah *applicationHandler) HandleApplicationGetRequest(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationHandler"))
 
 	id := r.PathValue("id")
 	if id == "" {
@@ -181,18 +159,33 @@ func (ah *applicationHandler) HandleApplicationGetRequest(w http.ResponseWriter,
 	}
 
 	appDTO, svcErr := ah.service.GetApplication(ctx, id)
+	var returnApp *model.ApplicationGetResponse
+	if svcErr == nil {
+		returnApp, svcErr = toApplicationGetResponse(ctx, appDTO)
+	}
 	if svcErr != nil {
 		ah.handleError(ctx, w, r, svcErr)
 		return
 	}
 
-	returnApp := model.ApplicationGetResponse{
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, returnApp)
+}
+
+// toApplicationGetResponse builds what a read of the application returns. An application whose
+// inbound authentication is not OAuth, or has no OAuth configuration, cannot be shown.
+func toApplicationGetResponse(ctx context.Context, appDTO *providers.Application) (
+	*model.ApplicationGetResponse, *tidcommon.ServiceError) {
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, "ApplicationHandler"))
+
+	returnApp := &model.ApplicationGetResponse{
 		ID:          appDTO.ID,
 		OUID:        appDTO.OUID,
+		ProjectID:   appDTO.ProjectID,
 		Name:        appDTO.Name,
 		Description: appDTO.Description,
-		InboundAuthProfile: providers.InboundAuthProfile{
+		InboundAuthProfileReq: inboundmodel.InboundAuthProfileReq{
 			AuthFlowID:                appDTO.AuthFlowID,
+			DeviceGrantFlowID:         appDTO.DeviceGrantFlowID,
 			RegistrationFlowID:        appDTO.RegistrationFlowID,
 			IsRegistrationFlowEnabled: appDTO.IsRegistrationFlowEnabled,
 			RecoveryFlowID:            appDTO.RecoveryFlowID,
@@ -201,11 +194,13 @@ func (ah *applicationHandler) HandleApplicationGetRequest(w http.ResponseWriter,
 			ThemeID:                   appDTO.ThemeID,
 			LayoutID:                  appDTO.LayoutID,
 			Assertion:                 appDTO.Assertion,
-			AllowedUserTypes:          appDTO.AllowedUserTypes,
-			PasskeyAllowedOrigins:     appDTO.PasskeyAllowedOrigins,
 			LoginConsent:              appDTO.LoginConsent,
+			AllowedUserTypes:          appDTO.AllowedUserTypes,
+			AllowedAgentTypes:         appDTO.AllowedAgentTypes,
+			PasskeyAllowedOrigins:     appDTO.PasskeyAllowedOrigins,
 			Attestation:               appDTO.Attestation,
 		},
+		Status:    appDTO.Status,
 		Type:      model.ApplicationType(appDTO.Type),
 		Template:  appDTO.Template,
 		URL:       appDTO.URL,
@@ -214,6 +209,9 @@ func (ah *applicationHandler) HandleApplicationGetRequest(w http.ResponseWriter,
 		PolicyURI: appDTO.PolicyURI,
 		Contacts:  appDTO.Contacts,
 		Metadata:  appDTO.Metadata,
+
+		IsOwnedByOU: appDTO.IsOwnedByOU,
+		IsReadOnly:  appDTO.IsReadOnly,
 	}
 
 	// TODO: Need to refactor when supporting other/multiple inbound auth types.
@@ -222,38 +220,20 @@ func (ah *applicationHandler) HandleApplicationGetRequest(w http.ResponseWriter,
 			logger.Error(ctx, "Unsupported inbound authentication type returned",
 				log.String("type", string(appDTO.InboundAuthConfig[0].Type)))
 
-			errResp := apierror.ErrorResponse{
-				Code:        tidcommon.InternalServerError.Code,
-				Message:     tidcommon.InternalServerError.Error,
-				Description: tidcommon.InternalServerError.ErrorDescription,
-			}
-			sysutils.WriteErrorResponse(ctx, w, http.StatusInternalServerError, errResp)
-			return
+			return nil, &tidcommon.InternalServerError
 		}
 
 		if appDTO.InboundAuthConfig[0].OAuthConfig == nil {
 			logger.Error(ctx, "OAuth application configuration is nil")
 
-			errResp := apierror.ErrorResponse{
-				Code:        tidcommon.InternalServerError.Code,
-				Message:     tidcommon.InternalServerError.Error,
-				Description: tidcommon.InternalServerError.ErrorDescription,
-			}
-			sysutils.WriteErrorResponse(ctx, w, http.StatusInternalServerError, errResp)
-			return
+			return nil, &tidcommon.InternalServerError
 		}
 
 		returnInboundAuthConfigs := make([]inboundmodel.InboundAuthConfig, 0, len(appDTO.InboundAuthConfig))
 		for _, config := range appDTO.InboundAuthConfig {
 			if config.OAuthConfig == nil {
 				logger.Error(ctx, "OAuth application configuration is nil")
-				errResp := apierror.ErrorResponse{
-					Code:        tidcommon.InternalServerError.Code,
-					Message:     tidcommon.InternalServerError.Error,
-					Description: tidcommon.InternalServerError.ErrorDescription,
-				}
-				sysutils.WriteErrorResponse(ctx, w, http.StatusInternalServerError, errResp)
-				return
+				return nil, &tidcommon.InternalServerError
 			}
 			redirectURIs := config.OAuthConfig.RedirectURIs
 			if len(redirectURIs) == 0 {
@@ -271,6 +251,7 @@ func (ah *applicationHandler) HandleApplicationGetRequest(w http.ResponseWriter,
 				ClientID:                           config.OAuthConfig.ClientID,
 				RedirectURIs:                       redirectURIs,
 				PostLogoutRedirectURIs:             config.OAuthConfig.PostLogoutRedirectURIs,
+				BackchannelLogoutURI:               config.OAuthConfig.BackchannelLogoutURI,
 				GrantTypes:                         grantTypes,
 				ResponseTypes:                      responseTypes,
 				TokenEndpointAuthMethod:            config.OAuthConfig.TokenEndpointAuthMethod,
@@ -279,6 +260,7 @@ func (ah *applicationHandler) HandleApplicationGetRequest(w http.ResponseWriter,
 				RequirePushedAuthorizationRequests: config.OAuthConfig.RequirePushedAuthorizationRequests,
 				DPoPBoundAccessTokens:              config.OAuthConfig.DPoPBoundAccessTokens,
 				IncludeActClaim:                    config.OAuthConfig.IncludeActClaim,
+				ClientIDMetadataDocument:           config.OAuthConfig.ClientIDMetadataDocument,
 				Token:                              config.OAuthConfig.Token,
 				Scopes:                             config.OAuthConfig.Scopes,
 				UserInfo:                           config.OAuthConfig.UserInfo,
@@ -295,7 +277,7 @@ func (ah *applicationHandler) HandleApplicationGetRequest(w http.ResponseWriter,
 		returnApp.ClientID = appDTO.InboundAuthConfig[0].OAuthConfig.ClientID
 	}
 
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, returnApp)
+	return returnApp, nil
 }
 
 // HandleApplicationPutRequest handles the application request.
@@ -333,10 +315,13 @@ func (ah *applicationHandler) HandleApplicationPutRequest(w http.ResponseWriter,
 	updateReqAppDTO := model.ApplicationDTO{
 		ID:          id,
 		OUID:        appRequest.OUID,
+		ProjectID:   appRequest.ProjectID,
 		Name:        appRequest.Name,
 		Description: appRequest.Description,
 		InboundAuthProfile: providers.InboundAuthProfile{
 			AuthFlowID:                appRequest.AuthFlowID,
+			DeviceGrantFlowHandle:     appRequest.DeviceGrantFlowHandle,
+			DeviceGrantFlowID:         appRequest.DeviceGrantFlowID,
 			RegistrationFlowID:        appRequest.RegistrationFlowID,
 			IsRegistrationFlowEnabled: appRequest.IsRegistrationFlowEnabled,
 			RecoveryFlowID:            appRequest.RecoveryFlowID,
@@ -345,9 +330,10 @@ func (ah *applicationHandler) HandleApplicationPutRequest(w http.ResponseWriter,
 			ThemeID:                   appRequest.ThemeID,
 			LayoutID:                  appRequest.LayoutID,
 			Assertion:                 appRequest.Assertion,
-			AllowedUserTypes:          appRequest.AllowedUserTypes,
-			PasskeyAllowedOrigins:     appRequest.PasskeyAllowedOrigins,
 			LoginConsent:              appRequest.LoginConsent,
+			AllowedUserTypes:          appRequest.AllowedUserTypes,
+			AllowedAgentTypes:         appRequest.AllowedAgentTypes,
+			PasskeyAllowedOrigins:     appRequest.PasskeyAllowedOrigins,
 			Attestation:               appRequest.Attestation,
 		},
 		Type:       appRequest.Type,
@@ -369,35 +355,7 @@ func (ah *applicationHandler) HandleApplicationPutRequest(w http.ResponseWriter,
 		return
 	}
 
-	returnApp := model.ApplicationCompleteResponse{
-		ID:          updatedAppDTO.ID,
-		OUID:        updatedAppDTO.OUID,
-		Name:        updatedAppDTO.Name,
-		Description: updatedAppDTO.Description,
-		InboundAuthProfile: providers.InboundAuthProfile{
-			AuthFlowID:                updatedAppDTO.AuthFlowID,
-			RegistrationFlowID:        updatedAppDTO.RegistrationFlowID,
-			IsRegistrationFlowEnabled: updatedAppDTO.IsRegistrationFlowEnabled,
-			RecoveryFlowID:            updatedAppDTO.RecoveryFlowID,
-			IsRecoveryFlowEnabled:     updatedAppDTO.IsRecoveryFlowEnabled,
-			SignOutFlowID:             updatedAppDTO.SignOutFlowID,
-			ThemeID:                   updatedAppDTO.ThemeID,
-			LayoutID:                  updatedAppDTO.LayoutID,
-			Assertion:                 updatedAppDTO.Assertion,
-			AllowedUserTypes:          updatedAppDTO.AllowedUserTypes,
-			PasskeyAllowedOrigins:     updatedAppDTO.PasskeyAllowedOrigins,
-			LoginConsent:              updatedAppDTO.LoginConsent,
-			Attestation:               updatedAppDTO.Attestation,
-		},
-		Type:      updatedAppDTO.Type,
-		Template:  updatedAppDTO.Template,
-		URL:       updatedAppDTO.URL,
-		LogoURL:   updatedAppDTO.LogoURL,
-		TosURI:    updatedAppDTO.TosURI,
-		PolicyURI: updatedAppDTO.PolicyURI,
-		Contacts:  updatedAppDTO.Contacts,
-		Metadata:  updatedAppDTO.Metadata,
-	}
+	returnApp := applicationCompleteResponseFromDTO(updatedAppDTO, false)
 
 	// TODO: Need to refactor when supporting other/multiple inbound auth types.
 	if len(updatedAppDTO.InboundAuthConfig) > 0 {
@@ -437,6 +395,31 @@ func (ah *applicationHandler) HandleApplicationDeleteRequest(w http.ResponseWrit
 	}
 
 	sysutils.WriteSuccessResponse(ctx, w, http.StatusNoContent, nil)
+}
+
+// HandleClientSecretRegenerateRequest handles a request to regenerate an application's client secret.
+// The new secret is in the response, the only time it can be read.
+func (ah *applicationHandler) HandleClientSecretRegenerateRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	if id == "" {
+		errResp := apierror.ErrorResponse{
+			Code:        ErrorInvalidApplicationID.Code,
+			Message:     ErrorInvalidApplicationID.Error,
+			Description: ErrorInvalidApplicationID.ErrorDescription,
+		}
+		sysutils.WriteErrorResponse(ctx, w, http.StatusBadRequest, errResp)
+		return
+	}
+
+	regenerated, svcErr := ah.service.RegenerateClientSecret(ctx, id)
+	if svcErr != nil {
+		ah.handleError(ctx, w, r, svcErr)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, regenerated)
 }
 
 // processInboundAuthConfig prepares the response for OAuth app configuration.
@@ -479,6 +462,7 @@ func (ah *applicationHandler) processInboundAuthConfig(
 				ClientSecret:                       config.OAuthConfig.ClientSecret,
 				RedirectURIs:                       redirectURIs,
 				PostLogoutRedirectURIs:             config.OAuthConfig.PostLogoutRedirectURIs,
+				BackchannelLogoutURI:               config.OAuthConfig.BackchannelLogoutURI,
 				GrantTypes:                         grantTypes,
 				ResponseTypes:                      responseTypes,
 				TokenEndpointAuthMethod:            config.OAuthConfig.TokenEndpointAuthMethod,
@@ -487,6 +471,7 @@ func (ah *applicationHandler) processInboundAuthConfig(
 				RequirePushedAuthorizationRequests: config.OAuthConfig.RequirePushedAuthorizationRequests,
 				DPoPBoundAccessTokens:              config.OAuthConfig.DPoPBoundAccessTokens,
 				IncludeActClaim:                    config.OAuthConfig.IncludeActClaim,
+				ClientIDMetadataDocument:           config.OAuthConfig.ClientIDMetadataDocument,
 				Token:                              config.OAuthConfig.Token,
 				Scopes:                             config.OAuthConfig.Scopes,
 				UserInfo:                           config.OAuthConfig.UserInfo,
@@ -518,9 +503,17 @@ func (ah *applicationHandler) handleError(ctx context.Context, w http.ResponseWr
 
 	statusCode := http.StatusInternalServerError
 	if svcErr.Type == tidcommon.ClientErrorType {
-		if svcErr.Code == ErrorApplicationNotFound.Code {
+		switch svcErr.Code {
+		case tidcommon.ErrorUnauthorized.Code, sysauthz.ErrorGrantNotPermitted.Code,
+			ErrorSharedApplicationReadOnly.Code:
+			statusCode = http.StatusForbidden
+		case ErrorApplicationNotFound.Code, ErrorSharingPolicyNotFound.Code,
+			ErrorApplicationNotSharedToOU.Code:
 			statusCode = http.StatusNotFound
-		} else {
+		case ErrorSharingPolicyExists.Code, ErrorSharingPolicyVersionMismatch.Code:
+			// Both are conflicts with state the caller has not seen, not malformed requests.
+			statusCode = http.StatusConflict
+		default:
 			statusCode = http.StatusBadRequest
 		}
 	}
@@ -558,6 +551,7 @@ func (ah *applicationHandler) processInboundAuthConfigFromRequest(
 				ClientSecret:                       config.OAuthConfig.ClientSecret,
 				RedirectURIs:                       config.OAuthConfig.RedirectURIs,
 				PostLogoutRedirectURIs:             config.OAuthConfig.PostLogoutRedirectURIs,
+				BackchannelLogoutURI:               config.OAuthConfig.BackchannelLogoutURI,
 				GrantTypes:                         config.OAuthConfig.GrantTypes,
 				ResponseTypes:                      config.OAuthConfig.ResponseTypes,
 				TokenEndpointAuthMethod:            config.OAuthConfig.TokenEndpointAuthMethod,
@@ -566,6 +560,7 @@ func (ah *applicationHandler) processInboundAuthConfigFromRequest(
 				RequirePushedAuthorizationRequests: config.OAuthConfig.RequirePushedAuthorizationRequests,
 				DPoPBoundAccessTokens:              config.OAuthConfig.DPoPBoundAccessTokens,
 				IncludeActClaim:                    config.OAuthConfig.IncludeActClaim,
+				ClientIDMetadataDocument:           config.OAuthConfig.ClientIDMetadataDocument,
 				Token:                              config.OAuthConfig.Token,
 				Scopes:                             config.OAuthConfig.Scopes,
 				UserInfo:                           config.OAuthConfig.UserInfo,
@@ -577,4 +572,178 @@ func (ah *applicationHandler) processInboundAuthConfigFromRequest(
 		inboundAuthConfigDTOs = append(inboundAuthConfigDTOs, inboundAuthConfigDTO)
 	}
 	return inboundAuthConfigDTOs
+}
+
+// HandleSharingPolicyPostRequest records a sharing policy on an application.
+func (ah *applicationHandler) HandleSharingPolicyPostRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	wire, ok := sharing.DecodePolicyBody[sharing.PolicyCreateBody](ctx, w, r, ErrorInvalidRequestFormat)
+	if !ok {
+		return
+	}
+	req := wire.ToPolicyRequest()
+	// A reach not bounded by where the issuer sits is a deployment decision, so this API leaves it
+	// to a resource file or an import. An edit may still restate such a section to move its
+	// exclusions, and the framework refuses any edit that would introduce one.
+	if req.IsDeploymentWide() {
+		errResp := apierror.ErrorResponse{
+			Code:        ErrorDeploymentWideSharingNotAllowed.Code,
+			Message:     ErrorDeploymentWideSharingNotAllowed.Error,
+			Description: ErrorDeploymentWideSharingNotAllowed.ErrorDescription,
+		}
+		sysutils.WriteErrorResponse(ctx, w, http.StatusBadRequest, errResp)
+		return
+	}
+
+	policy, svcErr := ah.service.CreateSharingPolicy(ctx, r.PathValue("id"), req)
+	if svcErr != nil {
+		ah.handleError(ctx, w, r, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusCreated, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyListRequest returns one page of an application's sharing policies.
+func (ah *applicationHandler) HandleSharingPolicyListRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	limit, offset, svcErr := parsePaginationParams(r.URL.Query())
+	if svcErr != nil {
+		ah.handleError(ctx, w, r, svcErr)
+		return
+	}
+
+	appID := r.PathValue("id")
+	list, svcErr := ah.service.ListSharingPolicies(ctx, appID, limit, offset)
+	if svcErr != nil {
+		ah.handleError(ctx, w, r, svcErr)
+		return
+	}
+
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyListResponse(
+		list, "/applications/"+appID+"/sharing-policies", limit, offset))
+}
+
+// HandleSharingPolicyGetRequest returns one of an application's sharing policies.
+func (ah *applicationHandler) HandleSharingPolicyGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	policy, svcErr := ah.service.GetSharingPolicy(ctx, r.PathValue("id"), r.PathValue("policyId"))
+	if svcErr != nil {
+		ah.handleError(ctx, w, r, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyPutRequest replaces a sharing policy's contents.
+func (ah *applicationHandler) HandleSharingPolicyPutRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	wire, ok := sharing.DecodePolicyBody[sharing.PolicyUpdateBody](ctx, w, r, ErrorInvalidRequestFormat)
+	if !ok {
+		return
+	}
+
+	policy, svcErr := ah.service.UpdateSharingPolicy(
+		ctx, r.PathValue("id"), r.PathValue("policyId"), wire.ToPolicyRequest())
+	if svcErr != nil {
+		ah.handleError(ctx, w, r, svcErr)
+		return
+	}
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToPolicyResponse(policy))
+}
+
+// HandleSharingPolicyDeleteRequest removes a sharing policy.
+func (ah *applicationHandler) HandleSharingPolicyDeleteRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	if svcErr := ah.service.DeleteSharingPolicy(
+		ctx, r.PathValue("id"), r.PathValue("policyId")); svcErr != nil {
+		ah.handleError(ctx, w, r, svcErr)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandleOverlayRuleGetRequest answers what the organization unit named in ouId may do with the
+// application.
+func (ah *applicationHandler) HandleOverlayRuleGetRequest(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+
+	overlay, svcErr := ah.service.ResolveSharingOverlay(
+		ctx, r.PathValue("id"), r.URL.Query().Get("ouId"))
+	if svcErr != nil {
+		ah.handleError(ctx, w, r, svcErr)
+		return
+	}
+
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, sharing.ToResolvedOverlayResponse(overlay))
+}
+
+// parsePaginationParams reads limit and offset. An absent or zero limit is the default page size,
+// as in the other listings; any other value is passed on for the service to bound.
+func parsePaginationParams(query url.Values) (int, int, *tidcommon.ServiceError) {
+	limit, offset := 0, 0
+	if raw := query.Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return 0, 0, &ErrorInvalidLimit
+		}
+		limit = parsed
+	}
+	if raw := query.Get("offset"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return 0, 0, &ErrorInvalidOffset
+		}
+		offset = parsed
+	}
+	if limit == 0 {
+		limit = serverconst.DefaultPageSize
+	}
+	return limit, offset, nil
+}
+
+func applicationCompleteResponseFromDTO(
+	dto *model.ApplicationDTO, includeFlowSecret bool,
+) model.ApplicationCompleteResponse {
+	response := model.ApplicationCompleteResponse{
+		ID:          dto.ID,
+		OUID:        dto.OUID,
+		ProjectID:   dto.ProjectID,
+		Name:        dto.Name,
+		Description: dto.Description,
+		InboundAuthProfileReq: inboundmodel.InboundAuthProfileReq{
+			AuthFlowID:                dto.AuthFlowID,
+			DeviceGrantFlowID:         dto.DeviceGrantFlowID,
+			RegistrationFlowID:        dto.RegistrationFlowID,
+			IsRegistrationFlowEnabled: dto.IsRegistrationFlowEnabled,
+			RecoveryFlowID:            dto.RecoveryFlowID,
+			IsRecoveryFlowEnabled:     dto.IsRecoveryFlowEnabled,
+			SignOutFlowID:             dto.SignOutFlowID,
+			ThemeID:                   dto.ThemeID,
+			LayoutID:                  dto.LayoutID,
+			Assertion:                 dto.Assertion,
+			LoginConsent:              dto.LoginConsent,
+			AllowedUserTypes:          dto.AllowedUserTypes,
+			AllowedAgentTypes:         dto.AllowedAgentTypes,
+			PasskeyAllowedOrigins:     dto.PasskeyAllowedOrigins,
+			Attestation:               dto.Attestation,
+		},
+		Type:      dto.Type,
+		Template:  dto.Template,
+		URL:       dto.URL,
+		LogoURL:   dto.LogoURL,
+		TosURI:    dto.TosURI,
+		PolicyURI: dto.PolicyURI,
+		Contacts:  dto.Contacts,
+		Status:    dto.Status,
+		Metadata:  dto.Metadata,
+	}
+	if includeFlowSecret {
+		response.FlowSecret = dto.FlowSecret
+	}
+	return response
 }

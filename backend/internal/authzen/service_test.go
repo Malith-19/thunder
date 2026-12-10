@@ -1,25 +1,11 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authzen
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
@@ -33,6 +19,7 @@ import (
 	serverconst "github.com/thunder-id/thunderid/internal/system/constants"
 	"github.com/thunder-id/thunderid/tests/mocks/authzmock"
 	"github.com/thunder-id/thunderid/tests/mocks/entityprovidermock"
+	"github.com/thunder-id/thunderid/tests/mocks/identitygovernancemock"
 	"github.com/thunder-id/thunderid/tests/mocks/resourcemock"
 )
 
@@ -48,6 +35,7 @@ type ServiceTestSuite struct {
 	suite.Suite
 	authzMock          *authzmock.AuthorizationProviderMock
 	entityProviderMock *entityprovidermock.EntityProviderInterfaceMock
+	governanceMock     *identitygovernancemock.IdentityGovernanceServiceInterfaceMock
 	resourceMock       *resourcemock.ResourceServiceInterfaceMock
 	service            AuthZENServiceInterface
 }
@@ -59,15 +47,29 @@ func TestServiceTestSuite(t *testing.T) {
 func (s *ServiceTestSuite) SetupTest() {
 	s.authzMock = authzmock.NewAuthorizationProviderMock(s.T())
 	s.entityProviderMock = entityprovidermock.NewEntityProviderInterfaceMock(s.T())
+	s.governanceMock = identitygovernancemock.NewIdentityGovernanceServiceInterfaceMock(s.T())
 	s.resourceMock = resourcemock.NewResourceServiceInterfaceMock(s.T())
-	s.service = newService(s.authzMock, s.entityProviderMock, s.resourceMock)
+	s.service = newService(s.authzMock, s.entityProviderMock, s.governanceMock, s.resourceMock)
 }
 
 func (s *ServiceTestSuite) mockValidSubject() {
-	s.entityProviderMock.On("GetEntity", testSubjectID).Return(&providers.Entity{
+	s.mockValidSubjectProfile()
+	s.mockNoHold(testSubjectID)
+}
+
+// mockValidSubjectProfile makes the test subject resolve to a user profile.
+func (s *ServiceTestSuite) mockValidSubjectProfile() {
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, testSubjectID).Return(&providers.Entity{
 		ID:       testSubjectID,
 		Category: providers.EntityCategory(testSubjectType),
 	}, nil)
+}
+
+// mockNoHold makes governance report each subject as not suspended.
+func (s *ServiceTestSuite) mockNoHold(subjectIDs ...string) {
+	for _, subjectID := range subjectIDs {
+		s.governanceMock.On("AccessHold", mock.Anything, subjectID).Return(providers.AccessRefusalReason(""), nil)
+	}
 }
 
 func (s *ServiceTestSuite) mockValidAction(permission string) {
@@ -90,15 +92,20 @@ func (s *ServiceTestSuite) TestEvaluateAccessAllowed() {
 	s.mockValidSubject()
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{
+	s.mockValidSubject()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{
 		{ID: "group1"},
 		{ID: "group1"},
 		{ID: "group2"},
 	}, nil)
 	s.authzMock.On("EvaluateAccess", mock.Anything, providers.AccessEvaluationRequest{
-		Subject:        providers.Subject{Type: "user", ID: "user1", GroupIDs: []string{"group1", "group2"}},
-		ResourceServer: providers.AccessEvaluationResourceServer{ID: testResourceServerID},
-		Permission:     providers.Permission{Name: testBookingReadAction},
+		Subject: providers.Subject{Category: "user", ID: "user1", GroupIDs: []string{"group1", "group2"}},
+		ResourceServer: providers.AccessEvaluationResourceServer{
+			ID:         testResourceServerID,
+			ResourceID: testBookingResourceID,
+			Properties: nil,
+		},
+		Permission: providers.Permission{Name: testBookingReadAction},
 	}).Return(&providers.AccessEvaluationResponse{Decision: true}, nil)
 
 	resp, svcErr := s.service.EvaluateAccess(context.Background(), req)
@@ -133,17 +140,18 @@ func (s *ServiceTestSuite) TestEvaluateAccessPassesPropertiesToAuthz() {
 	s.mockValidSubject()
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil)
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{}, nil)
 	s.authzMock.On("EvaluateAccess", mock.Anything, providers.AccessEvaluationRequest{
 		Subject: providers.Subject{
-			Type:       "user",
+			Category:   "user",
 			ID:         "user1",
 			GroupIDs:   []string{},
 			Properties: subjectProperties,
 		},
 		ResourceServer: providers.AccessEvaluationResourceServer{
 			ID:         testResourceServerID,
-			Properties: resourceProperties,
+			ResourceID: testBookingResourceID,
+			Properties: map[string]interface{}{"owner": "user1"},
 		},
 		Permission: providers.Permission{
 			Name:       testBookingReadAction,
@@ -168,11 +176,15 @@ func (s *ServiceTestSuite) TestEvaluateAccessDenied() {
 	s.mockValidSubject()
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction("booking:delete")
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil)
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{}, nil)
 	s.authzMock.On("EvaluateAccess", mock.Anything, providers.AccessEvaluationRequest{
-		Subject:        providers.Subject{Type: "user", ID: "user1", GroupIDs: []string{}},
-		ResourceServer: providers.AccessEvaluationResourceServer{ID: testResourceServerID},
-		Permission:     providers.Permission{Name: "booking:delete"},
+		Subject: providers.Subject{Category: "user", ID: "user1", GroupIDs: []string{}},
+		ResourceServer: providers.AccessEvaluationResourceServer{
+			ID:         testResourceServerID,
+			ResourceID: testBookingResourceID,
+			Properties: nil,
+		},
+		Permission: providers.Permission{Name: "booking:delete"},
 	}).Return(&providers.AccessEvaluationResponse{Decision: false}, nil)
 
 	resp, svcErr := s.service.EvaluateAccess(context.Background(), req)
@@ -190,22 +202,27 @@ func (s *ServiceTestSuite) TestEvaluateAccessProviderNotImplementedUsesEmptyGrou
 		Action:   Action{Name: "report:read"},
 	}
 
-	s.entityProviderMock.On("GetEntity", "app1").Return(
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "app1").Return(
 		(*providers.Entity)(nil),
 		entityprovider.NewEntityProviderError(
 			entityprovider.ErrorCodeNotImplemented, "not implemented", "not implemented"),
 	)
+	s.mockNoHold("app1")
 	s.mockResourceServerIdentifier("report")
 	s.mockValidAction("report:read")
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "app1").Return(
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "app1").Return(
 		[]providers.EntityGroup(nil),
 		entityprovider.NewEntityProviderError(
 			entityprovider.ErrorCodeNotImplemented, "not implemented", "not implemented"),
 	)
 	s.authzMock.On("EvaluateAccess", mock.Anything, providers.AccessEvaluationRequest{
-		Subject:        providers.Subject{Type: "app", ID: "app1", GroupIDs: []string{}},
-		ResourceServer: providers.AccessEvaluationResourceServer{ID: testResourceServerID},
-		Permission:     providers.Permission{Name: "report:read"},
+		Subject: providers.Subject{Category: "app", ID: "app1", GroupIDs: []string{}},
+		ResourceServer: providers.AccessEvaluationResourceServer{
+			ID:         testResourceServerID,
+			ResourceID: "report1",
+			Properties: nil,
+		},
+		Permission: providers.Permission{Name: "report:read"},
 	}).Return(&providers.AccessEvaluationResponse{Decision: true}, nil)
 
 	resp, svcErr := s.service.EvaluateAccess(context.Background(), req)
@@ -215,20 +232,25 @@ func (s *ServiceTestSuite) TestEvaluateAccessProviderNotImplementedUsesEmptyGrou
 	s.True(resp.Decision)
 }
 
-func (s *ServiceTestSuite) TestEvaluateAccessSkipsSubjectValidationWhenTypeEmpty() {
+func (s *ServiceTestSuite) TestEvaluateAccessInfersSubjectTypeWhenTypeEmpty() {
 	req := AccessEvaluationRequest{
 		Subject:  Subject{ID: "user1"},
 		Resource: Resource{Type: "booking", ID: testBookingResourceID},
 		Action:   Action{Name: testBookingReadAction},
 	}
 
+	s.mockValidSubject()
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil)
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{}, nil)
 	s.authzMock.On("EvaluateAccess", mock.Anything, providers.AccessEvaluationRequest{
-		Subject:        providers.Subject{ID: "user1", GroupIDs: []string{}},
-		ResourceServer: providers.AccessEvaluationResourceServer{ID: testResourceServerID},
-		Permission:     providers.Permission{Name: testBookingReadAction},
+		Subject: providers.Subject{Category: "user", ID: "user1", GroupIDs: []string{}},
+		ResourceServer: providers.AccessEvaluationResourceServer{
+			ID:         testResourceServerID,
+			ResourceID: testBookingResourceID,
+			Properties: nil,
+		},
+		Permission: providers.Permission{Name: testBookingReadAction},
 	}).Return(&providers.AccessEvaluationResponse{Decision: true}, nil)
 
 	resp, svcErr := s.service.EvaluateAccess(context.Background(), req)
@@ -236,7 +258,6 @@ func (s *ServiceTestSuite) TestEvaluateAccessSkipsSubjectValidationWhenTypeEmpty
 	s.Nil(svcErr)
 	s.NotNil(resp)
 	s.True(resp.Decision)
-	s.entityProviderMock.AssertNotCalled(s.T(), "GetEntity", mock.Anything)
 }
 
 func (s *ServiceTestSuite) TestEvaluateAccessGroupResolutionFailure() {
@@ -249,7 +270,7 @@ func (s *ServiceTestSuite) TestEvaluateAccessGroupResolutionFailure() {
 	s.mockValidSubject()
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return(
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return(
 		[]providers.EntityGroup(nil),
 		entityprovider.NewEntityProviderError(entityprovider.ErrorCodeSystemError, "failed", "failed"),
 	)
@@ -272,11 +293,15 @@ func (s *ServiceTestSuite) TestEvaluateAccessAuthorizationFailure() {
 	s.mockValidSubject()
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil)
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{}, nil)
 	s.authzMock.On("EvaluateAccess", mock.Anything, providers.AccessEvaluationRequest{
-		Subject:        providers.Subject{Type: "user", ID: "user1", GroupIDs: []string{}},
-		ResourceServer: providers.AccessEvaluationResourceServer{ID: testResourceServerID},
-		Permission:     providers.Permission{Name: testBookingReadAction},
+		Subject: providers.Subject{Category: "user", ID: "user1", GroupIDs: []string{}},
+		ResourceServer: providers.AccessEvaluationResourceServer{
+			ID:         testResourceServerID,
+			ResourceID: testBookingResourceID,
+			Properties: nil,
+		},
+		Permission: providers.Permission{Name: testBookingReadAction},
 	}).Return((*providers.AccessEvaluationResponse)(nil), &tidcommon.InternalServerError)
 
 	resp, svcErr := s.service.EvaluateAccess(context.Background(), req)
@@ -345,7 +370,7 @@ func (s *ServiceTestSuite) TestEvaluateAccessInvalidSubjectType() {
 		Action:   Action{Name: testBookingReadAction},
 	}
 
-	s.entityProviderMock.On("GetEntity", "user1").Return(&providers.Entity{
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "user1").Return(&providers.Entity{
 		ID:       "user1",
 		Category: providers.EntityCategoryUser,
 	}, nil)
@@ -405,28 +430,29 @@ func (s *ServiceTestSuite) TestEvaluateAccessUnknownResourceReturnsErrorContext(
 
 func (s *ServiceTestSuite) TestEvaluateAccessBatchPreservesOrder() {
 	req := AccessEvaluationsRequest{
-		Evaluations: []AccessEvaluationRequest{
+		Evaluations: []AccessEvaluationsItem{
 			{
-				Subject:  Subject{Type: "user", ID: testSubjectID},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: testBookingReadAction},
+				Subject:  &Subject{Type: "user", ID: testSubjectID},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
 			},
 			{
-				Subject:  Subject{Type: "user", ID: testSubjectID},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: "booking:delete"},
+				Subject:  &Subject{Type: "user", ID: testSubjectID},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: "booking:delete"},
 			},
 		},
 	}
 
-	s.entityProviderMock.On("GetEntity", testSubjectID).Return(&providers.Entity{
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, testSubjectID).Return(&providers.Entity{
 		ID:       testSubjectID,
 		Category: providers.EntityCategoryUser,
 	}, nil).Once()
+	s.mockNoHold(testSubjectID)
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
 	s.mockValidAction("booking:delete")
-	s.entityProviderMock.On("GetTransitiveEntityGroups", testSubjectID).
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, testSubjectID).
 		Return([]providers.EntityGroup{}, nil).Once()
 	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
 		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
@@ -455,37 +481,294 @@ func (s *ServiceTestSuite) TestEvaluateAccessBatchPreservesOrder() {
 	s.entityProviderMock.AssertNumberOfCalls(s.T(), "GetTransitiveEntityGroups", 1)
 }
 
-func (s *ServiceTestSuite) TestEvaluateAccessBatchInvalidActionReturnsFalse() {
+func (s *ServiceTestSuite) TestEvaluateAccessBatchInfersSubjectTypeOnce() {
 	req := AccessEvaluationsRequest{
-		Evaluations: []AccessEvaluationRequest{
+		Evaluations: []AccessEvaluationsItem{
 			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: testBookingReadAction},
+				Subject:  &Subject{ID: testSubjectID},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
 			},
 			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: "booking:archive"},
-			},
-			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: "booking:delete"},
+				Subject:  &Subject{ID: testSubjectID},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: "booking:create"},
 			},
 		},
 	}
 
-	s.entityProviderMock.On("GetEntity", "user1").Return(&providers.Entity{
+	s.mockValidSubject()
+	s.mockResourceServerIdentifier("booking")
+	s.mockValidAction(testBookingReadAction)
+	s.mockValidAction("booking:create")
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, testSubjectID).
+		Return([]providers.EntityGroup{}, nil).Once()
+	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
+		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
+			return len(req.Evaluations) == 2 &&
+				req.Evaluations[0].Subject.Category == testSubjectType &&
+				req.Evaluations[1].Subject.Category == testSubjectType
+		})).Return(&providers.AccessEvaluationsResponse{
+		Evaluations: []providers.AccessEvaluationResponse{{Decision: true}, {Decision: true}},
+	}, nil)
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Nil(svcErr)
+	s.NotNil(resp)
+	s.True(resp.Evaluations[0].Decision)
+	s.True(resp.Evaluations[1].Decision)
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchAppliesTopLevelDefaults() {
+	req := AccessEvaluationsRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+		Action:   Action{Name: "booking:create"},
+		Context:  map[string]interface{}{"ip": "10.0.0.1"},
+		Evaluations: []AccessEvaluationsItem{
+			{Action: &Action{Name: testBookingReadAction}},
+			{},
+		},
+	}
+
+	s.mockValidSubject()
+	s.mockResourceServerIdentifier("booking")
+	s.mockValidAction(testBookingReadAction)
+	s.mockValidAction("booking:create")
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, testSubjectID).
+		Return([]providers.EntityGroup{}, nil).Once()
+	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
+		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
+			return len(req.Evaluations) == 2 &&
+				req.Evaluations[0].Subject.ID == testSubjectID &&
+				req.Evaluations[0].Permission.Name == testBookingReadAction &&
+				req.Evaluations[0].ResourceServer.ResourceID == testBookingResourceID &&
+				req.Evaluations[0].Context["ip"] == "10.0.0.1" &&
+				req.Evaluations[1].Subject.ID == testSubjectID &&
+				req.Evaluations[1].Permission.Name == "booking:create"
+		})).Return(&providers.AccessEvaluationsResponse{
+		Evaluations: []providers.AccessEvaluationResponse{{Decision: true}, {Decision: false}},
+	}, nil)
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Nil(svcErr)
+	s.NotNil(resp)
+	s.Len(resp.Evaluations, 2)
+	s.True(resp.Evaluations[0].Decision)
+	s.False(resp.Evaluations[1].Decision)
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchEvaluationMemberReplacesDefault() {
+	req := AccessEvaluationsRequest{
+		Subject:  Subject{Type: testSubjectType, ID: "other-user"},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+		Action:   Action{Name: testBookingReadAction},
+		Evaluations: []AccessEvaluationsItem{
+			{Subject: &Subject{Type: testSubjectType, ID: testSubjectID}},
+		},
+	}
+
+	s.mockValidSubject()
+	s.mockResourceServerIdentifier("booking")
+	s.mockValidAction(testBookingReadAction)
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, testSubjectID).
+		Return([]providers.EntityGroup{}, nil).Once()
+	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
+		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
+			return len(req.Evaluations) == 1 && req.Evaluations[0].Subject.ID == testSubjectID
+		})).Return(&providers.AccessEvaluationsResponse{
+		Evaluations: []providers.AccessEvaluationResponse{{Decision: true}},
+	}, nil)
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Nil(svcErr)
+	s.True(resp.Evaluations[0].Decision)
+	s.entityProviderMock.AssertNotCalled(s.T(), "GetEntityProfile", mock.Anything, "other-user")
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchPartialMemberDoesNotTakeDefault() {
+	req := AccessEvaluationsRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+		Action:   Action{Name: testBookingReadAction},
+		Evaluations: []AccessEvaluationsItem{
+			{Resource: &Resource{ID: "booking-2"}},
+		},
+	}
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Nil(svcErr)
+	s.Len(resp.Evaluations, 1)
+	s.False(resp.Evaluations[0].Decision)
+	s.assertErrorContextWithMessage(resp.Evaluations[0].Context, ErrorMissingResource.Error.DefaultValue)
+	s.authzMock.AssertNotCalled(s.T(), "EvaluateAccessBatch", mock.Anything, mock.Anything)
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchEmptyMemberDoesNotTakeDefault() {
+	tests := []struct {
+		name     string
+		item     string
+		expected string
+	}{
+		{"empty subject", `{"subject":{}}`, ErrorMissingSubject.Error.DefaultValue},
+		{"empty resource", `{"resource":{}}`, ErrorMissingResource.Error.DefaultValue},
+		{"empty action", `{"action":{}}`, ErrorMissingAction.Error.DefaultValue},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			var req AccessEvaluationsRequest
+			s.Require().NoError(json.Unmarshal([]byte(`{
+				"subject": {"type": "user", "id": "`+testSubjectID+`"},
+				"resource": {"type": "booking", "id": "`+testBookingResourceID+`"},
+				"action": {"name": "`+testBookingReadAction+`"},
+				"evaluations": [`+tc.item+`]
+			}`), &req))
+
+			resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+			s.Nil(svcErr)
+			s.Len(resp.Evaluations, 1)
+			s.False(resp.Evaluations[0].Decision)
+			s.assertErrorContextWithMessage(resp.Evaluations[0].Context, tc.expected)
+		})
+	}
+	s.authzMock.AssertNotCalled(s.T(), "EvaluateAccessBatch", mock.Anything, mock.Anything)
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchInvalidEvaluationsSemantic() {
+	req := AccessEvaluationsRequest{
+		Evaluations: []AccessEvaluationsItem{{
+			Subject:  &Subject{Type: testSubjectType, ID: testSubjectID},
+			Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+			Action:   &Action{Name: testBookingReadAction},
+		}},
+		Options: EvaluationsOptions{EvaluationsSemantic: "bogus_value"},
+	}
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Nil(resp)
+	s.NotNil(svcErr)
+	s.Equal(ErrorInvalidEvaluationsSemantic.Code, svcErr.Code)
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchDenyOnFirstDenyStopsAtTheDeny() {
+	req := AccessEvaluationsRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+		Evaluations: []AccessEvaluationsItem{
+			{Action: &Action{Name: testBookingReadAction}},
+			{Action: &Action{Name: "booking:write"}},
+			{Action: &Action{Name: testBookingReadAction}},
+		},
+		Options: EvaluationsOptions{EvaluationsSemantic: evaluationsSemanticDenyOnFirstDeny},
+	}
+
+	s.mockValidSubject()
+	s.mockResourceServerIdentifier("booking")
+	s.mockValidAction(testBookingReadAction)
+	s.mockValidAction("booking:write")
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, testSubjectID).
+		Return([]providers.EntityGroup{}, nil).Once()
+	s.authzMock.On("EvaluateAccessBatch", mock.Anything, mock.Anything).
+		Return(&providers.AccessEvaluationsResponse{
+			Evaluations: []providers.AccessEvaluationResponse{{Decision: true}, {Decision: false}, {Decision: true}},
+		}, nil)
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Nil(svcErr)
+	s.Len(resp.Evaluations, 2)
+	s.True(resp.Evaluations[0].Decision)
+	s.False(resp.Evaluations[1].Decision)
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchDenyOnFirstDenySkipsItemsAfterAnEarlyDeny() {
+	req := AccessEvaluationsRequest{
+		Subject: Subject{Type: testSubjectType, ID: testSubjectID},
+		Evaluations: []AccessEvaluationsItem{
+			{Resource: &Resource{Type: "booking"}, Action: &Action{}},
+			{Resource: &Resource{Type: "invoice"}, Action: &Action{Name: testBookingReadAction}},
+		},
+		Options: EvaluationsOptions{EvaluationsSemantic: evaluationsSemanticDenyOnFirstDeny},
+	}
+	s.resourceMock.On("GetResourceServerByIdentifier", mock.Anything, "invoice").
+		Return((*providers.ResourceServer)(nil), &tidcommon.InternalServerError).Maybe()
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Nil(svcErr)
+	s.Len(resp.Evaluations, 1)
+	s.False(resp.Evaluations[0].Decision)
+	s.resourceMock.AssertNotCalled(s.T(), "GetResourceServerByIdentifier", mock.Anything, "invoice")
+	s.authzMock.AssertNotCalled(s.T(), "EvaluateAccessBatch", mock.Anything, mock.Anything)
+}
+
+func (s *ServiceTestSuite) TestTruncateAtShortCircuit() {
+	permit, deny := AccessEvaluationResponse{Decision: true}, AccessEvaluationResponse{Decision: false}
+	tests := []struct {
+		name      string
+		semantic  string
+		responses []AccessEvaluationResponse
+		expected  int
+	}{
+		{"execute_all keeps every decision", evaluationsSemanticExecuteAll,
+			[]AccessEvaluationResponse{deny, permit, deny}, 3},
+		{"deny_on_first_deny stops at the first deny", evaluationsSemanticDenyOnFirstDeny,
+			[]AccessEvaluationResponse{permit, deny, permit}, 2},
+		{"deny_on_first_deny without a deny keeps every decision", evaluationsSemanticDenyOnFirstDeny,
+			[]AccessEvaluationResponse{permit, permit}, 2},
+		{"permit_on_first_permit stops at the first permit", evaluationsSemanticPermitOnFirstPermit,
+			[]AccessEvaluationResponse{deny, permit, deny}, 2},
+		{"permit_on_first_permit without a permit keeps every decision", evaluationsSemanticPermitOnFirstPermit,
+			[]AccessEvaluationResponse{deny, deny}, 2},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			s.Len(truncateAtShortCircuit(tc.responses, tc.semantic), tc.expected)
+		})
+	}
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchInvalidActionReturnsFalse() {
+	req := AccessEvaluationsRequest{
+		Evaluations: []AccessEvaluationsItem{
+			{
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
+			},
+			{
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: "booking:archive"},
+			},
+			{
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: "booking:delete"},
+			},
+		},
+	}
+
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "user1").Return(&providers.Entity{
 		ID:       "user1",
 		Category: providers.EntityCategoryUser,
 	}, nil).Once()
+	s.mockNoHold("user1")
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
 	s.resourceMock.On("ValidatePermissions", mock.Anything, testResourceServerID, []string{"booking:archive"}).
 		Return([]string{"booking:archive"}, nil)
 	s.mockValidAction("booking:delete")
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil).Once()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").
+		Return([]providers.EntityGroup{}, nil).Once()
 	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
 		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
 			return len(req.Evaluations) == 2 &&
@@ -514,28 +797,29 @@ func (s *ServiceTestSuite) TestEvaluateAccessBatchInvalidActionReturnsFalse() {
 
 func (s *ServiceTestSuite) TestEvaluateAccessBatchInvalidSubjectReturnsItemError() {
 	req := AccessEvaluationsRequest{
-		Evaluations: []AccessEvaluationRequest{
+		Evaluations: []AccessEvaluationsItem{
 			{
-				Subject:  Subject{Type: "agent", ID: "agent1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: testBookingReadAction},
+				Subject:  &Subject{Type: "agent", ID: "agent1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
 			},
 			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: testBookingReadAction},
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
 			},
 		},
 	}
 
-	s.entityProviderMock.On("GetEntity", "agent1").Return(&providers.Entity{
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "agent1").Return(&providers.Entity{
 		ID:       "agent1",
 		Category: providers.EntityCategoryUser,
 	}, nil).Once()
 	s.mockValidSubject()
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil).Once()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").
+		Return([]providers.EntityGroup{}, nil).Once()
 	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
 		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
 			return len(req.Evaluations) == 1 &&
@@ -560,35 +844,36 @@ func (s *ServiceTestSuite) TestEvaluateAccessBatchInvalidSubjectReturnsItemError
 
 func (s *ServiceTestSuite) TestEvaluateAccessBatchGroupResolutionFailureReturnsItemError() {
 	req := AccessEvaluationsRequest{
-		Evaluations: []AccessEvaluationRequest{
+		Evaluations: []AccessEvaluationsItem{
 			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: testBookingReadAction},
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
 			},
 			{
-				Subject:  Subject{Type: "user", ID: "user2"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: testBookingReadAction},
+				Subject:  &Subject{Type: "user", ID: "user2"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
 			},
 		},
 	}
 
-	s.entityProviderMock.On("GetEntity", "user1").Return(&providers.Entity{
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "user1").Return(&providers.Entity{
 		ID:       "user1",
 		Category: providers.EntityCategoryUser,
 	}, nil).Once()
-	s.entityProviderMock.On("GetEntity", "user2").Return(&providers.Entity{
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "user2").Return(&providers.Entity{
 		ID:       "user2",
 		Category: providers.EntityCategoryUser,
 	}, nil).Once()
+	s.mockNoHold("user1", "user2")
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return(
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return(
 		[]providers.EntityGroup(nil),
 		entityprovider.NewEntityProviderError(entityprovider.ErrorCodeSystemError, "failed", "failed"),
 	).Once()
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user2").Return([]providers.EntityGroup{
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user2").Return([]providers.EntityGroup{
 		{ID: "group1"},
 	}, nil).Once()
 	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
@@ -616,26 +901,28 @@ func (s *ServiceTestSuite) TestEvaluateAccessBatchGroupResolutionFailureReturnsI
 
 func (s *ServiceTestSuite) TestEvaluateAccessBatchMissingActionReturnsItemError() {
 	req := AccessEvaluationsRequest{
-		Evaluations: []AccessEvaluationRequest{
+		Evaluations: []AccessEvaluationsItem{
 			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: testBookingReadAction},
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
 			},
 			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
 			},
 		},
 	}
 
-	s.entityProviderMock.On("GetEntity", "user1").Return(&providers.Entity{
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "user1").Return(&providers.Entity{
 		ID:       "user1",
 		Category: providers.EntityCategoryUser,
 	}, nil).Once()
+	s.mockNoHold("user1")
 	s.mockResourceServerIdentifier("booking")
 	s.mockValidAction(testBookingReadAction)
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil).Once()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").
+		Return([]providers.EntityGroup{}, nil).Once()
 	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
 		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
 			return len(req.Evaluations) == 1 &&
@@ -660,24 +947,25 @@ func (s *ServiceTestSuite) TestEvaluateAccessBatchMissingActionReturnsItemError(
 
 func (s *ServiceTestSuite) TestEvaluateAccessBatchAllInvalidActionsReturnsFalseWithoutAuthorizationCall() {
 	req := AccessEvaluationsRequest{
-		Evaluations: []AccessEvaluationRequest{
+		Evaluations: []AccessEvaluationsItem{
 			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: "booking:archive"},
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: "booking:archive"},
 			},
 			{
-				Subject:  Subject{Type: "user", ID: "user1"},
-				Resource: Resource{Type: "booking", ID: testBookingResourceID},
-				Action:   Action{Name: "booking:export"},
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: "booking:export"},
 			},
 		},
 	}
 
-	s.entityProviderMock.On("GetEntity", "user1").Return(&providers.Entity{
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "user1").Return(&providers.Entity{
 		ID:       "user1",
 		Category: providers.EntityCategoryUser,
 	}, nil).Once()
+	s.mockNoHold("user1")
 	s.mockResourceServerIdentifier("booking")
 	s.resourceMock.On("ValidatePermissions", mock.Anything, testResourceServerID, []string{"booking:archive"}).
 		Return([]string{"booking:archive"}, nil)
@@ -707,11 +995,12 @@ func (s *ServiceTestSuite) TestEvaluateAccessBatchMissingEvaluations() {
 
 func (s *ServiceTestSuite) TestSearchActionsReturnsAuthorizedActions() {
 	req := AccessActionSearchRequest{
-		Subject:  Subject{Type: "user", ID: "user1"},
+		Subject:  Subject{ID: "user1"},
 		Resource: Resource{Type: "booking", ID: testBookingResourceID},
 	}
 
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{
+	s.mockValidSubject()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{
 		{ID: "group1"},
 	}, nil)
 	s.mockResourceServerIdentifier("booking")
@@ -750,6 +1039,7 @@ func (s *ServiceTestSuite) TestSearchActionsReturnsAuthorizedActions() {
 		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
 			return len(req.Evaluations) == 3 &&
 				req.Evaluations[0].Subject.ID == "user1" &&
+				req.Evaluations[0].Subject.Category == testSubjectType &&
 				req.Evaluations[0].Subject.GroupIDs[0] == "group1" &&
 				req.Evaluations[0].ResourceServer.ID == testResourceServerID &&
 				req.Evaluations[0].Permission.Name == "booking:booking:read" &&
@@ -773,13 +1063,35 @@ func (s *ServiceTestSuite) TestSearchActionsReturnsAuthorizedActions() {
 	s.Equal("invoice:invoice:approve", resp.Results[1].Name)
 }
 
+func (s *ServiceTestSuite) TestSearchActionsRejectsMismatchedSubjectType() {
+	req := AccessActionSearchRequest{
+		Subject:  Subject{Type: "admin", ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+	}
+
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, testSubjectID).Return(&providers.Entity{
+		ID:       testSubjectID,
+		Category: providers.EntityCategoryUser,
+	}, nil)
+
+	resp, svcErr := s.service.SearchActions(context.Background(), req)
+
+	s.Nil(resp)
+	s.NotNil(svcErr)
+	s.Equal(ErrorInvalidSubject.Code, svcErr.Code)
+	s.resourceMock.AssertNotCalled(s.T(), "GetResourceServerByIdentifier",
+		mock.Anything, mock.Anything)
+	s.authzMock.AssertNotCalled(s.T(), "EvaluateAccessBatch", mock.Anything, mock.Anything)
+}
+
 func (s *ServiceTestSuite) TestSearchActionsPaginatesResourceServerActions() {
 	req := AccessActionSearchRequest{
 		Subject:  Subject{Type: "user", ID: "user1"},
 		Resource: Resource{Type: "booking", ID: testBookingResourceID},
 	}
 
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil)
+	s.mockValidSubject()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{}, nil)
 	s.mockResourceServerIdentifier("booking")
 	s.resourceMock.On("GetActionList", mock.Anything, testResourceServerID, (*string)(nil),
 		providers.ActionKind(""), serverconst.MaxPageSize, 0).
@@ -830,7 +1142,8 @@ func (s *ServiceTestSuite) TestSearchActionsReturnsEmptyResultsWhenDenied() {
 		Resource: Resource{Type: "booking", ID: testBookingResourceID},
 	}
 
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil)
+	s.mockValidSubject()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{}, nil)
 	s.mockResourceServerIdentifier("booking")
 	s.resourceMock.On("GetActionList", mock.Anything, testResourceServerID, (*string)(nil),
 		providers.ActionKind(""), mock.Anything, 0).
@@ -892,6 +1205,7 @@ func (s *ServiceTestSuite) TestSearchActionsUnknownResourceReturnsInvalidResourc
 		Resource: Resource{Type: "unknown", ID: testBookingResourceID},
 	}
 
+	s.mockValidSubject()
 	s.resourceMock.On("GetResourceServerByIdentifier", mock.Anything, "unknown").
 		Return((*providers.ResourceServer)(nil), &resource.ErrorResourceServerNotFound).Once()
 
@@ -908,7 +1222,8 @@ func (s *ServiceTestSuite) TestSearchActionsResourceServiceError() {
 		Resource: Resource{Type: "booking", ID: testBookingResourceID},
 	}
 
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil)
+	s.mockValidSubject()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{}, nil)
 	s.mockResourceServerIdentifier("booking")
 	s.resourceMock.On("GetActionList", mock.Anything, testResourceServerID, (*string)(nil),
 		providers.ActionKind(""), mock.Anything, 0).
@@ -927,7 +1242,8 @@ func (s *ServiceTestSuite) TestSearchActionsAuthorizationServiceError() {
 		Resource: Resource{Type: "booking", ID: testBookingResourceID},
 	}
 
-	s.entityProviderMock.On("GetTransitiveEntityGroups", "user1").Return([]providers.EntityGroup{}, nil)
+	s.mockValidSubject()
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user1").Return([]providers.EntityGroup{}, nil)
 	s.mockResourceServerIdentifier("booking")
 	s.resourceMock.On("GetActionList", mock.Anything, testResourceServerID, (*string)(nil),
 		providers.ActionKind(""), mock.Anything, 0).
@@ -945,6 +1261,216 @@ func (s *ServiceTestSuite) TestSearchActionsAuthorizationServiceError() {
 
 	s.Nil(resp)
 	s.NotNil(svcErr)
+	s.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessDeniesASuspendedSubject() {
+	s.mockValidSubjectProfile()
+	s.governanceMock.On("AccessHold", mock.Anything, testSubjectID).
+		Return(providers.AccessRefusalReasonSuspended, nil).Once()
+
+	resp, svcErr := s.service.EvaluateAccess(context.Background(), AccessEvaluationRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+		Action:   Action{Name: testBookingReadAction},
+	})
+
+	s.Require().Nil(svcErr)
+	s.False(resp.Decision)
+	s.Equal("Subject is suspended", resp.Context["reason"])
+}
+
+// An expired subject is denied like a suspended one, and the context names the ended lifespan.
+func (s *ServiceTestSuite) TestEvaluateAccessDeniesAnExpiredSubject() {
+	s.mockValidSubjectProfile()
+	s.governanceMock.On("AccessHold", mock.Anything, testSubjectID).
+		Return(providers.AccessRefusalReasonExpired, nil).Once()
+
+	resp, svcErr := s.service.EvaluateAccess(context.Background(), AccessEvaluationRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+		Action:   Action{Name: testBookingReadAction},
+	})
+
+	s.Require().Nil(svcErr)
+	s.False(resp.Decision)
+	s.Equal("Subject's lifespan has ended", resp.Context["reason"])
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessFailsWhenTheSuspensionCannotBeRead() {
+	s.mockValidSubjectProfile()
+	s.governanceMock.On("AccessHold", mock.Anything, testSubjectID).
+		Return(providers.AccessRefusalReason(""), &tidcommon.InternalServerError).Once()
+
+	resp, svcErr := s.service.EvaluateAccess(context.Background(), AccessEvaluationRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+		Action:   Action{Name: testBookingReadAction},
+	})
+
+	s.Nil(resp)
+	s.Require().NotNil(svcErr)
+	s.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+// In a batch, each held subject is denied with the reason for its own hold, read once per subject.
+func (s *ServiceTestSuite) TestEvaluateAccessBatchNamesEachSubjectsHold() {
+	req := AccessEvaluationsRequest{
+		Evaluations: []AccessEvaluationsItem{
+			{
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
+			},
+			{
+				Subject:  &Subject{Type: "agent", ID: "agent1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
+			},
+			{
+				Subject:  &Subject{Type: "agent", ID: "agent1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: "booking:delete"},
+			},
+		},
+	}
+
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "user1").Return(&providers.Entity{
+		ID: "user1", Category: providers.EntityCategoryUser,
+	}, nil).Once()
+	s.entityProviderMock.On("GetEntityProfile", mock.Anything, "agent1").Return(&providers.Entity{
+		ID: "agent1", Category: providers.EntityCategoryAgent,
+	}, nil).Once()
+	s.governanceMock.On("AccessHold", mock.Anything, "user1").Return(providers.AccessRefusalReasonSuspended, nil).Once()
+	s.governanceMock.On("AccessHold", mock.Anything, "agent1").Return(providers.AccessRefusalReasonExpired, nil).Once()
+	s.mockResourceServerIdentifier("booking")
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Require().Nil(svcErr)
+	s.Require().Len(resp.Evaluations, 3)
+	s.False(resp.Evaluations[0].Decision)
+	s.Equal("Subject is suspended", resp.Evaluations[0].Context["reason"])
+	for _, i := range []int{1, 2} {
+		s.False(resp.Evaluations[i].Decision, "evaluation %d is for the expired subject", i)
+		s.Equal("Subject's lifespan has ended", resp.Evaluations[i].Context["reason"])
+	}
+	s.authzMock.AssertNotCalled(s.T(), "EvaluateAccessBatch", mock.Anything, mock.Anything)
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchDeniesOnlyTheSuspendedSubject() {
+	req := AccessEvaluationsRequest{
+		Evaluations: []AccessEvaluationsItem{
+			{
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
+			},
+			{
+				Subject:  &Subject{Type: "user", ID: "user2"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: testBookingReadAction},
+			},
+			{
+				Subject:  &Subject{Type: "user", ID: "user1"},
+				Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+				Action:   &Action{Name: "booking:delete"},
+			},
+		},
+	}
+
+	for _, id := range []string{"user1", "user2"} {
+		s.entityProviderMock.On("GetEntityProfile", mock.Anything, id).Return(&providers.Entity{
+			ID:       id,
+			Category: providers.EntityCategoryUser,
+		}, nil).Once()
+	}
+	s.governanceMock.On("AccessHold", mock.Anything, "user1").Return(providers.AccessRefusalReasonSuspended, nil).Once()
+	s.governanceMock.On("AccessHold", mock.Anything, "user2").Return(providers.AccessRefusalReason(""), nil).Once()
+	s.mockResourceServerIdentifier("booking")
+	s.mockValidAction(testBookingReadAction)
+	s.entityProviderMock.On("GetTransitiveEntityGroups", mock.Anything, "user2").
+		Return([]providers.EntityGroup{}, nil).Once()
+	s.authzMock.On("EvaluateAccessBatch", mock.Anything,
+		mock.MatchedBy(func(req providers.AccessEvaluationsRequest) bool {
+			return len(req.Evaluations) == 1 && req.Evaluations[0].Subject.ID == "user2"
+		})).
+		Return(&providers.AccessEvaluationsResponse{
+			Evaluations: []providers.AccessEvaluationResponse{{Decision: true}},
+		}, nil).Once()
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), req)
+
+	s.Require().Nil(svcErr)
+	s.Require().Len(resp.Evaluations, 3)
+	for _, i := range []int{0, 2} {
+		s.False(resp.Evaluations[i].Decision, "evaluation %d is for the suspended subject", i)
+		s.Equal("Subject is suspended", resp.Evaluations[i].Context["reason"])
+	}
+	s.True(resp.Evaluations[1].Decision, "another subject must be decided as usual")
+}
+
+func (s *ServiceTestSuite) TestEvaluateAccessBatchFailsWhenTheSuspensionCannotBeRead() {
+	s.mockValidSubjectProfile()
+	s.mockResourceServerIdentifier("booking")
+	s.governanceMock.On("AccessHold", mock.Anything, testSubjectID).
+		Return(providers.AccessRefusalReason(""), &tidcommon.InternalServerError).Once()
+
+	resp, svcErr := s.service.EvaluateAccessBatch(context.Background(), AccessEvaluationsRequest{
+		Evaluations: []AccessEvaluationsItem{{
+			Subject:  &Subject{Type: testSubjectType, ID: testSubjectID},
+			Resource: &Resource{Type: "booking", ID: testBookingResourceID},
+			Action:   &Action{Name: testBookingReadAction},
+		}},
+	})
+
+	s.Nil(resp)
+	s.Require().NotNil(svcErr)
+	s.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
+}
+
+func (s *ServiceTestSuite) TestSearchActionsReturnsNothingForASuspendedSubject() {
+	s.mockValidSubjectProfile()
+	s.governanceMock.On("AccessHold", mock.Anything, testSubjectID).
+		Return(providers.AccessRefusalReasonSuspended, nil).Once()
+
+	resp, svcErr := s.service.SearchActions(context.Background(), AccessActionSearchRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+	})
+
+	s.Require().Nil(svcErr)
+	s.Require().NotNil(resp.Results, "an empty list, not a missing one")
+	s.Empty(resp.Results)
+}
+
+func (s *ServiceTestSuite) TestSearchActionsReturnsNothingForAnExpiredSubject() {
+	s.mockValidSubjectProfile()
+	s.governanceMock.On("AccessHold", mock.Anything, testSubjectID).
+		Return(providers.AccessRefusalReasonExpired, nil).Once()
+
+	resp, svcErr := s.service.SearchActions(context.Background(), AccessActionSearchRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+	})
+
+	s.Require().Nil(svcErr)
+	s.Require().NotNil(resp.Results, "an empty list, not a missing one")
+	s.Empty(resp.Results)
+}
+
+func (s *ServiceTestSuite) TestSearchActionsFailsWhenTheSuspensionCannotBeRead() {
+	s.mockValidSubjectProfile()
+	s.governanceMock.On("AccessHold", mock.Anything, testSubjectID).
+		Return(providers.AccessRefusalReason(""), &tidcommon.InternalServerError).Once()
+
+	resp, svcErr := s.service.SearchActions(context.Background(), AccessActionSearchRequest{
+		Subject:  Subject{Type: testSubjectType, ID: testSubjectID},
+		Resource: Resource{Type: "booking", ID: testBookingResourceID},
+	})
+
+	s.Nil(resp)
+	s.Require().NotNil(svcErr)
 	s.Equal(tidcommon.InternalServerError.Code, svcErr.Code)
 }
 

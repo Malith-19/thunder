@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package authn
 
@@ -24,16 +9,17 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"testing"
 
-	"github.com/thunder-id/thunderid/tests/integration/testutils"
 	"github.com/stretchr/testify/suite"
+	flowcommon "github.com/thunder-id/thunderid/tests/integration/flow/common"
+	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
 const (
 	oidcAuthStart  = "/auth/oauth/standard/start"
 	oidcAuthFinish = "/auth/oauth/standard/finish"
-	mockOIDCPort   = 8093
 )
 
 var oidcAuthTestOU = testutils.OrganizationUnit{
@@ -44,7 +30,8 @@ var oidcAuthTestOU = testutils.OrganizationUnit{
 }
 
 var oidcEntityType = testutils.UserType{
-	Name: "oidc_user",
+	Handle:      "oidc_user",
+	DisplayName: "Oidc User",
 	Schema: map[string]interface{}{
 		"username": map[string]interface{}{
 			"type": "string",
@@ -52,9 +39,6 @@ var oidcEntityType = testutils.UserType{
 		"password": map[string]interface{}{
 			"type":       "string",
 			"credential": true,
-		},
-		"sub": map[string]interface{}{
-			"type": "string",
 		},
 		"email": map[string]interface{}{
 			"type": "string",
@@ -83,8 +67,7 @@ func TestOIDCAuthTestSuite(t *testing.T) {
 
 func (suite *OIDCAuthTestSuite) SetupSuite() {
 	var err error
-	suite.mockOIDCServer, err = testutils.NewMockOIDCServer(mockOIDCPort,
-		"test-oidc-client", "test-oidc-secret")
+	suite.mockOIDCServer, err = testutils.NewMockOIDCServer("test-oidc-client", "test-oidc-secret")
 	suite.Require().NoError(err, "Failed to create mock OIDC server")
 
 	suite.mockOIDCServer.AddUser(&testutils.OIDCUserInfo{
@@ -101,7 +84,6 @@ func (suite *OIDCAuthTestSuite) SetupSuite() {
 		},
 	})
 
-	err = suite.mockOIDCServer.Start()
 	suite.Require().NoError(err, "Failed to start mock OIDC server")
 
 	ouID, err := testutils.CreateOrganizationUnit(oidcAuthTestOU)
@@ -116,7 +98,6 @@ func (suite *OIDCAuthTestSuite) SetupSuite() {
 	userAttributes := map[string]interface{}{
 		"username":   "oidcuser",
 		"password":   "Test@1234",
-		"sub":        "user456",
 		"email":      "testuser@oidc.com",
 		"givenName":  "OIDC",
 		"familyName": "User",
@@ -126,7 +107,7 @@ func (suite *OIDCAuthTestSuite) SetupSuite() {
 	suite.Require().NoError(err)
 
 	user := testutils.User{
-		Type:       oidcEntityType.Name,
+		Type:       oidcEntityType.Handle,
 		OUID:       suite.ouID,
 		Attributes: json.RawMessage(attributesJSON),
 	}
@@ -181,11 +162,27 @@ func (suite *OIDCAuthTestSuite) SetupSuite() {
 				IsSecret: false,
 			},
 		},
+		// Link on email so SetupSuite can record the link below.
+		AttributeConfiguration: &testutils.AttributeConfiguration{
+			AccountLinking: &testutils.AccountLinking{Attributes: []string{"email"}},
+		},
 	}
 
 	idpID, err := testutils.CreateIDP(idp)
 	suite.Require().NoError(err, "Failed to create OIDC IDP")
 	suite.idpID = idpID
+
+	// Record the link the federated sign-ins below resolve through.
+	err = flowcommon.LinkAccount(flowcommon.LinkRequest{
+		Handle:       "authn-oidc-link",
+		ExecutorName: "OIDCAuthExecutor",
+		IDPID:        idpID,
+		OUID:         suite.ouID,
+		UserType:     oidcEntityType.Handle,
+		Username:     "oidcuser",
+		Password:     "Test@1234",
+	})
+	suite.Require().NoError(err, "Failed to record the federated link for the local user")
 }
 
 func (suite *OIDCAuthTestSuite) TearDownSuite() {
@@ -652,6 +649,67 @@ func (suite *OIDCAuthTestSuite) TestOIDCAuthWithSkipAssertion() {
 	suite.Require().NoError(err)
 
 	suite.Empty(authResponse.Assertion, "Response should not contain assertion token when skipAssertion is true")
+}
+
+// The API syncs a returning user's sign-in: under override received, a mapped attribute the provider
+// sends replaces the stored value.
+func (suite *OIDCAuthTestSuite) TestOIDCAuthSyncsReceivedMappedAttributes() {
+	connection, err := testutils.GetIDP("oidc", suite.idpID)
+	suite.Require().NoError(err)
+	// The read-back masks the secret, so it is left out and the stored one kept.
+	connection.Properties = slices.DeleteFunc(connection.Properties,
+		func(p testutils.IDPProperty) bool { return p.Name == "client_secret" })
+	original := connection.AttributeConfiguration
+	suite.Require().NotNil(original)
+	connection.AttributeConfiguration = &testutils.AttributeConfiguration{
+		UserTypeResolution: &testutils.UserTypeResolution{Default: oidcEntityType.Handle},
+		UserTypeAttributeMappings: []testutils.UserTypeAttributeMapping{{
+			UserType: oidcEntityType.Handle,
+			Attributes: []testutils.AttributeMapping{
+				{ExternalAttribute: "email", LocalAttribute: "email"},
+				{ExternalAttribute: "name", LocalAttribute: "givenName"},
+			},
+		}},
+		AccountLinking: original.AccountLinking,
+		Sync:           &testutils.SyncConfiguration{Attributes: "override_received"},
+	}
+	suite.Require().NoError(testutils.UpdateIDP(suite.idpID, *connection))
+	t := suite.T()
+	t.Cleanup(func() {
+		connection.AttributeConfiguration = original
+		if err := testutils.UpdateIDP(suite.idpID, *connection); err != nil {
+			t.Logf("Failed to restore the connection's attribute configuration: %v", err)
+		}
+	})
+
+	startRequestJSON, err := json.Marshal(map[string]interface{}{"idpId": suite.idpID})
+	suite.Require().NoError(err)
+	client := testutils.GetHTTPClient()
+	resp, err := client.Post(testServerURL+oidcAuthStart, "application/json", bytes.NewReader(startRequestJSON))
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+	var startResponse map[string]interface{}
+	suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&startResponse))
+
+	finishRequestJSON, err := json.Marshal(map[string]interface{}{
+		"sessionToken": startResponse["sessionToken"],
+		"code":         suite.simulateOIDCAuthorization(startResponse["redirectUrl"].(string)),
+	})
+	suite.Require().NoError(err)
+	resp, err = client.Post(testServerURL+oidcAuthFinish, "application/json", bytes.NewReader(finishRequestJSON))
+	suite.Require().NoError(err)
+	defer resp.Body.Close()
+	suite.Require().Equal(http.StatusOK, resp.StatusCode)
+	var authResponse testutils.AuthenticationResponse
+	suite.Require().NoError(json.NewDecoder(resp.Body).Decode(&authResponse))
+	suite.Require().Equal(suite.userID, authResponse.ID, "the identity should resolve to the linked user")
+
+	user, err := testutils.GetUserFromAssertion(authResponse.Assertion)
+	suite.Require().NoError(err)
+	attributes, err := testutils.GetUserAttributes(*user)
+	suite.Require().NoError(err)
+	suite.Equal("OIDC Test User", attributes["givenName"], "the received mapped attribute should be stored")
 }
 
 // simulateOIDCAuthorization simulates user authorization and returns authorization code

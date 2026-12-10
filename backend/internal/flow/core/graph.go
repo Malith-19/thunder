@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package core
 
@@ -50,6 +35,7 @@ type GraphInterface interface {
 	SetInterceptors(resolved map[providers.InterceptorMode][]InterceptorUnitInterface)
 	GetVersion() int
 	SetVersion(version int)
+	IsConstantInput(identifier string) bool
 }
 
 // graph implements the GraphInterface for the flow execution
@@ -62,6 +48,9 @@ type graph struct {
 	segments     []Segment
 	interceptors map[providers.InterceptorMode][]InterceptorUnitInterface
 	version      int
+
+	constantInputs map[string]struct{}
+	plainInputs    map[string]struct{}
 }
 
 // GetID returns the unique ID of the graph
@@ -81,7 +70,16 @@ func (g *graph) AddNode(node NodeInterface) error {
 	}
 
 	g.nodes[node.GetID()] = node
+	g.recordInputs(node)
 	return nil
+}
+
+// IsConstantInput reports whether an executor node fixes the input's value and no node in the graph asks
+// for it as an ordinary input.
+func (g *graph) IsConstantInput(identifier string) bool {
+	_, constant := g.constantInputs[identifier]
+	_, plain := g.plainInputs[identifier]
+	return constant && !plain
 }
 
 // GetNode retrieves a node by its ID
@@ -354,4 +352,24 @@ func (g *graph) ToJSON() (string, error) {
 	}
 
 	return string(jsonBytes), nil
+}
+
+// recordInputs notes which inputs the node holds constant and which it asks for as ordinary inputs.
+func (g *graph) recordInputs(node NodeInterface) {
+	var inputs []providers.Input
+	if execNode, ok := node.(ExecutorBackedNodeInterface); ok {
+		inputs = execNode.GetInputs()
+	} else if promptNode, ok := node.(PromptNodeInterface); ok {
+		for _, prompt := range promptNode.GetPrompts() {
+			inputs = append(inputs, prompt.Inputs...)
+		}
+	}
+
+	for _, input := range inputs {
+		if input.Constant {
+			g.constantInputs[input.Identifier] = struct{}{}
+		} else {
+			g.plainInputs[input.Identifier] = struct{}{}
+		}
+	}
 }

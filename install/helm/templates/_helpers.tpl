@@ -1,19 +1,6 @@
 {{/*
-Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
-
-WSO2 LLC. licenses this file to you under the Apache License,
-Version 2.0 (the "License"); you may not use this file except
-in compliance with the License.
-You may obtain a copy of the License at
-
-http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing,
-software distributed under the License is distributed on an
-"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-KIND, either express or implied. See the License for the
-specific language governing permissions and limitations
-under the License.
+Copyright 2025 The ThunderID Authors
+SPDX-License-Identifier: Apache-2.0
 */}}
 
 {{/*
@@ -194,6 +181,64 @@ Injects CACHE_REDIS_PASSWORD from auto-generated database credentials Secret whe
 {{- end }}
 
 {{/*
+Volume mounts for the Redis TLS Secrets, shared by the server deployment and the setup job.
+Mounts one Secret per Redis connection (runtime-transient database, cache) that has TLS enabled with a secretName.
+*/}}
+{{- define "thunderid.redisTLSVolumeMounts" -}}
+{{- $configuration := default dict .Values.configuration -}}
+{{- $database := default dict $configuration.database -}}
+{{- $runtimeTransient := default dict $database.runtime_transient -}}
+{{- $rtTLS := default dict (default dict $runtimeTransient.redis).tls -}}
+{{- $cache := default dict $configuration.cache -}}
+{{- $cacheTLS := default dict (default dict $cache.redis).tls -}}
+{{- if and (eq $runtimeTransient.type "redis") $rtTLS.enabled $rtTLS.secretName }}
+- name: redis-tls-runtime-transient
+  mountPath: /opt/thunderid/config/redis-tls/runtime-transient
+  readOnly: true
+{{- end }}
+{{- if and (eq $cache.type "redis") $cacheTLS.enabled $cacheTLS.secretName }}
+- name: redis-tls-cache
+  mountPath: /opt/thunderid/config/redis-tls/cache
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{/*
+Volumes backing the Redis TLS volume mounts.
+*/}}
+{{- define "thunderid.redisTLSVolumes" -}}
+{{- $configuration := default dict .Values.configuration -}}
+{{- $database := default dict $configuration.database -}}
+{{- $runtimeTransient := default dict $database.runtime_transient -}}
+{{- $rtTLS := default dict (default dict $runtimeTransient.redis).tls -}}
+{{- $cache := default dict $configuration.cache -}}
+{{- $cacheTLS := default dict (default dict $cache.redis).tls -}}
+{{- if and (eq $runtimeTransient.type "redis") $rtTLS.enabled $rtTLS.secretName }}
+- name: redis-tls-runtime-transient
+  secret:
+    secretName: {{ $rtTLS.secretName }}
+{{- end }}
+{{- if and (eq $cache.type "redis") $cacheTLS.enabled $cacheTLS.secretName }}
+- name: redis-tls-cache
+  secret:
+    secretName: {{ $cacheTLS.secretName }}
+{{- end }}
+{{- end }}
+
+{{/*
+Validate and echo a resource store mode.
+Expected input:
+  - value: the configured mode
+  - field: the values path, used in the failure message
+*/}}
+{{- define "thunderid.validateStoreMode" -}}
+{{- if not (has .value (list "mutable" "declarative" "composite")) }}
+{{- fail (printf "Invalid %s value %q: expected mutable, declarative, or composite." .field .value) }}
+{{- end }}
+{{- .value }}
+{{- end }}
+
+{{/*
 Generate generic secret-backed environment variable definitions.
 Expected input:
   - secretEnv: list of objects with fields {name, secretName, secretKey, optional}
@@ -278,6 +323,14 @@ Each item may optionally specify a mountPath to override the global base path.
 {{- fail (printf "Invalid %s entry at index %d: expected string or object with key/path." $field $index) }}
 {{- end }}
 {{- end }}
+{{- end }}
+
+{{/*
+The deployment's resource server identifier — the audience its tokens are bound to.
+Defaults to <server.publicUrl>/mcp, matching the System resource server the bootstrap defaults seed.
+*/}}
+{{- define "thunderid.resourceIdentifier" -}}
+{{- .Values.configuration.consoleClient.resourceIdentifier | default (printf "%s/mcp" .Values.configuration.server.publicUrl) -}}
 {{- end }}
 
 {{/*

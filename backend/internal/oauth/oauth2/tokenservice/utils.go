@@ -1,24 +1,12 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package tokenservice
 
 import (
+	"maps"
+	"time"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -26,9 +14,16 @@ import (
 	"strings"
 
 	"github.com/thunder-id/thunderid/internal/attributecache"
+	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
+	"github.com/thunder-id/thunderid/internal/idp"
 	oauthconfig "github.com/thunder-id/thunderid/internal/oauth/config"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/constants"
 	"github.com/thunder-id/thunderid/internal/oauth/oauth2/model"
+	oauth2utils "github.com/thunder-id/thunderid/internal/oauth/oauth2/utils"
+	syscontext "github.com/thunder-id/thunderid/internal/system/context"
+	"github.com/thunder-id/thunderid/internal/system/log"
+	systemutils "github.com/thunder-id/thunderid/internal/system/utils"
+	tidcommon "github.com/thunder-id/thunderid/pkg/thunderidengine/common"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
 
@@ -78,6 +73,7 @@ func ResolveTokenConfig(
 			if oauthApp.Token.IDToken.ValidityPeriod > 0 {
 				tokenConfig.ValidityPeriod = oauthApp.Token.IDToken.ValidityPeriod
 			}
+			tokenConfig.SigningAlg = oauthApp.Token.IDToken.SigningAlg
 		}
 	case TokenTypeRefresh:
 		if cfg.OAuth.RefreshToken.ValidityPeriod > 0 {
@@ -91,6 +87,17 @@ func ResolveTokenConfig(
 	}
 
 	return tokenConfig
+}
+
+// ResolveUserAttributesCacheTTL keeps the attributes available through redemption and the life of
+// the longest-lived token that can use them. The grant supplies its own redemption window in seconds.
+func ResolveUserAttributesCacheTTL(cfg oauthconfig.Config, app *providers.OAuthClient, redemptionWindow int64) int64 {
+	accessValidity := app.UserAccessTokenConfig().ValidityPeriodOrZero()
+	validity := ResolveTokenConfig(cfg, app, TokenTypeAccess, accessValidity).ValidityPeriod
+	if app.IsAllowedGrantType(providers.GrantTypeRefreshToken) {
+		validity = max(validity, ResolveTokenConfig(cfg, app, TokenTypeRefresh, 0).ValidityPeriod)
+	}
+	return validity + redemptionWindow + constants.AttributeCacheTTLBufferSeconds
 }
 
 // extractStringClaim safely extracts a non-empty string claim from a claims map.
@@ -143,6 +150,13 @@ func extractAudiences(claims map[string]interface{}) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("claim aud has unsupported type")
 	}
+}
+
+// isPastSelfIssuedExp reports whether a token this server issued has reached its exp. The issuer and
+// the validator share one clock, so no clock-skew leeway applies.
+func isPastSelfIssuedExp(claims map[string]interface{}) bool {
+	exp, err := extractInt64Claim(claims, constants.ClaimExp)
+	return err == nil && time.Now().Unix() >= exp
 }
 
 // extractInt64Claim safely extracts an int64 claim from a claims map.
@@ -261,6 +275,11 @@ func FetchUserAttributes(
 
 	// Helper to check if a claim should be included
 	shouldInclude := func(claimName string) bool {
+		// An opaque JWT/JWE from the identity system is not a configured claim, so it is never
+		// gated by the allow-list.
+		if claimName == providers.RawJWTAttributeKey {
+			return true
+		}
 		if len(allowedClaims) == 0 {
 			return false // Only add special claims if explicitly allowed
 		}
@@ -344,26 +363,10 @@ func buildClaimsFromScopes(
 		return claims
 	}
 
-	// For each scope, get the claims associated with that scope
+	// For each scope, get the claims it releases: the app's mapping, or the standard OIDC set
 	for _, scope := range scopes {
-		var scopeClaims []string
-
-		// Check app-specific scope claims first
-		if scopeClaimsMapping != nil {
-			if appClaims, exists := scopeClaimsMapping[scope]; exists {
-				scopeClaims = appClaims
-			}
-		}
-
-		// Fall back to standard OIDC scopes if no app-specific mapping
-		if scopeClaims == nil {
-			if standardScope, exists := constants.StandardOIDCScopes[scope]; exists {
-				scopeClaims = standardScope.Claims
-			}
-		}
-
 		// Add claims if they're in user attributes and allowed in config
-		for _, claim := range scopeClaims {
+		for _, claim := range oauth2utils.ResolveScopeClaims(scope, scopeClaimsMapping) {
 			if slices.Contains(allowedUserAttributes, claim) {
 				if value, ok := userAttributes[claim]; ok && value != nil {
 					claims[claim] = value
@@ -432,9 +435,43 @@ func ReservedAccessTokenClaimNames() map[string]bool {
 	reserved[constants.ClaimOUID] = true
 	reserved[constants.ClaimOUName] = true
 	reserved[constants.ClaimOUHandle] = true
+	reserved[constants.ClaimUserType] = true
+	reserved[constants.ClaimUserTypeHandle] = true
+	reserved[constants.ClaimUserTypeName] = true
 	reserved[constants.ClaimClaimsRequest] = true
 	reserved[constants.ClaimClaimsLocales] = true
+	reserved[constants.ClaimSubType] = true
+	reserved[constants.ClaimIDP] = true
+	reserved[constants.ClaimAuthTime] = true
+	reserved[constants.ClaimTokenFamilyID] = true
+	reserved[constants.ClaimSessionID] = true
+	reserved[constants.ClaimAuthorizationDetails] = true
 	return reserved
+}
+
+// builderOwnedIDTokenClaimNames returns the ID-token claims the builder writes itself, so a configured
+// attribute of the same name can never supply or replace one.
+func builderOwnedIDTokenClaimNames() map[string]bool {
+	return map[string]bool{
+		constants.ClaimAuthTime:     true,
+		constants.RequestParamNonce: true,
+		constants.ClaimACR:          true,
+		constants.ClaimSessionID:    true,
+	}
+}
+
+// builderOwnedClaimNames returns the access-token claims the builder writes itself, so a configured
+// attribute can never supply one. The reserved set minus the OU and user-type claims, which a
+// user-subject token legitimately receives through the attribute channel.
+func builderOwnedClaimNames() map[string]bool {
+	owned := ReservedAccessTokenClaimNames()
+	delete(owned, constants.ClaimOUID)
+	delete(owned, constants.ClaimOUName)
+	delete(owned, constants.ClaimOUHandle)
+	delete(owned, constants.ClaimUserType)
+	delete(owned, constants.ClaimUserTypeHandle)
+	delete(owned, constants.ClaimUserTypeName)
+	return owned
 }
 
 // FilterAttributesByAllowList returns the subset of attrs whose keys are listed in the given
@@ -443,11 +480,16 @@ func ReservedAccessTokenClaimNames() map[string]bool {
 func FilterAttributesByAllowList(
 	attrs map[string]interface{}, subConfig *providers.AccessTokenSubConfig,
 ) map[string]interface{} {
-	filtered := make(map[string]interface{})
-	if subConfig == nil || len(subConfig.Attributes) == 0 {
-		return filtered
+	if subConfig == nil {
+		return make(map[string]interface{})
 	}
-	for _, attr := range subConfig.Attributes {
+	return filterAttributes(attrs, subConfig.Attributes)
+}
+
+// filterAttributes returns the entries of attrs whose names are listed in allowed.
+func filterAttributes(attrs map[string]interface{}, allowed []string) map[string]interface{} {
+	filtered := make(map[string]interface{})
+	for _, attr := range allowed {
 		if val, ok := attrs[attr]; ok {
 			filtered[attr] = val
 		}
@@ -455,25 +497,50 @@ func FilterAttributesByAllowList(
 	return filtered
 }
 
+// idjagIdentityClaims returns the subject attributes an ID-JAG carries: the ones the client's ID token
+// configuration releases, except the names idjagExcludedAttributeNames lists.
+func idjagIdentityClaims(attrs map[string]interface{}, oauthApp *providers.OAuthClient) map[string]interface{} {
+	if oauthApp == nil || oauthApp.Token == nil || oauthApp.Token.IDToken == nil {
+		return make(map[string]interface{})
+	}
+	claims := filterAttributes(attrs, oauthApp.Token.IDToken.UserAttributes)
+	for name := range idjagExcludedAttributeNames() {
+		delete(claims, name)
+	}
+	return claims
+}
+
+// idjagExcludedAttributeNames returns the names a copied attribute never takes in an ID-JAG: the claims
+// the ID token builder writes itself, the claims the grant defines
+// (draft-ietf-oauth-identity-assertion-authz-grant Section 3.1), and roles and groups, which name this
+// deployment's entitlements rather than the target's.
+func idjagExcludedAttributeNames() map[string]bool {
+	excluded := builderOwnedIDTokenClaimNames()
+	for _, name := range []string{
+		constants.ClaimIss, constants.ClaimSub, constants.ClaimSubjectID, constants.ClaimAud,
+		constants.ClaimClientID, constants.ClaimJTI, constants.ClaimExp, constants.ClaimIat, constants.ClaimNbf,
+		constants.ClaimResource, constants.ClaimScope, constants.ClaimAuthorizationDetails, constants.ClaimAct,
+		constants.ClaimTenant, constants.ClaimAudTenant, constants.ClaimAudSub, constants.ClaimCnf,
+		constants.ClaimAMR, constants.UserAttributeRoles, constants.UserAttributeGroups,
+	} {
+		excluded[name] = true
+	}
+	return excluded
+}
+
 // BuildClientAttributes gathers all OAuth client/application-scoped attributes that should be added
 // to an access token for the given OAuth application.
+//
+// The organization claims are not among them: BuildClientEffectiveOUAttributes resolves those, and
+// they travel in a field of their own on the build context.
 func BuildClientAttributes(
 	ctx context.Context,
 	oauthApp *providers.OAuthClient,
-	ouService providers.OrganizationUnitProvider,
 	actorProvider providers.ActorProvider,
 ) (map[string]interface{}, error) {
 	claims := make(map[string]interface{})
 
-	ouClaims, err := resolveClientOUAttributes(ctx, oauthApp, ouService)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range ouClaims {
-		claims[k] = v
-	}
-
-	entity, err := fetchClientEntity(oauthApp, actorProvider)
+	entity, err := fetchClientEntity(ctx, oauthApp, actorProvider)
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +562,7 @@ func BuildClientAttributes(
 		claims[k] = v
 	}
 
-	groupRoleClaims, err := resolveClientGroupRoleClaims(oauthApp, actorProvider)
+	groupRoleClaims, err := resolveClientGroupRoleClaims(ctx, oauthApp, actorProvider)
 	if err != nil {
 		return nil, err
 	}
@@ -526,6 +593,7 @@ func resolvedWithoutEntity(name string) bool {
 // system-attribute resolvers can share it. Returns nil when no requested attribute needs the
 // entity: an empty allow-list, or one that lists only claims resolved elsewhere (OU, groups, roles).
 func fetchClientEntity(
+	ctx context.Context,
 	oauthApp *providers.OAuthClient,
 	actorProvider providers.ActorProvider,
 ) (*providers.Entity, error) {
@@ -544,7 +612,7 @@ func fetchClientEntity(
 		return nil, nil
 	}
 
-	entity, svcErr := actorProvider.GetActor(oauthApp.ID)
+	entity, svcErr := actorProvider.GetActor(ctx, oauthApp.ID)
 	if svcErr != nil {
 		return nil, fmt.Errorf("failed to fetch entity %s for client attributes: %s", oauthApp.ID, svcErr.Error)
 	}
@@ -560,14 +628,24 @@ func clientConfigAttributeNames(oauthApp *providers.OAuthClient) []string {
 	return oauthApp.Token.AccessToken.ClientConfig.Attributes
 }
 
-// resolveClientOUAttributes returns the OAuth client's organization unit claims (ouId, ouName,
-// ouHandle) selected by ClientConfig.Attributes. Opt-in for every client (agent and application).
-func resolveClientOUAttributes(
+// BuildClientEffectiveOUAttributes returns the organization unit claims (ouId, ouName, ouHandle) an
+// OAuth client's token should carry, selected by ClientConfig.Attributes.
+func BuildClientEffectiveOUAttributes(
 	ctx context.Context,
 	oauthApp *providers.OAuthClient,
 	ouService providers.OrganizationUnitProvider,
 ) (map[string]interface{}, error) {
-	if oauthApp == nil || oauthApp.OUID == "" || ouService == nil {
+	if oauthApp == nil || ouService == nil {
+		return nil, nil
+	}
+
+	// The guard is split rather than checking the application and the accessing unit at once, so an
+	// application with no organization unit of its own still answers for one a request named.
+	ouID := oauthApp.OUID
+	if accessingOUID := syscontext.GetAccessingOUID(ctx); accessingOUID != "" {
+		ouID = accessingOUID
+	}
+	if ouID == "" {
 		return nil, nil
 	}
 
@@ -579,10 +657,10 @@ func resolveClientOUAttributes(
 		return nil, nil
 	}
 
-	orgUnit, svcErr := ouService.GetOrganizationUnit(ctx, oauthApp.OUID)
+	orgUnit, svcErr := ouService.GetOrganizationUnit(ctx, ouID)
 	if svcErr != nil {
 		return nil, fmt.Errorf("failed to fetch organization unit %s for app %s: %s",
-			oauthApp.OUID, oauthApp.ID, svcErr.Error)
+			ouID, oauthApp.ID, svcErr.Error)
 	}
 
 	claims := make(map[string]interface{})
@@ -628,9 +706,11 @@ func resolveClientEntityAttributes(
 	return filtered, nil
 }
 
-// resolveClientSystemAttributes returns the agent system attributes (name, owner) selected by
+// resolveClientSystemAttributes returns the agent system attributes (owner, sub_valid_until) selected by
 // ClientConfig.Attributes, read from Entity.SystemAttributes. Restricted to agent entities so an
 // application client can never surface these claims regardless of its stored allow-list.
+// sub_valid_until is the stored validUntil, kept in RFC 3339 and surfaced in Unix seconds, as the other
+// time claims are, and is left out when the lifespan does not end.
 func resolveClientSystemAttributes(
 	oauthApp *providers.OAuthClient,
 	entity *providers.Entity,
@@ -649,6 +729,21 @@ func resolveClientSystemAttributes(
 		if !constants.SurfaceableClientSystemClaims[name] {
 			continue
 		}
+		if name == constants.ClaimSubValidUntil {
+			// An unreadable end is refused at issuance, so it never reaches a token.
+			if end, bounded, err := authnprovidercm.ValidUntilOf(entity.SystemAttributes); err == nil && bounded {
+				filtered[name] = end.Unix()
+			}
+			continue
+		}
+		if name == constants.ClaimOwner {
+			// The owner is stored as an object; the claim carries its ID.
+			owner, _ := sysAttrs[name].(map[string]interface{})
+			if id, ok := owner["id"].(string); ok && id != "" {
+				filtered[name] = id
+			}
+			continue
+		}
 		if val, ok := sysAttrs[name]; ok {
 			filtered[name] = val
 		}
@@ -656,10 +751,30 @@ func resolveClientSystemAttributes(
 	return filtered, nil
 }
 
+// ouActorRoleProvider is implemented by an actor provider that can read the roles an actor holds
+// through the assignments made in one organization unit. The server's own provider does.
+type ouActorRoleProvider interface {
+	GetActorRolesInOU(
+		ctx context.Context, actorID string, groupIDs []string, ouID string,
+	) ([]string, *tidcommon.ServiceError)
+}
+
+// actorRolesInOU returns the actor's roles from the assignments made in ouID. A provider that cannot
+// narrow its roles to an organization unit answers with the roles assigned anywhere, as before.
+func actorRolesInOU(
+	ctx context.Context, actorProvider providers.ActorProvider, actorID string, groupIDs []string, ouID string,
+) ([]string, *tidcommon.ServiceError) {
+	if p, ok := actorProvider.(ouActorRoleProvider); ok {
+		return p.GetActorRolesInOU(ctx, actorID, groupIDs, ouID)
+	}
+	return actorProvider.GetActorRoles(ctx, actorID, groupIDs)
+}
+
 // resolveClientGroupRoleClaims returns the client's groups and/or roles claims selected by
 // ClientConfig.Attributes. Groups come from the actor's transitive memberships; roles are resolved
 // from those groups plus direct assignments. The shared group lookup runs once for both.
 func resolveClientGroupRoleClaims(
+	ctx context.Context,
 	oauthApp *providers.OAuthClient,
 	actorProvider providers.ActorProvider,
 ) (map[string]interface{}, error) {
@@ -674,9 +789,17 @@ func resolveClientGroupRoleClaims(
 		return nil, nil
 	}
 
-	groups, svcErr := actorProvider.GetActorGroups(oauthApp.ID)
+	allGroups, svcErr := actorProvider.GetActorGroups(ctx, oauthApp.ID)
 	if svcErr != nil {
 		return nil, fmt.Errorf("failed to fetch groups for client %s: %s", oauthApp.ID, svcErr.Error)
+	}
+	// The client's groups and roles are those of its own organization unit. Groups of an organization
+	// unit it is shared with, and roles assigned to it there, are that unit's, not the client's.
+	groups := make([]providers.EntityGroup, 0, len(allGroups))
+	for _, g := range allGroups {
+		if g.OUID == oauthApp.OUID {
+			groups = append(groups, g)
+		}
 	}
 
 	claims := make(map[string]interface{})
@@ -698,7 +821,7 @@ func resolveClientGroupRoleClaims(
 				groupIDs = append(groupIDs, g.ID)
 			}
 		}
-		roles, roleErr := actorProvider.GetActorRoles(oauthApp.ID, groupIDs)
+		roles, roleErr := actorRolesInOU(ctx, actorProvider, oauthApp.ID, groupIDs, oauthApp.OUID)
 		if roleErr != nil {
 			return nil, fmt.Errorf("failed to fetch roles for client %s: %s", oauthApp.ID, roleErr.Error)
 		}
@@ -707,4 +830,193 @@ func resolveClientGroupRoleClaims(
 		}
 	}
 	return claims, nil
+}
+
+// ArtifactLifetime returns the longest an artifact issued to this client can remain valid: the longest
+// access-token validity across both token subjects, the refresh-token validity when the client may use
+// it, plus the authorization-code window.
+func ArtifactLifetime(cfg oauthconfig.Config, client *providers.OAuthClient) time.Duration {
+	if client == nil {
+		return 0
+	}
+	// User-subject tokens and client_credentials tokens read separate validity sub-configs, so only the
+	// longest of the two bounds how long an access token issued to this client can live.
+	maxValidity := ResolveTokenConfig(cfg, client, TokenTypeAccess,
+		client.UserAccessTokenConfig().ValidityPeriodOrZero()).ValidityPeriod
+	clientAccessValidity := ResolveTokenConfig(cfg, client, TokenTypeAccess,
+		client.ClientAccessTokenConfig().ValidityPeriodOrZero()).ValidityPeriod
+	if clientAccessValidity > maxValidity {
+		maxValidity = clientAccessValidity
+	}
+	if client.IsAllowedGrantType(providers.GrantTypeRefreshToken) {
+		refreshValidity := ResolveTokenConfig(cfg, client, TokenTypeRefresh, 0).ValidityPeriod
+		if refreshValidity > maxValidity {
+			maxValidity = refreshValidity
+		}
+	}
+	maxValidity += cfg.OAuth.AuthorizationCode.ValidityPeriod
+
+	return time.Duration(maxValidity) * time.Second
+}
+
+// BuildAccessEvaluationsRequest builds a batch access evaluation request, one evaluation per
+// permission, for the given subject, each with the given context when there is one. Shared by grant handlers
+// that evaluate authorization permissions.
+func BuildAccessEvaluationsRequest(
+	entityID string,
+	entityCategory string,
+	groupIDs []string,
+	roleIDs []string,
+	permissions []string,
+	resourceServerID string,
+	context map[string]interface{},
+) providers.AccessEvaluationsRequest {
+	evaluations := make([]providers.AccessEvaluationRequest, 0, len(permissions))
+	for _, permission := range permissions {
+		evaluations = append(evaluations, providers.AccessEvaluationRequest{
+			Subject: providers.Subject{
+				Category: entityCategory,
+				ID:       entityID,
+				GroupIDs: groupIDs,
+				RoleIDs:  roleIDs,
+			},
+			ResourceServer: providers.AccessEvaluationResourceServer{ID: resourceServerID},
+			Permission:     providers.Permission{Name: permission},
+			Context:        maps.Clone(context),
+		})
+	}
+	return providers.AccessEvaluationsRequest{Evaluations: evaluations}
+}
+
+// FilterAuthorizedScopes returns approved requests and held alternatives for denied parents.
+// Alternatives do not grant the denied parent.
+func FilterAuthorizedScopes(scopes []string, evaluations []providers.AccessEvaluationResponse) []string {
+	authorizedScopes := make([]string, 0, len(evaluations))
+	seen := make(map[string]bool, len(evaluations))
+	appendScope := func(scope string) {
+		if scope == "" || seen[scope] {
+			return
+		}
+		seen[scope] = true
+		authorizedScopes = append(authorizedScopes, scope)
+	}
+
+	for i, evaluation := range evaluations {
+		if i >= len(scopes) {
+			continue
+		}
+		if evaluation.Decision {
+			appendScope(scopes[i])
+			continue
+		}
+		for _, substituted := range evaluation.GrantedInstead {
+			appendScope(substituted)
+		}
+	}
+	return authorizedScopes
+}
+
+// ApplyMappedAuthorization grants permission scopes from mapped permissions and mapped roles/groups
+// (via the RBAC engine, no local entity id) when the mapping is the sole authority, as it is for every
+// external token: no targets grant nothing. A no-op otherwise.
+func ApplyMappedAuthorization(
+	ctx context.Context,
+	authzService providers.AuthorizationProvider,
+	actorProvider providers.ActorProvider,
+	authorizationTargets []providers.AuthorizationTarget,
+	resourceServerID string,
+	permissionScopes []string,
+	authorityIsMapping bool,
+	logger *log.Logger,
+) ([]string, *model.ErrorResponse) {
+	if !authorityIsMapping || len(permissionScopes) == 0 {
+		return permissionScopes, nil
+	}
+
+	roleIDs, groupIDs, mappedPermissions := idp.SplitAuthorizationTargets(authorizationTargets)
+	granted := idp.UnionMappedPermissionTargets(nil, permissionScopes, mappedPermissions, resourceServerID)
+	if len(roleIDs) == 0 && len(groupIDs) == 0 {
+		return granted, nil
+	}
+
+	if authzService == nil {
+		logger.Error(ctx, "Authorization provider unavailable while mapping is the sole authority for scopes")
+		return nil, &model.ErrorResponse{
+			Error:            constants.ErrorServerError,
+			ErrorDescription: "Failed to generate token",
+		}
+	}
+	groupIDs, err := ExpandMappedGroupAncestors(ctx, actorProvider, groupIDs)
+	if err != nil {
+		logger.Error(ctx, "Failed to resolve ancestors of a mapped group", log.Error(err))
+		return nil, &model.ErrorResponse{
+			Error:            constants.ErrorServerError,
+			ErrorDescription: "Failed to generate token",
+		}
+	}
+	pending := make([]string, 0, len(permissionScopes))
+	for _, scope := range permissionScopes {
+		if !slices.Contains(granted, scope) {
+			pending = append(pending, scope)
+		}
+	}
+	if len(pending) == 0 {
+		return granted, nil
+	}
+
+	authzResp, svcErr := authzService.EvaluateAccessBatch(ctx,
+		BuildAccessEvaluationsRequest("", "", groupIDs, roleIDs, pending, resourceServerID, nil))
+	if svcErr != nil {
+		logger.Error(ctx, "Failed to evaluate mapped authorization",
+			log.String("error", svcErr.Error.DefaultValue))
+		return nil, &model.ErrorResponse{
+			Error:            constants.ErrorServerError,
+			ErrorDescription: "Failed to generate token",
+		}
+	}
+
+	return append(granted, FilterAuthorizedScopes(pending, authzResp.Evaluations)...), nil
+}
+
+// ExpandMappedGroupAncestors adds each mapped group's ancestor groups. Fails closed, like
+// resolveMappedAuthorization above.
+func ExpandMappedGroupAncestors(
+	ctx context.Context, actorProvider providers.ActorProvider, groupIDs []string,
+) ([]string, error) {
+	if actorProvider == nil || len(groupIDs) == 0 {
+		return groupIDs, nil
+	}
+	expanded := groupIDs
+	for _, groupID := range groupIDs {
+		ancestors, svcErr := actorProvider.GetTransitiveGroupAncestors(ctx, groupID)
+		if svcErr != nil {
+			return nil, fmt.Errorf(
+				"%w: failed to resolve ancestors of group %q: %s",
+				ErrAuthorizationMappingUnavailable, groupID, svcErr.Error.DefaultValue)
+		}
+		expanded = systemutils.MergeUniqueStrings(expanded, ancestors)
+	}
+	return expanded, nil
+}
+
+// ResolveBinding decides every grant's binding, from the login's assertion or the presented token. A login
+// without a token family gets a new one, keeping any session id, so its grant can still be revoked on its own.
+func ResolveBinding(grantType providers.GrantType, from SessionBinding) (SessionBinding, error) {
+	switch grantType {
+	case providers.GrantTypeAuthorizationCode, providers.GrantTypeCIBA, providers.GrantTypeDeviceCode:
+		if from.TokenFamilyID != "" {
+			return from, nil
+		}
+		id, err := systemutils.GenerateUUIDv7()
+		if err != nil {
+			return SessionBinding{}, fmt.Errorf("failed to generate token family id: %w", err)
+		}
+		return SessionBinding{SessionID: from.SessionID, TokenFamilyID: id}, nil
+	case providers.GrantTypeRefreshToken, providers.GrantTypeTokenExchange:
+		return from, nil
+	case providers.GrantTypeClientCredentials, providers.GrantTypeJWTBearer:
+		return SessionBinding{}, nil
+	default:
+		return SessionBinding{}, fmt.Errorf("no binding rule for grant type %q", grantType)
+	}
 }

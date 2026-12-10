@@ -1,26 +1,80 @@
-# ------------------------------------------------------------------------------
-# Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
-#
-# WSO2 LLC. licenses this file to you under the Apache License,
-# Version 2.0 (the "License"); you may not use this file except
-# in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied. See the License for the
-# specific language governing permissions and limitations
-# under the License.
-# ------------------------------------------------------------------------------
+# Copyright 2025 The ThunderID Authors
+# SPDX-License-Identifier: Apache-2.0
 
 # Mockery configuration file for generating private mocks within the package
 template: testify
 template-data:
   unroll-variadic: true
 packages:
+  github.com/thunder-id/thunderid/internal/connection/httpconnection:
+    interfaces:
+      httpConnectionStoreInterface:
+        config:
+          dir: internal/connection/httpconnection
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: httpconnection
+          filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/gateway:
+    interfaces:
+      VersionServiceInterface:
+        config:
+          dir: internal/gateway
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: gateway
+          filename: "{{.InterfaceName}}_mock_test.go"
+      StoreServiceInterface:
+        config:
+          dir: internal/gateway
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: gateway
+          filename: "{{.InterfaceName}}_mock_test.go"
+      AppliedConfigurationServiceInterface:
+        config:
+          dir: internal/gateway
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: gateway
+          filename: "{{.InterfaceName}}_mock_test.go"
+      valueStoreClient:
+        config:
+          dir: internal/gateway
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: gateway
+          filename: "{{.InterfaceName}}_mock_test.go"
+      configurationExporter:
+        config:
+          dir: internal/gateway
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: gateway
+          filename: "{{.InterfaceName}}_mock_test.go"
+      unusedValueSweeperInterface:
+        config:
+          dir: internal/gateway
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: gateway
+          filename: "{{.InterfaceName}}_mock_test.go"
+      sweepRunner:
+        config:
+          dir: internal/gateway
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: gateway
+          filename: "{{.InterfaceName}}_mock_test.go"
+      versionStoreInterface:
+        config:
+          dir: internal/gateway
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: gateway
+          filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/oauth/oauth2/tokenservice:
+    interfaces:
+      ouActorRoleProvider:
+        config:
+          dir: internal/oauth/oauth2/tokenservice
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: tokenservice
+          filename: "{{.InterfaceName}}_mock_test.go"
+
   github.com/thunder-id/thunderid/internal/system/cache:
     config:
       all: true
@@ -52,6 +106,17 @@ packages:
       structname: '{{.InterfaceName}}Mock'
       pkgname: par
       filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/sharing:
+    config:
+      dir: internal/sharing
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: sharing
+      filename: "{{.InterfaceName}}_mock_test.go"
+    interfaces:
+      sharingPolicyStoreInterface:
+      SharingServiceInterface:
+      systemFlowProvider:
 
   github.com/thunder-id/thunderid/internal/oauth/oauth2/logout:
     interfaces:
@@ -92,6 +157,14 @@ packages:
       dir: internal/oauth/oauth2/ciba
       structname: '{{.InterfaceName}}Mock'
       pkgname: ciba
+      filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/oauth/oauth2/deviceauth:
+    config:
+      all: true
+      dir: internal/oauth/oauth2/deviceauth
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: deviceauth
       filename: "{{.InterfaceName}}_mock_test.go"
 
   github.com/thunder-id/thunderid/internal/authn:
@@ -142,9 +215,38 @@ packages:
       pkgname: flowexec
       filename: "{{.InterfaceName}}_mock_test.go"
 
+  github.com/thunder-id/thunderid/internal/system/eventlistener:
+    config:
+      # Listener is what tests register; Hook is only ever the real one.
+      include-interface-regex: '^Listener$'
+      dir: internal/system/eventlistener
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: eventlistener
+      filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/system/eventbus:
+    config:
+      dir: internal/system/eventbus
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: eventbus
+      filename: "{{.InterfaceName}}_mock_test.go"
+    interfaces:
+      Subscriber:
+
+  github.com/thunder-id/thunderid/internal/flow/rules:
+    interfaces:
+      SignalCatalogInterface:
+        config:
+          dir: internal/flow/rules
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: rules
+          filename: "{{.InterfaceName}}_mock_test.go"
+
   github.com/thunder-id/thunderid/internal/flow/session:
     config:
-      all: true
+      # Every interface except TerminationHook, which is only ever the real eventlistener hook.
+      include-interface-regex: '.*'
+      exclude-interface-regex: '^TerminationHook$'
       dir: internal/flow/session
       structname: '{{.InterfaceName}}Mock'
       pkgname: session
@@ -166,6 +268,14 @@ packages:
       pkgname: executor
       filename: "{{.InterfaceName}}_mock_test.go"
 
+  github.com/thunder-id/thunderid/internal/flow/config:
+    config:
+      all: true
+      dir: internal/flow/config
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: flowconfig
+      filename: "{{.InterfaceName}}_mock_test.go"
+
   github.com/thunder-id/thunderid/internal/flow/flowmeta:
     config:
       all: true
@@ -181,6 +291,18 @@ packages:
       structname: '{{.InterfaceName}}Mock'
       pkgname: entity
       filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/identitygovernance:
+    config:
+      dir: internal/identitygovernance
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: identitygovernance
+      filename: "{{.InterfaceName}}_mock_test.go"
+    interfaces:
+      entityStateProvider:
+      accountAccessSourceInterface:
+      LockNotifierInterface:
+      notificationTemplateRenderer:
 
   github.com/thunder-id/thunderid/internal/user:
     config:
@@ -239,12 +361,29 @@ packages:
       inpackage: true
       filename: "{{.InterfaceName}}_mock_test.go"
 
+  github.com/thunder-id/thunderid/internal/project:
+    config:
+      all: true
+      dir: internal/project
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: project
+      inpackage: true
+      filename: "{{.InterfaceName}}_mock_test.go"
+
   github.com/thunder-id/thunderid/internal/vc/credential:
     config:
       all: true
       dir: internal/vc/credential
       structname: '{{.InterfaceName}}Mock'
       pkgname: credential
+      filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/variablestore:
+    config:
+      all: true
+      dir: internal/variablestore
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: variablestore
       filename: "{{.InterfaceName}}_mock_test.go"
 
   github.com/thunder-id/thunderid/internal/ou:
@@ -262,6 +401,15 @@ packages:
       structname: '{{.InterfaceName}}Mock'
       pkgname: security
       filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/system/sysauthz:
+    interfaces:
+      PermissionResolver:
+        config:
+          dir: internal/system/sysauthz
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: sysauthz
+          filename: "{{.InterfaceName}}_mock_test.go"
 
   github.com/thunder-id/thunderid/internal/design/theme/mgt:
     config:
@@ -351,6 +499,14 @@ packages:
       pkgname: cert
       filename: "{{.InterfaceName}}_mock_test.go"
 
+  github.com/thunder-id/thunderid/internal/cimd:
+    config:
+      all: true
+      dir: internal/cimd
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: cimd
+      filename: "{{.InterfaceName}}_mock_test.go"
+
   github.com/thunder-id/thunderid/internal/resource:
     config:
       all: true
@@ -365,6 +521,31 @@ packages:
       dir: internal/system/i18n/mgt
       structname: '{{.InterfaceName}}Mock'
       pkgname: mgt
+      filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/system/outboundauth:
+    interfaces:
+      Authenticator:
+        config:
+          dir: internal/system/outboundauth
+          structname: '{{.InterfaceName}}Mock'
+          pkgname: outboundauth
+          filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/authzdetail/mgt:
+    config:
+      all: true
+      dir: internal/authzdetail/mgt
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: authzdetailmgt
+      filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/authzdetail/exec:
+    config:
+      all: true
+      dir: internal/authzdetail/exec
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: authzdetailexec
       filename: "{{.InterfaceName}}_mock_test.go"
 
   github.com/thunder-id/thunderid/internal/consent:
@@ -383,14 +564,6 @@ packages:
       pkgname: attributecache
       filename: "{{.InterfaceName}}_mock_test.go"
 
-  github.com/thunder-id/thunderid/internal/system/template:
-    config:
-      all: true
-      dir: internal/system/template
-      structname: '{{.InterfaceName}}Mock'
-      pkgname: template
-      filename: "{{.InterfaceName}}_mock_test.go"
-
   github.com/thunder-id/thunderid/internal/runtimestore/redisstore:
     config:
       all: true
@@ -407,6 +580,12 @@ packages:
           structname: '{{.InterfaceName}}Mock'
           pkgname: flowexec
           filename: "{{.InterfaceName}}_mock_test.go"
+      DeviceCodeVerifier:
+        config:
+          dir: internal/flow/executor
+          structname: DeviceCodeVerifierMock
+          pkgname: executor
+          filename: DeviceCodeVerifier_mock_test.go
       Executor:
         config:
           dir: internal/flow/core
@@ -430,6 +609,59 @@ packages:
       structname: '{{.InterfaceName}}Mock'
       pkgname: attestation
       filename: "{{.InterfaceName}}_mock_test.go"
+      
+  github.com/thunder-id/thunderid/internal/scim/discovery:
+    config:
+      all: true
+      dir: internal/scim/discovery
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: discovery
+      filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/scim/groups:
+    config:
+      all: true
+      dir: internal/scim/groups
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: groups
+      filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/scim/users:
+    config:
+      all: true
+      dir: internal/scim/users
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: users
+      filename: "{{.InterfaceName}}_mock_test.go"
+
+  github.com/thunder-id/thunderid/internal/notificationtemplate:
+    config:
+      dir: internal/notificationtemplate
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: notificationtemplate
+      filename: "{{.InterfaceName}}_mock_test.go"
+    interfaces:
+      notificationTemplateStoreInterface:
+      NotificationTemplateServiceInterface:
+      translationResolver:
+      designResolver:
+      projectOUValidator:
+
+  github.com/thunder-id/thunderid/internal/system/importer:
+    config:
+      dir: internal/system/importer
+      structname: '{{.InterfaceName}}Mock'
+      pkgname: importer
+      filename: "{{.InterfaceName}}_mock_test.go"
+    interfaces:
+      authZENPDPAdapter:
+      idpAdapter:
+      httpConnectionAdapter:
+      notificationTemplateAdapter:
+      senderAdapter:
+      translationAdapter:
+      groupAdapter:
+      userAdapter:
 
   github.com/thunder-id/thunderid/internal/system/resourcedependency:
     config:

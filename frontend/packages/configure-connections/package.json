@@ -8,14 +8,13 @@
     "admin",
     "connections",
     "react",
-    "feature",
-    "wso2"
+    "feature"
   ],
   "homepage": "https://github.com/thunder-id/thunderid/tree/main/frontend/packages/configure-connections#readme",
   "bugs": {
     "url": "https://github.com/thunder-id/thunderid/issues"
   },
-  "author": "WSO2",
+  "author": "The ThunderID Authors",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/cjs/index.cjs",
@@ -25,6 +24,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/cjs/index.cjs"
+    },
+    "./*": {
+      "types": "./dist/*.d.ts",
+      "import": "./dist/*.js",
+      "require": "./dist/cjs/*.cjs"
     }
   },
   "types": "./dist/index.d.ts",
@@ -47,6 +51,7 @@
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "test": "vitest run --passWithNoTests",
+    "test:coverage": "vitest run --coverage --passWithNoTests",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.lib.json"
   },
@@ -56,6 +61,9 @@
     "@testing-library/react": "catalog:",
     "@testing-library/user-event": "catalog:",
     "@thunderid/components": "workspace:^",
+    "@thunderid/configure-resource-servers": "workspace:^",
+    "@thunderid/configure-agent-types": "workspace:^",
+    "@thunderid/configure-organization-units": "workspace:^",
     "@thunderid/configure-user-types": "workspace:^",
     "@thunderid/contexts": "workspace:^",
     "@thunderid/eslint-plugin": "workspace:^",
@@ -63,9 +71,10 @@
     "@thunderid/prettier-config": "workspace:^",
     "@thunderid/test-utils": "workspace:^",
     "@thunderid/utils": "workspace:^",
-    "@vitest/browser-playwright": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
+    "@vitest/browser-playwright": "catalog:",
+    "@vitest/coverage-istanbul": "catalog:",
     "eslint": "catalog:",
     "prettier": "catalog:",
     "react": "catalog:",
@@ -86,6 +95,9 @@
     "@wso2/oxygen-ui-icons-react": "catalog:",
     "@tanstack/react-query": "catalog:",
     "@thunderid/components": "workspace:^",
+    "@thunderid/configure-agent-types": "workspace:^",
+    "@thunderid/configure-organization-units": "workspace:^",
+    "@thunderid/configure-resource-servers": "workspace:^",
     "@thunderid/configure-user-types": "workspace:^",
     "@thunderid/contexts": "workspace:^",
     "@thunderid/utils": "workspace:^",

@@ -1,22 +1,8 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025-2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {render, screen, waitFor, userEvent} from '@thunderid/test-utils';
+import type {ReactNode} from 'react';
 import {useForm} from 'react-hook-form';
 import {describe, it, expect, beforeEach, vi} from 'vitest';
 import type {PropertyDefinition} from '../../models/users';
@@ -29,11 +15,15 @@ function TestForm({
   fieldDef,
   defaultValues = {},
   onSubmit = undefined,
+  labelSuffix = undefined,
+  endAdornment = undefined,
 }: {
   fieldName: string;
   fieldDef: PropertyDefinition;
   defaultValues?: TestFormData;
   onSubmit?: (data: TestFormData) => void;
+  labelSuffix?: ReactNode;
+  endAdornment?: ReactNode;
 }) {
   const {
     control,
@@ -55,7 +45,7 @@ function TestForm({
         handleSubmit(handleFormSubmit)(e).catch(() => null);
       }}
     >
-      {renderSchemaField(fieldName, fieldDef, control, errors)}
+      {renderSchemaField(fieldName, fieldDef, control, errors, undefined, labelSuffix, endAdornment)}
       <button type="submit">Submit</button>
     </form>
   );
@@ -475,5 +465,83 @@ describe('renderSchemaField', () => {
 
       expect(input).toHaveValue('secret123');
     });
+  });
+  it('renders contact inputs without imposing browser email validation', () => {
+    const {unmount} = render(<TestForm fieldName="workEmail" fieldDef={{type: 'email'}} />);
+    expect(screen.getByLabelText('workEmail')).toHaveAttribute('type', 'text');
+    expect(screen.getByLabelText('workEmail')).toHaveAttribute('inputmode', 'email');
+    unmount();
+    render(<TestForm fieldName="phone" fieldDef={{type: 'mobile'}} />);
+    expect(screen.getByLabelText('phone')).toHaveAttribute('type', 'tel');
+  });
+  it('submits custom email values accepted by the saved regex', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <TestForm
+        fieldName="email"
+        fieldDef={{type: 'email', regex: '^custom contact$'}}
+        defaultValues={{email: 'custom contact'}}
+        onSubmit={onSubmit}
+      />,
+    );
+    await user.click(screen.getByRole('button', {name: 'Submit'}));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith({email: 'custom contact'}));
+  });
+
+  it("shows a contact field's end adornment inside its input, apart from its label suffix", () => {
+    render(
+      <TestForm
+        fieldName="email"
+        fieldDef={{type: 'email'}}
+        labelSuffix={<span>Unverified</span>}
+        endAdornment={<button type="button">Act</button>}
+      />,
+    );
+
+    const input = screen.getByRole('textbox', {name: 'email'});
+    expect(input.parentElement).toContainElement(screen.getByRole('button', {name: 'Act'}));
+    expect(input.parentElement).not.toContainElement(screen.getByText('Unverified'));
+    expect(input).toHaveAccessibleDescription('Unverified');
+  });
+
+  it("shows a contact field's label suffix beside its label and describes the input with it", () => {
+    render(<TestForm fieldName="email" fieldDef={{type: 'email'}} labelSuffix={<span>Unverified</span>} />);
+
+    expect(screen.getByText('Unverified')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', {name: 'email'})).toHaveAccessibleDescription('Unverified');
+  });
+
+  it('keeps the error text in the description of a field with a label suffix', async () => {
+    const user = userEvent.setup();
+    render(
+      <TestForm
+        fieldName="email"
+        fieldDef={{type: 'email', regex: '^custom contact$'}}
+        defaultValues={{email: 'other contact'}}
+        labelSuffix={<span>Unverified</span>}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', {name: 'Submit'}));
+
+    await waitFor(() =>
+      expect(screen.getByRole('textbox', {name: 'email'})).toHaveAccessibleDescription(
+        'Unverified email format is invalid',
+      ),
+    );
+  });
+
+  it("shows an enum contact field's label suffix beside its label", () => {
+    render(
+      <TestForm
+        fieldName="email"
+        fieldDef={{type: 'email', enum: ['alex@example.com']}}
+        labelSuffix={<span>Verified</span>}
+      />,
+    );
+
+    expect(screen.getByText('Verified')).toBeInTheDocument();
+    expect(screen.getByRole('combobox')).toBeInTheDocument();
   });
 });

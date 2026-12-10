@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package flowmgt
 
@@ -22,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strconv"
 
 	flowconfig "github.com/thunder-id/thunderid/internal/flow/config"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
@@ -71,10 +58,20 @@ func (h *FlowConfigHandler) Decode(raw json.RawMessage) (any, error) {
 
 // Validate checks structural constraints on the incoming FlowSectionConfig. When a validator is present,
 // it additionally verifies that every non-empty handle references an existing flow of the correct type.
-func (h *FlowConfigHandler) Validate(incoming, _, _ any) error {
+func (h *FlowConfigHandler) Validate(ctx context.Context, incoming, _, _ any) error {
 	cfg, ok := incoming.(flowconfig.FlowSectionConfig)
 	if !ok {
 		return fmt.Errorf("flow: unexpected config type %T", incoming)
+	}
+
+	if cfg.DefaultReturnURL != "" && !isValidReturnURL(cfg.DefaultReturnURL) {
+		return fmt.Errorf("flow: defaultReturnUrl must be an absolute http or https URL with a host and no credentials")
+	}
+	if cfg.SelfFlow.DefaultHandle != "" {
+		return fmt.Errorf("flow: selfFlow.defaultHandle is not supported")
+	}
+	if cfg.AdminInitiatedFlow.DefaultHandle != "" {
+		return fmt.Errorf("flow: adminInitiatedFlow.defaultHandle is not supported")
 	}
 
 	type entry struct {
@@ -88,8 +85,20 @@ func (h *FlowConfigHandler) Validate(incoming, _, _ any) error {
 		{cfg.UserOnboardingFlow, providers.FlowTypeUserOnboarding, "userOnboardingFlow"},
 		{cfg.RecoveryFlow, providers.FlowTypeRecovery, "recoveryFlow"},
 		{cfg.SignOutFlow, providers.FlowTypeSignOut, "signOutFlow"},
+		{cfg.SelfFlow, providers.FlowTypeSelf, "selfFlow"},
+		{cfg.AdminInitiatedFlow, providers.FlowTypeAdminInitiated, "adminInitiatedFlow"},
+		{cfg.AgentOnboardingFlow, providers.FlowTypeAdministration, "agentOnboardingFlow"},
+		{cfg.AdminAttributeVerificationFlow, providers.FlowTypeAdminInitiated, "adminAttributeVerificationFlow"},
+		{cfg.AdminUserCredentialResetFlow, providers.FlowTypeAdminInitiated, "adminUserCredentialResetFlow"},
+		{cfg.UserUnlockFlow, providers.FlowTypeAdministration, "userUnlockFlow"},
+		{cfg.UserSuspendFlow, providers.FlowTypeAdministration, "userSuspendFlow"},
+		{cfg.UserUnsuspendFlow, providers.FlowTypeAdministration, "userUnsuspendFlow"},
+		{cfg.AgentUnlockFlow, providers.FlowTypeAdministration, "agentUnlockFlow"},
+		{cfg.AgentSuspendFlow, providers.FlowTypeAdministration, "agentSuspendFlow"},
+		{cfg.AgentUnsuspendFlow, providers.FlowTypeAdministration, "agentUnsuspendFlow"},
+		{cfg.ApplicationSuspendFlow, providers.FlowTypeAdministration, "applicationSuspendFlow"},
+		{cfg.ApplicationUnsuspendFlow, providers.FlowTypeAdministration, "applicationUnsuspendFlow"},
 	}
-	ctx := context.Background()
 
 	for _, e := range entries {
 		if e.tc.ExpirySeconds < 0 {
@@ -106,19 +115,66 @@ func (h *FlowConfigHandler) Validate(incoming, _, _ any) error {
 	return nil
 }
 
+// isValidReturnURL reports whether a URL is one a sign-in page may send the user to: an absolute http or https
+// URL that names a host, carries no credentials, and has a port a browser accepts.
+func isValidReturnURL(value string) bool {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil {
+		return false
+	}
+	if port := parsed.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n > 65535 {
+			return false
+		}
+	}
+	return parsed.Scheme == "http" || parsed.Scheme == "https"
+}
+
 // Merge overlays the writable (db) layer onto the read-only (declarative) layer. A non-empty
-// writable handle or a positive writable expiry wins for its sub-field; otherwise the read-only
-// value stands.
+// writable return URL or handle, or a positive writable expiry, wins for its field; otherwise the
+// read-only value stands.
 func (h *FlowConfigHandler) Merge(readOnly, writable any) any {
 	ro, _ := readOnly.(flowconfig.FlowSectionConfig)
 	wr, _ := writable.(flowconfig.FlowSectionConfig)
-	return flowconfig.FlowSectionConfig{
-		AuthFlow:           mergeFlowTypeConfig(ro.AuthFlow, wr.AuthFlow),
-		RegistrationFlow:   mergeFlowTypeConfig(ro.RegistrationFlow, wr.RegistrationFlow),
-		UserOnboardingFlow: mergeFlowTypeConfig(ro.UserOnboardingFlow, wr.UserOnboardingFlow),
-		RecoveryFlow:       mergeFlowTypeConfig(ro.RecoveryFlow, wr.RecoveryFlow),
-		SignOutFlow:        mergeFlowTypeConfig(ro.SignOutFlow, wr.SignOutFlow),
+	defaultReturnURL := ro.DefaultReturnURL
+	if wr.DefaultReturnURL != "" {
+		defaultReturnURL = wr.DefaultReturnURL
 	}
+	return flowconfig.FlowSectionConfig{
+		DefaultReturnURL:    defaultReturnURL,
+		AuthFlow:            mergeFlowTypeConfig(ro.AuthFlow, wr.AuthFlow),
+		RegistrationFlow:    mergeFlowTypeConfig(ro.RegistrationFlow, wr.RegistrationFlow),
+		UserOnboardingFlow:  mergeFlowTypeConfig(ro.UserOnboardingFlow, wr.UserOnboardingFlow),
+		RecoveryFlow:        mergeFlowTypeConfig(ro.RecoveryFlow, wr.RecoveryFlow),
+		SignOutFlow:         mergeFlowTypeConfig(ro.SignOutFlow, wr.SignOutFlow),
+		SelfFlow:            mergeFlowTypeConfig(ro.SelfFlow, wr.SelfFlow),
+		AdminInitiatedFlow:  mergeFlowTypeConfig(ro.AdminInitiatedFlow, wr.AdminInitiatedFlow),
+		AgentOnboardingFlow: mergeFlowTypeConfig(ro.AgentOnboardingFlow, wr.AgentOnboardingFlow),
+		AdminAttributeVerificationFlow: mergeFlowTypeConfig(
+			ro.AdminAttributeVerificationFlow, wr.AdminAttributeVerificationFlow),
+		AdminUserCredentialResetFlow: mergeFlowTypeConfig(
+			ro.AdminUserCredentialResetFlow, wr.AdminUserCredentialResetFlow),
+
+		UserUnlockFlow:         mergeFlowTypeConfig(ro.UserUnlockFlow, wr.UserUnlockFlow),
+		UserSuspendFlow:        mergeFlowTypeConfig(ro.UserSuspendFlow, wr.UserSuspendFlow),
+		UserUnsuspendFlow:      mergeFlowTypeConfig(ro.UserUnsuspendFlow, wr.UserUnsuspendFlow),
+		AgentUnlockFlow:        mergeFlowTypeConfig(ro.AgentUnlockFlow, wr.AgentUnlockFlow),
+		AgentSuspendFlow:       mergeFlowTypeConfig(ro.AgentSuspendFlow, wr.AgentSuspendFlow),
+		AgentUnsuspendFlow:     mergeFlowTypeConfig(ro.AgentUnsuspendFlow, wr.AgentUnsuspendFlow),
+		ApplicationSuspendFlow: mergeFlowTypeConfig(ro.ApplicationSuspendFlow, wr.ApplicationSuspendFlow),
+		ApplicationUnsuspendFlow: mergeFlowTypeConfig(ro.ApplicationUnsuspendFlow,
+			wr.ApplicationUnsuspendFlow),
+	}
+}
+
+// Default returns nil: an unset flow type falls back to its built-in default when it is read.
+func (h *FlowConfigHandler) Default() any {
+	return nil
+}
+
+// IsReadOnly returns false: a declarative document is the baseline a write overrides.
+func (h *FlowConfigHandler) IsReadOnly(_ any) bool {
+	return false
 }
 
 // mergeFlowTypeConfig overlays the writable (db) layer onto the read-only (declarative) layer

@@ -1,28 +1,23 @@
-/**
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import type {AgentTypeRoutePaths} from '@thunderid/configure-agent-types';
+import type {AgentRoutePaths} from '@thunderid/configure-agents';
+import type {ApplicationRoutePaths} from '@thunderid/configure-applications';
 import type {ConnectionRoutePaths} from '@thunderid/configure-connections';
+import type {DesignRoutePaths} from '@thunderid/configure-design';
+import type {FlowRoutePaths} from '@thunderid/configure-flows';
+import type {GroupRoutePaths} from '@thunderid/configure-groups';
+import type {ImportExportRoutePaths} from '@thunderid/configure-import-export';
+import type {NotificationTemplateRoutePaths} from '@thunderid/configure-notification-templates';
 import type {OrganizationUnitRoutePaths} from '@thunderid/configure-organization-units';
-import type {ResourceServerRoutePaths} from '@thunderid/configure-resource-servers';
+import type {AuthorizationDetailTypeRoutePaths, ResourceServerRoutePaths} from '@thunderid/configure-resource-servers';
+import type {RoleRoutePaths} from '@thunderid/configure-roles';
+import type {SettingsRoutePaths} from '@thunderid/configure-settings';
 import type {TranslationRoutePaths} from '@thunderid/configure-translations';
 import type {UserTypeRoutePaths} from '@thunderid/configure-user-types';
 import type {UserRoutePaths} from '@thunderid/configure-users';
+import type {VerifiableCredentialRoutePaths} from '@thunderid/configure-verifiable-credentials';
 
 /**
  * Route paths for the domains Console implements itself, rather than through a
@@ -34,75 +29,6 @@ import type {UserRoutePaths} from '@thunderid/configure-users';
  * @public
  */
 export interface ConsoleRoutePaths {
-  home: {
-    list: () => string;
-  };
-  applications: {
-    list: () => string;
-    detail: (id: string) => string;
-    types: () => string;
-    create: () => string;
-  };
-  agents: {
-    list: () => string;
-    detail: (id: string) => string;
-    create: () => string;
-  };
-  groups: {
-    list: () => string;
-    detail: (id: string) => string;
-    create: () => string;
-  };
-  roles: {
-    list: () => string;
-    detail: (id: string) => string;
-    create: () => string;
-  };
-  verifiableCredentials: {
-    list: () => string;
-    detail: (id: string) => string;
-    create: () => string;
-  };
-  verifiablePresentations: {
-    list: () => string;
-    detail: (id: string) => string;
-    create: () => string;
-  };
-  flows: {
-    list: () => string;
-    create: () => string;
-    detail: (flowId: string) => string;
-  };
-  design: {
-    list: () => string;
-    themesCreate: () => string;
-    themeDetail: (themeId: string) => string;
-    layoutDetail: (layoutId: string) => string;
-  };
-  importExport: {
-    list: () => string;
-  };
-  export: {
-    page: () => string;
-  };
-  importConfiguration: {
-    upload: () => string;
-    validate: () => string;
-    summary: () => string;
-  };
-  welcome: {
-    root: () => string;
-    createProject: () => string;
-    getStarted: () => string;
-    getStartedApplicationsTypes: () => string;
-    getStartedApplicationsCreate: () => string;
-    tryoutSecuringApplication: () => string;
-    tryoutAiAgents: () => string;
-    tryoutMcp: () => string;
-    importConfigurationUpload: () => string;
-    importConfigurationValidate: () => string;
-    importConfigurationSummary: () => string;
-  };
   settings: {
     list: () => string;
   };
@@ -124,9 +50,20 @@ export type RouteConfig = OrganizationUnitRoutePaths &
   UserRoutePaths &
   UserTypeRoutePaths &
   AgentTypeRoutePaths &
+  AgentRoutePaths &
+  ApplicationRoutePaths &
   ConnectionRoutePaths &
   ResourceServerRoutePaths &
+  AuthorizationDetailTypeRoutePaths &
   TranslationRoutePaths &
+  VerifiableCredentialRoutePaths &
+  ImportExportRoutePaths &
+  NotificationTemplateRoutePaths &
+  DesignRoutePaths &
+  FlowRoutePaths &
+  GroupRoutePaths &
+  RoleRoutePaths &
+  SettingsRoutePaths &
   ConsoleRoutePaths;
 
 /**
@@ -147,7 +84,9 @@ export const ROUTE_SEGMENTS = {
   connections: 'connections',
   trustedIssuers: 'trusted-issuers',
   resourceServers: 'resource-servers',
+  authorizationDetailTypes: 'authorization-detail-types',
   translations: 'translations',
+  notificationTemplates: 'notification-templates',
   home: 'home',
   applications: 'applications',
   groups: 'groups',
@@ -159,7 +98,6 @@ export const ROUTE_SEGMENTS = {
   importExport: 'import-export',
   export: 'export',
   importConfiguration: 'import-configuration',
-  welcome: 'welcome',
   settings: 'settings',
 } as const;
 
@@ -173,7 +111,6 @@ const RouteConfig: RouteConfig = {
     list: () => `/${ROUTE_SEGMENTS.users}`,
     detail: (userId) => `/${ROUTE_SEGMENTS.users}/${userId}`,
     add: () => `/${ROUTE_SEGMENTS.users}/add`,
-    addCreate: () => `/${ROUTE_SEGMENTS.users}/add/create`,
   },
   userTypes: {
     list: () => `/${ROUTE_SEGMENTS.userTypes}`,
@@ -181,7 +118,9 @@ const RouteConfig: RouteConfig = {
     create: () => `/${ROUTE_SEGMENTS.userTypes}/create`,
   },
   agentTypes: {
+    list: () => `/${ROUTE_SEGMENTS.agentTypes}`,
     detail: (id) => `/${ROUTE_SEGMENTS.agentTypes}/${id}`,
+    create: () => `/${ROUTE_SEGMENTS.agentTypes}/create`,
   },
   agents: {
     list: () => `/${ROUTE_SEGMENTS.agents}`,
@@ -203,10 +142,21 @@ const RouteConfig: RouteConfig = {
     detail: (resourceServerId) => `/${ROUTE_SEGMENTS.resourceServers}/${resourceServerId}`,
     create: () => `/${ROUTE_SEGMENTS.resourceServers}/create`,
   },
+  authorizationDetailTypes: {
+    list: () => `/${ROUTE_SEGMENTS.authorizationDetailTypes}`,
+    detail: (id) => `/${ROUTE_SEGMENTS.authorizationDetailTypes}/${id}`,
+    create: () => `/${ROUTE_SEGMENTS.authorizationDetailTypes}/create`,
+  },
   translations: {
     list: () => `/${ROUTE_SEGMENTS.translations}`,
     detail: (language) => `/${ROUTE_SEGMENTS.translations}/${language}`,
     create: () => `/${ROUTE_SEGMENTS.translations}/create`,
+  },
+  notificationTemplates: {
+    list: () => `/${ROUTE_SEGMENTS.notificationTemplates}`,
+    channel: (channel) => `/${ROUTE_SEGMENTS.notificationTemplates}/${channel}`,
+    create: (channel) => `/${ROUTE_SEGMENTS.notificationTemplates}/${channel}/create`,
+    detail: (channel, id) => `/${ROUTE_SEGMENTS.notificationTemplates}/${channel}/${id}`,
   },
   home: {
     list: () => `/${ROUTE_SEGMENTS.home}`,
@@ -258,19 +208,6 @@ const RouteConfig: RouteConfig = {
     upload: () => `/${ROUTE_SEGMENTS.importConfiguration}`,
     validate: () => `/${ROUTE_SEGMENTS.importConfiguration}/validate`,
     summary: () => `/${ROUTE_SEGMENTS.importConfiguration}/summary`,
-  },
-  welcome: {
-    root: () => `/${ROUTE_SEGMENTS.welcome}`,
-    createProject: () => `/${ROUTE_SEGMENTS.welcome}/create-project`,
-    getStarted: () => `/${ROUTE_SEGMENTS.welcome}/get-started`,
-    getStartedApplicationsTypes: () => `/${ROUTE_SEGMENTS.welcome}/get-started/applications/types`,
-    getStartedApplicationsCreate: () => `/${ROUTE_SEGMENTS.welcome}/get-started/applications/create`,
-    tryoutSecuringApplication: () => `/${ROUTE_SEGMENTS.welcome}/tryout/securing-application`,
-    tryoutAiAgents: () => `/${ROUTE_SEGMENTS.welcome}/tryout/ai-agents`,
-    tryoutMcp: () => `/${ROUTE_SEGMENTS.welcome}/tryout/mcp`,
-    importConfigurationUpload: () => `/${ROUTE_SEGMENTS.welcome}/import-configuration`,
-    importConfigurationValidate: () => `/${ROUTE_SEGMENTS.welcome}/import-configuration/validate`,
-    importConfigurationSummary: () => `/${ROUTE_SEGMENTS.welcome}/import-configuration/summary`,
   },
   settings: {
     list: () => `/${ROUTE_SEGMENTS.settings}`,

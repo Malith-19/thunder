@@ -1,26 +1,13 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package executor
 
 import (
+	"strconv"
 	"time"
 
+	authnprovidercm "github.com/thunder-id/thunderid/internal/authnprovider/common"
 	"github.com/thunder-id/thunderid/internal/flow/common"
 	"github.com/thunder-id/thunderid/internal/flow/core"
 	"github.com/thunder-id/thunderid/internal/flow/session"
@@ -89,18 +76,40 @@ func (e *ssoCheckExecutor) Execute(ctx *providers.NodeContext) (*providers.Execu
 		execResp.RuntimeData[common.RuntimeKeySSOSessionHandle] = resolved.HandleID
 	}
 
-	present := false
+	// A request may demand a fresh authentication even when a live session exists: prompt=login
+	// asks for one outright, and a max_age smaller than the session's age makes the existing
+	// authentication too old to satisfy. Both are answered by re-authenticating here, at the
+	// branch point, rather than by failing at the end of the flow once the assertion is due.
+	if resolved != nil && reauthRequired(ctx, resolved.AuthenticatedAt, logger) {
+		resolved = nil
+	}
+	// A client that accepts only one subject (a personal agent accepts only its owner) cannot reuse a session of
+	// anyone else. The fresh authentication enforces the rule, as it does for every sign-in.
+	if resolved != nil && !sessionSubjectPermitted(ctx, resolved.SubjectID) {
+		logger.Debug(ctx.Context, "The session's subject is not the one the client requires; not reusing it")
+		resolved = nil
+	}
+
+	var snapshot *session.SessionContext
 	if resolved != nil && checkpoint != "" {
-		if present, err = e.sso.HasCheckpoint(ctx.Context, resolved.SessionID, checkpoint); err != nil {
+		if snapshot, err = e.sso.FindCheckpoint(ctx.Context, resolved, checkpoint); err != nil {
 			return execResp, err
 		}
 	}
 
-	if present {
+	if snapshot != nil {
 		execResp.Status = providers.ExecComplete
 		execResp.RuntimeData[presentKey] = dataValueTrue
+		// Hand the two rows this node just read to the paired Session node, which needs the same ones
+		// to restore the checkpoint. ForwardedData reaches the immediate next node only, so this is
+		// set on the Skip outcome alone: on the Authenticate outcome the flow prompts and suspends,
+		// and forwarded data that outlived the node would be persisted with the flow context.
+		execResp.ForwardedData = map[string]interface{}{
+			common.ForwardedDataKeySSOSession:        resolved,
+			common.ForwardedDataKeySSOSessionContext: snapshot,
+		}
 		logger.Debug(ctx.Context, "Live SSO checkpoint present; routing to the Skip outcome",
-			log.String("flowId", in.FlowID),
+			log.String("flowID", in.FlowID),
 			log.String("checkpoint", checkpoint))
 	} else {
 		execResp.Status = providers.ExecFailure
@@ -111,6 +120,53 @@ func (e *ssoCheckExecutor) Execute(ctx *providers.NodeContext) (*providers.Execu
 	}
 
 	return execResp, nil
+}
+
+// reauthRequired reports whether the request rules out reusing a session that authenticated at
+// authenticatedAt: prompt=login always does, and max_age does when more than that many seconds
+// have passed since. A malformed max_age is treated as no constraint, matching the assurance
+// check that also reads it.
+func reauthRequired(ctx *providers.NodeContext, authenticatedAt time.Time, logger *log.Logger) bool {
+	if ctx.RuntimeData[common.RuntimeKeyForceReauth] == dataValueTrue {
+		logger.Debug(ctx.Context, "prompt=login requires a fresh authentication; not reusing the session")
+		return true
+	}
+
+	// A silent request cannot answer a credential prompt, and the authorize endpoint already
+	// confirmed this session satisfies it. Re-deciding here would compare max_age against a later
+	// clock than that check used, so a session on the boundary would be declined and the flow would
+	// prompt a request that forbids prompting. prompt=none cannot be combined with prompt=login, so
+	// the forced-reauth case above still takes precedence.
+	if ctx.RuntimeData[common.RuntimeKeySilentAuthOnly] == dataValueTrue {
+		logger.Debug(ctx.Context,
+			"Silent request already validated at the authorize endpoint; reusing the session")
+		return false
+	}
+
+	rawMaxAge := ctx.RuntimeData[common.RuntimeKeyMaxAge]
+	if rawMaxAge == "" || authenticatedAt.IsZero() {
+		return false
+	}
+	maxAge, err := strconv.ParseInt(rawMaxAge, 10, 64)
+	if err != nil || maxAge < 0 {
+		logger.Debug(ctx.Context, "Ignoring malformed max_age", log.String("maxAge", rawMaxAge))
+		return false
+	}
+	// max_age=0 admits no elapsed time at all, so it demands re-authentication even within the same
+	// second as the authentication (OIDC Core 3.1.2.1 treats it as equivalent to prompt=login)
+	if maxAge == 0 || time.Now().UTC().Unix()-authenticatedAt.Unix() > maxAge {
+		logger.Debug(ctx.Context, "Session authentication is older than max_age; re-authenticating",
+			log.String("maxAge", rawMaxAge))
+		return true
+	}
+	return false
+}
+
+// sessionSubjectPermitted reports whether the subject constraints of the client driving the flow accept the
+// session's subject. Without constraints on the context any subject is accepted.
+func sessionSubjectPermitted(ctx *providers.NodeContext, subjectID string) bool {
+	constraints, ok := authnprovidercm.SubjectTypeConstraintsFrom(ctx.Context)
+	return !ok || constraints.PermitsSubjectID(subjectID)
 }
 
 // checkpointRef returns the Session (join) node id this SSO-Check node guards, read from

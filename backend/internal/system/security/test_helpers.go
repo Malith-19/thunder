@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package security
 
@@ -49,4 +34,24 @@ func WithSecurityContextTest(ctx context.Context, authCtx *SecurityContext) cont
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, securityContextKey, authCtx)
+}
+
+// ForEachPermissionPlaneForTest activates each plane's permission set in turn, the control plane's and
+// then the data plane's, and calls run with the plane's name while it is active. It restores the control
+// plane's set when it returns.
+func ForEachPermissionPlaneForTest(run func(plane string)) {
+	if !testing.Testing() {
+		panic("only for tests!")
+	}
+	defer InitControlPlanePermissions("")
+	for _, plane := range []struct {
+		name string
+		init func(handle string)
+	}{
+		{"ControlPlane", InitControlPlanePermissions},
+		{"DataPlane", InitDataPlanePermissions},
+	} {
+		plane.init("")
+		run(plane.name)
+	}
 }

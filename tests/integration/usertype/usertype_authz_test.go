@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2026 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package usertype
 
@@ -33,17 +18,17 @@ import (
 
 // UserTypeAuthzTestSuite validates the user type authorization model end-to-end.
 //
-// The product ships only the root "system" scope by default. This suite creates a custom
-// resource server that declares the following hierarchical permission structure, simulating an
-// operator configuring fine-grained scopes:
+// This suite creates a custom resource server that declares the Data Plane's hierarchical
+// permission structure:
 //
 //	Authz Test RS (usertype)
-//	└── Resource  "system"           → permission "system"
-//	    └── Resource  "usertype"   → permission "system:usertype"
-//	        └── Action "view"        → permission "system:usertype:view"
+//	├── Resource  "system"           → permission "system"
+//	└── Resource  "org"              → permission "org"
+//	    └── Resource  "usertype"   → permission "org:usertype"
+//	        └── Action "view"        → permission "org:usertype:view"
 //
 // The suite creates an OU hierarchy (OU1 → OU12, OU2 as sibling), a test
-// user scoped to OU12, and a role carrying system:usertype permission.
+// user scoped to OU12, and a role carrying org:usertype permission.
 // It then obtains a scoped access token and verifies:
 //
 //   - READ operations on OU1's schema are allowed (OU inheritance: OU12 is a
@@ -61,6 +46,10 @@ import (
 //	OU2  (handle: schema-authz-ou2)   ← separate user type created here
 type UserTypeAuthzTestSuite struct {
 	suite.Suite
+
+	// Users here live outside the default OU, and a sign-in is bounded to its application's OU, so each
+	// signs in through an application in its own OU rather than the Console.
+	signIn testutils.OUSignInApps
 
 	// Admin-created fixture IDs
 	ou1ID  string
@@ -84,8 +73,6 @@ type UserTypeAuthzTestSuite struct {
 }
 
 const (
-	authzSchemaTestServerURL = testutils.TestServerURL
-
 	schemaAuthzOU1Handle  = "schema-authz-ou1"
 	schemaAuthzOU2Handle  = "schema-authz-ou2"
 	schemaAuthzOU12Handle = "schema-authz-ou12"
@@ -93,12 +80,13 @@ const (
 	schemaAdminUsername = "schema-authz-admin"
 	schemaAdminPassword = "SchemaAdmin@123"
 
-	schemaAuthzDevelopClientID    = "CONSOLE"
-	schemaAuthzDevelopRedirectURI = "https://localhost:8095/console"
-
 	// Unique role name to avoid collisions across test runs.
 	schemaAdminRoleName = "User Type Admin (authz-test)"
 )
+
+var schemaAuthzDevelopRedirectURI = testutils.TestServerURL + "/console"
+
+var authzSchemaTestServerURL = testutils.TestServerURL
 
 // schemaAuthzUserTypeID persists the user type ID used to create the test
 // user across SetupSuite/TearDownSuite.
@@ -141,7 +129,8 @@ func (ts *UserTypeAuthzTestSuite) SetupSuite() {
 
 	// ---- 2. Create user types in OU1 and OU2 ----
 	ou1Schema := testutils.UserType{
-		Name:                  "schema-authz-ou1-schema",
+		Handle:                "schema-authz-ou1-schema",
+		DisplayName:           "Schema Authz Ou1 Schema",
 		OUID:                  ts.ou1ID,
 		AllowSelfRegistration: false,
 		Schema: map[string]interface{}{
@@ -155,7 +144,8 @@ func (ts *UserTypeAuthzTestSuite) SetupSuite() {
 	schemaAuthzUserTypeID = ou1SchemaID
 
 	ou2Schema := testutils.UserType{
-		Name:                  "schema-authz-ou2-schema",
+		Handle:                "schema-authz-ou2-schema",
+		DisplayName:           "Schema Authz Ou2 Schema",
 		OUID:                  ts.ou2ID,
 		AllowSelfRegistration: false,
 		Schema: map[string]interface{}{
@@ -169,7 +159,7 @@ func (ts *UserTypeAuthzTestSuite) SetupSuite() {
 
 	// ---- 3. Create the test user in OU12 (uses OU1's schema via inheritance) ----
 	userID, err := testutils.CreateUser(testutils.User{
-		Type: ou1Schema.Name,
+		Type: ou1Schema.Handle,
 		OUID: ts.ou12ID,
 		Attributes: json.RawMessage(fmt.Sprintf(
 			`{"username": %q, "password": %q}`,
@@ -179,23 +169,23 @@ func (ts *UserTypeAuthzTestSuite) SetupSuite() {
 	ts.Require().NoError(err, "create schema-admin user in OU12")
 	ts.schemaAdminUserID = userID
 
-	// ---- 4. Create a custom resource server declaring the fine-grained system scopes ----
-	// The product ships only the root "system" scope; this reproduces "system:usertype" so the
+	// ---- 4. Create a custom resource server declaring the fine-grained org scopes ----
+	// This reproduces the Data Plane permissions "org:usertype" so the
 	// suite can verify resource-level enforcement when configured.
 	const scopedRSIdentifier = "https://authz-test.example.com/usertype"
-	systemRSID, err := testutils.CreateSystemScopedResourceServer(
+	systemRSID, err := testutils.CreateOrgScopedResourceServer(
 		ts.ou12ID, "Authz Test RS (usertype)", scopedRSIdentifier, "usertype")
 	ts.Require().NoError(err, "create scoped resource server")
 	ts.scopedRSID = systemRSID
 
-	// ---- 5. Create a role with system:usertype permission ----
+	// ---- 5. Create a role with org:usertype permission ----
 	role := testutils.Role{
 		Name: schemaAdminRoleName,
 		OUID: ts.ou12ID,
 		Permissions: []testutils.ResourcePermissions{
 			{
 				ResourceServerID: systemRSID,
-				Permissions:      []string{"system:usertype"},
+				Permissions:      []string{"org:usertype"},
 			},
 		},
 		Assignments: []testutils.Assignment{
@@ -207,20 +197,12 @@ func (ts *UserTypeAuthzTestSuite) SetupSuite() {
 	ts.schemaAdminRoleID = roleID
 
 	// ---- 6. Obtain a scoped access token for the test user ----
-	tokenResp, err := testutils.ObtainAccessTokenWithPassword(
-		schemaAuthzDevelopClientID,
-		schemaAuthzDevelopRedirectURI,
-		"system system:usertype",
-		schemaAdminUsername,
-		schemaAdminPassword,
-		true,
-		"",
-		scopedRSIdentifier,
-	)
+	tokenResp, err := ts.signIn.ObtainAccessToken(ts.ou12ID,
+		"system org:usertype", schemaAdminUsername, schemaAdminPassword, scopedRSIdentifier)
 	ts.Require().NoError(err, "obtain schema-admin scoped token")
 	ts.Require().NotEmpty(tokenResp.AccessToken, "schema-admin token must be non-empty")
 	grantedScopes := strings.Fields(tokenResp.Scope)
-	ts.Require().Contains(grantedScopes, "system:usertype", "token must carry usertype scope")
+	ts.Require().Contains(grantedScopes, "org:usertype", "token must carry usertype scope")
 	ts.schemaClient = testutils.GetHTTPClientWithToken(tokenResp.AccessToken)
 }
 
@@ -229,6 +211,9 @@ func (ts *UserTypeAuthzTestSuite) SetupSuite() {
 // ---------------------------------------------------------------------------
 
 func (ts *UserTypeAuthzTestSuite) TearDownSuite() {
+	if err := ts.signIn.DeleteAll(); err != nil {
+		ts.T().Logf("teardown: delete sign-in applications: %v", err)
+	}
 	// Delete role first (has assignment to user).
 	if ts.schemaAdminRoleID != "" {
 		if err := testutils.DeleteRole(ts.schemaAdminRoleID); err != nil {
@@ -236,8 +221,8 @@ func (ts *UserTypeAuthzTestSuite) TearDownSuite() {
 		}
 	}
 	if ts.scopedRSID != "" {
-		if err := testutils.DeleteResourceServer(ts.scopedRSID); err != nil {
-			ts.T().Logf("teardown: delete scoped resource server: %v", err)
+		if err := testutils.DeleteResourceServerWithChildren(ts.scopedRSID); err != nil {
+			ts.T().Errorf("teardown: delete scoped resource server: %v", err)
 		}
 	}
 	// Delete the test user.
@@ -358,9 +343,10 @@ func (ts *UserTypeAuthzTestSuite) TestGetSiblingOUSchema() {
 // OU1's schema even though they can read it.
 func (ts *UserTypeAuthzTestSuite) TestUpdateAncestorOUSchema() {
 	payload, err := json.Marshal(UpdateUserTypeRequest{
-		Name:   "schema-authz-ou1-schema",
-		OUID:   ts.ou1ID,
-		Schema: json.RawMessage(`{"username": {"type": "string", "unique": true}}`),
+		Handle:      "schema-authz-ou1-schema",
+		DisplayName: "Schema Authz Ou1 Schema",
+		OUID:        ts.ou1ID,
+		Schema:      json.RawMessage(`{"username": {"type": "string", "unique": true}}`),
 	})
 	ts.Require().NoError(err)
 
@@ -385,9 +371,10 @@ func (ts *UserTypeAuthzTestSuite) TestDeleteAncestorOUSchema() {
 // schema in OU2 (outside their hierarchy).
 func (ts *UserTypeAuthzTestSuite) TestCreateSchemaInSiblingOU() {
 	payload, err := json.Marshal(CreateUserTypeRequest{
-		Name:   "schema-authz-ou2-blocked",
-		OUID:   ts.ou2ID,
-		Schema: json.RawMessage(`{"username": {"type": "string", "unique": true}}`),
+		Handle:      "schema-authz-ou2-blocked",
+		DisplayName: "Schema Authz Ou2 Blocked",
+		OUID:        ts.ou2ID,
+		Schema:      json.RawMessage(`{"username": {"type": "string", "unique": true}}`),
 	})
 	ts.Require().NoError(err)
 
@@ -408,8 +395,9 @@ func (ts *UserTypeAuthzTestSuite) TestCreateSchemaInSiblingOU() {
 func (ts *UserTypeAuthzTestSuite) TestOwnOUSchemaLifecycle() {
 	// ---- Create ----
 	createPayload, err := json.Marshal(CreateUserTypeRequest{
-		Name: "schema-authz-ou12-schema",
-		OUID: ts.ou12ID,
+		Handle:      "schema-authz-ou12-schema",
+		DisplayName: "Schema Authz Ou12 Schema",
+		OUID:        ts.ou12ID,
 		Schema: json.RawMessage(`{
 			"username": {"type": "string", "unique": true},
 			"password": {"type": "string", "credential": true},
@@ -442,8 +430,9 @@ func (ts *UserTypeAuthzTestSuite) TestOwnOUSchemaLifecycle() {
 
 	// ---- Update ----
 	updatePayload, err := json.Marshal(UpdateUserTypeRequest{
-		Name: "schema-authz-ou12-schema-updated",
-		OUID: ts.ou12ID,
+		Handle:      "schema-authz-ou12-schema",
+		DisplayName: "Schema Authz Ou12 Schema Updated",
+		OUID:        ts.ou12ID,
 		Schema: json.RawMessage(`{
 			"username":  {"type": "string", "unique": true},
 			"password":  {"type": "string", "credential": true},

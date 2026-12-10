@@ -1,20 +1,5 @@
-/**
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 import {
   Alert,
@@ -42,7 +27,11 @@ interface ConnectionDeleteDialogProps {
   connectionType: ConnectionType;
   connectionId: string;
   connectionName: string;
+  /** Whether this connection is the default email sender, which server-sent email goes through. */
+  isDefaultEmailSender?: boolean;
   isPending: boolean;
+  /** Resolved error message from a failed delete, rendered inline. The dialog stays open on failure. */
+  error?: string | null;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -52,7 +41,9 @@ export default function ConnectionDeleteDialog({
   connectionType,
   connectionId,
   connectionName,
+  isDefaultEmailSender = false,
   isPending,
+  error = null,
   onConfirm,
   onClose,
 }: ConnectionDeleteDialogProps): JSX.Element {
@@ -75,6 +66,15 @@ export default function ConnectionDeleteDialog({
       <DialogTitle>{t('delete.title')}</DialogTitle>
       <DialogContent>
         <DialogContentText sx={{mb: 2}}>{t('delete.message', {name: connectionName})}</DialogContentText>
+
+        {isDefaultEmailSender && (
+          <Alert severity="warning" sx={{mb: 2}} data-testid="connection-delete-default-sender-warning">
+            {t(
+              'delete.defaultEmailSender',
+              'This is the default email sender. After you delete it, system-generated emails, such as account lock notifications, are not sent until another sender is set as the default.',
+            )}
+          </Alert>
+        )}
 
         {isLoadingUsages ? (
           <Alert severity="info" icon={<CircularProgress size={16} />}>
@@ -105,6 +105,12 @@ export default function ConnectionDeleteDialog({
             </List>
           </Alert>
         ) : null}
+
+        {error && (
+          <Alert severity="error" sx={{mt: 2}}>
+            {error}
+          </Alert>
+        )}
       </DialogContent>
       <DialogActions>
         <Button onClick={onClose} disabled={isPending}>

@@ -1,20 +1,5 @@
-/*
- * Copyright (c) 2025, WSO2 LLC. (https://www.wso2.com).
- *
- * WSO2 LLC. licenses this file to you under the Apache License,
- * Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing,
- * software distributed under the License is distributed on an
- * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
- * KIND, either express or implied.  See the License for the
- * specific language governing permissions and limitations
- * under the License.
- */
+// Copyright 2025 The ThunderID Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package notification
 
@@ -24,9 +9,9 @@ import (
 
 	"github.com/thunder-id/thunderid/internal/notification/common"
 	"github.com/thunder-id/thunderid/internal/system/cmodels"
-	"github.com/thunder-id/thunderid/internal/system/config"
 	dbmodel "github.com/thunder-id/thunderid/internal/system/database/model"
 	"github.com/thunder-id/thunderid/internal/system/database/provider"
+	"github.com/thunder-id/thunderid/internal/system/deployment"
 	"github.com/thunder-id/thunderid/internal/system/log"
 	"github.com/thunder-id/thunderid/pkg/thunderidengine/providers"
 )
@@ -51,8 +36,7 @@ type notificationStoreInterface interface {
 
 // notificationStore is the implementation of notificationStoreInterface.
 type notificationStore struct {
-	dbProvider   provider.DBProviderInterface
-	deploymentID string
+	dbProvider provider.DBProviderInterface
 }
 
 // newNotificationStore returns a new instance of notificationStoreInterface.
@@ -67,10 +51,15 @@ func newNotificationStore() (notificationStoreInterface, providers.Transactioner
 		return nil, nil, fmt.Errorf("failed to get transactioner: %w", err)
 	}
 	store := &notificationStore{
-		dbProvider:   dbProvider,
-		deploymentID: config.GetServerRuntime().Config.Server.Identifier,
+		dbProvider: dbProvider,
 	}
 	return store, tx, nil
+}
+
+// scope returns the deployment id this request acts for, falling back to the configured
+// identifier for a context that never passed through the edge.
+func (s *notificationStore) scope(ctx context.Context) string {
+	return deployment.Resolve(ctx)
 }
 
 // createSender creates a new notification sender.
@@ -90,7 +79,7 @@ func (s *notificationStore) createSender(ctx context.Context, sender common.Noti
 	}
 
 	_, err = dbClient.ExecuteContext(ctx, queryCreateNotificationSender, sender.Name, sender.ID,
-		sender.Description, string(sender.Type), string(sender.Provider), propertiesJSON, s.deploymentID)
+		sender.Description, string(sender.Type), sender.OUID, string(sender.Provider), propertiesJSON, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -100,7 +89,7 @@ func (s *notificationStore) createSender(ctx context.Context, sender common.Noti
 
 // listSenders retrieves all notification senders.
 func (s *notificationStore) listSenders(ctx context.Context) ([]common.NotificationSenderDTO, error) {
-	return s.listSendersWithQuery(ctx, queryGetAllNotificationSenders, s.deploymentID)
+	return s.listSendersWithQuery(ctx, queryGetAllNotificationSenders, s.scope(ctx))
 }
 
 // listSendersByType retrieves all notification senders of the given type (e.g. only
@@ -109,7 +98,7 @@ func (s *notificationStore) listSenders(ctx context.Context) ([]common.Notificat
 func (s *notificationStore) listSendersByType(
 	ctx context.Context, senderType common.NotificationSenderType,
 ) ([]common.NotificationSenderDTO, error) {
-	return s.listSendersWithQuery(ctx, queryGetNotificationSendersByType, string(senderType), s.deploymentID)
+	return s.listSendersWithQuery(ctx, queryGetNotificationSendersByType, string(senderType), s.scope(ctx))
 }
 
 // listSendersWithQuery runs the given query and builds the resulting notification senders,
@@ -177,7 +166,7 @@ func (s *notificationStore) getSender(ctx context.Context, query dbmodel.DBQuery
 		return nil, fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	results, err := dbClient.QueryContext(ctx, query, identifier, s.deploymentID)
+	results, err := dbClient.QueryContext(ctx, query, identifier, s.scope(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -231,7 +220,7 @@ func (s *notificationStore) updateSender(ctx context.Context, id string, sender 
 	}
 
 	_, err = dbClient.ExecuteContext(ctx, queryUpdateNotificationSender, sender.Name, sender.Description,
-		string(sender.Provider), propertiesJSON, id, string(sender.Type), s.deploymentID)
+		string(sender.Provider), propertiesJSON, id, string(sender.Type), s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to execute query: %w", err)
 	}
@@ -248,7 +237,7 @@ func (s *notificationStore) deleteSender(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to get database client: %w", err)
 	}
 
-	rowsAffected, err := dbClient.ExecuteContext(ctx, queryDeleteNotificationSender, id, s.deploymentID)
+	rowsAffected, err := dbClient.ExecuteContext(ctx, queryDeleteNotificationSender, id, s.scope(ctx))
 	if err != nil {
 		return fmt.Errorf("failed to execute delete query: %w", err)
 	}
@@ -282,6 +271,11 @@ func (s *notificationStore) buildSenderFromResultRow(
 		return nil, fmt.Errorf("failed to parse type as string")
 	}
 
+	ouID, ok := row["ou_id"].(string)
+	if !ok {
+		return nil, fmt.Errorf("failed to parse ou_id as string")
+	}
+
 	provider, ok := row["provider"].(string)
 	if !ok {
 		return nil, fmt.Errorf("failed to parse provider as string")
@@ -292,7 +286,8 @@ func (s *notificationStore) buildSenderFromResultRow(
 		Name:        name,
 		Description: description,
 		Type:        common.NotificationSenderType(_type),
-		Provider:    common.MessageProviderType(provider),
+		OUID:        ouID,
+		Provider:    common.NotificationProviderType(provider),
 		Properties:  []cmodels.Property{},
 	}
 
