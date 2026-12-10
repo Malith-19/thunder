@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {PageLoadingAnimation, QueryErrorNotice} from '@thunderid/components';
-import {ProjectScopeProvider} from '@thunderid/contexts';
+import {ProjectScopeProvider, useCapabilitiesContext} from '@thunderid/contexts';
 import {Button} from '@wso2/oxygen-ui';
-import type {JSX, PropsWithChildren} from 'react';
+import {useState, type JSX, type PropsWithChildren} from 'react';
 import {useTranslation} from 'react-i18next';
 import {Navigate, useNavigate} from 'react-router';
+import ManagedTypesDialog from './ManagedTypesDialog';
 import useProjectRoutes from '../hooks/useProjectRoutes';
 import useProjectSelection from '../hooks/useProjectSelection';
+import {isDefaultProject} from '../models/project';
 
 /**
  * Scopes the pages beneath it to the project the route names, so feature packages list and create
@@ -17,12 +19,16 @@ import useProjectSelection from '../hooks/useProjectSelection';
  * The pages wait for the project list: until it loads, the project behind the handle is not known,
  * and rendering them unscoped would briefly list or create resources across every project. A handle
  * no project has leads to the projects page.
+ *
+ * Where the user may change the resource types the project manages, the pages beneath can open the dialog that does.
  */
 export default function SelectedProjectScope({children}: PropsWithChildren): JSX.Element {
   const {t} = useTranslation();
   const navigate = useNavigate();
   const routes = useProjectRoutes();
   const {selectedHandle, selectedProject, isLoading, error, refetch} = useProjectSelection();
+  const {can, projectsRequired} = useCapabilitiesContext();
+  const [managingTypes, setManagingTypes] = useState(false);
 
   if (!selectedHandle) {
     return <ProjectScopeProvider project={undefined}>{children}</ProjectScopeProvider>;
@@ -52,5 +58,15 @@ export default function SelectedProjectScope({children}: PropsWithChildren): JSX
     return <Navigate to={routes.projects.list()} replace />;
   }
 
-  return <ProjectScopeProvider project={selectedProject}>{children}</ProjectScopeProvider>;
+  const canManageTypes = can('project', 'update') && !projectsRequired && !isDefaultProject(selectedProject);
+
+  return (
+    <ProjectScopeProvider
+      project={selectedProject}
+      onManageTypes={canManageTypes ? () => setManagingTypes(true) : undefined}
+    >
+      {children}
+      {managingTypes && <ManagedTypesDialog project={selectedProject} onClose={() => setManagingTypes(false)} />}
+    </ProjectScopeProvider>
+  );
 }

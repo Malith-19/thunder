@@ -96,7 +96,7 @@ If the change would grant more than you hold, the API returns `403 Forbidden` wi
 
 ## Scope Groups to a Project
 
-On the control plane, a group can belong to a project. A group without a `projectId` belongs to no project, so the groups created before projects existed stay outside every project, under **Shared by all projects** in the Console. Groups are never shared, so it stays usable only in its own organization unit. To learn what a project is, see [Projects](../../key-concepts/projects.mdx).
+On the control plane, a group can belong to a project. A group without a `projectId` belongs to no project, so the groups created before projects existed stay outside every project, under **Shared by all projects** in the Console when projects are required. Groups are never shared, so it stays usable only in its own organization unit. To learn what a project is, see [Projects](../../key-concepts/projects.mdx).
 
 When a project is selected in the Console, **Groups** lists only that project's groups, and **Create group** creates the group in the project. When the project has organization units, it asks which one the group belongs to, with the system organization unit as the default. With no project selected, **Groups** lists only the groups outside projects.
 

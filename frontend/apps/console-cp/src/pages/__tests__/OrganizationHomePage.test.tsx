@@ -1,6 +1,7 @@
 // Copyright 2026 The ThunderID Authors
 // SPDX-License-Identifier: Apache-2.0
 
+import {CapabilitiesProvider} from '@thunderid/contexts';
 import {render, screen, userEvent, waitFor, within} from '@thunderid/test-utils';
 import type {ReactNode} from 'react';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
@@ -78,6 +79,8 @@ const totals: Record<string, number> = {
   '/agents?projectId=p-shop': 1,
   '/applications?projectId=p-bill': 0,
   '/agents?projectId=p-bill': 0,
+  '/applications?includeAll=true': 3,
+  '/agents?includeAll=true': 1,
 };
 
 describe('OrganizationHomePage', () => {
@@ -189,8 +192,20 @@ describe('OrganizationHomePage', () => {
     expect(screen.getByTestId('organization-gateway-gw-prod')).toHaveTextContent('Live appsCustomers, employees');
   });
 
-  it('counts the applications and agents across the projects', async () => {
+  it('counts the applications and agents of the organization and its projects', async () => {
     render(<OrganizationHomePage />);
+
+    await waitFor(() => expect(screen.getByTestId('organization-applications')).toHaveTextContent('3applications'));
+    expect(screen.getByTestId('organization-applications')).toHaveTextContent('Across 1 project');
+    expect(screen.getByTestId('organization-agents')).toHaveTextContent('1agents');
+  });
+
+  it('counts the applications and agents across the projects when projects are required', async () => {
+    render(
+      <CapabilitiesProvider capabilities={{can: () => true, isLoading: false, projectsRequired: true}}>
+        <OrganizationHomePage />
+      </CapabilitiesProvider>,
+    );
 
     await waitFor(() => expect(screen.getByTestId('organization-applications')).toHaveTextContent('2applications'));
     expect(screen.getByTestId('organization-applications')).toHaveTextContent('Across 1 project');
@@ -198,8 +213,31 @@ describe('OrganizationHomePage', () => {
     expect(screen.queryByText('Explore more')).not.toBeInTheDocument();
   });
 
-  it('asks which project a new application goes in, then opens its creation in that project', async () => {
+  it('opens a new application at the organization level', async () => {
     render(<OrganizationHomePage />);
+
+    await userEvent.click(
+      within(screen.getByTestId('organization-applications')).getByRole('button', {name: 'New application'}),
+    );
+
+    expect(navigate).toHaveBeenCalledWith('/applications/types');
+    expect(selectProject).not.toHaveBeenCalled();
+  });
+
+  it('opens a new agent at the organization level', async () => {
+    render(<OrganizationHomePage />);
+
+    await userEvent.click(within(screen.getByTestId('organization-agents')).getByRole('button', {name: 'New agent'}));
+
+    expect(navigate).toHaveBeenCalledWith('/agents/create');
+  });
+
+  it('asks which project a new application goes in when projects are required', async () => {
+    render(
+      <CapabilitiesProvider capabilities={{can: () => true, isLoading: false, projectsRequired: true}}>
+        <OrganizationHomePage />
+      </CapabilitiesProvider>,
+    );
 
     await userEvent.click(
       within(screen.getByTestId('organization-applications')).getByRole('button', {name: 'New application'}),
@@ -209,10 +247,15 @@ describe('OrganizationHomePage', () => {
     await userEvent.click(screen.getByTestId('project-picker-continue'));
 
     expect(selectProject).toHaveBeenCalledWith('billing', '/applications/types');
+    expect(navigate).not.toHaveBeenCalled();
   });
 
-  it('opens a new agent in the chosen project', async () => {
-    render(<OrganizationHomePage />);
+  it('opens a new agent in the chosen project when projects are required', async () => {
+    render(
+      <CapabilitiesProvider capabilities={{can: () => true, isLoading: false, projectsRequired: true}}>
+        <OrganizationHomePage />
+      </CapabilitiesProvider>,
+    );
 
     await userEvent.click(within(screen.getByTestId('organization-agents')).getByRole('button', {name: 'New agent'}));
     await userEvent.click(screen.getByTestId('project-picker-continue'));
