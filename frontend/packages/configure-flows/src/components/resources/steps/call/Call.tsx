@@ -59,7 +59,7 @@ function Call({resources, data}: CallPropsInterface): ReactElement {
   const {setLastInteractedResource, setLastInteractedStepId} = useInteractionState();
   const {setIsOpenResourcePropertiesPanel} = useUIPanelState();
   const {deleteElements} = useReactFlow();
-  const {data: flowsData} = useGetFlows({limit: 100});
+  const {data: flowsData} = useGetFlows({limit: 100, includeAll: true});
   const [isOpenConfirmDialog, setIsOpenConfirmDialog] = useState<boolean>(false);
 
   const callData: CallStepData = (data as CallStepData) ?? {};

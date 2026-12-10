@@ -608,6 +608,9 @@ const translations = {
     'categories.sharedHint': 'Deployed with every project',
     'categories.signInExperience': 'Sign-in experience',
     'categories.apisAndCredentials': 'APIs and credentials',
+    'categories.managedInProject': 'Managed in this project',
+    'actions.manageProjectTypes': 'Add or remove resources',
+    'hints.inheritedFromOrganization': 'Everything else is inherited from the organization.',
     'categories.project': 'Project: {{name}}',
     'categories.gateway': 'Gateway: {{name}}',
     'categories.test': 'Test',
@@ -3258,6 +3261,9 @@ const translations = {
       'No social sign-in integrations available. Please configure an integration first.',
     'onboarding.configure.SignInOptions.hint':
       'You can always change these settings later in the application settings.',
+    'onboarding.configure.SignInOptions.organizationFlowNote':
+      "This project doesn't manage flows, so the sign-in flow is created in the organization, where other projects can use it too.",
+    'onboarding.configure.SignInOptions.manageFlowsInProject': 'Manage flows in this project instead',
     'onboarding.configure.SignInOptions.preConfiguredFlows.searchFlows': 'Search flows...',
     'onboarding.configure.SignInOptions.preConfiguredFlows.toggleLabel': 'Use a pre-configured flow instead',
     'onboarding.configure.SignInOptions.smsOtp': 'SMS OTP',
@@ -3493,6 +3499,7 @@ const translations = {
     'quickTest.openSampleApp': 'Open sample app',
     'quickTest.copied': 'Copied!',
     'export.title': 'Organization export summary',
+    'export.projectTitle': 'Project export summary',
     'export.subtitle': 'Review the items to be exported and verify the pre-flight checks before proceeding.',
     'export.table.item': 'Item',
     'export.table.status': 'Status',
@@ -4274,6 +4281,8 @@ const translations = {
 
     'export.page.title': 'Export configuration',
     'export.page.loading': 'Loading export configuration...',
+    'export.page.projectOnly':
+      "Only this project's resources are exported. Resources at the organization level are left out.",
     'export.page.loadError': 'Failed to load export configuration',
 
     'upload.breadcrumb.openProject': 'Import configuration',
@@ -7379,15 +7388,42 @@ const translations = {
   // ============================================================================
   projects: {
     'listing.title': 'All projects',
-    'listing.subtitle': 'Choose a project to work in.',
+    'listing.subtitle': 'Projects group the resources of a product or team, each with its own deployment pipeline.',
     'listing.search': 'Search projects',
     'listing.noMatches': 'No matching projects',
-    'listing.empty': 'There are no projects yet.',
     'listing.created': 'Created',
     'listing.add': 'Add project',
+    'empty.title': 'Group resources by product or team',
+    'empty.body':
+      'Put the applications, agents and flows of one product in a project so it is managed and released on its own. Everything else stays with the organization and is shared by every project.',
+    'empty.bodyRequired':
+      'Applications, agents, flows and the other resources of a product or team are created in a project, and each project is released on its own. Create a project to start.',
+    'empty.create': 'Create a project',
     'create.title': 'Create a project',
     'create.heading': "Let's set up your project",
     'create.success': 'Project created',
+    'create.managedTypes.label': 'What does this project manage?',
+    'create.managedTypes.hint':
+      'The project shows only these. Everything else stays with the organization, and you can add more later.',
+    'update.success': 'Project updated',
+    'manageTypes.title': 'Add or remove resources',
+    'manageTypes.message': 'Choose the resources this project manages on its own. The rest stay with the organization.',
+    'manageTypes.removedWarning':
+      'You can remove a type only when the project has none of its resources. Delete them first.',
+    'manageTypes.error': 'Failed to update the project. Please try again.',
+    'manageTypes.typeNotEmpty': 'The project still has {{type}}. Delete them first, then remove the type.',
+    'managedTypes.app': 'Applications',
+    'managedTypes.agent': 'Agents',
+    'managedTypes.rs': 'Resource servers',
+    'managedTypes.authzdetail': 'Intents',
+    'managedTypes.role': 'Roles',
+    'managedTypes.flow': 'Flows',
+    'managedTypes.vc': 'Verifiable credentials',
+    'managedTypes.user': 'Users',
+    'managedTypes.group': 'Groups',
+    'managedTypes.ou': 'Organization units',
+    'managedTypes.design': 'Design',
+    'managedTypes.notificationtemplate': 'Notification templates',
     'create.error': 'Failed to create the project. Please try again.',
     'create.name.label': 'Name',
     'create.name.placeholder': 'e.g., Customer support platform',

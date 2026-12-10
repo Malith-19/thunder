@@ -1,7 +1,7 @@
 // Copyright 2026 The ThunderID Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import {useConfig} from '@thunderid/contexts';
+import {ProjectScopeProvider, useConfig} from '@thunderid/contexts';
 import {render, screen, userEvent, waitFor} from '@thunderid/test-utils';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
@@ -107,6 +107,16 @@ afterEach(() => {
 
 describe('ConfigureExport', () => {
   describe('rendering', () => {
+    it('names the summary after the project an export is limited to', () => {
+      render(
+        <ProjectScopeProvider project={{id: 'p-shop'}}>
+          <ConfigureExport />
+        </ProjectScopeProvider>,
+      );
+
+      expect(screen.getByRole('heading', {level: 1})).toHaveTextContent('Project export summary');
+    });
+
     it('renders without resources', () => {
       render(<ConfigureExport />);
       // Check that the right column with Terminal icon is rendered

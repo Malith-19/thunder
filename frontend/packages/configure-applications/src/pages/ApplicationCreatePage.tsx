@@ -21,7 +21,7 @@ import {
 } from '@thunderid/configure-organization-units';
 import {isRowEmpty, useGetCorsConfig, useUpdateCorsConfig} from '@thunderid/configure-settings';
 import {useGetUserTypes} from '@thunderid/configure-user-types';
-import {useCapabilitiesContext, useProjectScope, useToast} from '@thunderid/contexts';
+import {useCapabilitiesContext, useProjectIdFor, useProjectScope, useToast} from '@thunderid/contexts';
 import {DefaultTheme, useGetTheme, type Theme} from '@thunderid/design';
 import {useTemplateLiteralResolver} from '@thunderid/hooks';
 import {useLogger} from '@thunderid/logger/react';
@@ -177,11 +177,13 @@ export default function ApplicationCreatePage({createInProjectsOnly = false}: Ap
   const logger = useLogger('ApplicationCreatePage');
   const createApplication = useCreateApplication();
   const {data: userTypesData} = useGetUserTypes();
-  const {data: applicationsData} = useGetApplications({limit: 100});
+  const {data: applicationsData} = useGetApplications({limit: 100, includeAll: true});
   const {data: corsConfigData} = useGetCorsConfig();
   const updateCorsConfig = useUpdateCorsConfig();
   const {can} = useCapabilitiesContext();
   const {projectId} = useProjectScope();
+  // The project the generated sign-in flow goes to: none when the project does not manage flows.
+  const flowProjectId = useProjectIdFor('flow');
   // Inside a project the application goes to the system organization unit or one of the project's
   // own, picked on the organization unit step. The step is offered only when the project has
   // organization units; without any, the API places the application in the system organization
@@ -882,13 +884,16 @@ export default function ApplicationCreatePage({createInProjectsOnly = false}: Ap
         smsOtpSenderId,
       };
 
-      // The generated flow belongs to the same project or organization unit as the application.
-      const flowOuId = isInProject ? pickedProjectOuId : hasMultipleOUs ? ouId : defaultOuId;
-      if (!isInProject && !flowOuId) {
+      // The generated flow belongs to the same project or organization unit as the application. When the
+      // project does not manage flows, it goes to the organization, in the system organization unit.
+      const flowOuId = flowProjectId ? pickedProjectOuId : isInProject || !hasMultipleOUs ? defaultOuId : ouId;
+      if (!flowProjectId && !flowOuId) {
         setError(t('flows:create.organizationUnit.required', 'Organization unit is required'));
         return;
       }
-      const flowScope = isInProject ? {projectId, ...(flowOuId && {ouId: flowOuId})} : {ouId: flowOuId};
+      const flowScope = flowProjectId
+        ? {projectId: flowProjectId, ...(flowOuId && {ouId: flowOuId})}
+        : {ouId: flowOuId};
 
       // Generation randomizes the flow handle so retries never collide, which also means a retry
       // always mints a duplicate. Keying the generated flow on its inputs and owning scope is what

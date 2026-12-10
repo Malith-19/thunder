@@ -44,7 +44,7 @@ export default function AppearanceSection({
   onFieldChange,
 }: AppearanceSectionProps): JSX.Element {
   const {t} = useTranslation();
-  const {data: themesData, isLoading: loadingThemes} = useGetThemes();
+  const {data: themesData, isLoading: loadingThemes} = useGetThemes({includeAll: true});
   const {projectId} = useProjectScope();
   const {data: layoutsData, isLoading: loadingLayouts} = useGetLayouts({projectId});
 

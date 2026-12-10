@@ -84,6 +84,10 @@ export interface ExportRequest {
    */
   presentationDefinitions?: string[];
   /**
+   * Limits the export to one project: its own document and the resources in it, without the organization's.
+   */
+  projectId?: string;
+  /**
    * Optional configuration for export behavior
    */
   options?: ExportOptions;

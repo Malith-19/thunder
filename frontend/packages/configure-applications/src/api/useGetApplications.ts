@@ -25,6 +25,10 @@ export interface UseGetApplicationsParams {
    * Filter expression, for example `ouId eq "<id>"`.
    */
   filter?: string;
+  /**
+   * Without a project, also lists the applications of a project, which the control plane otherwise leaves out.
+   */
+  includeAll?: boolean;
 }
 
 /**
@@ -33,12 +37,14 @@ export interface UseGetApplicationsParams {
  * This hook uses TanStack Query to manage the server state and provides automatic
  * caching, refetching, and background updates. The query is keyed by the pagination
  * parameters to ensure proper cache management. Inside a `ProjectScopeProvider` with a selected
- * project, only that project's applications are listed.
+ * project, only that project's applications are listed; without one, the control plane leaves out the
+ * applications of a project unless `includeAll` is set.
  *
  * @param params - Optional pagination parameters
  * @param params.limit - Maximum number of records to return (default: 30)
  * @param params.offset - Number of records to skip for pagination (default: 0)
  * @param params.filter - Optional filter expression
+ * @param params.includeAll - Also list the applications of a project when no project is selected
  * @returns TanStack Query result object containing applications list data, loading state, and error information
  *
  * @example
@@ -65,10 +71,10 @@ export default function useGetApplications(params?: UseGetApplicationsParams): U
   const {http} = useThunderID();
   const {getServerUrl} = useConfig();
   const {projectId} = useProjectScope();
-  const {limit = 30, offset = 0, filter} = params ?? {};
+  const {limit = 30, offset = 0, filter, includeAll} = params ?? {};
 
   return useQuery<ApplicationListResponse>({
-    queryKey: [ApplicationQueryKeys.APPLICATIONS, {limit, offset, filter, projectId}],
+    queryKey: [ApplicationQueryKeys.APPLICATIONS, {limit, offset, filter, projectId, includeAll}],
     queryFn: async (): Promise<ApplicationListResponse> => {
       const serverUrl: string = getServerUrl();
       const queryParams: URLSearchParams = new URLSearchParams({
@@ -80,6 +86,9 @@ export default function useGetApplications(params?: UseGetApplicationsParams): U
       }
       if (projectId) {
         queryParams.append('projectId', projectId);
+      }
+      if (includeAll) {
+        queryParams.append('includeAll', 'true');
       }
 
       const response: {

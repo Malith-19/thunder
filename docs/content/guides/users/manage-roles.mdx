@@ -198,7 +198,7 @@ Deleting a role also removes its assignments and revokes the role's scopes from 
 
 ## Scope Roles to a Project
 
-On the control plane, a role can belong to a project. A role without a `projectId` belongs to no project, so the roles created before projects existed stay outside every project, under **Shared by all projects** in the Console. Which organization units can use it still follows its organization unit and sharing policy. See [Resource Sharing Across Organization Units](../../key-concepts/resource-sharing.mdx). To learn what a project is, see [Projects](../../key-concepts/projects.mdx).
+On the control plane, a role can belong to a project. A role without a `projectId` belongs to no project, so the roles created before projects existed stay outside every project, under **Shared by all projects** in the Console when projects are required. Which organization units can use it still follows its organization unit and sharing policy. See [Resource Sharing Across Organization Units](../../key-concepts/resource-sharing.mdx). To learn what a project is, see [Projects](../../key-concepts/projects.mdx).
 
 When a project is selected in the Console, **Roles** lists only that project's roles, and **Create role** creates the role in the project. When the project has organization units, it asks which one the role belongs to, with the system organization unit as the default. With no project selected, **Roles** lists only the roles outside projects.
 
