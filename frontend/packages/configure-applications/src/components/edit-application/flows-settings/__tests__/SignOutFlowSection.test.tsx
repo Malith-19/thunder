@@ -57,7 +57,7 @@ describe('SignOutFlowSection', () => {
         <SignOutFlowSection application={mockApplication} editedApp={{}} onFieldChange={mockOnFieldChange} />
       </MemoryRouter>,
     );
-    expect(useGetFlows).toHaveBeenCalledWith({flowType: 'SIGNOUT'});
+    expect(useGetFlows).toHaveBeenCalledWith({flowType: 'SIGNOUT', includeAll: true});
   });
 
   it('should render the autocomplete', () => {

@@ -4,7 +4,7 @@
 import {DocumentTitle} from '@thunderid/components';
 import {GatewaysOverview, gatewayColor} from '@thunderid/configure-gateways';
 import {useProjectSelection} from '@thunderid/configure-projects';
-import {useRoutes} from '@thunderid/contexts';
+import {useCapabilitiesContext, useRoutes} from '@thunderid/contexts';
 import {Avatar, Box, Card, CardActionArea, PageContent, Stack, Typography, alpha} from '@wso2/oxygen-ui';
 import {Bot, ChevronRight, Cpu, Globe, MCP, Smartphone, UsersRound, Wallet, Webhook} from '@wso2/oxygen-ui-icons-react';
 import type {JSX, ReactNode} from 'react';
@@ -21,6 +21,8 @@ interface Onboarding {
   /** What the kind is for; not shown for now. */
   description: string;
   path: string;
+  /** The resource type the kind creates, as a project's managed types name it. */
+  type?: string;
 }
 
 /** The blue the kinds of resource are marked with. */
@@ -94,18 +96,21 @@ function OnboardSlot({
  * The kinds of resource a project secures, four at a time in one row, each opening its own setup in the
  * project. Each slot in turn changes to a kind not shown yet.
  */
-function OnboardResources(): JSX.Element {
+function OnboardResources(): JSX.Element | null {
   const {t} = useTranslation();
   const paths = useRoutes<typeof RouteConfig>();
+  const {projectsRequired} = useCapabilitiesContext();
+  const {selectedProject: project} = useProjectSelection();
   // An application of one type, created through the application wizard with that type chosen.
   const applicationOf = (type: string): string => `${paths.applications.types()}?type=${type}`;
-  const kinds: Onboarding[] = [
+  const offered: Onboarding[] = [
     {
       id: 'web',
       icon: <Globe size={20} />,
       title: t('home:project.onboard.web', 'Web application'),
       description: t('home:project.onboard.webHint', 'Sign users in with OpenID Connect'),
       path: applicationOf('FULL_STACK'),
+      type: 'app',
     },
     {
       id: 'mobile',
@@ -113,6 +118,7 @@ function OnboardResources(): JSX.Element {
       title: t('home:project.onboard.mobile', 'Mobile app'),
       description: t('home:project.onboard.mobileHint', 'Native sign-in with PKCE'),
       path: applicationOf('MOBILE'),
+      type: 'app',
     },
     {
       id: 'm2m',
@@ -120,6 +126,7 @@ function OnboardResources(): JSX.Element {
       title: t('home:project.onboard.m2m', 'M2M / service'),
       description: t('home:project.onboard.m2mHint', 'Client credentials for backends'),
       path: applicationOf('BACKEND'),
+      type: 'app',
     },
     {
       id: 'api',
@@ -127,6 +134,7 @@ function OnboardResources(): JSX.Element {
       title: t('home:project.onboard.api', 'API'),
       description: t('home:project.onboard.apiHint', 'Protect endpoints with scopes'),
       path: paths.resourceServers.create(),
+      type: 'rs',
     },
     {
       id: 'agent',
@@ -134,6 +142,7 @@ function OnboardResources(): JSX.Element {
       title: t('home:project.onboard.agent', 'AI agent'),
       description: t('home:project.onboard.agentHint', 'Give an agent its own identity'),
       path: paths.agents.create(),
+      type: 'agent',
     },
     {
       id: 'mcp',
@@ -141,6 +150,7 @@ function OnboardResources(): JSX.Element {
       title: t('home:project.onboard.mcp', 'MCP server or client'),
       description: t('home:project.onboard.mcpHint', 'Secure tool access for agents'),
       path: applicationOf('MCP_CLIENT'),
+      type: 'app',
     },
     {
       id: 'workforce',
@@ -155,13 +165,23 @@ function OnboardResources(): JSX.Element {
       title: t('home:project.onboard.wallet', 'Digital wallet'),
       description: t('home:project.onboard.walletHint', 'Issue and verify credentials'),
       path: applicationOf('WALLET'),
+      type: 'app',
     },
   ];
+  // Where projects are optional, a project offers only the kinds it manages.
+  const kinds = projectsRequired
+    ? offered
+    : offered.filter(
+        (kind: Onboarding) => kind.type !== undefined && project?.managedTypes.some((managed) => managed === kind.type),
+      );
   const byId = new Map(kinds.map((kind: Onboarding) => [kind.id, kind]));
   const {shown, still, holdProps} = useRotation(
     kinds.map((kind: Onboarding) => kind.id),
     ONBOARD_SHOWN,
   );
+  if (kinds.length === 0) {
+    return null;
+  }
   return (
     <Stack
       component="section"

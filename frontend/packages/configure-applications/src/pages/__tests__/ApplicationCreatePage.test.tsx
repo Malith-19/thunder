@@ -8,6 +8,7 @@ import {fireEvent, render, screen, waitFor, within} from '@thunderid/test-utils'
 import type {JSX} from 'react';
 import {useEffect, useState} from 'react';
 import {describe, it, expect, vi, beforeEach, afterEach} from 'vitest';
+import ApplicationConstants from '../../constants/application-constants';
 import ApplicationCreateProvider from '../../contexts/ApplicationCreate/ApplicationCreateProvider';
 import useApplicationCreateContext from '../../hooks/useApplicationCreateContext';
 import type {Application} from '../../models/application';
@@ -1187,9 +1188,9 @@ describe('ApplicationCreatePage', () => {
   });
 
   describe('Inside a project', () => {
-    const renderInProject = () =>
+    const renderInProject = (project: {id: string; managedTypes?: string[]} = {id: 'project-1'}) =>
       render(
-        <ProjectScopeProvider project={{id: 'project-1'}}>
+        <ProjectScopeProvider project={project}>
           <ApplicationCreateProvider>
             <ApplicationCreatePage />
             <TemplateSeeder />
@@ -1269,7 +1270,10 @@ describe('ApplicationCreatePage', () => {
       expect(request).toMatchObject({projectId: 'project-1', ouId: 'ou-1'});
     });
 
-    it('creates the generated sign-in flow in the project when the project has no organization units', async () => {
+    const generateFlowInProject = async (project?: {
+      id: string;
+      managedTypes?: string[];
+    }): Promise<Record<string, unknown>> => {
       mockCreateFlow.mockImplementation((_data, {onSuccess}: {onSuccess: (flow: unknown) => void}) => {
         onSuccess({id: 'generated-flow-id', name: 'Generated Flow', handle: 'generated-flow'});
       });
@@ -1298,7 +1302,7 @@ describe('ApplicationCreatePage', () => {
         },
       );
 
-      renderInProject();
+      renderInProject(project);
       await user.type(screen.getByTestId('app-name-input'), 'My App');
       await user.click(screen.getByRole('button', {name: /continue/i}));
       await waitFor(() => {
@@ -1322,10 +1326,20 @@ describe('ApplicationCreatePage', () => {
         expect(mockCreateFlow).toHaveBeenCalled();
       });
       const flowRequest = mockCreateFlow.mock.calls[0][0] as Record<string, unknown>;
+      vi.mocked(ConfigureSignInOptionsModule.default).mockImplementation(DefaultConfigureSignInOptionsImpl);
+      return flowRequest;
+    };
+
+    it('creates the generated sign-in flow in the project when the project has no organization units', async () => {
+      const flowRequest = await generateFlowInProject();
       expect(flowRequest.projectId).toBe('project-1');
       expect(flowRequest).not.toHaveProperty('ouId');
+    });
 
-      vi.mocked(ConfigureSignInOptionsModule.default).mockImplementation(DefaultConfigureSignInOptionsImpl);
+    it("creates the generated sign-in flow in the organization's system unit when the project does not manage flows", async () => {
+      const flowRequest = await generateFlowInProject({id: 'project-1', managedTypes: ['app']});
+      expect(flowRequest).not.toHaveProperty('projectId');
+      expect(flowRequest.ouId).toBe(ApplicationConstants.SYSTEM_ORGANIZATION_UNIT_ID);
     });
 
     it('creates the application with the project alone', async () => {

@@ -10,8 +10,10 @@ import type {ThemeListResponse} from '../models/responses';
 interface UseGetThemesParams {
   limit?: number;
   offset?: number;
-  /** List only the themes of this project. Without it, every theme is listed. */
+  /** List only the themes of this project. Without it, the themes outside every project are listed. */
   projectId?: string;
+  /** Without a project, also lists the themes of a project, which the control plane otherwise leaves out. */
+  includeAll?: boolean;
 }
 
 /**
@@ -21,15 +23,19 @@ interface UseGetThemesParams {
  * @param params.limit - Maximum number of records to return (default: 30)
  * @param params.offset - Number of records to skip for pagination (default: 0)
  * @param params.projectId - List only the themes of this project
+ * @param params.includeAll - Also list the themes of a project when no project is given
  * @returns TanStack Query result object with theme list data
  */
 export default function useGetThemes(params?: UseGetThemesParams): UseQueryResult<ThemeListResponse> {
   const {http} = useThunderID();
   const {getServerUrl} = useConfig();
-  const {limit = 30, offset = 0, projectId} = params ?? {};
+  const {limit = 30, offset = 0, projectId, includeAll} = params ?? {};
 
   return useQuery<ThemeListResponse>({
-    queryKey: [DesignQueryKeys.THEMES, {limit, offset, ...(projectId ? {projectId} : {})}],
+    queryKey: [
+      DesignQueryKeys.THEMES,
+      {limit, offset, ...(projectId ? {projectId} : {}), ...(includeAll ? {includeAll} : {})},
+    ],
     queryFn: async (): Promise<ThemeListResponse> => {
       const serverUrl: string = getServerUrl();
       const queryParams: URLSearchParams = new URLSearchParams({
@@ -38,6 +44,9 @@ export default function useGetThemes(params?: UseGetThemesParams): UseQueryResul
       });
       if (projectId) {
         queryParams.append('projectId', projectId);
+      }
+      if (includeAll) {
+        queryParams.append('includeAll', 'true');
       }
 
       const response: {

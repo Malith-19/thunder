@@ -44,7 +44,7 @@ function DefaultFlowSection({
   alertI18nKey,
 }: DefaultFlowSectionProps): JSX.Element {
   const flowRoutes = useFlowRoutes();
-  const {data: flowsData, isLoading} = useGetFlows({flowType});
+  const {data: flowsData, isLoading} = useGetFlows({flowType, includeAll: true});
   const flowOptions = flowsData?.flows ?? [];
   const selectedFlowId = editedOU[field] ?? organizationUnit[field];
   const {readOnly: isReadOnly} = useRecordAccess('ou', organizationUnit);

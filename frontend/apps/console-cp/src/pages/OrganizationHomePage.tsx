@@ -1,7 +1,7 @@
 // Copyright 2026 The ThunderID Authors
 // SPDX-License-Identifier: Apache-2.0
 
-import {useQueries} from '@tanstack/react-query';
+import {useQueries, useQuery} from '@tanstack/react-query';
 import {DocumentTitle, QueryErrorNotice} from '@thunderid/components';
 import {gatewayColor, usePipeline, useProjects, type PipelineStage, type Project} from '@thunderid/configure-gateways';
 import {useProjectSelection} from '@thunderid/configure-projects';
@@ -47,8 +47,15 @@ import useProjectCounts, {agentsPath, applicationsPath, useCountReader} from '..
 const applicationsOf = (project: Project): string => applicationsPath(project.id);
 const agentsOf = (project: Project): string => agentsPath(project.id);
 
-/** How many applications or agents the projects hold together, and how many projects hold any. */
-function useAcross(projects: Project[], pathOf: (project: Project) => string): {total?: number; projects: number} {
+/**
+ * How many applications or agents there are, and how many projects hold any. Where projects are optional,
+ * the total also counts those of the organization, read from everyPath; otherwise every one is in a project.
+ */
+function useAcross(
+  projects: Project[],
+  pathOf: (project: Project) => string,
+  everyPath: string | undefined,
+): {total?: number; projects: number} {
   const read = useCountReader();
   const results = useQueries({
     queries: projects.map((project: Project) => ({
@@ -58,10 +65,18 @@ function useAcross(projects: Project[], pathOf: (project: Project) => string): {
       staleTime: 60_000,
     })),
   });
+  const every = useQuery<number>({
+    queryKey: ['organization-home-count', everyPath],
+    queryFn: () => read(everyPath ?? ''),
+    enabled: everyPath !== undefined,
+    retry: false,
+    staleTime: 60_000,
+  });
   if (results.some((result) => result.data === undefined)) return {projects: 0};
+  if (everyPath !== undefined && every.data === undefined) return {projects: 0};
   const counts = results.map((result) => result.data ?? 0);
   return {
-    total: counts.reduce((sum: number, count: number) => sum + count, 0),
+    total: every.data ?? counts.reduce((sum: number, count: number) => sum + count, 0),
     projects: counts.filter((count: number) => count > 0).length,
   };
 }
@@ -362,13 +377,17 @@ export default function OrganizationHomePage({
 }: OrganizationHomePageProps): JSX.Element {
   const {t} = useTranslation();
   const navigate = useNavigate();
-  const {can} = useCapabilitiesContext();
+  const {can, projectsRequired} = useCapabilitiesContext();
   const mayCreateProject = canCreateProject && can('project', 'create');
   const pipeline = usePipeline();
   const {projects, selectProject: select} = useProjectSelection();
   const projectList = useProjects();
-  const applications = useAcross(projects, applicationsOf);
-  const agents = useAcross(projects, agentsOf);
+  const applications = useAcross(
+    projects,
+    applicationsOf,
+    projectsRequired ? undefined : '/applications?includeAll=true',
+  );
+  const agents = useAcross(projects, agentsOf, projectsRequired ? undefined : '/agents?includeAll=true');
   const stages: PipelineStage[] = pipeline.data?.stages ?? [];
   const manageGatewaysUrl = window.__THUNDERID_RUNTIME_CONFIG__?.deploy?.manage_environments_url;
   const [picking, setPicking] = useState<Pick | null>(null);
@@ -382,6 +401,12 @@ export default function OrganizationHomePage({
   const pick = (purpose: Pick, preferred: string | undefined = undefined): void => {
     setChosen(preferred ?? projects[0]?.id ?? null);
     setPicking(purpose);
+  };
+  // On a deployment that requires projects a new application or agent is created in a project the admin picks;
+  // otherwise it is created at the organization level.
+  const createIn = (purpose: Pick, path: string): void => {
+    if (projectsRequired) pick(purpose);
+    else void navigate(path);
   };
   const proceed = (): void => {
     const handle = chosen ? handleOf(chosen) : undefined;
@@ -520,7 +545,7 @@ export default function OrganizationHomePage({
             applications,
             t('home:organization.applicationsLead', 'Web, mobile and API clients that sign users in'),
             t('home:organization.newApplication', 'New application'),
-            can('app', 'create') ? () => pick('application') : undefined,
+            can('app', 'create') ? () => createIn('application', RouteConfig.applications.types()) : undefined,
           )}
           {acrossTile(
             'agents',
@@ -528,7 +553,7 @@ export default function OrganizationHomePage({
             agents,
             t('home:organization.agentsLead', 'AI agents with their own identity and access'),
             t('home:organization.newAgent', 'New agent'),
-            can('agent', 'create') ? () => pick('agent') : undefined,
+            can('agent', 'create') ? () => createIn('agent', RouteConfig.agents.create()) : undefined,
           )}
         </Box>
 

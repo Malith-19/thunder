@@ -14,6 +14,7 @@ type ScopedGroup = Group & {projectId?: string};
 /**
  * Fetches every group, paging through the list, so a picker can offer them all by name. In a project, the project's
  * groups are fetched along with the groups that belong to no project, which a project's flow can also assign.
+ * Outside a project, every group is fetched, the groups of projects included.
  *
  * @returns TanStack Query result holding all groups.
  */
@@ -31,6 +32,8 @@ export default function useGetAllGroups(): UseQueryResult<Group[]> {
       });
       if (scopeProjectId) {
         queryParams.append('projectId', scopeProjectId);
+      } else if (!projectId) {
+        queryParams.append('includeAll', 'true');
       }
 
       const response: {data: Omit<GroupListResponse, 'groups'> & {groups: ScopedGroup[]}} = await http.request({

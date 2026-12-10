@@ -45,12 +45,23 @@ describe('useGetThemes', () => {
     );
   });
 
-  it('should list every theme without a project', async () => {
+  it('should list the themes outside every project without a project', async () => {
     const {result} = renderHook(() => useGetThemes());
 
     await waitFor(() => {
       expect(result.current.data).toEqual(themeList);
     });
     expect((mockHttpRequest.mock.calls[0][0] as {url: string}).url).not.toContain('projectId');
+  });
+
+  it('should also list the themes of every project when asked', async () => {
+    const {result} = renderHook(() => useGetThemes({includeAll: true}));
+
+    await waitFor(() => {
+      expect(result.current.data).toEqual(themeList);
+    });
+    expect((mockHttpRequest.mock.calls[0][0] as {url: string}).url).toBe(
+      'https://api.test.com/design/themes?limit=30&offset=0&includeAll=true',
+    );
   });
 });

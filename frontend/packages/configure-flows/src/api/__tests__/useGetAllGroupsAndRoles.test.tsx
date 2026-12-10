@@ -78,7 +78,10 @@ describe.each([
       });
 
       expect(mockHttpRequest).toHaveBeenCalledTimes(1);
-      expect(mockHttpRequest).toHaveBeenCalledWith({url: url('limit=100&offset=0&include=display'), method: 'GET'});
+      expect(mockHttpRequest).toHaveBeenCalledWith({
+        url: url('limit=100&offset=0&include=display&includeAll=true'),
+        method: 'GET',
+      });
       expect(result.current.data).toEqual(items);
     });
 
@@ -122,7 +125,7 @@ describe.each([
       expect(mockHttpRequest).toHaveBeenCalledTimes(2);
       expect(mockHttpRequest).toHaveBeenNthCalledWith(
         2,
-        expect.objectContaining({url: url('limit=100&offset=100&include=display')}),
+        expect.objectContaining({url: url('limit=100&offset=100&include=display&includeAll=true')}),
       );
       expect(result.current.data).toHaveLength(102);
     });

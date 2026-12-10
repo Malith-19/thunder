@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {BotCogIcon} from '@thunderid/components';
-import {useConfig} from '@thunderid/contexts';
+import {useConfig, useProjectScope} from '@thunderid/contexts';
 import {useLogger} from '@thunderid/logger/react';
 import {Box, Button, Chip, ColorSchemeSVG, IconButton, Paper, Stack, Typography} from '@wso2/oxygen-ui';
 import {
@@ -78,6 +78,7 @@ export default function ConfigureExport({
   isExporting = false,
 }: ConfigureExportProps): JSX.Element {
   const {t} = useTranslation(['applications', 'importExport']);
+  const {projectId} = useProjectScope();
   const logger = useLogger('ConfigureExport');
   const {config} = useConfig();
   const productName = config.brand.product_name;
@@ -1457,7 +1458,7 @@ export default function ConfigureExport({
       {/* Page title */}
       <Stack direction="column" spacing={0.5}>
         <Typography variant="h3" component="h1">
-          {t('export.title')}
+          {projectId ? t('export.projectTitle', 'Project export summary') : t('export.title')}
         </Typography>
         <Typography variant="body1" color="text.secondary">
           {t('export.subtitle')}

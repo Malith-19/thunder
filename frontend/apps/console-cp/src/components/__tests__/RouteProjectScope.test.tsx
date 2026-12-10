@@ -9,9 +9,17 @@ import {describe, expect, it, vi} from 'vitest';
 import type {RouteConfig} from '../../configs/RouteConfig';
 import RouteProjectScope from '../RouteProjectScope';
 
+const scope = vi.hoisted(() => ({projectsRequired: true, managedTypes: ['app'] as string[]}));
+
 vi.mock('@thunderid/configure-projects', () => ({
   PROJECT_HANDLE_PARAM: 'projectHandle',
   SelectedProjectScope: ({children}: {children: ReactNode}) => <div data-testid="scope">{children}</div>,
+  useProjectSelection: () => ({selectedProject: {id: 'p-shop', handle: 'shop', managedTypes: scope.managedTypes}}),
+}));
+
+vi.mock('@thunderid/contexts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@thunderid/contexts')>()),
+  useCapabilitiesContext: () => ({projectsRequired: scope.projectsRequired}),
 }));
 
 function Links(): ReactNode {
@@ -39,5 +47,26 @@ describe('RouteProjectScope', () => {
     expect(screen.getByTestId('scope')).toBeInTheDocument();
     expect(screen.getByTestId('applications')).toHaveTextContent('/project/shop/applications');
     expect(screen.getByTestId('connections')).toHaveTextContent('/connections');
+  });
+
+  it.each([
+    ['projects are optional and the project does not manage the type', false, ['role'], 'home'],
+    ['projects are optional and the project manages the type', false, ['app'], 'page'],
+    ['projects are required', true, [], 'page'],
+  ])('leads a page to the project home only when %s', (_, projectsRequired, managedTypes, shown) => {
+    scope.projectsRequired = projectsRequired;
+    scope.managedTypes = managedTypes;
+    render(
+      <MemoryRouter initialEntries={['/project/shop/applications']}>
+        <Routes>
+          <Route path="/project/:projectHandle" element={<RouteProjectScope />}>
+            <Route index element={<span>home</span>} />
+            <Route path="applications" element={<span>page</span>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText(shown)).toBeInTheDocument();
   });
 });

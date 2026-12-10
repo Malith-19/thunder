@@ -265,6 +265,8 @@ const PROJECT_SCOPED_DOMAINS = [
   'flows',
   'design',
   'deploy',
+  'importExport',
+  'export',
 ] as const satisfies readonly (keyof RouteConfig)[];
 
 type PathBuilders = Record<string, (...args: never[]) => string | undefined>;

@@ -14,6 +14,7 @@ type ScopedRole = RoleSummary & {projectId?: string};
 /**
  * Fetches every role, paging through the list, so a picker can offer them all by name. In a project, the project's
  * roles are fetched along with the roles that belong to no project, which a project's flow can also assign.
+ * Outside a project, every role is fetched, the roles of projects included.
  *
  * @returns TanStack Query result holding all roles.
  */
@@ -31,6 +32,8 @@ export default function useGetAllRoles(): UseQueryResult<RoleSummary[]> {
       });
       if (scopeProjectId) {
         queryParams.append('projectId', scopeProjectId);
+      } else if (!projectId) {
+        queryParams.append('includeAll', 'true');
       }
 
       const response: {data: Omit<RoleListResponse, 'roles'> & {roles: ScopedRole[]}} = await http.request({
