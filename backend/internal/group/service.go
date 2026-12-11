@@ -74,6 +74,8 @@ type GroupServiceInterface interface {
 	// GetDirectGroupMember returns the group's direct member with the given ID, or nil when there is none.
 	GetDirectGroupMember(ctx context.Context, groupID, memberID string) (*Member, *tidcommon.ServiceError)
 	ValidateGroupIDs(ctx context.Context, groupIDs []string) *tidcommon.ServiceError
+	// IsGroupDeclarative reports whether the group is defined in a declarative (YAML) file.
+	IsGroupDeclarative(ctx context.Context, id string) (bool, *tidcommon.ServiceError)
 	// GetTransitiveAncestorGroups returns the IDs of every group containing the given group,
 	// directly or through nesting, excluding the group itself. It performs no authorization check
 	// of its own: the authorization layer calls it, so gating it would be circular.
@@ -108,7 +110,8 @@ type GroupServiceInterface interface {
 
 // projectOUValidator checks that the organization unit of a resource scoped to a project belongs to it.
 type projectOUValidator interface {
-	ValidateProjectOU(ctx context.Context, projectID, ouID string) *tidcommon.ServiceError
+	ValidateProjectOU(ctx context.Context, projectID, ouID string,
+		resourceType security.ResourceType) *tidcommon.ServiceError
 }
 
 // groupService is the default implementation of the GroupServiceInterface.
@@ -1575,6 +1578,7 @@ func (gs *groupService) validateMembersInGroupOU(
 // validateProjectOU checks that a group's organization unit belongs to its project. It returns
 // ErrorInvalidProject when no such project exists, and ErrorOUNotInProject when the organization unit is
 // outside the project.
+// A project that does not manage the type returns the project service's error as it is.
 //
 // A deployment that serves no projects, such as a Data Plane, cannot check the project. It keeps the
 // project ID and organization unit as given so that imported configuration retains them.
@@ -1586,7 +1590,7 @@ func (gs *groupService) validateProjectOU(ctx context.Context, projectID, ouID s
 	if gs.projectValidator == nil {
 		return nil
 	}
-	svcErr := gs.projectValidator.ValidateProjectOU(ctx, projectID, ouID)
+	svcErr := gs.projectValidator.ValidateProjectOU(ctx, projectID, ouID, security.ResourceTypeGroup)
 	switch {
 	case svcErr == nil:
 		return nil
@@ -1594,6 +1598,8 @@ func (gs *groupService) validateProjectOU(ctx context.Context, projectID, ouID s
 		return &ErrorInvalidProject
 	case svcErr.Code == projectscope.OUNotInProjectErrorCode:
 		return &ErrorOUNotInProject
+	case svcErr.Code == projectscope.TypeNotManagedErrorCode:
+		return svcErr
 	default:
 		return &tidcommon.InternalServerError
 	}
@@ -1749,6 +1755,18 @@ func (gs *groupService) ValidateGroupIDs(ctx context.Context, groupIDs []string)
 	}
 
 	return nil
+}
+
+// IsGroupDeclarative returns true if the group is declarative.
+func (gs *groupService) IsGroupDeclarative(ctx context.Context, id string) (bool, *tidcommon.ServiceError) {
+	logger := log.GetLogger().With(log.String(log.LoggerKeyComponentName, loggerComponentName))
+	isDeclarative, err := gs.groupStore.IsGroupDeclarative(ctx, id)
+	if err != nil {
+		logger.Warn(ctx, "Failed to check if group is declarative", log.String("groupID", id), log.Error(err))
+		return false, &tidcommon.InternalServerError
+	}
+
+	return isDeclarative, nil
 }
 
 // GetGroupsByIDs retrieves groups by a list of IDs.
